@@ -1,15 +1,18 @@
 # ChemChat — 产品路线图与技术方案设计（ISSUE-001 ~ ISSUE-008）
 
-> **当前基线**：`main` 分支（已合入稳定性修复 `23a739b` 与重构/CI `fd4f33b`，**210 / 210 项无头单元测试 100% 通过**）。  
-> **当前进度**：以下 `ISSUE-001` 至 `ISSUE-008` 全部处于 **`TODO (0%)`** 状态。  
-> **下一阶段起点**：从 `main` 切出特性分支 `feat/issue-001-reaction-scheme`，按 `T1.1 → T1.5` 启动 `ISSUE-001`。
+> **当前基线**：`main` 分支（已合入 `ISSUE-001` 多步反应式生成 `6d4ca1e`，含稳定性修复 `23a739b` 与重构/CI `fd4f33b`，**223 / 223 项无头单元测试 100% 通过**）。  
+> **当前进度**：`ISSUE-001` 已完成（**`DONE`**）；`ISSUE-002` 为 **`NEXT / TODO`**；`ISSUE-003` ~ `ISSUE-008` 处于 **`TODO (0%)`** 状态。  
+> **下一阶段起点**：请**开启全新对话**，从最新 `main` 切出特性分支 `feat/issue-002-journal-style-presets`，按 `T2.1 → T2.4` 启动 `ISSUE-002`（禁止在同一对话内继续开发下一个 Issue）。  
+> **迭代协作规范（适用于 `ISSUE-001` ~ `ISSUE-008`）**：
+> - **一 Issue 一分支一对话**：`ISSUE-001` 到 `ISSUE-008` 严格实行“单个独立对话仅负责 1 个 Issue”。
+> - **标准闭环流程**：冷启动核对 `main` 基线 → 切出 `feat/issue-00X-...` 分支 → 输出计划待确认 → 编码与补齐回归测试 → 经用户验收后合入 `main` → 更新 `docs/roadmap_and_plan.md` 与 `docs/AI_HANDOFF.md` 并提交 `docs:` commit → 立即结束当前任务，明确提示用户开启新对话接手下一个 Issue，禁止在同一对话内继续开发下一个 Issue。
 
 ---
 
 ## 0. 全局工程约束与已确认设计决策（强制执行）
 
 ### 0.1 四项全局工程约束
-1. **一需求一分支**：每个 Issue 独立从最新 `main` 拉取特性分支（如 `feat/issue-001-reaction-scheme`），禁止多个大功能混在同一个分支；验收合并回 `main` 后再切下一个分支。
+1. **一 Issue 一分支一对话**：`ISSUE-001` 到 `ISSUE-008` 严格实行“单个独立对话仅负责 1 个 Issue”，每个 Issue 独立从最新 `main` 拉取特性分支（如 `feat/issue-002-journal-style-presets`），禁止多个大功能混在同一个分支或同一个对话内继续开发下一个 Issue。标准闭环流程：冷启动核对 `main` 基线 → 切出 `feat/issue-00X-...` 分支 → 输出计划待确认 → 编码与补齐回归测试 → 经用户验收后合入 `main` → 更新 `docs/roadmap_and_plan.md` 与 `docs/AI_HANDOFF.md` 并提交 `docs:` commit → 立即结束当前任务，明确提示用户开启新对话接手下一个 Issue。
 2. **原子化撤销（Undo Atomicity）**：凡涉及画布写入、局部修改、批量排版、自动修复的操作，必须封装为单一事务压入 `PanelController` 的撤销栈（升级为 `UndoEntry(runner, before_snapshot, after_snapshot, description)` + `redo_stack`），确保用户一次 `Undo` 即可完整回滚；失败不入栈，空画布不产生空撤销记录。
 3. **中间表示解耦（IR-First）**：新建 `chemchat/ir.py`（纯 dataclass + schema 校验），将自然语言解析（LLM 输出结构化 JSON IR）与 ChemDraw 画布渲染/排版逻辑彻底解耦，确保所有布局、校验与 Patch 算法均可脱离 LLM 与 ChemDraw 独立单测。
 4. **回归测试必选**：每个 Issue 完成后必须补充对应的单元测试（`tests/test_issue_00X_*.py`）与稳定性回归测试，并确保既有 210+ 测试全部通过后再提交。
@@ -31,8 +34,8 @@
 
 | Sprint | Issue | 标题 | 优先级 | 特性分支 | 依赖模块 | 当前状态 |
 |---|---|---|---|---|---|---|
-| **Sprint 1** | **ISSUE-001** | 自然语言生成规范化多步反应式 | P0 | `feat/issue-001-reaction-scheme` | `runner`, `compounds`, `reactions`, `ir` | **TODO (0%)** |
-| **Sprint 1** | **ISSUE-002** | 一键期刊样式规范化 | P0 | `feat/issue-002-journal-styles` | `PanelController`, `styles`, `style_apply` | **TODO (0%)** |
+| **Sprint 1** | **ISSUE-001** | 自然语言生成规范化多步反应式 | P0 | `feat/issue-001-reaction-scheme` | `runner`, `compounds`, `reactions`, `ir` | **DONE** (`6d4ca1e`) |
+| **Sprint 1** | **ISSUE-002** | 一键期刊样式规范化 | P0 | `feat/issue-002-journal-style-presets` | `PanelController`, `styles`, `style_apply` | **NEXT / TODO** |
 | **Sprint 2** | **ISSUE-003** | 底物拓展表批量生成 | P0 | `feat/issue-003-substrate-scope` | `PanelController`, `scope`, `placement` | **TODO (0%)** |
 | **Sprint 2** | **ISSUE-008a** | 对话式局部微调（基础局部 Patch） | P2(提前) | `feat/issue-008-conversational-editing` | `PanelController`, `selection`, `patcher` | **TODO (0%)** |
 | **Sprint 3** | **ISSUE-004** | 化学合理性自检与一键修复 | P1 | `feat/issue-004-chemistry-linter` | `linter`, `PanelController` | **TODO (0%)** |
@@ -46,7 +49,7 @@
 ## 2. P0：核心高频刚需（MVP 优先级）
 
 ### [ISSUE-001] 自然语言生成规范化多步反应式（Reaction Scheme Generator）
-- **优先级**：P0 ｜ **标签**：`feature, core, runner, layout` ｜ **状态**：`TODO (0%)`
+- **优先级**：P0 ｜ **标签**：`feature, core, runner, layout` ｜ **状态**：**`DONE`**（已合入 `main`，merge commit `6d4ca1e`）
 - **分支**：`feat/issue-001-reaction-scheme`
 - **依赖模块**：`Runner` 反应流引擎、化学名称/SMILES 解析器、画布排版引擎
 - **背景与目标**：支持通过自然语言描述一键生成符合期刊排版习惯的单步/多步反应式，消除重复手动画分子、拖箭头与对齐条件的工作量。
@@ -61,11 +64,14 @@
   4. **多步串联复用**：第 $N$ 步主产物（按 Canonical SMILES/名称归一化匹配）默认作为第 $N+1$ 步主底物，避免重复绘制同一中间体。
   5. **严格错误拦截**：遇到无法识别的化学名称时，禁止静默跳过或画错结构；中断写入（不破坏现有画布），明确列出未解析实体名，允许用户补充 SMILES 或标记 `placeholder=True` 保留文本占位符继续生成。
 - **验收标准（Acceptance Criteria）**：
-  - [ ] 输入单步反应（含中文名 + 英文试剂 + 温度/时间/收率）能一次生成规范反应式，元素无重叠。
-  - [ ] 输入 2–4 步连续反应能正确复用中间体，超宽时自动折行且对齐工整。
-  - [ ] 存在非法或未知化合物名时，能返回清晰错误提示且不破坏现有画布状态。
-  - [ ] 执行一次 `Undo` 可完整撤回本次生成的整套反应式。
-  - [ ] 新增覆盖 IR 解析、箭头自适应宽度与折行逻辑的回归测试并通过。
+  - [x] 输入单步反应（含中文名 + 英文试剂 + 温度/时间/收率）能一次生成规范反应式，元素无重叠。
+  - [x] 输入 2–4 步连续反应能正确复用中间体，超宽时自动折行且对齐工整。
+  - [x] 存在非法或未知化合物名时，能返回清晰错误提示且不破坏现有画布状态。
+  - [x] 执行一次 `Undo` 可完整撤回本次生成的整套反应式。
+  - [x] 新增覆盖 IR 解析、箭头自适应宽度与折行逻辑的回归测试并通过。
+- **实际落地摘要**（merge commit `6d4ca1e`）：
+  - **关键文件**：新增 `chemchat/ir.py`、`tests/test_issue_001_reaction_scheme.py`；更新 `chemchat/reactions.py`、`chemchat/agent.py`、`chemchat/chem2d.py`、`chemchat/runner.py`、`chemchat/driver/session.py`、`chemchat/filemode.py`、`chemchat/compounds.py`、`chemchat/prepare.py`、`chemchat/data.py`。
+  - **核心实现要点**：① 纯 Python IR 数据模型与校验（`SpeciesIR` / `ReactionStepIR` / `ReactionPathwayIR`、`legacy_reaction_to_ir`、`pathway_from_plan`）；② 支持 5 种反应箭头、条件分词与超宽自动换行（保护 `Pd/C` 与 `1,4-dioxane`）、多步串联中间体去重、重复/小分子试剂自动提升至箭头上方、折行前置 `+` 号及超画布等距自动折行；③ `RefPool(min_heavy=6)` 与 `_mcs_coordmap()` 参考坐标缩放修复多步芳环母核 180° 翻转；④ `DrawSession.draw_reaction()` 剥离 COM XML 声明头并禁用 `molfile` 单分子降级，配合 `Runner` 自愈 `insert_format` 与严格未解析拦截，全量 223 项单测通过。
 - **技术方案**：
   - 在 `chemchat/ir.py` 定义 `ReactionStepIR`、`ReactionPathwayIR`（支持 `arrow_type`：`single` / `equilibrium` / `resonance` / `dashed` / `retrosynthesis`）及兼容旧单步 `reaction` 字典的转换器。
   - 在 `reactions.py` 实现多步串联中间体去重、多行条件自动折行、5 种箭头 CDXML `<arrow>` 映射与超宽自动折行排版；仍保持整套多步反应作为单个 `full_cdxml` 原子写入 `DrawSession.draw_reaction()`（遵守红线 #4）。
@@ -82,8 +88,8 @@
 ---
 
 ### [ISSUE-002] 一键期刊样式规范化（Journal Style Presets）
-- **优先级**：P0 ｜ **标签**：`feature, styling, panel-controller` ｜ **状态**：`TODO (0%)`
-- **分支**：`feat/issue-002-journal-styles`
+- **优先级**：P0 ｜ **标签**：`feature, styling, panel-controller` ｜ **状态**：**`NEXT / TODO`**
+- **分支**：`feat/issue-002-journal-style-presets`
 - **依赖模块**：`PanelController`（选区读写、撤销栈）、画布样式配置层
 - **输入与输出规范**：`"按 ACS 1996 规范整理当前画布"` / `"把选中的结构改成 RSC 格式并水平对齐"` → 目标对象统一应用对应期刊的键参数、字体参数和对齐间距。
 - **功能需求与边界异常处理**：
