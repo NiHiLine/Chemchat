@@ -60,7 +60,7 @@ class RefPool:
         避免对不相关的分子白白做耗时的最大公共子结构计算；
       · 参考是"已画好的最相似分子"而不是固定的第一个，所以第一个分子是什么不影响后面。"""
 
-    def __init__(self, min_heavy: int = 8, min_sim: float = 0.30):
+    def __init__(self, min_heavy: int = 6, min_sim: float = 0.30):
         self.min_heavy, self.min_sim = min_heavy, min_sim
         self._gen = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
         self._items = []                       # [(带坐标的 rdkit 分子, 指纹)]
@@ -89,8 +89,20 @@ class RefPool:
             pass
 
 
-def _mcs_coordmap(mol, ref, min_atoms: int = 8, min_frac: float = 0.5) -> dict:
-    """用最大公共子结构，把 mol 的坐标固定成与 ref 一致。"""
+def _mean_bond_len(mol) -> float:
+    if mol.GetNumConformers() == 0 or mol.GetNumBonds() == 0:
+        return 1.5
+    conf = mol.GetConformer()
+    lens = []
+    for b in mol.GetBonds():
+        p1 = conf.GetAtomPosition(b.GetBeginAtomIdx())
+        p2 = conf.GetAtomPosition(b.GetEndAtomIdx())
+        lens.append(((p1.x - p2.x) ** 2 + (p1.y - p2.y) ** 2) ** 0.5)
+    return sum(lens) / len(lens) if lens else 1.5
+
+
+def _mcs_coordmap(mol, ref, min_atoms: int = 6, min_frac: float = 0.5) -> dict:
+    """用最大公共子结构，把 mol 的坐标固定成与 ref 一致（并缩放到 RDKit Compute2DCoords 的 1.5 键长基准）。"""
     res = rdFMCS.FindMCS([ref, mol], timeout=1, ringMatchesRingOnly=True, completeRingsOnly=True,
                          atomCompare=rdFMCS.AtomCompare.CompareElements,
                          bondCompare=rdFMCS.BondCompare.CompareOrder)
@@ -103,7 +115,12 @@ def _mcs_coordmap(mol, ref, min_atoms: int = 8, min_frac: float = 0.5) -> dict:
     if not rm or not mm:
         return {}
     conf = ref.GetConformer()
-    return {mi: Point2D(conf.GetAtomPosition(ri).x, conf.GetAtomPosition(ri).y) for ri, mi in zip(rm, mm)}
+    bl = _mean_bond_len(ref)
+    scale = (1.5 / bl) if bl > 1e-4 else 1.0
+    return {
+        mi: Point2D(conf.GetAtomPosition(ri).x * scale, conf.GetAtomPosition(ri).y * scale)
+        for ri, mi in zip(rm, mm)
+    }
 
 
 def _depict(mol, coord_map: dict) -> None:

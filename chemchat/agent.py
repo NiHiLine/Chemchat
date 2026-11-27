@@ -41,10 +41,10 @@ _ITEM = {"type": "object", "properties": {
 _RXN_STEP_ITEM = {
     "type": "object",
     "properties": {
-        "reactants": {"type": "array", "items": _ITEM, "description": "本步反应物列表（第 2 步起若接续上一步主产物，可留空或写相同中间体，系统会自动去重串联）"},
+        "reactants": {"type": "array", "items": _ITEM, "description": "本步有机主底物列表（第 2 步起接续上一步主产物时可留空或写相同中间体；无机试剂/酸碱/气体/常见小分子酰化或还原试剂严禁放入 reactants）"},
         "products": {"type": "array", "items": _ITEM, "description": "本步产物列表，主产物放首位"},
-        "reagents_above": {"type": "array", "items": {"type": "string"}, "description": "箭头上方条目列表：试剂/催化剂/配体/添加剂（如 [\"NaOH\"] 或 [\"Pd/C\", \"H2\"]）"},
-        "conditions_below": {"type": "array", "items": {"type": "string"}, "description": "箭头下方条目列表：溶剂/温度/时间（如 [\"EtOH\", \"rt\", \"2 h\"]）"},
+        "reagents_above": {"type": "array", "items": {"type": "string"}, "description": "箭头上方条目列表：试剂/催化剂/配体/酸碱/小分子酰化试剂（如 [\"dil. HNO3\", \"H2SO4\"]、[\"H2\", \"10% Pd/C\"]、[\"Ac2O\"]），不要再在 reactants 里重复画结构"},
+        "conditions_below": {"type": "array", "items": {"type": "string"}, "description": "箭头下方条目列表：溶剂/温度/时间（如 [\"H2O\", \"20 °C\", \"2 h\"]、[\"H2O/AcOH\", \"60 °C\", \"1 h\"]）"},
         "yield": {"type": "string", "description": "收率（如 \"88%\"），无则留空"},
         "arrow_type": {"type": "string", "enum": ["single", "equilibrium", "resonance", "dashed", "retrosynthesis"],
                        "description": "箭头类型：single(单向), equilibrium(可逆), resonance(共振), dashed(虚线), retrosynthesis(逆合成)"},
@@ -97,7 +97,9 @@ SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用�
 3. 名称语言听用户的：用户要"中文名称"就让 label 写中文并设 show_english=false；没说就用英文名，不用写 label。严禁主动显示分子式（show_formula=false），只有当用户明确要求"分子式"或"化学式"时才开启。
 4. 列数：用户没明确说就不要填 columns，程序会按页面大小排版。不要加 title，除非用户要求。
 5. 已知化合物只给英文名（PubChem 查询）；手性化合物带 L-/D-/(R)-/(S)-。按结构描述的、新颖的化合物自己写 SMILES，必须先 check_smiles 核对分子式；写不准就不要画并在 notes 里说明。
-6. 反应式与机理：用户要求画单步或多步化学反应式时（如"苯甲醛与苯乙酮缩合"、"A + B -> C -> D"），优先使用 draw 的 reaction_steps 数组（单步也可用 reaction 字段）：
+6. 反应式与机理：用户要求画单步或多步化学反应式时（如"苯甲醛与苯乙酮缩合"、"A -> B -> C"），优先使用 draw 的 reaction_steps 数组（单步也可用 reaction 字段）：
+   - 线性多步合成（ACS/JOC 出版规范）：reaction_steps 的 reactants/products 只放主链有机底物、中间体和目标产物；无机酸碱、气体、氧化还原剂及常见小分子试剂（如 dil. HNO3、HNO3、H2SO4、HCl、NaOH、H2、Pd/C、Ac2O、AcCl、SOCl2、NaBH4、LiAlH4、Br2、H2O2 等）必须写入 reagents_above（箭头上方），严禁在 reactants 里画成独立结构，也严禁在 reactants 和 reagents_above 两处重复列出同一试剂（例如写了 Ac2O 在 reagents_above 就绝不能再把 acetic anhydride 放进 reactants）。
+   - 多步串联示例：phenol -> 4-nitrophenol（reagents_above=["dil. HNO3", "H2SO4"], conditions_below=["H2O", "20 °C", "2 h"], yield="45%"）-> 4-aminophenol（reagents_above=["H2", "10% Pd/C"], conditions_below=["EtOH", "rt", "4 h"], yield="92%"）-> acetaminophen（reagents_above=["Ac2O"], conditions_below=["H2O/AcOH", "60 °C", "1 h"], yield="88%"）。
    - 分层标注：试剂/催化剂/配体/添加剂放 reagents_above；溶剂/温度/时间放 conditions_below；收率填 yield（如 "88%"）。
    - 多步串联：每步主产物放 products 首位；第 N+1 步若接续第 N 步主产物，系统会自动去重串联。
    - 箭头类型：支持 arrow_type（single 单向、equilibrium 可逆、resonance 共振、dashed 虚线、retrosynthesis 逆合成）；仅当用户明确要求占位符时才设 placeholder=true。

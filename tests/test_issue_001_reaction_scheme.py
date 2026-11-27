@@ -18,6 +18,7 @@ import xml.etree.ElementTree as ET
 
 from chemchat import agent
 from chemchat.chem2d import depict
+from chemchat.compounds import Compound
 from chemchat.driver.com_port import ComPort
 from chemchat.driver.worker import ComWorker
 from chemchat.ir import (
@@ -33,7 +34,7 @@ from chemchat.ir import (
     split_condition_items,
 )
 from chemchat.options import RenderOptions
-from chemchat.prepare import Unit
+from chemchat.prepare import Unit, prepare_units
 from chemchat.reactions import (
     ReactionPathwayScheme,
     ReactionScheme,
@@ -532,6 +533,103 @@ class TestRunnerControllerIntegration(unittest.TestCase):
         fb_root = ET.fromstring(fb_xml)
         self.assertEqual(len(fb_root.findall(".//fragment")), 4)
         self.assertEqual(len(fb_root.findall(".//arrow")), 3)
+
+    def test_scaffold_orientation_consistency_on_acetaminophen_pathway(self):
+        """苯酚 -> 对硝基苯酚 -> 对氨基苯酚 -> 对乙酰氨基酚 全程酚羟基保持同侧朝向，不发生 180° 翻转。"""
+        cmps = [
+            Compound(query="phenol", display="phenol", smiles="Oc1ccccc1"),
+            Compound(query="4-nitrophenol", display="4-nitrophenol", smiles="O=[N+]([O-])c1ccc(O)cc1"),
+            Compound(query="4-aminophenol", display="4-aminophenol", smiles="Nc1ccc(O)cc1"),
+            Compound(query="acetaminophen", display="acetaminophen", smiles="CC(=O)Nc1ccc(O)cc1"),
+        ]
+        units, errs = prepare_units(cmps, RenderOptions(style="RSC", use_pubchem=False))
+        self.assertEqual(errs, [])
+        self.assertEqual(len(units), 4)
+        oh_sides = []
+        for u in units:
+            m = u.mol
+            mean_x = sum(a.x for a in m.atoms) / len(m.atoms)
+            # 酚羟基氧：与碳相连的 -OH（只连 1 个 C 且带 H）
+            phenolic_ox = [a.x for a in m.atoms if a.z == 8 and a.h == 1]
+            self.assertEqual(len(phenolic_ox), 1, u.name)
+            oh_sides.append(phenolic_ox[0] < mean_x)
+        # 4 个分子酚羟基必须在同一侧（全 True 或全 False）
+        self.assertEqual(len(set(oh_sides)), 1, f"OH 朝向不一致: {oh_sides}")
+
+    def test_multistep_duplicate_reagent_elimination_and_promotion(self):
+        """多步反应中自动将多余小分子试剂（如 nitric acid）提升到箭头上方，并剔除已在 reagents_above 重复的反应物（如 acetic anhydride vs Ac2O）。"""
+        flawed_plan = {
+            "reaction_steps": [
+                {
+                    "reactants": [
+                        {"name": "phenol", "smiles": "Oc1ccccc1"},
+                        {"name": "nitric acid", "smiles": "O=[N+]([O-])O"},
+                    ],
+                    "products": [{"name": "4-nitrophenol", "smiles": "O=[N+]([O-])c1ccc(O)cc1"}],
+                    "reagents_above": ["H2SO4"],
+                    "conditions_below": ["H2O", "20 °C", "2 h"],
+                    "yield": "45%",
+                },
+                {
+                    "reactants": [{"name": "4-nitrophenol", "smiles": "O=[N+]([O-])c1ccc(O)cc1"}],
+                    "products": [{"name": "4-aminophenol", "smiles": "Nc1ccc(O)cc1"}],
+                    "reagents_above": ["H2", "10% Pd/C"],
+                    "conditions_below": ["EtOH", "rt", "4 h"],
+                    "yield": "92%",
+                },
+                {
+                    "reactants": [
+                        {"name": "4-aminophenol", "smiles": "Nc1ccc(O)cc1"},
+                        {"name": "acetic anhydride", "smiles": "CC(=O)OC(C)=O"},
+                    ],
+                    "products": [{"name": "acetaminophen", "smiles": "CC(=O)Nc1ccc(O)cc1"}],
+                    "reagents_above": ["Ac2O"],
+                    "conditions_below": ["H2O/AcOH", "60 °C", "1 h"],
+                    "yield": "88%",
+                },
+            ]
+        }
+        app = FakeApp(page=(640, 720))
+        r = Runner(
+            {"out_dir": tempfile.mkdtemp(), "style": "RSC"},
+            port_factory=lambda: ComPort(
+                worker=ComWorker(timeout=2, grace=0.2), app_factory=lambda: app, settle=0.0
+            ),
+            plan_fn=lambda req, k, m, log=None, **kw: dict(text="", plan=flawed_plan),
+        )
+        res = r.run("绘制对乙酰氨基酚的三步合成路线", "sk")
+        self.assertTrue(res.ok)
+        exported = app.docs[0]._export()
+        root = ET.fromstring(exported)
+        # 只应画出 4 个主链有机分子，绝不画出 nitric acid 或 acetic anhydride 结构
+        self.assertEqual(len(root.findall(".//fragment")), 4)
+        self.assertEqual(len(root.findall(".//arrow")), 3)
+        texts = "\n".join(s.text for s in root.findall(".//t/s") if s.text)
+        self.assertIn("HNO3", texts)
+        self.assertIn("H2SO4", texts)
+        self.assertNotIn("nitric acid", texts.lower())
+        self.assertNotIn("acetic anhydride", texts.lower())
+        # ACS 1996 下在 540pt 页面宽度内紧凑排成 <= 2 行（而非 3 行）
+        arrow_ys = sorted({round(float(a.get("Head3D").split()[1]), 1) for a in root.findall(".//arrow")})
+        self.assertLessEqual(len(arrow_ys), 2)
+
+    def test_wrapped_chained_coreactant_keeps_leading_plus(self):
+        """串联步若有真实有机共反应物且折行到下一行，必须保留前置 '+' 号。"""
+        u1 = _unit("c1ccccc1", "Benzene")
+        u2 = _unit("C1=CC=C(C=C1)C=O", "Benzaldehyde")
+        u_co = _unit("Nc1ccccc1", "Aniline")
+        u3 = _unit("c1ccc(/C=N/c2ccccc2)cc1", "Imine")
+        pw = ReactionPathwayScheme(
+            steps=[
+                ReactionStepSpec([u1], [u2], ["CO, HCl", "AlCl3/CuCl"], ["25 °C"], "80%"),
+                ReactionStepSpec([u2, u_co], [u3], ["AcOH"], ["EtOH, rt"], "90%"),
+            ]
+        )
+        # 强制窄页面使第 2 步折行到第 2 行
+        _, xml, _ = plan_reaction_layout(pw, page_w=280.0, page_h=720.0)
+        root = ET.fromstring(xml)
+        plus_nodes = [t for t in root.findall(".//t") if t.find("s") is not None and t.find("s").text == "+"]
+        self.assertEqual(len(plus_nodes), 1)
 
 
 if __name__ == "__main__":

@@ -61,8 +61,50 @@ class ReactionPathwayScheme:
     steps: list[ReactionStepSpec]
     title: str = ""
     arrow_len: float = 72.0
-    gap: float = 22.0
+    gap: float = 14.0
     plus_gap: float = 14.0
+
+
+_SMALL_REAGENT_PROMOTION: dict[str, tuple[str, tuple[str, ...]]] = {
+    "nitric acid": ("HNO3", ("hno3", "dil. hno3", "conc. hno3", "fuming hno3", "硝酸", "稀硝酸")),
+    "hno3": ("HNO3", ("hno3", "nitric acid", "dil. hno3", "conc. hno3")),
+    "sulfuric acid": ("H2SO4", ("h2so4", "conc. h2so4", "dil. h2so4", "硫酸", "浓硫酸")),
+    "h2so4": ("H2SO4", ("h2so4", "sulfuric acid")),
+    "hydrochloric acid": ("HCl", ("hcl", "conc. hcl", "盐酸")),
+    "hcl": ("HCl", ("hcl", "hydrochloric acid")),
+    "acetic anhydride": ("Ac2O", ("ac2o", "(ch3co)2o", "acetic anhydride", "乙酸酐")),
+    "acetyl chloride": ("AcCl", ("accl", "ch3cocl", "acetyl chloride", "乙酰氯")),
+    "sodium hydroxide": ("NaOH", ("naoh", "sodium hydroxide", "氢氧化钠")),
+    "potassium hydroxide": ("KOH", ("koh", "potassium hydroxide", "氢氧化钾")),
+    "hydrogen": ("H2", ("h2", "hydrogen", "氢气")),
+    "water": ("H2O", ("h2o", "water", "水")),
+    "acetic acid": ("AcOH", ("acoh", "ch3cooh", "hoac", "acetic acid", "乙酸", "醋酸")),
+    "ammonia": ("NH3", ("nh3", "ammonia", "氨")),
+    "bromine": ("Br2", ("br2", "bromine", "溴")),
+    "thionyl chloride": ("SOCl2", ("socl2", "thionyl chloride", "氯化亚砜")),
+    "hydrogen peroxide": ("H2O2", ("h2o2", "hydrogen peroxide", "过氧化氢", "双氧水")),
+    "sodium borohydride": ("NaBH4", ("nabh4", "sodium borohydride", "硼氢化钠")),
+    "lithium aluminum hydride": ("LiAlH4", ("lialh4", "lah", "lithium aluminum hydride", "四氢铝锂")),
+}
+
+_SMALL_REAGENT_SMILES: dict[str, str] = {
+    "O=[N+]([O-])O": "nitric acid",
+    "O=S(=O)(O)O": "sulfuric acid",
+    "Cl": "hydrochloric acid",
+    "CC(=O)OC(C)=O": "acetic anhydride",
+    "CC(=O)Cl": "acetyl chloride",
+    "[Na+].[OH-]": "sodium hydroxide",
+    "[OH-].[Na+]": "sodium hydroxide",
+    "[K+].[OH-]": "potassium hydroxide",
+    "[OH-].[K+]": "potassium hydroxide",
+    "[HH]": "hydrogen",
+    "O": "water",
+    "CC(=O)O": "acetic acid",
+    "N": "ammonia",
+    "BrBr": "bromine",
+    "O=S(Cl)Cl": "thionyl chloride",
+    "OO": "hydrogen peroxide",
+}
 
 
 @dataclass
@@ -223,18 +265,86 @@ def _as_pathway(scheme: ReactionScheme | ReactionPathwayScheme) -> ReactionPathw
     )
 
 
+def _match_small_reagent(u: Unit) -> tuple[str, tuple[str, ...]] | None:
+    if u.is_placeholder:
+        return None
+    for raw in (u.query, u.name):
+        k = (raw or "").strip().lower()
+        if k in _SMALL_REAGENT_PROMOTION:
+            return _SMALL_REAGENT_PROMOTION[k]
+    if u.smiles:
+        csmi = _canonical_smiles(u.smiles)
+        canon_key = _SMALL_REAGENT_SMILES.get(csmi)
+        if canon_key and canon_key in _SMALL_REAGENT_PROMOTION:
+            return _SMALL_REAGENT_PROMOTION[canon_key]
+    return None
+
+
+def _reagent_already_listed(u: Unit, reagents_above: list[str]) -> bool:
+    joined = " ".join(reagents_above).lower()
+    if not joined:
+        return False
+    for raw in (u.query, u.name):
+        k = (raw or "").strip().lower()
+        if k and k in joined:
+            return True
+    promo = _match_small_reagent(u)
+    if promo:
+        formula, aliases = promo
+        if formula.lower() in joined or any(al in joined for al in aliases):
+            return True
+    return False
+
+
+def _clean_step_reagents(
+    drawn_reactants: list[Unit],
+    reagents_above: list[str],
+    *,
+    is_multistep: bool,
+    step_index: int,
+    chained: bool,
+) -> tuple[list[Unit], list[str]]:
+    """剔除已在 reagents_above 重复出现的反应物，并在多步合成中将多余无机/小分子试剂提升至箭头上方。"""
+    above = list(reagents_above)
+    kept: list[Unit] = []
+    for idx, u in enumerate(drawn_reactants):
+        has_other_substrate = bool(kept) or any(
+            not _reagent_already_listed(other, above) for other in drawn_reactants[idx + 1 :]
+        )
+        can_drop = chained or (step_index > 0) or has_other_substrate
+        if can_drop and _reagent_already_listed(u, above):
+            continue
+        if is_multistep and (chained or has_other_substrate):
+            promo = _match_small_reagent(u)
+            if promo is not None:
+                formula, _ = promo
+                if not _reagent_already_listed(u, above):
+                    above.append(formula)
+                continue
+        kept.append(u)
+    return kept, above
+
+
 def deduplicate_steps(steps: list[ReactionStepSpec]) -> list[_DeduplicatedStep]:
     """多步反应中间体去重：第 N+1 步若匹配第 N 步产物（按 Canonical SMILES/名称），则复用而不重复绘制。"""
+    is_multistep = len(steps) >= 2
     out: list[_DeduplicatedStep] = []
     for idx, step in enumerate(steps):
         arrow_type = normalize_arrow_type(step.arrow_type)
         if idx == 0:
+            drawn, above = _clean_step_reagents(
+                list(step.reactants),
+                list(step.reagents_above),
+                is_multistep=is_multistep,
+                step_index=idx,
+                chained=False,
+            )
             out.append(
                 _DeduplicatedStep(
                     index=idx,
-                    drawn_reactants=list(step.reactants),
+                    drawn_reactants=drawn,
                     products=list(step.products),
-                    reagents_above=list(step.reagents_above),
+                    reagents_above=above,
                     conditions_below=list(step.conditions_below),
                     yield_text=step.yield_text,
                     arrow_type=arrow_type,
@@ -276,12 +386,20 @@ def deduplicate_steps(steps: list[ReactionStepSpec]) -> list[_DeduplicatedStep]:
             else:
                 remaining.append(r)
 
+        raw_drawn = remaining if matched_any else list(step.reactants)
+        drawn, above = _clean_step_reagents(
+            raw_drawn,
+            list(step.reagents_above),
+            is_multistep=is_multistep,
+            step_index=idx,
+            chained=matched_any,
+        )
         out.append(
             _DeduplicatedStep(
                 index=idx,
-                drawn_reactants=remaining if matched_any else list(step.reactants),
+                drawn_reactants=drawn,
                 products=list(step.products),
-                reagents_above=list(step.reagents_above),
+                reagents_above=above,
                 conditions_below=list(step.conditions_below),
                 yield_text=step.yield_text,
                 arrow_type=arrow_type,
@@ -349,7 +467,7 @@ def _prepare_arrow_conditions(
     arrow_type: str,
     fs: float,
     base_arrow_len: float,
-    max_cond_width: float = 140.0,
+    max_cond_width: float = 110.0,
 ) -> _ArrowSpec:
     above_tokens: list[str] = []
     for item in reagents_above:
@@ -576,7 +694,7 @@ def _step_segment_width(
 ) -> float:
     w = 0.0
     if st.drawn_reactants:
-        if not is_row_start:
+        if not is_row_start or st.chained:
             w += plus_gap + gap
         w += _measure_side(st.drawn_reactants, fs, gap, plus_gap)
     w += 8.0 + arrow_spec.eff_arrow_len + gap + 8.0
@@ -631,7 +749,7 @@ def plan_reaction_layout(
     ]
 
     # 按可用画布宽度自动折行
-    usable_w = max(220.0, page_w - 72.0)
+    usable_w = max(220.0, page_w - 48.0)
     rows: list[list[int]] = []
     cur_row: list[int] = []
     cur_row_w = 0.0
@@ -721,7 +839,7 @@ def plan_reaction_layout(
                     preset,
                     ids,
                     native_labels,
-                    leading_plus=(pos > 0 and st.chained),
+                    leading_plus=st.chained,
                 )
                 steps_out.extend(r_steps)
                 full_body_parts.extend(r_parts)
