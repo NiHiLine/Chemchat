@@ -1,18 +1,29 @@
-"""化学反应方程式与箭头排版支持（Reaction & Mechanism）。
+"""化学反应方程式与多步反应路线排版支持（Reaction & Multi-Step Pathway Layout）。
 
-支持反应物 + 反应箭头（带试剂/温度/条件标注）+ 产物的规范化学方程式排版，
-支持渐进式步骤生成与整体排版定位，避免页面上部多余留白。
+支持单步与多步连续反应方程式的 IUPAC / ACS Document 1996 规范排版：
+  - 多步串联中间体去重（Canonical SMILES / 名称归一化）
+  - 试剂居上、条件与收率居下的分层标注，超宽自动换行并重算垂直留白
+  - 5 种反应箭头（single / equilibrium / resonance / dashed / retrosynthesis）
+  - 超画布宽度自动折行且行间距一致
+  - 整套反应式单块 full_cdxml 原子化输出（单 <group> 包裹）
 """
 from __future__ import annotations
-from dataclasses import dataclass
+
+from dataclasses import dataclass, field
 import itertools
+import math
 import re
 
-from .cdxml import FONT_ID, _fragment, _text_el, _fmt
-from .model import Mol2D, Rect
+from .cdxml import FONT_ID, _fmt, _fragment, _text_el
+from .ir import normalize_arrow_type, normalize_yield, split_condition_items
+from .model import Rect
 from .prepare import Unit
-from .styles import DEFAULT_STYLE, StylePreset, get_style
+from .styles import StylePreset, get_style
 from .tidy import text_width
+
+_CATALYST_SLASH_RE = re.compile(
+    r"(?i)^(?:Pd|Pt|Rh|Ru|Ni|Cu|Au|Ag|Fe|Co|Ir)/(?:C|SiO2|Al2O3|BaSO4|CaCO3|TiO2)$"
+)
 
 
 @dataclass
@@ -22,8 +33,35 @@ class ReactionScheme:
     reagents: str = ""        # 箭头上方标注（催化剂、试剂，例如 "HBr", "conc. H2SO4"）
     conditions: str = ""      # 箭头下方标注（温度、时间、溶剂，例如 "Et2O, 0 °C -> rt", "reflux, 2 h"）
     title: str = ""           # 反应名称 / 说明
-    arrow_len: float = 72.0   # 箭头长度（pt）
+    arrow_len: float = 72.0   # 箭头基础长度（pt）
     gap: float = 22.0         # 分子与符号/箭头间的水平间距（充足留白，严禁箭头穿透结构）
+    plus_gap: float = 14.0
+    yield_text: str = ""
+    arrow_type: str = "single"
+    reagents_above: list[str] | None = None
+    conditions_below: list[str] | None = None
+
+
+@dataclass
+class ReactionStepSpec:
+    """已解析的单个反应步骤（包含 Unit 对象与条件/收率/箭头类型）。"""
+
+    reactants: list[Unit]
+    products: list[Unit]
+    reagents_above: list[str] = field(default_factory=list)
+    conditions_below: list[str] = field(default_factory=list)
+    yield_text: str = ""
+    arrow_type: str = "single"
+
+
+@dataclass
+class ReactionPathwayScheme:
+    """多步反应路线排版输入。"""
+
+    steps: list[ReactionStepSpec]
+    title: str = ""
+    arrow_len: float = 72.0
+    gap: float = 22.0
     plus_gap: float = 14.0
 
 
@@ -32,6 +70,30 @@ class ReactionStep:
     name: str                 # 步骤名称（供 UI 显示进度）
     cdxml: str                # 可独立插入 ChemDraw 的 CDXML
     target_rect: Rect         # 在页面上的目标绝对外框
+
+
+@dataclass
+class _DeduplicatedStep:
+    index: int
+    drawn_reactants: list[Unit]
+    products: list[Unit]
+    reagents_above: list[str]
+    conditions_below: list[str]
+    yield_text: str
+    arrow_type: str
+    chained: bool
+
+
+@dataclass
+class _ArrowSpec:
+    above_lines: list[str]
+    below_lines: list[str]
+    eff_arrow_len: float
+    arrow_type: str
+    shaft_pad: float
+    line_h: float
+    top_req: float
+    bottom_req: float
 
 
 def _replace_greek_prefixes(text: str, *, include_gamma: bool = True) -> str:
@@ -76,9 +138,24 @@ def _condition_text_el(tid: int, x: float, y: float, text: str, fs: float) -> st
     return _text_el(tid, x, y, text, fs, face=face)
 
 
-def _wrap_cdxml(body: str, preset: StylePreset, total_w: float, total_h: float, ids) -> str:
-    pw, ph = _fmt(total_w + 50.0), _fmt(total_h + 50.0)
+def _wrap_cdxml(
+    body: str,
+    preset: StylePreset,
+    total_w: float,
+    total_h: float,
+    ids,
+    *,
+    page_w: float = 540.0,
+    page_h: float = 720.0,
+) -> str:
+    pw_val = max(total_w + 50.0, page_w)
+    ph_val = max(total_h + 50.0, page_h)
+    wp = max(1, math.ceil(pw_val / max(1.0, page_w)))
+    hp = max(1, math.ceil(ph_val / max(1.0, page_h)))
+    pw, ph = _fmt(wp * page_w), _fmt(hp * page_h)
     head = (
+        '<?xml version="1.0" encoding="UTF-8" ?>\n'
+        '<!DOCTYPE CDXML SYSTEM "http://www.cambridgesoft.com/xml/cdxml.dtd" >\n'
         f'<CDXML CreationProgram="ChemChat" '
         f'BondLength="{preset.bond_length}" BoldWidth="{preset.bold_width}" '
         f'LineWidth="{preset.line_width}" MarginWidth="{preset.margin_width}" '
@@ -86,57 +163,402 @@ def _wrap_cdxml(body: str, preset: StylePreset, total_w: float, total_h: float, 
         f'LabelSize="{preset.label_size}" LabelFace="96" '
         f'CaptionFont="{FONT_ID}" CaptionSize="{preset.caption_size}">\n'
         f'<fonttable><font id="{FONT_ID}" charset="iso-8859-1" name="{preset.font_name}"/></fonttable>\n'
-        f'<page id="{next(ids)}" BoundingBox="0 0 {pw} {ph}" HeightPages="1" WidthPages="1">\n'
+        f'<page id="{next(ids)}" BoundingBox="0 0 {pw} {ph}" HeightPages="{hp}" WidthPages="{wp}">\n'
     )
     return head + body + "\n</page>\n</CDXML>\n"
+
+
+def _canonical_smiles(smiles: str) -> str:
+    s = (smiles or "").strip()
+    if not s:
+        return ""
+    try:
+        from rdkit import Chem
+        m = Chem.MolFromSmiles(s)
+        if m is not None:
+            return Chem.MolToSmiles(m, isomericSmiles=True)
+    except Exception:
+        pass
+    return s
+
+
+def _unit_keys(u: Unit) -> set[str]:
+    keys: set[str] = set()
+    if u.smiles and not u.is_placeholder:
+        csmi = _canonical_smiles(u.smiles)
+        if csmi:
+            keys.add(f"smi:{csmi}")
+    for raw in (u.query, u.name):
+        norm = _format_chem_label(raw).strip().lower()
+        if norm:
+            keys.add(f"name:{norm}")
+    return keys
+
+
+def _as_pathway(scheme: ReactionScheme | ReactionPathwayScheme) -> ReactionPathwayScheme:
+    if isinstance(scheme, ReactionPathwayScheme):
+        return scheme
+    above = (
+        list(scheme.reagents_above)
+        if scheme.reagents_above is not None
+        else split_condition_items(scheme.reagents)
+    )
+    below = (
+        list(scheme.conditions_below)
+        if scheme.conditions_below is not None
+        else split_condition_items(scheme.conditions)
+    )
+    step = ReactionStepSpec(
+        reactants=list(scheme.reactants),
+        products=list(scheme.products),
+        reagents_above=above,
+        conditions_below=below,
+        yield_text=scheme.yield_text,
+        arrow_type=scheme.arrow_type,
+    )
+    return ReactionPathwayScheme(
+        steps=[step],
+        title=scheme.title,
+        arrow_len=scheme.arrow_len,
+        gap=scheme.gap,
+        plus_gap=scheme.plus_gap,
+    )
+
+
+def deduplicate_steps(steps: list[ReactionStepSpec]) -> list[_DeduplicatedStep]:
+    """多步反应中间体去重：第 N+1 步若匹配第 N 步产物（按 Canonical SMILES/名称），则复用而不重复绘制。"""
+    out: list[_DeduplicatedStep] = []
+    for idx, step in enumerate(steps):
+        arrow_type = normalize_arrow_type(step.arrow_type)
+        if idx == 0:
+            out.append(
+                _DeduplicatedStep(
+                    index=idx,
+                    drawn_reactants=list(step.reactants),
+                    products=list(step.products),
+                    reagents_above=list(step.reagents_above),
+                    conditions_below=list(step.conditions_below),
+                    yield_text=step.yield_text,
+                    arrow_type=arrow_type,
+                    chained=False,
+                )
+            )
+            continue
+
+        prev_products = steps[idx - 1].products
+        if not step.reactants and prev_products:
+            out.append(
+                _DeduplicatedStep(
+                    index=idx,
+                    drawn_reactants=[],
+                    products=list(step.products),
+                    reagents_above=list(step.reagents_above),
+                    conditions_below=list(step.conditions_below),
+                    yield_text=step.yield_text,
+                    arrow_type=arrow_type,
+                    chained=True,
+                )
+            )
+            continue
+
+        prev_keys = [_unit_keys(p) for p in prev_products]
+        used_prev: set[int] = set()
+        remaining: list[Unit] = []
+        matched_any = False
+        for r in step.reactants:
+            r_keys = _unit_keys(r)
+            matched_idx = None
+            for p_idx, p_k in enumerate(prev_keys):
+                if p_idx not in used_prev and r_keys & p_k:
+                    matched_idx = p_idx
+                    break
+            if matched_idx is not None:
+                used_prev.add(matched_idx)
+                matched_any = True
+            else:
+                remaining.append(r)
+
+        out.append(
+            _DeduplicatedStep(
+                index=idx,
+                drawn_reactants=remaining if matched_any else list(step.reactants),
+                products=list(step.products),
+                reagents_above=list(step.reagents_above),
+                conditions_below=list(step.conditions_below),
+                yield_text=step.yield_text,
+                arrow_type=arrow_type,
+                chained=matched_any,
+            )
+        )
+    return out
+
+
+def reaction_drawn_units(scheme: ReactionScheme | ReactionPathwayScheme) -> list[Unit]:
+    """按文档发射顺序返回实际绘制出 <fragment> 的非占位符 Unit 列表，供结构自检 1:1 核对。"""
+    pathway = _as_pathway(scheme)
+    dedup = deduplicate_steps(pathway.steps)
+    units: list[Unit] = []
+    for st in dedup:
+        for u in st.drawn_reactants:
+            if not u.is_placeholder:
+                units.append(u)
+        for u in st.products:
+            if not u.is_placeholder:
+                units.append(u)
+    return units
+
+
+def _tokenize_condition_item(item: str) -> list[str]:
+    """按 ', ' / '; ' / ' / ' 安全拆分条件片段，保护 'Pd/C' 与 '1,4-dioxane'。"""
+    cleaned = _clean_condition_text(item)
+    if not cleaned:
+        return []
+    sub_parts = re.split(r"(?:;\s*|,\s+|\s+/\s+)", cleaned)
+    tokens: list[str] = []
+    for sp in sub_parts:
+        s = sp.strip()
+        if not s:
+            continue
+        if "/" in s and not _CATALYST_SLASH_RE.match(s) and not re.search(r"\d/\d", s):
+            for p in s.split("/"):
+                p = p.strip()
+                if p:
+                    tokens.append(p)
+        else:
+            tokens.append(s)
+    return tokens
+
+
+def _wrap_condition_tokens(tokens: list[str], cfs: float, max_w: float) -> list[str]:
+    if not tokens:
+        return []
+    lines: list[str] = []
+    cur = tokens[0]
+    for tok in tokens[1:]:
+        cand = f"{cur}, {tok}"
+        if text_width(cand, cfs) <= max_w:
+            cur = cand
+        else:
+            lines.append(cur)
+            cur = tok
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def _prepare_arrow_conditions(
+    reagents_above: list[str],
+    conditions_below: list[str],
+    yield_text: str,
+    arrow_type: str,
+    fs: float,
+    base_arrow_len: float,
+    max_cond_width: float = 140.0,
+) -> _ArrowSpec:
+    above_tokens: list[str] = []
+    for item in reagents_above:
+        above_tokens.extend(_tokenize_condition_item(item))
+
+    below_tokens: list[str] = []
+    for item in conditions_below:
+        below_tokens.extend(_tokenize_condition_item(item))
+
+    norm_yield = normalize_yield(yield_text)
+    if norm_yield:
+        joined_below = ", ".join(below_tokens).lower()
+        if norm_yield.lower() not in joined_below:
+            below_tokens.append(norm_yield)
+
+    # 跨条目去除与明确温度（如 100–130 °C）重复的冗余 Δ / delta
+    if any(re.search(r"\d+\s*°C", t) for t in below_tokens):
+        below_tokens = [t for t in below_tokens if not re.fullmatch(r"(?i)(?:delta|[Δ△])", t.strip())]
+    if any(re.search(r"\d+\s*°C", t) for t in above_tokens):
+        above_tokens = [t for t in above_tokens if not re.fullmatch(r"(?i)(?:delta|[Δ△])", t.strip())]
+
+    # 单一物理条件（无试剂、无单独收率时）：条件移至箭头上方，下方留空
+    if not above_tokens and len(below_tokens) == 1 and not norm_yield:
+        above_tokens = below_tokens
+        below_tokens = []
+
+    cfs = max(6.0, fs - 1.0)
+    above_lines = _wrap_condition_tokens(above_tokens, cfs, max_cond_width)
+    below_lines = _wrap_condition_tokens(below_tokens, cfs, max_cond_width)
+
+    max_line_w = max(
+        [text_width(ln, cfs) for ln in above_lines + below_lines],
+        default=0.0,
+    )
+    eff_arrow_len = max(base_arrow_len, max_line_w + 24.0, 56.0)
+    shaft_pad = 4.5 if arrow_type in ("equilibrium", "retrosynthesis") else 2.5
+    line_h = cfs + 3.0
+    top_req = (len(above_lines) * line_h + shaft_pad + 8.0) if above_lines else (shaft_pad + 6.0)
+    bottom_req = (len(below_lines) * line_h + shaft_pad + 10.0) if below_lines else (shaft_pad + 6.0)
+
+    return _ArrowSpec(
+        above_lines=above_lines,
+        below_lines=below_lines,
+        eff_arrow_len=eff_arrow_len,
+        arrow_type=arrow_type,
+        shaft_pad=shaft_pad,
+        line_h=line_h,
+        top_req=top_req,
+        bottom_req=bottom_req,
+    )
+
+
+def _build_arrow_xml(
+    arrow_x0: float,
+    arrow_x1: float,
+    arrow_y: float,
+    arrow_type: str,
+    ids,
+) -> list[str]:
+    """根据 arrow_type 生成 5 种规范 CDXML <arrow> 元素。"""
+    if arrow_type == "equilibrium":
+        y_top = arrow_y - 2.2
+        y_bot = arrow_y + 2.2
+        return [
+            (
+                f'<arrow id="{next(ids)}" '
+                f'BoundingBox="{_fmt(arrow_x0)} {_fmt(y_top - 3.0)} {_fmt(arrow_x1)} {_fmt(y_top + 1.0)}" '
+                f'ArrowheadType="Solid" ArrowheadHead="HalfLeft" HeadSize="1000" ArrowheadWidth="250" '
+                f'Head3D="{_fmt(arrow_x1)} {_fmt(y_top)} 0.0" Tail3D="{_fmt(arrow_x0)} {_fmt(y_top)} 0.0"/>'
+            ),
+            (
+                f'<arrow id="{next(ids)}" '
+                f'BoundingBox="{_fmt(arrow_x0)} {_fmt(y_bot - 1.0)} {_fmt(arrow_x1)} {_fmt(y_bot + 3.0)}" '
+                f'ArrowheadType="Solid" ArrowheadHead="HalfLeft" HeadSize="1000" ArrowheadWidth="250" '
+                f'Head3D="{_fmt(arrow_x0)} {_fmt(y_bot)} 0.0" Tail3D="{_fmt(arrow_x1)} {_fmt(y_bot)} 0.0"/>'
+            ),
+        ]
+    if arrow_type == "resonance":
+        return [
+            (
+                f'<arrow id="{next(ids)}" '
+                f'BoundingBox="{_fmt(arrow_x0)} {_fmt(arrow_y - 4.0)} {_fmt(arrow_x1)} {_fmt(arrow_y + 4.0)}" '
+                f'ArrowheadType="Solid" ArrowheadHead="Full" ArrowheadTail="Full" '
+                f'HeadSize="1000" ArrowheadWidth="250" '
+                f'Head3D="{_fmt(arrow_x1)} {_fmt(arrow_y)} 0.0" Tail3D="{_fmt(arrow_x0)} {_fmt(arrow_y)} 0.0"/>'
+            )
+        ]
+    if arrow_type == "dashed":
+        return [
+            (
+                f'<arrow id="{next(ids)}" LineType="Dashed" '
+                f'BoundingBox="{_fmt(arrow_x0)} {_fmt(arrow_y - 4.0)} {_fmt(arrow_x1)} {_fmt(arrow_y + 4.0)}" '
+                f'ArrowheadType="Solid" ArrowheadHead="Full" HeadSize="1000" ArrowheadWidth="250" '
+                f'Head3D="{_fmt(arrow_x1)} {_fmt(arrow_y)} 0.0" Tail3D="{_fmt(arrow_x0)} {_fmt(arrow_y)} 0.0"/>'
+            )
+        ]
+    if arrow_type == "retrosynthesis":
+        return [
+            (
+                f'<arrow id="{next(ids)}" '
+                f'BoundingBox="{_fmt(arrow_x0)} {_fmt(arrow_y - 5.0)} {_fmt(arrow_x1)} {_fmt(arrow_y + 5.0)}" '
+                f'ArrowheadType="Hollow" ArrowheadHead="Full" ArrowShaftSpacing="300" '
+                f'HeadSize="1200" ArrowheadWidth="350" '
+                f'Head3D="{_fmt(arrow_x1)} {_fmt(arrow_y)} 0.0" Tail3D="{_fmt(arrow_x0)} {_fmt(arrow_y)} 0.0"/>'
+            )
+        ]
+    # default: single
+    return [
+        (
+            f'<arrow id="{next(ids)}" '
+            f'BoundingBox="{_fmt(arrow_x0)} {_fmt(arrow_y - 4.0)} {_fmt(arrow_x1)} {_fmt(arrow_y + 4.0)}" '
+            f'ArrowheadType="Solid" ArrowheadHead="Full" HeadSize="1000" ArrowheadWidth="250" '
+            f'Head3D="{_fmt(arrow_x1)} {_fmt(arrow_y)} 0.0" Tail3D="{_fmt(arrow_x0)} {_fmt(arrow_y)} 0.0"/>'
+        )
+    ]
+
+
+def _unit_box(u: Unit, fs: float) -> tuple[float, float]:
+    """返回 (comp_w, struct_h)。占位符仅以文本宽度估算。"""
+    uname = _format_chem_label(u.name)
+    if u.is_placeholder:
+        disp = f"[{uname or 'Placeholder'}]"
+        return max(36.0, text_width(disp, fs) + 8.0), fs + 8.0
+    bx0, by0, bx1, by1 = u.mol.bbox()
+    w = max(1.0, bx1 - bx0)
+    h = max(1.0, by1 - by0)
+    nw = text_width(uname, fs) if uname else 0.0
+    return max(w, nw), h
 
 
 def _measure_side(units: list[Unit], fs: float, gap: float, plus_gap: float) -> float:
     """测量反应物或产物一侧的总水平宽度。"""
     total = 0.0
     for idx, u in enumerate(units):
-        uname = _format_chem_label(u.name)
-        bx0, _, bx1, _ = u.mol.bbox()
-        nw = text_width(uname, fs) if uname else 0.0
-        total += max(bx1 - bx0, nw) + gap
+        comp_w, _ = _unit_box(u, fs)
+        total += comp_w + gap
         if idx < len(units) - 1:
             total += plus_gap + gap
     return total
 
 
-def _layout_side(units: list[Unit], role_label: str, start_x: float, yc: float, name_y: float,
-                 fs: float, gap: float, plus_gap: float, preset: StylePreset, ids,
-                 native_labels: bool) -> tuple[float, list[ReactionStep], list[str]]:
+def _layout_side(
+    units: list[Unit],
+    role_label: str,
+    start_x: float,
+    yc: float,
+    name_y: float,
+    fs: float,
+    gap: float,
+    plus_gap: float,
+    preset: StylePreset,
+    ids,
+    native_labels: bool,
+    *,
+    leading_plus: bool = False,
+) -> tuple[float, list[ReactionStep], list[str]]:
     """排布反应物或产物一侧的所有分子、名称与加号，返回 (结束横坐标, 步骤列表, XML 片段列表)。"""
     cur_x = start_x
     side_steps: list[ReactionStep] = []
     side_parts: list[str] = []
+
+    if leading_plus and units:
+        plus_cx = cur_x + plus_gap / 2.0
+        side_parts.append(_text_el(next(ids), plus_cx, yc + 3.0, "+", fs + 2, face=1))
+        cur_x += plus_gap + gap
+
     for idx, u in enumerate(units):
         uname = _format_chem_label(u.name)
-        bx0, by0, bx1, by1 = u.mol.bbox()
-        w = max(1.0, bx1 - bx0)
-        h = max(1.0, by1 - by0)
-        nw = text_width(uname, fs) if uname else 0.0
-        comp_w = max(w, nw)
-
+        comp_w, h = _unit_box(u, fs)
         u_cx = cur_x + comp_w / 2.0
-        dx = u_cx - (bx0 + bx1) / 2.0
-        dy = yc - (by0 + by1) / 2.0
 
-        step_parts = [f'<group id="{next(ids)}">']
-        frag_el = _fragment(u.mol, dx, dy, ids, fs, native_labels)
-        step_parts.append(frag_el)
-        side_parts.append(frag_el)
+        if u.is_placeholder:
+            disp = f"[{uname or 'Placeholder'}]"
+            ph_el = _text_el(next(ids), u_cx, yc + 3.0, disp, fs, face=1)
+            side_parts.append(ph_el)
+            step_rect = Rect(cur_x, yc - h / 2.0, cur_x + comp_w, yc + h / 2.0 + 4.0)
+            step_xml = _wrap_cdxml(
+                f'<group id="{next(ids)}">{ph_el}</group>',
+                preset,
+                step_rect.width + 20,
+                step_rect.height + 20,
+                ids,
+            )
+            side_steps.append(ReactionStep(f"{role_label}: {disp}", step_xml, step_rect))
+        else:
+            bx0, by0, bx1, by1 = u.mol.bbox()
+            dx = u_cx - (bx0 + bx1) / 2.0
+            dy = yc - (by0 + by1) / 2.0
 
-        if uname:
-            t_el = _text_el(next(ids), u_cx, name_y, uname, fs, face=1)
-            step_parts.append(t_el)
-            side_parts.append(t_el)
+            step_parts = [f'<group id="{next(ids)}">']
+            frag_el = _fragment(u.mol, dx, dy, ids, fs, native_labels)
+            step_parts.append(frag_el)
+            side_parts.append(frag_el)
 
-        step_parts.append("</group>")
-        step_rect = Rect(cur_x, yc - h / 2.0, cur_x + comp_w, name_y + 4.0)
-        step_xml = _wrap_cdxml("".join(step_parts), preset, step_rect.width + 20, step_rect.height + 20, ids)
-        side_steps.append(ReactionStep(f"{role_label}: {uname}", step_xml, step_rect))
+            if uname:
+                t_el = _text_el(next(ids), u_cx, name_y, uname, fs, face=1)
+                step_parts.append(t_el)
+                side_parts.append(t_el)
+
+            step_parts.append("</group>")
+            step_rect = Rect(cur_x, yc - h / 2.0, cur_x + comp_w, name_y + 4.0)
+            step_xml = _wrap_cdxml(
+                "".join(step_parts), preset, step_rect.width + 20, step_rect.height + 20, ids
+            )
+            side_steps.append(ReactionStep(f"{role_label}: {uname}", step_xml, step_rect))
 
         cur_x += comp_w + gap
         if idx < len(units) - 1:
@@ -147,118 +569,252 @@ def _layout_side(units: list[Unit], role_label: str, start_x: float, yc: float, 
     return cur_x, side_steps, side_parts
 
 
-def plan_reaction_layout(scheme: ReactionScheme, *, page_w: float = 540.0, page_h: float = 720.0,
-                         origin_y: float = 36.0, style: str | StylePreset | None = None,
-                         font_size: float = 10.0, native_labels: bool = True) -> tuple[list[ReactionStep], str, Rect]:
-    """规划反应方程式在画板上的排版与完整 CDXML 生成。
+def _step_segment_width(
+    st: _DeduplicatedStep,
+    arrow_spec: _ArrowSpec,
+    fs: float,
+    gap: float,
+    plus_gap: float,
+    *,
+    is_row_start: bool,
+) -> float:
+    w = 0.0
+    if st.drawn_reactants:
+        if not is_row_start:
+            w += plus_gap + gap
+        w += _measure_side(st.drawn_reactants, fs, gap, plus_gap)
+    w += 8.0 + arrow_spec.eff_arrow_len + gap + 8.0
+    w += _measure_side(st.products, fs, gap, plus_gap)
+    return w
+
+
+def plan_reaction_layout(
+    scheme: ReactionScheme | ReactionPathwayScheme,
+    *,
+    page_w: float = 540.0,
+    page_h: float = 720.0,
+    origin_y: float = 36.0,
+    style: str | StylePreset | None = None,
+    font_size: float = 10.0,
+    native_labels: bool = True,
+) -> tuple[list[ReactionStep], str, Rect]:
+    """规划单步或多步反应方程式在画板上的排版与完整 CDXML 生成。
 
     遵循 IUPAC / ACS Document 1996 规范：
-      - 中轴线对齐：底物、加号、箭头、产物沿水平中轴齐平
-      - 基线对齐：所有化合物下方名称统一在同一水平线基线对齐
-      - 留白保护：箭头两端留有安全间距，严禁切断穿透结构式
-      - 条件规范：试剂居上方，物理条件居下方；单一条件居上方
+      - 中轴线对齐：底物、加号、箭头、产物沿当前行水平中轴齐平
+      - 基线对齐：同行所有化合物下方名称统一在同一水平线基线对齐
+      - 留白保护：箭头两端留有 >= 8pt 安全间距，严禁切断穿透结构式
+      - 条件规范：试剂居上方，物理条件与收率居下方；超宽自动换行并重算箭头间距
+      - 自动折行：多步超画布宽度时自动折行，保持行间距一致
     """
+    pathway = _as_pathway(scheme)
+    if not pathway.steps:
+        raise ValueError("反应方程式至少需要包含一个步骤")
+    for idx, sp in enumerate(pathway.steps):
+        if not sp.products:
+            raise ValueError(f"第 {idx + 1} 步反应至少需要包含一个产物")
+        if idx == 0 and not sp.reactants:
+            raise ValueError("第 1 步反应至少需要包含一个反应物")
+
     preset = style if isinstance(style, StylePreset) else get_style(style)
     fs = font_size
+    cfs = max(6.0, fs - 1.0)
     ids = itertools.count(300)
 
-    all_units = scheme.reactants + scheme.products
-    if not all_units:
-        raise ValueError("反应方程式至少需要包含一个化合物")
+    dedup_steps = deduplicate_steps(pathway.steps)
+    arrow_specs = [
+        _prepare_arrow_conditions(
+            st.reagents_above,
+            st.conditions_below,
+            st.yield_text,
+            st.arrow_type,
+            fs,
+            pathway.arrow_len,
+        )
+        for st in dedup_steps
+    ]
 
-    # 规范化条件
-    reagents = _clean_condition_text(scheme.reagents)
-    conditions = _clean_condition_text(scheme.conditions)
-    # 单一物理条件（无试剂时）：条件移至箭头上方，下方留空
-    if not reagents and conditions:
-        reagents = conditions
-        conditions = ""
+    # 按可用画布宽度自动折行
+    usable_w = max(220.0, page_w - 72.0)
+    rows: list[list[int]] = []
+    cur_row: list[int] = []
+    cur_row_w = 0.0
 
-    all_sh = [u.mol.bbox()[3] - u.mol.bbox()[1] for u in all_units]
-    max_sh = max(all_sh) if all_sh else 40.0
-    yc = origin_y + max_sh / 2.0 + 8.0     # 公共水平中心线（中轴线）
-    # 全局化合物名称基线对齐（Baseline Alignment）
-    name_y = yc + max_sh / 2.0 + 14.0 + fs
+    for idx, (st, aspec) in enumerate(zip(dedup_steps, arrow_specs)):
+        is_row_start = len(cur_row) == 0
+        seg_w = _step_segment_width(
+            st, aspec, fs, pathway.gap, pathway.plus_gap, is_row_start=is_row_start
+        )
+        if cur_row and (not st.chained or cur_row_w + seg_w > usable_w):
+            rows.append(cur_row)
+            cur_row = [idx]
+            cur_row_w = _step_segment_width(
+                st, aspec, fs, pathway.gap, pathway.plus_gap, is_row_start=True
+            )
+        else:
+            cur_row.append(idx)
+            cur_row_w += seg_w
+    if cur_row:
+        rows.append(cur_row)
 
-    # 计算条件文字宽度，确保箭头宽度适宜
-    reagents_w = text_width(reagents, fs - 1) if reagents else 0.0
-    conds_w = text_width(conditions, fs - 1) if conditions else 0.0
-    eff_arrow_len = max(scheme.arrow_len, reagents_w + 24.0, conds_w + 24.0, 72.0)
+    # 计算每行尺寸与纵轴 span
+    row_widths: list[float] = []
+    row_max_sh: list[float] = []
+    row_top_spans: list[float] = []
+    row_bot_spans: list[float] = []
 
-    # 第一遍测量：计算总宽，实现页面水平居中
-    est_w = (
-        _measure_side(scheme.reactants, fs, scheme.gap, scheme.plus_gap)
-        + 8.0 + eff_arrow_len + scheme.gap + 8.0
-        + _measure_side(scheme.products, fs, scheme.gap, scheme.plus_gap)
-    )
+    for r_indices in rows:
+        rw = 0.0
+        r_units: list[Unit] = []
+        r_top = 0.0
+        r_bot = 0.0
+        for pos, s_idx in enumerate(r_indices):
+            st = dedup_steps[s_idx]
+            aspec = arrow_specs[s_idx]
+            rw += _step_segment_width(
+                st, aspec, fs, pathway.gap, pathway.plus_gap, is_row_start=(pos == 0)
+            )
+            r_units.extend(st.drawn_reactants)
+            r_units.extend(st.products)
+            r_top = max(r_top, aspec.top_req)
+            r_bot = max(r_bot, aspec.bottom_req)
+        max_sh = max((_unit_box(u, fs)[1] for u in r_units), default=40.0)
+        row_widths.append(rw)
+        row_max_sh.append(max_sh)
+        row_top_spans.append(max(max_sh / 2.0 + 8.0, r_top))
+        row_bot_spans.append(max(max_sh / 2.0 + 18.0 + fs, r_bot))
 
-    origin_x = max(36.0, (page_w - est_w) / 2.0)
-    steps: list[ReactionStep] = []
+    single_row = len(rows) == 1
+    max_row_w = max(row_widths)
+    block_origin_x = max(36.0, (page_w - max_row_w) / 2.0)
+
+    if single_row:
+        ycs = [origin_y + row_top_spans[0]]
+    else:
+        uniform_top = max(row_top_spans)
+        uniform_bot = max(row_bot_spans)
+        row_pitch = uniform_top + uniform_bot + 28.0
+        ycs = [origin_y + uniform_top + r_idx * row_pitch for r_idx in range(len(rows))]
+
+    steps_out: list[ReactionStep] = []
     full_body_parts = [f'<group id="{next(ids)}">']
+    max_right = block_origin_x
+    max_bottom = origin_y + 40.0
 
-    # 1. 排布反应物
-    cur_x, r_steps, r_parts = _layout_side(
-        scheme.reactants, "反应物", origin_x, yc, name_y, fs,
-        scheme.gap, scheme.plus_gap, preset, ids, native_labels,
-    )
-    steps.extend(r_steps)
-    full_body_parts.extend(r_parts)
+    for r_idx, r_indices in enumerate(rows):
+        yc = ycs[r_idx]
+        max_sh = row_max_sh[r_idx]
+        name_y = yc + max_sh / 2.0 + 14.0 + fs
+        cur_x = block_origin_x
 
-    # 2. 排布反应箭头与条件（箭头两端保留安全防护留白 8pt）
-    cur_x += 8.0
-    arrow_x0 = cur_x
-    arrow_x1 = arrow_x0 + eff_arrow_len
-    arrow_cx = (arrow_x0 + arrow_x1) / 2.0
-    arrow_y = yc
+        for pos, s_idx in enumerate(r_indices):
+            st = dedup_steps[s_idx]
+            aspec = arrow_specs[s_idx]
 
-    arrow_step_parts = [f'<group id="{next(ids)}">']
-    arrow_id = next(ids)
-    arrow_tag = (
-        f'<arrow id="{arrow_id}" '
-        f'BoundingBox="{_fmt(arrow_x0)} {_fmt(arrow_y - 4.0)} {_fmt(arrow_x1)} {_fmt(arrow_y + 4.0)}" '
-        f'ArrowheadType="Solid" ArrowheadHead="Full" HeadSize="1000" ArrowheadWidth="250" '
-        f'Head3D="{_fmt(arrow_x1)} {_fmt(arrow_y)} 0.0" Tail3D="{_fmt(arrow_x0)} {_fmt(arrow_y)} 0.0"/>'
-    )
-    arrow_step_parts.append(arrow_tag)
-    full_body_parts.append(arrow_tag)
+            # 1. 排布本步反应物（多步未折行且有共反应物时前加 '+'）
+            if st.drawn_reactants:
+                cur_x, r_steps, r_parts = _layout_side(
+                    st.drawn_reactants,
+                    "反应物",
+                    cur_x,
+                    yc,
+                    name_y,
+                    fs,
+                    pathway.gap,
+                    pathway.plus_gap,
+                    preset,
+                    ids,
+                    native_labels,
+                    leading_plus=(pos > 0 and st.chained),
+                )
+                steps_out.extend(r_steps)
+                full_body_parts.extend(r_parts)
 
-    if reagents:
-        r_el = _condition_text_el(next(ids), arrow_cx, arrow_y - 8.0, reagents, fs - 1)
-        arrow_step_parts.append(r_el)
-        full_body_parts.append(r_el)
-    if conditions:
-        c_el = _condition_text_el(next(ids), arrow_cx, arrow_y + 14.0, conditions, fs - 1)
-        arrow_step_parts.append(c_el)
-        full_body_parts.append(c_el)
+            # 2. 排布反应箭头与条件（箭头两端保留 >= 8pt 安全留白）
+            cur_x += 8.0
+            arrow_x0 = cur_x
+            arrow_x1 = arrow_x0 + aspec.eff_arrow_len
+            arrow_cx = (arrow_x0 + arrow_x1) / 2.0
+            arrow_y = yc
 
-    arrow_step_parts.append("</group>")
-    arrow_top = arrow_y - 18.0 if reagents else arrow_y - 4.0
-    arrow_bottom = arrow_y + 24.0 if conditions else arrow_y + 4.0
-    arrow_rect = Rect(arrow_x0, arrow_top, arrow_x1, arrow_bottom)
-    arrow_xml = _wrap_cdxml("".join(arrow_step_parts), preset, arrow_rect.width + 20, arrow_rect.height + 30, ids)
-    steps.append(ReactionStep("反应箭头与条件", arrow_xml, arrow_rect))
+            arrow_step_parts = [f'<group id="{next(ids)}">']
+            for a_xml in _build_arrow_xml(arrow_x0, arrow_x1, arrow_y, aspec.arrow_type, ids):
+                arrow_step_parts.append(a_xml)
+                full_body_parts.append(a_xml)
 
-    cur_x = arrow_x1 + scheme.gap + 8.0
+            if aspec.above_lines:
+                base_above_y = arrow_y - (aspec.shaft_pad + 5.5)
+                n_ab = len(aspec.above_lines)
+                for li, line_txt in enumerate(aspec.above_lines):
+                    ly = base_above_y - (n_ab - 1 - li) * aspec.line_h
+                    r_el = _condition_text_el(next(ids), arrow_cx, ly, line_txt, cfs)
+                    arrow_step_parts.append(r_el)
+                    full_body_parts.append(r_el)
 
-    # 3. 排布产物
-    cur_x, p_steps, p_parts = _layout_side(
-        scheme.products, "产物", cur_x, yc, name_y, fs,
-        scheme.gap, scheme.plus_gap, preset, ids, native_labels,
-    )
-    steps.extend(p_steps)
-    full_body_parts.extend(p_parts)
+            if aspec.below_lines:
+                base_below_y = arrow_y + (aspec.shaft_pad + 11.5)
+                for li, line_txt in enumerate(aspec.below_lines):
+                    ly = base_below_y + li * aspec.line_h
+                    c_el = _condition_text_el(next(ids), arrow_cx, ly, line_txt, cfs)
+                    arrow_step_parts.append(c_el)
+                    full_body_parts.append(c_el)
+
+            arrow_step_parts.append("</group>")
+            arrow_top = arrow_y - aspec.top_req
+            arrow_bottom = arrow_y + aspec.bottom_req
+            arrow_rect = Rect(arrow_x0, arrow_top, arrow_x1, arrow_bottom)
+            arrow_xml = _wrap_cdxml(
+                "".join(arrow_step_parts), preset, arrow_rect.width + 20, arrow_rect.height + 30, ids
+            )
+            steps_out.append(ReactionStep("反应箭头与条件", arrow_xml, arrow_rect))
+
+            cur_x = arrow_x1 + pathway.gap + 8.0
+
+            # 3. 排布本步产物
+            cur_x, p_steps, p_parts = _layout_side(
+                st.products,
+                "产物",
+                cur_x,
+                yc,
+                name_y,
+                fs,
+                pathway.gap,
+                pathway.plus_gap,
+                preset,
+                ids,
+                native_labels,
+            )
+            steps_out.extend(p_steps)
+            full_body_parts.extend(p_parts)
+
+            max_right = max(max_right, cur_x)
+            max_bottom = max(max_bottom, name_y + 20.0, arrow_bottom + 8.0)
 
     full_body_parts.append("</group>")
-    total_w = cur_x - origin_x
-    total_h = max(name_y - origin_y + 20.0, 60.0)
-    full_rect = Rect(origin_x, origin_y, origin_x + total_w, origin_y + total_h)
-    full_cdxml = _wrap_cdxml("".join(full_body_parts), preset, full_rect.right + 20.0, full_rect.bottom + 20.0, ids)
+    total_w = max(120.0, max_right - block_origin_x)
+    total_h = max(max_bottom - origin_y, 60.0)
+    full_rect = Rect(block_origin_x, origin_y, block_origin_x + total_w, origin_y + total_h)
+    full_cdxml = _wrap_cdxml(
+        "".join(full_body_parts),
+        preset,
+        full_rect.right + 20.0,
+        full_rect.bottom + 20.0,
+        ids,
+        page_w=page_w,
+        page_h=page_h,
+    )
+    return steps_out, full_cdxml, full_rect
 
-    return steps, full_cdxml, full_rect
 
-
-def build_reaction_cdxml(scheme: ReactionScheme, *, style: str | StylePreset | None = None,
-                         font_size: float = 10.0, native_labels: bool = True) -> tuple[str, Rect]:
+def build_reaction_cdxml(
+    scheme: ReactionScheme | ReactionPathwayScheme,
+    *,
+    style: str | StylePreset | None = None,
+    font_size: float = 10.0,
+    native_labels: bool = True,
+) -> tuple[str, Rect]:
     """向下兼容的反应式单块 CDXML 生成器。"""
-    _, full_cdxml, rect = plan_reaction_layout(scheme, style=style, font_size=font_size, native_labels=native_labels)
+    _, full_cdxml, rect = plan_reaction_layout(
+        scheme, style=style, font_size=font_size, native_labels=native_labels
+    )
     return full_cdxml, rect

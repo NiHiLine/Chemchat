@@ -8,15 +8,17 @@ import time
 from dataclasses import dataclass, field
 
 from . import agent
+from .compounds import Compound
 from .config import get_api_base
 from .driver.com_port import ComPort
 from .driver.port import ChemDrawError, NotAvailable
 from .driver.session import DrawReport, DrawSession, LiveUnavailable, default_checker
 from .driver.worker import WedgedError
 from .filemode import open_with_default_app, write_file_mode, write_reaction_file_mode
+from .ir import IRValidationError, SpeciesIR, pathway_from_plan
 from .log import get_logger
 from .options import RenderOptions
-from .prepare import prepare_units
+from .prepare import Unit, prepare_units
 
 _LOG = get_logger(__name__)
 
@@ -126,7 +128,7 @@ class Runner:
         except agent.LLMError as e:
             return RunResult(False, str(e), elapsed=time.monotonic() - t0)
         p = res.get("plan")
-        if not p or not (p.get("compounds") or p.get("preset") or p.get("reaction")):
+        if not p or not (p.get("compounds") or p.get("preset") or p.get("reaction") or p.get("reaction_steps")):
             return RunResult(False, "没有得到要画的化合物，请换种说法再试。", notes=res.get("text", ""),
                              elapsed=time.monotonic() - t0)
         base = RenderOptions(native_labels=bool(self.cfg.get("native_labels", True)),
@@ -135,34 +137,9 @@ class Runner:
         opts = agent.options_from_plan(p, base, request=request)
         out_dir = self.cfg.get("out_dir") or default_out_dir()
 
-        # ---- 化学反应式排版支持（避免重复解析，支持离线反应式文件降级与结构自检）----
-        if p.get("reaction"):
-            rxn = p["reaction"]
-            r_c = agent.compounds_from_plan({"compounds": rxn.get("reactants") or []})
-            p_c = agent.compounds_from_plan({"compounds": rxn.get("products") or []})
-            self._emit("resolving", total=len(r_c) + len(p_c))
-            r_units, r_err = self._prepare(r_c, opts) if r_c else ([], [])
-            p_units, p_err = self._prepare(p_c, opts) if p_c else ([], [])
-            units = r_units + p_units
-            errors = r_err + p_err
-            if not units:
-                return RunResult(False, "所有化合物都解析失败：" + "；".join(f"{e['name']}：{e['error']}" for e in errors[:3]),
-                                 errors=errors, notes=p.get("notes", ""), elapsed=time.monotonic() - t0)
-            warnings = [f"{e['name']}：{e['error']}" for e in errors]
-            warnings += [f"“{u.name}”：{w}" for u in units for w in u.warnings]
-            from .reactions import ReactionScheme
-            scheme = ReactionScheme(reactants=r_units, products=p_units,
-                                    reagents=rxn.get("reagents", ""),
-                                    conditions=rxn.get("conditions", ""))
-            self._emit("drawing", total=len(r_units) + 1 + len(p_units))
-            try:
-                return self._draw_reaction_live(scheme, units, opts, out_dir, p, warnings, errors, t0)
-            except (LiveUnavailable, NotAvailable) as e:
-                warnings.append(f"无法实时画进 ChemDraw（{e}），已改为生成反应式文件再打开。运行 python -m chemchat.diagnose 可以查原因。")
-                return self._draw_reaction_file(scheme, units, opts, out_dir, p, warnings, errors, t0)
-            except (WedgedError, ChemDrawError) as e:
-                return RunResult(False, str(e), warnings=warnings, errors=errors, notes=p.get("notes", ""),
-                                 elapsed=time.monotonic() - t0)
+        # ---- 化学反应式排版支持（支持单步/多步 IR、严格未解析拦截、离线反应式文件降级与结构自检）----
+        if p.get("reaction_steps") or p.get("reaction"):
+            return self._run_reaction(p, opts, out_dir, t0)
 
         compounds = agent.compounds_from_plan(p)
         self._emit("resolving", total=len(compounds))
@@ -183,6 +160,116 @@ class Runner:
             return RunResult(False, str(e), warnings=warnings, errors=errors, notes=p.get("notes", ""),
                              elapsed=time.monotonic() - t0)
         except ChemDrawError as e:
+            return RunResult(False, str(e), warnings=warnings, errors=errors, notes=p.get("notes", ""),
+                             elapsed=time.monotonic() - t0)
+
+    @staticmethod
+    def _species_to_compound(sp: SpeciesIR) -> Compound:
+        return Compound(
+            query=sp.name,
+            display=sp.label,
+            sub=sp.sublabel,
+            smiles=sp.smiles,
+            placeholder=sp.placeholder,
+        )
+
+    @staticmethod
+    def _species_key(sp: SpeciesIR) -> tuple[str, str, bool, str]:
+        return (
+            sp.name.strip().lower(),
+            sp.smiles.strip(),
+            bool(sp.placeholder),
+            sp.label.strip(),
+        )
+
+    def _run_reaction(self, p: dict, opts: RenderOptions, out_dir: str, t0: float) -> RunResult:
+        try:
+            pathway = pathway_from_plan(p)
+            if pathway is None:
+                return RunResult(False, "没有得到有效的反应式结构。", notes=p.get("notes", ""),
+                                 elapsed=time.monotonic() - t0)
+            pathway.validate()
+        except IRValidationError as e:
+            return RunResult(False, f"反应式参数无效：{e}", notes=p.get("notes", ""),
+                             elapsed=time.monotonic() - t0)
+
+        from .reactions import ReactionPathwayScheme, ReactionScheme, ReactionStepSpec, reaction_drawn_units
+
+        errors: list[dict] = []
+        all_resolved: list[Unit] = []
+
+        if len(pathway.steps) == 1:
+            st0 = pathway.steps[0]
+            r_c = [self._species_to_compound(s) for s in st0.reactants]
+            p_c = [self._species_to_compound(s) for s in st0.products]
+            self._emit("resolving", total=len(r_c) + len(p_c))
+            r_units, r_err = self._prepare(r_c, opts) if r_c else ([], [])
+            p_units, p_err = self._prepare(p_c, opts) if p_c else ([], [])
+            errors = r_err + p_err
+            all_resolved = r_units + p_units
+            scheme = ReactionScheme(
+                reactants=r_units,
+                products=p_units,
+                reagents=", ".join(st0.reagents_above),
+                conditions=", ".join(st0.conditions_below),
+                title=pathway.title,
+                yield_text=st0.yield_text,
+                arrow_type=st0.arrow_type,
+                reagents_above=list(st0.reagents_above),
+                conditions_below=list(st0.conditions_below),
+            )
+        else:
+            unique_species: list[SpeciesIR] = []
+            seen_keys: dict[tuple[str, str, bool, str], int] = {}
+            for st in pathway.steps:
+                for sp in st.reactants + st.products:
+                    k = self._species_key(sp)
+                    if k not in seen_keys:
+                        seen_keys[k] = len(unique_species)
+                        unique_species.append(sp)
+            self._emit("resolving", total=len(unique_species))
+            resolved_map: dict[tuple[str, str, bool, str], Unit] = {}
+            u_list, u_err = self._prepare([self._species_to_compound(s) for s in unique_species], opts)
+            errors.extend(u_err)
+            if not u_err and len(u_list) == len(unique_species):
+                for sp, unit in zip(unique_species, u_list):
+                    resolved_map[self._species_key(sp)] = unit
+                    all_resolved.append(unit)
+            step_specs: list[ReactionStepSpec] = []
+            if not errors:
+                for st in pathway.steps:
+                    step_specs.append(
+                        ReactionStepSpec(
+                            reactants=[resolved_map[self._species_key(s)] for s in st.reactants],
+                            products=[resolved_map[self._species_key(s)] for s in st.products],
+                            reagents_above=list(st.reagents_above),
+                            conditions_below=list(st.conditions_below),
+                            yield_text=st.yield_text,
+                            arrow_type=st.arrow_type,
+                        )
+                    )
+            scheme = ReactionPathwayScheme(steps=step_specs, title=pathway.title)
+
+        # 严格错误拦截：存在未解析化合物时中止写入，不破坏现有画布
+        if errors:
+            failed_names = "、".join(e.get("name") or "未知" for e in errors)
+            detail = "；".join(f"{e['name']}：{e['error']}" for e in errors[:3])
+            msg = (
+                f"无法识别以下化合物，已中止绘制（画布未修改）：{failed_names}。"
+                f"请补充对应 SMILES，或指定 placeholder=True 使用文本占位符。（{detail}）"
+            )
+            return RunResult(False, msg, errors=errors, notes=p.get("notes", ""),
+                             elapsed=time.monotonic() - t0)
+
+        drawn_units = reaction_drawn_units(scheme)
+        warnings = [f"“{u.name}”：{w}" for u in all_resolved for w in u.warnings]
+        self._emit("drawing", total=len(drawn_units) + len(pathway.steps))
+        try:
+            return self._draw_reaction_live(scheme, drawn_units, opts, out_dir, p, warnings, errors, t0)
+        except (LiveUnavailable, NotAvailable) as e:
+            warnings.append(f"无法实时画进 ChemDraw（{e}），已改为生成反应式文件再打开。运行 python -m chemchat.diagnose 可以查原因。")
+            return self._draw_reaction_file(scheme, drawn_units, opts, out_dir, p, warnings, errors, t0)
+        except (WedgedError, ChemDrawError) as e:
             return RunResult(False, str(e), warnings=warnings, errors=errors, notes=p.get("notes", ""),
                              elapsed=time.monotonic() - t0)
 
@@ -246,7 +333,7 @@ class Runner:
         checked = sum(1 for c in rep.checks if c.get("status") != "unverified")
         elapsed = time.monotonic() - t0
         rep.elapsed = elapsed
-        total_rxn_items = len(scheme.reactants) + 1 + len(scheme.products)
+        total_rxn_items = rep.drawn
         summary = f"反应方程式已成功绘制到 ChemDraw（共 {rep.drawn} 个单元）"
         if checked:
             summary += f" · 自检 {rep.checks_ok}/{checked}"
@@ -304,7 +391,9 @@ class Runner:
         checked = sum(1 for c in checks if c.get("status") != "unverified")
         if not opened:
             warnings.append(f"请手动用 ChemDraw 打开：{path}")
-        total_rxn_items = len(scheme.reactants) + 1 + len(scheme.products)
+        from .reactions import plan_reaction_layout
+        steps, _, _ = plan_reaction_layout(scheme, style=getattr(opts, "style", None), native_labels=opts.native_labels)
+        total_rxn_items = len(steps)
         summary = f"已生成反应式文件 · {total_rxn_items} 个单元" + (f" · 自检 {ok}/{checked}" if checked else "")
         return RunResult(True, summary, "file", total_rxn_items, total_rxn_items, ok, checked,
                          time.monotonic() - t0, p.get("notes", ""), path, warnings, errors)

@@ -35,7 +35,22 @@ _ITEM = {"type": "object", "properties": {
     "name": {"type": "string", "description": "PubChem 能识别的英文名。已知化合物只给 name；手性化合物带 L-/D-/(R)-/(S)- 前缀"},
     "smiles": {"type": "string", "description": "仅用于 PubChem 查不到的、新颖的或按结构描述的化合物；必须已用 check_smiles 核对"},
     "label": {"type": "string", "description": "图上显示的名称（用户要中文名时写中文）；缺省用 name"},
-    "sublabel": {"type": "string", "description": "名称下方额外一行（缩写等），一般不需要"}}}
+    "sublabel": {"type": "string", "description": "名称下方额外一行（缩写等），一般不需要"},
+    "placeholder": {"type": "boolean", "description": "仅当用户明确要求用文本占位符表示未知/通用物种时设为 true；默认 false"}}}
+
+_RXN_STEP_ITEM = {
+    "type": "object",
+    "properties": {
+        "reactants": {"type": "array", "items": _ITEM, "description": "本步反应物列表（第 2 步起若接续上一步主产物，可留空或写相同中间体，系统会自动去重串联）"},
+        "products": {"type": "array", "items": _ITEM, "description": "本步产物列表，主产物放首位"},
+        "reagents_above": {"type": "array", "items": {"type": "string"}, "description": "箭头上方条目列表：试剂/催化剂/配体/添加剂（如 [\"NaOH\"] 或 [\"Pd/C\", \"H2\"]）"},
+        "conditions_below": {"type": "array", "items": {"type": "string"}, "description": "箭头下方条目列表：溶剂/温度/时间（如 [\"EtOH\", \"rt\", \"2 h\"]）"},
+        "yield": {"type": "string", "description": "收率（如 \"88%\"），无则留空"},
+        "arrow_type": {"type": "string", "enum": ["single", "equilibrium", "resonance", "dashed", "retrosynthesis"],
+                       "description": "箭头类型：single(单向), equilibrium(可逆), resonance(共振), dashed(虚线), retrosynthesis(逆合成)"},
+    },
+    "required": ["products"],
+}
 
 TOOLS = [
     {"name": "lookup_compound",
@@ -58,6 +73,11 @@ TOOLS = [
                  "conditions": {"type": "string", "description": "箭头下方标注：温度/溶剂/时间等条件（如 80 °C, 2 h）"}
              }
          },
+         "reaction_steps": {
+             "type": "array",
+             "items": _RXN_STEP_ITEM,
+             "description": "单步或多步连续反应方程式数组（优先用于多步反应或带收率/箭头类型的反应式）。每步包含 reactants, products, reagents_above, conditions_below, yield, arrow_type。",
+         },
          "preset": {"type": "string", "enum": list(PRESETS),
                     "description": "氨基酸的内置清单（已按教科书顺序，含中文名）：standard_20 = 20 种标准氨基酸；proteinogenic_22 = 再加硒代半胱氨酸、吡咯赖氨酸。用了它，compounds 可为空"},
          "preset_language": {"type": "string", "enum": ["zh", "en"], "description": "预设清单的名称语言；用户要中文名时用 zh"},
@@ -77,7 +97,10 @@ SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用�
 3. 名称语言听用户的：用户要"中文名称"就让 label 写中文并设 show_english=false；没说就用英文名，不用写 label。严禁主动显示分子式（show_formula=false），只有当用户明确要求"分子式"或"化学式"时才开启。
 4. 列数：用户没明确说就不要填 columns，程序会按页面大小排版。不要加 title，除非用户要求。
 5. 已知化合物只给英文名（PubChem 查询）；手性化合物带 L-/D-/(R)-/(S)-。按结构描述的、新颖的化合物自己写 SMILES，必须先 check_smiles 核对分子式；写不准就不要画并在 notes 里说明。
-6. 反应式与机理：用户要求画化学反应式时（如"苯甲醛与苯乙酮缩合"或"A + B -> C"），在 draw 的 reaction 字段填写 reactants, products, reagents, conditions。
+6. 反应式与机理：用户要求画单步或多步化学反应式时（如"苯甲醛与苯乙酮缩合"、"A + B -> C -> D"），优先使用 draw 的 reaction_steps 数组（单步也可用 reaction 字段）：
+   - 分层标注：试剂/催化剂/配体/添加剂放 reagents_above；溶剂/温度/时间放 conditions_below；收率填 yield（如 "88%"）。
+   - 多步串联：每步主产物放 products 首位；第 N+1 步若接续第 N 步主产物，系统会自动去重串联。
+   - 箭头类型：支持 arrow_type（single 单向、equilibrium 可逆、resonance 共振、dashed 虚线、retrosynthesis 逆合成）；仅当用户明确要求占位符时才设 placeholder=true。
    - 核心原则（经典教学范例优先）：当用户提出宽泛/类别型的化学反应指令（如"画酯化反应"、"画皂化反应"、"画缩合反应"、"画水解反应"、"画傅克反应"等），必须优先选择化学教科书中最经典、结构清晰小巧的基准示范范例，切勿选择结构庞大、链条过长的复杂分子：
      * 皂化反应（Saponification）：必须优先选择经典教学范例【乙酸乙酯 + 氢氧化钠 → 乙酸钠 + 乙醇】（或苯甲酸甲酯），严禁选择三油酸甘油酯（Triolein）、硬脂酸三甘油酯等包含多条巨型长碳链的复杂脂质；
      * 酯化反应（Esterification）：优先选择经典 Fischer 酯化【乙酸 + 乙醇 → 乙酸乙酯 + 水】（浓硫酸催化）；
@@ -215,20 +238,33 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
     return dict(text=text, plan=p)
 
 
+def _compound_from_item(c: dict) -> Compound:
+    return Compound(
+        query=c.get("name", ""),
+        display=c.get("label", ""),
+        sub=c.get("sublabel", ""),
+        smiles=c.get("smiles", ""),
+        placeholder=bool(c.get("placeholder", False)),
+    )
+
+
 def compounds_from_plan(p: dict) -> list[Compound]:
     """预设清单在前（已是教科书顺序），其后是模型逐个列出的化合物。若为反应式，合并反应物与产物。"""
     out = compounds_from_preset(p["preset"], p.get("preset_language") or "en") if p.get("preset") in PRESETS else []
     for c in p.get("compounds") or []:
-        out.append(Compound(query=c.get("name", ""), display=c.get("label", ""),
-                            sub=c.get("sublabel", ""), smiles=c.get("smiles", "")))
-    if p.get("reaction"):
+        out.append(_compound_from_item(c))
+    if p.get("reaction_steps"):
+        for step in p["reaction_steps"]:
+            for c in step.get("reactants") or []:
+                out.append(_compound_from_item(c))
+            for c in step.get("products") or []:
+                out.append(_compound_from_item(c))
+    elif p.get("reaction"):
         rxn = p["reaction"]
         for c in rxn.get("reactants") or []:
-            out.append(Compound(query=c.get("name", ""), display=c.get("label", ""),
-                                sub=c.get("sublabel", ""), smiles=c.get("smiles", "")))
+            out.append(_compound_from_item(c))
         for c in rxn.get("products") or []:
-            out.append(Compound(query=c.get("name", ""), display=c.get("label", ""),
-                                sub=c.get("sublabel", ""), smiles=c.get("smiles", "")))
+            out.append(_compound_from_item(c))
     return out
 
 
