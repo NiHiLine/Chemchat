@@ -24,6 +24,9 @@ chemchat = "chemchat.ui.panel:main"
 [tool.setuptools.packages.find]
 include = ["chemchat*"]
 
+[tool.setuptools.package-data]
+chemchat = ["presets/*.json"]
+
 [tool.ruff]
 line-length = 120
 target-version = "py310"

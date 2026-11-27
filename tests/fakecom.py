@@ -124,10 +124,23 @@ class FakeObjects:
 
     def Clear(self):
         self.doc.groups.clear()
+        self.doc._root_attrs.clear()
+        self.doc._fonttable = None
         self.doc._mutated()
 
     def Unselect(self):
         pass
+
+    def Move(self, dx, dy):
+        app = self.doc.app
+        if app.move_noop:
+            return
+        sx, sy = app.move_sign
+        dx, dy = dx * sx, dy * sy
+        for g in self.doc.groups:
+            g.rect = g.rect.moved(dx, dy)
+            _shift(g.el, dx, dy)
+        self.doc._mutated()
 
 
 class FakeSelection:
@@ -150,6 +163,8 @@ class FakeDoc:
         self._stale = 0
         self._last = (0, 0)
         self.selected_xml = None
+        self._root_attrs: dict[str, str] = {}
+        self._fonttable: ET.Element | None = None
 
     @property
     def Selection(self):
@@ -181,10 +196,37 @@ class FakeDoc:
 
     def _insert(self, mime, payload):
         if mime in ("text/xml", "chemical/x-cdxml"):
-            root = ET.fromstring(payload)
+            clean = re.sub(r"^\s*(?:<\?xml[^>]*\?>\s*)?(?:<!DOCTYPE[^>]*>\s*)?", "", payload)
+            root = ET.fromstring(clean)
+            page_el = root.find(".//page")
+            if not self.groups:
+                self._root_attrs = dict(root.attrib)
+                ft = root.find("fonttable")
+                self._fonttable = copy.deepcopy(ft) if ft is not None else None
+            # 全文档恢复（restore_snapshot / preload）可能包含多个顶层 group/fragment/t/arrow
+            children = (
+                [c for c in page_el if c.tag in ("group", "fragment", "t", "arrow", "graphic")]
+                if (page_el is not None and not self.groups)
+                else []
+            )
+            if len(children) > 1:
+                doc_rect = content_bounds(clean)
+                dx_rec = dy_rec = 0.0
+                if self.app.recenter and doc_rect is not None:
+                    cx, cy = self.app.recenter
+                    dx_rec, dy_rec = cx - doc_rect.cx, cy - doc_rect.cy
+                for ch in children:
+                    el = copy.deepcopy(ch)
+                    if dx_rec or dy_rec:
+                        _shift(el, dx_rec, dy_rec)
+                    rect = content_bounds(ET.tostring(el, encoding="unicode")) or Rect(0, 0, 10, 10)
+                    atoms = len(el.findall(".//n"))
+                    self.groups.append(FakeGroup(self, el, rect, atoms))
+                self._mutated()
+                return
             grp = root.find(".//group")
-            el = copy.deepcopy(grp if grp is not None else root.find(".//page"))
-            rect = content_bounds(payload)
+            el = copy.deepcopy(grp if grp is not None else page_el)
+            rect = content_bounds(clean)
             atoms = len(el.findall(".//n"))
         elif mime == "chemical/x-mdl-molfile":
             lines = payload.splitlines()
@@ -211,7 +253,9 @@ class FakeDoc:
                           WidthPages="1", HeightPages="1")
         for g in self.groups:
             page.append(copy.deepcopy(g.el))
-        root = ET.Element("CDXML")
+        root = ET.Element("CDXML", dict(self._root_attrs))
+        if self._fonttable is not None:
+            root.append(copy.deepcopy(self._fonttable))
         root.append(page)
         return ET.tostring(root, encoding="unicode")
 

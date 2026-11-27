@@ -46,6 +46,7 @@ class DrawReport:
     backup: str | None = None
     snapshot: str | None = None
     elapsed: float = 0.0
+    meta: dict = field(default_factory=dict)
 
     @property
     def checks_ok(self) -> int:
@@ -333,6 +334,71 @@ class DrawSession:
         except ChemDrawError as e:
             rep.checks = [dict(status="unverified", detail=str(e)) for _ in rxn_units]
         self.port.bring_to_front()
+        rep.elapsed = time.monotonic() - t0
+        return rep
+
+    # ------------------------------------------------------------ 原地期刊样式规范化
+    def apply_style(self, ir, preset) -> DrawReport:
+        """导出当前文档并按期刊预设做 CDXML DOM 局部/全局规范化，再通过 restore_snapshot 原子写回。"""
+        from ..style_apply import apply_style_to_cdxml, has_drawable_content
+
+        t0 = time.monotonic()
+        rep = DrawReport(mode="live", kind="style", expected=0)
+        self._emit("attach")
+        self.port.attach()
+        rep.document = self.port.ensure_document()
+        before = self.port.export_cdxml()
+        if not has_drawable_content(before):
+            rep.warnings.append("当前画布为空，没有可规范化的对象。")
+            rep.elapsed = time.monotonic() - t0
+            return rep
+
+        sel_xml = None
+        if getattr(ir, "scope", "auto") in ("auto", "selection"):
+            sel_xml = self.port.get_selection_cdxml()
+            if ir.scope == "selection" and not sel_xml:
+                rep.warnings.append("当前未检测到选区，请先在 ChemDraw 中选中对象，或直接要求规范化全画布。")
+                rep.elapsed = time.monotonic() - t0
+                return rep
+
+        styled = apply_style_to_cdxml(
+            before,
+            preset,
+            selection_cdxml=sel_xml,
+            scope=getattr(ir, "scope", "auto"),
+            align=bool(getattr(ir, "align", True)),
+            format_formulas=bool(getattr(ir, "format_formulas", True)),
+            reset_all_text=bool(getattr(ir, "reset_all_text", False)),
+        )
+        if getattr(ir, "scope", "auto") == "selection" and (
+            styled.scope_applied != "selection" or (styled.fragments_styled == 0 and styled.texts_styled == 0)
+        ):
+            rep.warnings.extend(styled.warnings or ["未在当前画布中匹配到选中对象。"])
+            rep.elapsed = time.monotonic() - t0
+            return rep
+
+        self.last_snapshot = before
+        rep.snapshot = before
+        rep.backup = self._backup(before)
+        self._emit("fixing")
+        self.port.restore_snapshot(styled.cdxml)
+        self.port.bring_to_front()
+
+        total_items = styled.fragments_styled + styled.texts_styled
+        rep.drawn = max(1, total_items)
+        rep.expected = rep.drawn
+        rep.warnings.extend(styled.warnings)
+        rep.meta = {
+            "scope_applied": styled.scope_applied,
+            "style_name": preset.name,
+            "fragments_styled": styled.fragments_styled,
+            "texts_styled": styled.texts_styled,
+            "formulas_formatted": styled.formulas_formatted,
+            "titles_preserved": styled.titles_preserved,
+            "arrows_adjusted": styled.arrows_adjusted,
+            "rows_aligned": styled.rows_aligned,
+            "styled_cdxml": styled.cdxml,
+        }
         rep.elapsed = time.monotonic() - t0
         return rep
 

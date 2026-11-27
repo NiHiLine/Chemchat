@@ -264,3 +264,65 @@ def pathway_from_plan(plan: dict) -> ReactionPathwayIR | None:
     if plan.get("reaction"):
         return legacy_reaction_to_ir(plan["reaction"], title=title)
     return None
+
+
+STYLE_SCOPES: tuple[str, ...] = ("auto", "selection", "all")
+
+
+@dataclass
+class StyleFormatIR:
+    """期刊样式规范化指令中间表示。"""
+
+    style: str = "ACS 1996"
+    scope: str = "auto"
+    align: bool = True
+    format_formulas: bool = True
+    reset_all_text: bool = False
+
+    def validate(self) -> None:
+        if not isinstance(self.style, str) or not self.style.strip():
+            raise IRValidationError("style 不能为空")
+        self.style = self.style.strip()
+        if not isinstance(self.scope, str):
+            raise IRValidationError(f"scope 必须为字符串，收到 {type(self.scope).__name__}")
+        sc = self.scope.strip().lower() or "auto"
+        if sc not in STYLE_SCOPES:
+            raise IRValidationError(f"不支持的 scope {self.scope!r}，可选值：{', '.join(STYLE_SCOPES)}")
+        self.scope = sc
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "StyleFormatIR":
+        if not isinstance(d, dict):
+            raise IRValidationError(f"StyleFormatIR 必须为字典，收到 {type(d).__name__}")
+        raw_style = d.get("style")
+        if raw_style is None:
+            raw_style = ""
+        ir = cls(
+            style=str(raw_style).strip(),
+            scope=str(d.get("scope") or "auto").strip().lower(),
+            align=bool(d.get("align", True)),
+            format_formulas=bool(d.get("format_formulas", True)),
+            reset_all_text=bool(d.get("reset_all_text", False)),
+        )
+        ir.validate()
+        return ir
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "style": self.style,
+            "scope": self.scope,
+            "align": self.align,
+            "format_formulas": self.format_formulas,
+            "reset_all_text": self.reset_all_text,
+        }
+
+
+def style_format_from_plan(plan: dict) -> StyleFormatIR | None:
+    """从 agent.plan() 输出字典中提取 StyleFormatIR。"""
+    if not isinstance(plan, dict):
+        return None
+    if isinstance(plan.get("format_style"), dict):
+        return StyleFormatIR.from_dict(plan["format_style"])
+    if plan.get("action") == "format_style":
+        return StyleFormatIR.from_dict(plan)
+    return None
