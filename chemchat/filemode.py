@@ -1,0 +1,45 @@
+"""兜底：实时插入走不通（没有 pywin32 / 没装 ChemDraw / ChemDraw 不接受任何插入格式）时，
+把整页排好写成 .cdxml 文件，再用 ChemDraw 打开。结果是同样的排版，只是没有"逐个出现"的过程。"""
+from __future__ import annotations
+import datetime
+import math
+import os
+import pathlib
+
+from .cdxml import write_cdxml
+from .layout import Layout
+from .options import RenderOptions
+from .placement import plan_grid
+from .prepare import Unit
+
+PAGE = (540.0, 720.0)
+MARGIN = 36.0
+
+
+def build_file_cdxml(units: list[Unit], opts: RenderOptions, font_size: float = 10, page=PAGE) -> str:
+    pw, ph = page
+    plan = plan_grid([u.mol for u in units], page_w=pw, page_h=ph, cols=opts.columns, margin=MARGIN,
+                     font_size=font_size, uniform_rows=not opts.compact_rows)
+    hp = max(1, math.ceil((plan.content.bottom + MARGIN) / ph))
+    layout = Layout(cells=[p.cell for p in plan.placed], width=pw, height=hp * ph, wp=1, hp=hp, ox=0.0, oy=0.0,
+                    content_w=plan.content.width, content_h=plan.content.height, font_size=font_size)
+    return write_cdxml(layout, opts.native_labels, style=getattr(opts, "style", None))
+
+
+def write_file_mode(units: list[Unit], opts: RenderOptions, out_dir: str) -> tuple[str, str]:
+    """返回 (文件路径, CDXML 文本)。"""
+    xml = build_file_cdxml(units, opts)
+    d = pathlib.Path(out_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / f"ChemChat_{datetime.datetime.now():%Y%m%d_%H%M%S}.cdxml"
+    path.write_text(xml, encoding="utf-8")
+    return str(path), xml
+
+
+def open_with_default_app(path: str) -> bool:
+    """没有 COM 时的最后手段：交给系统用默认程序（通常就是 ChemDraw）打开。"""
+    try:
+        os.startfile(path)                                    # noqa: S606  仅 Windows
+        return True
+    except (AttributeError, OSError):
+        return False

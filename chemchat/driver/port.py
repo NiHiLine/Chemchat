@@ -1,0 +1,70 @@
+"""与 ChemDraw 对话的最小接口。Session 只依赖它，所以可以用假的 COM 对象在没有 ChemDraw 的机器上测试。"""
+from __future__ import annotations
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+
+from ..model import Rect
+
+
+class ChemDrawError(RuntimeError):
+    """与 ChemDraw 对话出错（信息面向用户）。"""
+
+
+class NotAvailable(ChemDrawError):
+    """没有 pywin32 / 没装 ChemDraw / 不是 Windows。"""
+
+
+class InsertFailed(ChemDrawError):
+    """所有插入格式都没有真正插入任何东西（ChemDraw 对错误的格式会静默成功但什么也不做）。"""
+
+
+@dataclass
+class InsertResult:
+    atoms_added: int              # 0 = 静默失败（格式不对：ChemDraw 返回成功但什么也没插）
+    groups_added: int
+    group_index: int | None       # 新插入的组（从 1 起）；没有新组时为 None
+
+
+class ChemDrawPort(ABC):
+    @abstractmethod
+    def attach(self) -> str:
+        """连接到正在运行的 ChemDraw（没有就启动）。返回描述。"""
+
+    @abstractmethod
+    def ensure_document(self) -> str:
+        """确保有一个可写的当前文档，返回它的名字。"""
+
+    @abstractmethod
+    def export_cdxml(self) -> str:
+        """当前文档全部内容的 CDXML。"""
+
+    @abstractmethod
+    def insert(self, payload: str, mime: str) -> InsertResult:
+        """按 MIME 类型插入一段数据，并核对文档里原子数/组数的变化。"""
+
+    @abstractmethod
+    def bounds_of(self, group_index: int) -> Rect | None:
+        """第 group_index（从 1 起）个组的外框；读不到返回 None。"""
+
+    @abstractmethod
+    def move_group(self, group_index: int, dx: float, dy: float) -> None:
+        ...
+
+    @abstractmethod
+    def open_file(self, path: str) -> None:
+        """在 ChemDraw 里打开一个文件（文件模式的兜底）。"""
+
+    def ensure_page_size(self, needed_w: float, needed_h: float) -> tuple[int, int]:
+        """根据内容所需的宽高，确保 ChemDraw 文档页面数足够（扩大 NumPagesWide / NumPagesHigh）。返回 (wp, hp)。"""
+        return (1, 1)
+
+    def restore_snapshot(self, snapshot: str) -> None:
+        """恢复到指定 CDXML 快照（撤销生成）。"""
+        return None
+
+    def get_selection_cdxml(self) -> str | None:
+        """获取当前在 ChemDraw 中选中的内容 CDXML；未选中或不支持返回 None。"""
+        return None
+
+    def bring_to_front(self) -> None:
+        return None

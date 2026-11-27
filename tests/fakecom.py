@@ -1,0 +1,276 @@
+"""模拟 ChemDraw 的 COM 对象模型（只实现 ComPort 用到的那部分），并能按开关复现真实踩过的故障：
+
+  supported_mimes   不在其中的格式：Data 写入"成功"返回，但什么也不插（静默失败）
+  recenter          粘贴后整体被挪到这个中心点（模拟粘贴到视图中央）
+  stale_reads       修改后接下来 N 次读计数仍返回旧值
+  active_none       ActiveDocument 前 N 次返回 None
+  move_sign         Move 的实际方向 (sx, sy)，(1, -1) 模拟 y 轴反向
+  inflate           对象的真实外框比 CDXML 声明的每边大这么多（真实标签/文字比估计的大）
+  put_error         写 Data 时抛出的异常
+  move_noop         Move 什么也不做
+  bounds_missing    Left/Top/Right/Bottom 读不到
+  counts_broken     doc.Atoms / doc.Groups 的 Count 读不到（只能靠导出的 CDXML 数原子）
+  tuple_ids         GetIDsOfNames 返回元组（真实 pywin32 对单个名字返回整数——这是这个假对象曾经出错的地方）
+  version_error     读 app.Version 抛异常（真实报告里就是这样）
+
+!! 教训：这个假对象最初的 GetIDsOfNames 返回的是 [1]（列表），而真实 pywin32 返回整数 1。
+   适配器里的 `GetIDsOfNames(name)[0]` 因此在假对象上通过、在真实 ChemDraw 上全部失败。
+   假对象必须和真实接口的"形状"一致，否则测试只是在验证我自己的假设。
+"""
+import copy
+import re
+import xml.etree.ElementTree as ET
+
+from chemchat.cdxml_read import content_bounds
+from chemchat.model import Rect
+
+
+def _shift(el, dx, dy):
+    for e in el.iter():
+        p = e.get("p")
+        if p:
+            x, y = (float(v) for v in p.split()[:2])
+            e.set("p", f"{x + dx:.2f} {y + dy:.2f}")
+        bb = e.get("BoundingBox")
+        if bb and e.tag != "page":
+            a = [float(v) for v in bb.split()[:4]]
+            e.set("BoundingBox", f"{a[0] + dx:.2f} {a[1] + dy:.2f} {a[2] + dx:.2f} {a[3] + dy:.2f}")
+
+
+class _Oleobj:
+    """pywin32 PyIDispatch 的最小替身：GetIDsOfNames / Invoke。"""
+    def __init__(self, owner):
+        self.owner = owner
+
+    def GetIDsOfNames(self, name):
+        if name != "Data":
+            raise AttributeError(name)
+        return (1,) if self.owner.doc.app.tuple_ids else 1          # 真实 pywin32：单个名字返回整数
+
+    def Invoke(self, dispid, lcid, flags, want, *args):
+        if flags == 4:                                    # PROPERTYPUT：args = (mime, payload)
+            return self.owner._put(args[0], args[1])
+        if flags == 2:                                    # PROPERTYGET：args = (mime,)
+            return self.owner._get(args[0])
+        raise ValueError(flags)
+
+
+class FakeMove:
+    def __init__(self, group):
+        self.g = group
+
+    def Move(self, dx, dy):
+        app = self.g.doc.app
+        if app.move_noop:
+            return
+        sx, sy = app.move_sign
+        dx, dy = dx * sx, dy * sy
+        self.g.rect = self.g.rect.moved(dx, dy)
+        _shift(self.g.el, dx, dy)
+        self.g.doc._mutated()
+
+
+class FakeGroup:
+    def __init__(self, doc, el, rect, atoms):
+        self.doc, self.el, self.rect, self.atoms = doc, el, rect, atoms
+        self.Objects = FakeMove(self)
+
+    def _r(self):
+        if self.doc.app.bounds_missing:
+            raise AttributeError("Left")
+        i = self.doc.app.inflate
+        return Rect(self.rect.left - i, self.rect.top - i, self.rect.right + i, self.rect.bottom + i)
+
+    Left = property(lambda s: s._r().left)
+    Top = property(lambda s: s._r().top)
+    Right = property(lambda s: s._r().right)
+    Bottom = property(lambda s: s._r().bottom)
+
+
+class _Count:
+    def __init__(self, fn):
+        self.fn = fn
+
+    @property
+    def Count(self):
+        return self.fn()
+
+
+class _Groups(_Count):
+    def __init__(self, doc):
+        super().__init__(doc._group_count)
+        self.doc = doc
+
+    def Item(self, i):
+        return self.doc.groups[i - 1]
+
+
+class FakeObjects:
+    def __init__(self, doc):
+        self.doc = doc
+        self._oleobj_ = _Oleobj(self)
+
+    def _put(self, mime, payload):
+        app = self.doc.app
+        if app.put_error:
+            raise app.put_error
+        self.doc.puts.append(mime)
+        if mime not in app.supported_mimes:
+            return None                                   # 静默"成功"，什么也没插
+        self.doc._insert(mime, payload)
+
+    def _get(self, mime):
+        return self.doc._export() if mime == "text/xml" else None
+
+    def Clear(self):
+        self.doc.groups.clear()
+        self.doc._mutated()
+
+    def Unselect(self):
+        pass
+
+
+class FakeSelection:
+    def __init__(self, doc, xml):
+        self.doc, self.xml = doc, xml
+        self.Objects = FakeObjects(doc)
+        self.Objects._get = lambda mime: self.xml if mime == "text/xml" else None
+
+
+class FakeDoc:
+    def __init__(self, app, name):
+        self.app, self.Name, self.groups, self.puts = app, name, [], []
+        self.Objects = FakeObjects(self)
+        self.Groups = _Groups(self)
+        self.Atoms = _Count(self._atom_count)
+        self.NumPagesWide = 1
+        self.NumPagesHigh = 1
+        self.Width = 540.0
+        self.Height = 720.0
+        self._stale = 0
+        self._last = (0, 0)
+        self.selected_xml = None
+
+    @property
+    def Selection(self):
+        return FakeSelection(self, self.selected_xml) if self.selected_xml else None
+
+    # 计数（支持"刚改完读到旧值"）
+    def _real(self):
+        return sum(g.atoms for g in self.groups), len(self.groups)
+
+    def _mutated(self):
+        self._stale = self.app.stale_reads
+
+    def _atom_count(self):
+        if self.app.counts_broken:
+            raise AttributeError("Atoms")
+        if self._stale > 0:
+            return self._last[0]
+        self._last = self._real()
+        return self._last[0]
+
+    def _group_count(self):
+        if self.app.counts_broken:
+            raise AttributeError("Groups")
+        if self._stale > 0:
+            self._stale -= 1
+            return self._last[1]
+        self._last = self._real()
+        return self._last[1]
+
+    def _insert(self, mime, payload):
+        if mime in ("text/xml", "chemical/x-cdxml"):
+            root = ET.fromstring(payload)
+            grp = root.find(".//group")
+            el = copy.deepcopy(grp if grp is not None else root.find(".//page"))
+            rect = content_bounds(payload)
+            atoms = len(el.findall(".//n"))
+        elif mime == "chemical/x-mdl-molfile":
+            lines = payload.splitlines()
+            na = int(lines[3][:3])
+            xs = [float(l[0:10]) * 9.6 for l in lines[4:4 + na]]
+            ys = [-float(l[10:20]) * 9.6 for l in lines[4:4 + na]]
+            rect = Rect(min(xs) - 8, min(ys) - 8, max(xs) + 8, max(ys) + 8)
+            el = ET.Element("group")
+            atoms = na
+        else:                                             # smiles：位置不可控，放在一个固定处
+            atoms = len(re.findall(r"[A-Z]", payload))
+            rect = Rect(100, 100, 160, 140)
+            el = ET.Element("group")
+        if self.app.recenter and rect is not None:
+            cx, cy = self.app.recenter
+            dx, dy = cx - rect.cx, cy - rect.cy
+            rect = rect.moved(dx, dy)
+            _shift(el, dx, dy)
+        self.groups.append(FakeGroup(self, el, rect, atoms))
+        self._mutated()
+
+    def _export(self):
+        page = ET.Element("page", BoundingBox=f"0 0 {self.app.page[0]} {self.app.page[1]}",
+                          WidthPages="1", HeightPages="1")
+        for g in self.groups:
+            page.append(copy.deepcopy(g.el))
+        root = ET.Element("CDXML")
+        root.append(page)
+        return ET.tostring(root, encoding="unicode")
+
+
+class _Docs:
+    def __init__(self, app):
+        self.app = app
+
+    @property
+    def Count(self):
+        return len(self.app.docs)
+
+    def Item(self, i):
+        return self.app.docs[i - 1]
+
+    def Add(self):
+        d = FakeDoc(self.app, f"Untitled-{len(self.app.docs) + 1}")
+        self.app.docs.append(d)
+        return d
+
+    def Open(self, path):
+        d = FakeDoc(self.app, path.replace("\\", "/").split("/")[-1])
+        d.opened_from = path
+        self.app.docs.append(d)
+        self.app.opened.append(path)
+        return d
+
+
+class FakeApp:
+    Name = "ChemDraw"
+
+    @property
+    def Version(self):
+        if self.version_error:
+            raise AttributeError("Version")
+        return "99.0-fake"
+
+    def __init__(self, *, supported_mimes=("text/xml",), recenter=None, stale_reads=0, active_none=0,
+                 move_sign=(1, 1), inflate=0.0, put_error=None, move_noop=False, bounds_missing=False,
+                 page=(540, 720), preload_cdxml=None, doc_name="Untitled Document", counts_broken=False,
+                 tuple_ids=False, version_error=False):
+        self.counts_broken, self.tuple_ids, self.version_error = counts_broken, tuple_ids, version_error
+        self.supported_mimes = set(supported_mimes)
+        self.recenter, self.stale_reads, self._active_none = recenter, stale_reads, active_none
+        self.move_sign, self.inflate, self.put_error = move_sign, inflate, put_error
+        self.move_noop, self.bounds_missing, self.page = move_noop, bounds_missing, page
+        self.Visible, self.opened, self.activated = False, [], 0
+        self.docs = [FakeDoc(self, doc_name)]
+        self.Documents = _Docs(self)
+        if preload_cdxml:
+            self.docs[0]._insert("text/xml", preload_cdxml)
+            self.docs[0]._stale = 0
+
+    @property
+    def ActiveDocument(self):
+        if self._active_none > 0:
+            self._active_none -= 1
+            return None
+        return self.docs[-1] if self.docs else None
+
+    def Activate(self):
+        self.activated += 1

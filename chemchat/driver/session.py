@@ -1,0 +1,343 @@
+"""一次"画图并修正"的完整流程（只依赖 ChemDrawPort，所以能用假 COM 测试）。
+
+  1 连接 → 备份当前文档 → 读页面大小与已有内容（新内容放在已有内容下方，不动用户已有的东西）
+  2 按页面大小排版（每列按本列最宽取宽度；自动选列数；末行居中）
+  3 逐个插入：每个单元（结构 + 名称）是一次插入，ChemDraw 里就是一个组；你能看到它们一个个出现
+     - 每次插入后核对原子数：ChemDraw 对错误的格式会"成功"返回却什么也不插，那就换下一种格式
+  4 读回每个组的真实边界 → 与期望位置比较 → 逐个移动修正（每次只做一个 COM 操作）
+     - 自动识别移动方向是否与预期相反并补偿
+  5 检查重叠和出页；有就按真实尺寸重新排版再移动（最多两轮）
+  6 把 ChemDraw 里的文档导出，读回我们这次画的结构，与原始 SMILES 比对（含手性）"""
+from __future__ import annotations
+import datetime
+import pathlib
+import time
+from dataclasses import dataclass, field
+
+from ..cdxml_read import content_bounds, count_fragments, fragment_centroids, parse_page_size
+from ..options import RenderOptions
+from ..placement import choose_cols, compute_moves, fatal, find_violations, pack_rects, plan_grid
+from ..prepare import Unit
+from .payload import unit_cdxml, unit_molfile
+from .port import ChemDrawError, ChemDrawPort, InsertFailed
+
+MARGIN = 36.0
+
+
+class LiveUnavailable(ChemDrawError):
+    """实时插入走不通（所有格式都没有真正插入）。调用方应退回"生成文件再打开"。"""
+
+
+@dataclass
+class DrawReport:
+    mode: str = "live"
+    drawn: int = 0
+    expected: int = 0
+    mime: str = ""
+    kind: str = ""
+    moves: int = 0
+    passes: int = 0
+    document: str = ""
+    cols: int = 0
+    violations: list = field(default_factory=list)
+    checks: list = field(default_factory=list)       # 每个单元 {"status": ok|mismatch|stereo_mismatch|unverified|error, ...}
+    warnings: list = field(default_factory=list)
+    backup: str | None = None
+    snapshot: str | None = None
+    elapsed: float = 0.0
+
+    @property
+    def checks_ok(self) -> int:
+        return sum(1 for c in self.checks if c.get("status") == "ok")
+
+
+def default_checker(units: list[Unit], cdxml: str, frags_before: int) -> list[dict]:
+    """读回 ChemDraw 里的文档，取我们新画的那几个结构，与 SMILES 比对。"""
+    from ..selfcheck import cdxml_to_molblocks, compare
+    try:
+        blocks = cdxml_to_molblocks(cdxml)[frags_before:]
+    except Exception as e:                                          # noqa: BLE001
+        return [dict(status="unverified", detail=f"无法读回：{e}") for _ in units]
+    if len(blocks) != len(units):
+        return [dict(status="unverified", detail=f"读回的结构数 {len(blocks)} 与绘制数 {len(units)} 不符") for _ in units]
+    out = []
+    for u, b in zip(units, blocks):
+        try:
+            out.append(compare(u.smiles, b))
+        except ImportError:
+            out.append(dict(status="unverified", detail="未安装 RDKit，无法核对"))
+        except Exception as e:                                      # noqa: BLE001
+            out.append(dict(status="error", detail=f"{type(e).__name__}: {e}"))
+    return out
+
+
+class DrawSession:
+    # 插入格式的候选顺序。CDXML 能同时带上名称文字和精确位置，所以排最前；
+    # molfile 保留坐标和楔形键但没有名称；SMILES 由 ChemDraw 自己布局（位置靠后面的修正步骤）。
+    CANDIDATES = (("text/xml", "cdxml"), ("chemical/x-cdxml", "cdxml"),
+                  ("chemical/x-mdl-molfile", "molfile"), ("chemical/x-daylight-smiles", "smiles"))
+
+    def __init__(self, port: ChemDrawPort, *, preferred: tuple | None = None, on_event=None, font_size: float = 10,
+                 native_labels: bool = True, backup_dir=None, checker=default_checker):
+        self.port, self.fs, self.native = port, font_size, native_labels
+        self.preferred = tuple(preferred) if preferred else None       # (mime, kind)：上次成功的格式
+        self._on_event, self.backup_dir, self.checker = on_event, backup_dir, checker
+        self.sx = self.sy = 1.0                                         # 移动方向校准
+
+    def _emit(self, kind: str, **info):
+        if self._on_event:
+            try:
+                self._on_event(kind, info)
+            except Exception:                                           # noqa: BLE001  界面回调出错不能打断绘制
+                pass
+
+    # ------------------------------------------------------------ 插入
+    def _candidates(self):
+        order = list(self.CANDIDATES)
+        if self.preferred in order:
+            order.remove(self.preferred)
+            order.insert(0, self.preferred)
+        return order
+
+    @staticmethod
+    def _payload(kind: str, cdxml: str, unit: Unit | None) -> str:
+        if kind == "cdxml":
+            return cdxml
+        if kind == "molfile":
+            return unit_molfile(cdxml)
+        return unit.smiles if unit is not None else ""
+
+    def _insert_unit(self, unit: Unit | None, cdxml: str):
+        for mime, kind in self._candidates():
+            try:
+                res = self.port.insert(self._payload(kind, cdxml, unit), mime)
+            except ChemDrawError as e:
+                if "没有响应" in str(e):
+                    raise
+                continue                                                # 这个格式 COM 直接报错：换下一个
+            if res.atoms_added > 0 or res.groups_added > 0 or (unit is None and kind == "cdxml"):
+                self.preferred = (mime, kind)
+                return res, mime, kind
+        raise InsertFailed("所有插入格式都没有真正插入内容")
+
+    # ------------------------------------------------------------ 位置修正
+    def _bounds(self, groups):
+        return [self.port.bounds_of(g) if g else None for g in groups]
+
+    def _move_by(self, gi, dx, dy):
+        """把第 gi 个组移动 (dx, dy)。移动前后各读一次边界，用实际位移与要求的方向比较：
+        方向相反就校准并补偿（ChemDraw 的 Move 在某些版本/坐标系下方向可能相反）。返回实际位移 (ax, ay) 或 None。"""
+        cur = self.port.bounds_of(gi)
+        self.port.move_group(gi, dx * self.sx, dy * self.sy)
+        new = self.port.bounds_of(gi)
+        if cur is None or new is None:
+            return None
+        ax, ay = new.cx - cur.cx, new.cy - cur.cy
+        flipped = False
+        if abs(dx) > 2 and ax * dx < 0:
+            self.sx, flipped = -self.sx, True
+        if abs(dy) > 2 and ay * dy < 0:
+            self.sy, flipped = -self.sy, True
+        if flipped:
+            self.port.move_group(gi, (dx - ax) * self.sx, (dy - ay) * self.sy)
+            new2 = self.port.bounds_of(gi)
+            if new2 is not None:
+                ax, ay = new2.cx - cur.cx, new2.cy - cur.cy
+        return ax, ay
+
+    def _apply_moves(self, moves, groups, report) -> bool:
+        """moves = [(序号, dx, dy)]；每次只做一个 COM 操作。返回移动是否确实生效。"""
+        ineffective = 0
+        for k, dx, dy in moves:
+            got = self._move_by(groups[k], dx, dy)
+            report.moves += 1
+            if got is not None and abs(got[0]) < 0.2 and abs(got[1]) < 0.2 and (abs(dx) > 2 or abs(dy) > 2):
+                ineffective += 1
+        return not (moves and ineffective == len(moves))
+
+    def _apply_rects(self, targets, groups, actual, report, tol=0.75) -> bool:
+        return self._apply_moves(compute_moves(targets, actual, tol), groups, report)
+
+    def _atom_moves(self, plan, units, groups, frags_before, tol=0.75):
+        """按"原子实际在哪"精确计算要移动的量。fragment 数对不上（有插入失败等）时返回 None。"""
+        try:
+            cents = fragment_centroids(self.port.export_cdxml())[frags_before:]
+        except ChemDrawError:
+            return None
+        if len(cents) != len(units) or any(g is None for g in groups):
+            return None
+        moves = []
+        for pl in plan.placed:
+            c = pl.cell
+            n = len(c.mol.atoms)
+            ex = sum(c.dx + a.x for a in c.mol.atoms) / n
+            ey = sum(c.dy + a.y for a in c.mol.atoms) / n
+            dx, dy = ex - cents[pl.index][0], ey - cents[pl.index][1]
+            if abs(dx) > tol or abs(dy) > tol:
+                moves.append((pl.index, dx, dy))
+        return moves
+
+    # ------------------------------------------------------------ 主流程
+    def draw(self, units: list[Unit], opts: RenderOptions) -> DrawReport:
+        if not units:
+            raise ValueError("没有要画的结构")
+        t0 = time.monotonic()
+        rep = DrawReport(expected=len(units))
+        self._emit("attach")
+        self.port.attach()
+        rep.document = self.port.ensure_document()
+        before = self.port.export_cdxml()
+        self.last_snapshot = before
+        rep.snapshot = before
+        rep.backup = self._backup(before)
+        page_w, page_h = parse_page_size(before)
+        existing = content_bounds(before)
+        frags_before = count_fragments(before)
+        origin_y = None if existing is None else existing.bottom + 36.0
+        plan = plan_grid([u.mol for u in units], page_w=page_w, page_h=page_h, cols=opts.columns, margin=MARGIN,
+                         origin_y=origin_y, font_size=self.fs, uniform_rows=not opts.compact_rows)
+        # 根据排版内容所需的总宽高，自动扩展 ChemDraw 页面数（NumPagesHigh / NumPagesWide），
+        # 避免超出单页高度的化合物掉出纸张边界或无法完整展示
+        wp, hp = self.port.ensure_page_size(plan.content.right + MARGIN, plan.content.bottom + MARGIN)
+        doc_page_w, doc_page_h = wp * page_w, hp * page_h
+        rep.cols = plan.cols
+        n = len(units)
+        groups: list[int | None] = [None] * n
+
+        # ---- 逐个插入（你能看到它们一个个出现）----
+        for k, placed in enumerate(plan.placed):
+            unit = units[placed.index]
+            cdxml = unit_cdxml(placed, self.fs, self.native, style=getattr(opts, "style", None))
+            try:
+                res, mime, kind = self._insert_unit(unit, cdxml)
+            except InsertFailed:
+                if rep.drawn == 0:
+                    raise LiveUnavailable("ChemDraw 没有接受任何一种插入格式") from None
+                rep.warnings.append(f"“{unit.name}”未能插入")
+                continue
+            groups[placed.index] = res.group_index
+            rep.drawn += 1
+            rep.mime, rep.kind = mime, kind
+            if res.atoms_added != len(unit.mol.atoms):
+                rep.warnings.append(f"“{unit.name}”插入的原子数 {res.atoms_added} 与预期 {len(unit.mol.atoms)} 不同")
+            if res.group_index is None:
+                rep.warnings.append(f"“{unit.name}”没有形成独立的组，无法单独校准位置")
+            self._emit("drawn", index=k + 1, total=n, name=unit.name)
+        if rep.kind != "cdxml":
+            rep.warnings.append("ChemDraw 没有接受 CDXML 格式：结构已画出，但名称文字无法随结构插入。")
+
+        # ---- 读回真实边界，修正位置 ----
+        self._emit("fixing")
+        expected = [None] * n
+        for pl in plan.placed:
+            expected[pl.index] = pl.rect
+        actual = self._bounds(groups)
+        if all(a is None for a in actual):
+            rep.warnings.append("读不到 ChemDraw 里对象的边界，跳过位置校验。")
+        else:
+            moves = self._atom_moves(plan, units, groups, frags_before)
+            if moves is None:                                         # 无法精确测量：退回外框比较（容差放宽，避免被文字宽度的估计误差带偏）
+                ok = self._apply_rects([e if e is not None else a for e, a in zip(expected, actual)],
+                                       groups, actual, rep, tol=6.0)
+            else:
+                ok = self._apply_moves(moves, groups, rep)
+            if not ok:
+                rep.warnings.append("移动对象没有生效：位置可能与预期不一致。")
+            actual = self._bounds(groups)
+            rep.passes = 1
+            # ---- 重叠 / 出页：按真实尺寸重排 ----
+            for _ in range(2):
+                viol = find_violations(actual, doc_page_w, doc_page_h)
+                if not fatal(viol):
+                    break
+                idx = [i for i in range(n) if actual[i] is not None]
+                sizes = [(actual[i].width, actual[i].height) for i in idx]
+                cols = opts.columns or choose_cols(len(idx), lambda c: pack_rects(
+                    sizes, c, page_w=page_w, margin=MARGIN, origin_y=origin_y or MARGIN), page_w, page_h, MARGIN)
+                repack = pack_rects(sizes, cols, page_w=page_w, margin=MARGIN, origin_y=origin_y or MARGIN)
+                # 若重排后的内容超出当前页面，再次自动扩展页面
+                re_wp, re_hp = self.port.ensure_page_size(repack.content.right + MARGIN, repack.content.bottom + MARGIN)
+                doc_page_w, doc_page_h = re_wp * page_w, re_hp * page_h
+                targets = [None] * len(idx)
+                for pl in repack.placed:
+                    targets[pl.index] = pl.rect
+                self._apply_rects(targets, [groups[i] for i in idx], [actual[i] for i in idx], rep)
+                actual = self._bounds(groups)
+                rep.passes += 1
+            rep.violations = find_violations(actual, doc_page_w, doc_page_h)
+            for v in rep.violations:
+                if v["type"] == "overlap":
+                    rep.warnings.append(f"“{units[v['a']].name}”与“{units[v['b']].name}”仍有重叠")
+                elif v["type"] == "off_page_x":
+                    rep.warnings.append(f"“{units[v['i']].name}”超出页面左右边界")
+
+        # ---- 读回 ChemDraw 里的结构，与原始 SMILES 比对 ----
+        self._emit("verifying")
+        try:
+            rep.checks = self.checker(units, self.port.export_cdxml(), frags_before)
+        except ChemDrawError as e:
+            rep.checks = [dict(status="unverified", detail=str(e)) for _ in units]
+        self.port.bring_to_front()
+        rep.elapsed = time.monotonic() - t0
+        return rep
+
+    # ------------------------------------------------------------ 化学反应式渐进式绘制
+    def draw_reaction(self, scheme, opts: RenderOptions) -> DrawReport:
+        t0 = time.monotonic()
+        all_count = len(scheme.reactants) + 1 + len(scheme.products)
+        rep = DrawReport(expected=all_count)
+        self._emit("attach")
+        self.port.attach()
+        rep.document = self.port.ensure_document()
+        before = self.port.export_cdxml()
+        self.last_snapshot = before
+        rep.snapshot = before
+        rep.backup = self._backup(before)
+        page_w, page_h = parse_page_size(before)
+        existing = content_bounds(before)
+        # 页面顶部规范定位，已有内容则在其下方 36pt，空文档则置顶 36pt (MARGIN)，杜绝上部留白
+        origin_y = MARGIN if existing is None else existing.bottom + 36.0
+
+        from ..reactions import plan_reaction_layout
+        steps, full_cdxml, full_rect = plan_reaction_layout(
+            scheme, page_w=page_w, page_h=page_h, origin_y=origin_y,
+            style=getattr(opts, "style", None), font_size=self.fs, native_labels=self.native
+        )
+        wp, hp = self.port.ensure_page_size(full_rect.right + MARGIN, full_rect.bottom + MARGIN)
+
+        # 原子化一次性写入整套反应方程式（full_cdxml），保证反应物、条件箭头与产物绝对几何对齐，永不漂移与遗漏
+        try:
+            res, mime, kind = self._insert_unit(None, full_cdxml)
+            rep.drawn = len(steps)
+            rep.mime, rep.kind = mime, kind
+            for k, step in enumerate(steps):
+                self._emit("drawn", index=k + 1, total=len(steps), name=step.name)
+            if res.group_index is not None:
+                actual = self.port.bounds_of(res.group_index)
+                if actual is not None:
+                    dx = full_rect.cx - actual.cx
+                    dy = full_rect.cy - actual.cy
+                    if abs(dx) > 0.5 or abs(dy) > 0.5:
+                        self._move_by(res.group_index, dx, dy)
+                        rep.moves += 1
+        except Exception as e:
+            rep.warnings.append(f"绘制方程式失败: {e}")
+
+        self._emit("fixing")
+        self.port.bring_to_front()
+        rep.elapsed = time.monotonic() - t0
+        return rep
+
+    # ------------------------------------------------------------ 备份
+    def _backup(self, cdxml: str) -> str | None:
+        """操作前备份（ChemDraw 的撤销对 COM 发起的编辑无效）。只在文档里已有内容时才备份。"""
+        if not self.backup_dir or content_bounds(cdxml) is None:
+            return None
+        try:
+            d = pathlib.Path(self.backup_dir)
+            d.mkdir(parents=True, exist_ok=True)
+            p = d / f"backup_{datetime.datetime.now():%Y%m%d_%H%M%S}.cdxml"
+            p.write_text(cdxml, encoding="utf-8")
+            return str(p)
+        except OSError:
+            return None

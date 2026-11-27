@@ -1,0 +1,400 @@
+"""ChemChat 悬浮面板（Tkinter 视图层，很薄：逻辑都在 controller.py）。
+
+样子参照演示视频：置顶的小面板，标题 "ChemChat"，右上角是状态（Thinking → 总耗时）和 ··· ⤢ – × 四个小按钮；
+一个输入框（占位符"描述一个结构…"）和一个深色的"发送 ↗"按钮。默认贴在 ChemDraw 窗口的右上角。"""
+from __future__ import annotations
+import os
+import sys
+import threading
+import tkinter as tk
+from tkinter import ttk
+
+from ..config import load_config, save_config
+from ..driver import winutil
+from ..probe import API_BASE_PRESETS, get_recommended_models, probe_models
+from ..styles import STYLE_CHOICES
+from .controller import PanelController
+
+W = 440
+PLACEHOLDER = "描述一个结构…"
+BG, FG, MUTED, FIELD, DARK = "#fafafa", "#1f1f1f", "#8a8a8a", "#efeff0", "#1f1f1f"
+LEVEL_COLOR = {"info": "#555555", "warn": "#b26a00", "error": "#c62828", "none": "#555555"}
+FONT_UI = ("Microsoft YaHei UI", 10)
+FONT_TITLE = ("Georgia", 12, "bold")
+
+
+class SettingsDialog(tk.Toplevel):
+    def __init__(self, panel: "Panel"):
+        super().__init__(panel.root)
+        self.panel = panel
+        c = panel.controller
+        self.title("ChemChat 设置")
+        self.resizable(False, False)
+        self.attributes("-topmost", True)
+
+        self.var_key = tk.StringVar(value=c.api_key)
+        self.var_base = tk.StringVar(value=c.cfg.get("api_base", ""))
+        self.var_model = tk.StringVar(value=c.cfg.get("model", "deepseek-chat"))
+
+        curr_style = c.cfg.get("style", "ACS 1996")
+        init_style_display = next((desc for name, desc in STYLE_CHOICES if name.lower() == curr_style.lower()), curr_style)
+        self.var_style = tk.StringVar(value=init_style_display)
+
+        self.var_remember = tk.BooleanVar(value=bool(c.cfg.get("api_key")))
+        self.var_native = tk.BooleanVar(value=c.cfg.get("native_labels", True))
+        self.var_compact = tk.BooleanVar(value=c.cfg.get("compact_rows", False))
+
+        # ---- 行 0: API Key ----
+        tk.Label(self, text="API Key", font=FONT_UI).grid(row=0, column=0, sticky="w", padx=12, pady=5)
+        self.entry_key = tk.Entry(self, textvariable=self.var_key, show="*", width=42, font=FONT_UI)
+        self.entry_key.grid(row=0, column=1, sticky="w", padx=12, pady=5)
+
+        # ---- 行 1: API 地址 ----
+        tk.Label(self, text="API 地址", font=FONT_UI).grid(row=1, column=0, sticky="w", padx=12, pady=5)
+        base_options = [url for url, _ in API_BASE_PRESETS]
+        self.cb_base = ttk.Combobox(self, textvariable=self.var_base, values=base_options, width=40, font=FONT_UI)
+        self.cb_base.grid(row=1, column=1, sticky="w", padx=12, pady=5)
+        self.cb_base.bind("<<ComboboxSelected>>", self._on_base_changed)
+
+        tk.Label(self, text="（留空为官方 DeepSeek，支持 SiliconFlow / Ollama / vLLM / OpenAI 等）",
+                 font=("Microsoft YaHei UI", 8), fg="#777777").grid(row=2, column=1, sticky="w", padx=12)
+
+        # ---- 行 3: 模型名称 + 探测刷新 ----
+        tk.Label(self, text="模型名称", font=FONT_UI).grid(row=3, column=0, sticky="w", padx=12, pady=5)
+        model_frame = tk.Frame(self)
+        model_frame.grid(row=3, column=1, sticky="w", padx=12, pady=5)
+
+        suggested_models = get_recommended_models(self.var_base.get(), self.var_key.get())
+        self.cb_model = ttk.Combobox(model_frame, textvariable=self.var_model, values=suggested_models, width=28, font=FONT_UI)
+        self.cb_model.pack(side="left", padx=(0, 6))
+
+        self.btn_refresh = tk.Button(model_frame, text="刷新模型 ⟳", command=self.refresh_models,
+                                     bg="#e0e0e0", fg=DARK, relief="groove", font=("Microsoft YaHei UI", 9), padx=6, pady=2, cursor="hand2")
+        self.btn_refresh.pack(side="left")
+
+        self.lbl_probe_status = tk.Label(self, text="（可根据 API 地址推荐模型，或点击 ⟳ 探测在线可用模型）",
+                                         font=("Microsoft YaHei UI", 8), fg="#777777")
+        self.lbl_probe_status.grid(row=4, column=1, sticky="w", padx=12)
+
+        # ---- 行 5: 期刊排版风格 ----
+        tk.Label(self, text="期刊排版风格", font=FONT_UI).grid(row=5, column=0, sticky="w", padx=12, pady=5)
+        style_options = [desc for _, desc in STYLE_CHOICES]
+        self.cb_style = ttk.Combobox(self, textvariable=self.var_style, values=style_options, state="readonly", width=40, font=FONT_UI)
+        self.cb_style.grid(row=5, column=1, sticky="w", padx=12, pady=5)
+
+        # ---- 勾选项 ----
+        tk.Checkbutton(self, text="记住 Key（明文保存在本机用户目录）", variable=self.var_remember, font=FONT_UI).grid(row=6, column=1, sticky="w", padx=12, pady=(6, 0))
+        tk.Checkbutton(self, text="原子标签由 ChemDraw 排版（推荐）", variable=self.var_native, font=FONT_UI).grid(row=7, column=1, sticky="w", padx=12)
+        tk.Checkbutton(self, text="紧凑行距", variable=self.var_compact, font=FONT_UI).grid(row=8, column=1, sticky="w", padx=12)
+
+        # ---- 底部保存 ----
+        btn_frame = tk.Frame(self)
+        btn_frame.grid(row=9, column=1, sticky="e", padx=12, pady=10)
+        tk.Button(btn_frame, text="保存", command=self.save, bg=DARK, fg="white", relief="flat", padx=16,
+                  font=FONT_UI).pack(side="right")
+
+        self.bind("<Return>", lambda e: self.save())
+        self.bind("<Escape>", lambda e: self.destroy())
+
+    def _on_base_changed(self, event=None):
+        base = self.var_base.get()
+        key = self.var_key.get()
+        recs = get_recommended_models(base, key)
+        self.cb_model["values"] = recs
+        if recs and (not self.var_model.get() or self.var_model.get() in (
+            "deepseek-chat", "gpt-4o", "deepseek-ai/DeepSeek-V3", "deepseek-r1:latest", "default"
+        )):
+            self.var_model.set(recs[0])
+
+    def refresh_models(self):
+        base = self.var_base.get().strip()
+        key = self.var_key.get().strip()
+        self.btn_refresh.configure(state="disabled", text="探测中…")
+        self.lbl_probe_status.configure(text="正在连接 API 端点探测可用模型…", fg="#555555")
+
+        def _worker():
+            try:
+                models = probe_models(base, key)
+                self.after(0, lambda: self._on_probe_success(models))
+            except Exception as e:
+                err_msg = str(e)
+                self.after(0, lambda: self._on_probe_fail(err_msg))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_probe_success(self, models: list[str]):
+        self.btn_refresh.configure(state="normal", text="刷新模型 ⟳")
+        self.cb_model["values"] = models
+        if models:
+            self.lbl_probe_status.configure(text=f"✓ 探测成功，已发现 {len(models)} 个可用模型", fg="#2e7d32")
+            if not self.var_model.get() or self.var_model.get() not in models:
+                self.var_model.set(models[0])
+
+    def _on_probe_fail(self, err_msg: str):
+        self.btn_refresh.configure(state="normal", text="刷新模型 ⟳")
+        short = err_msg if len(err_msg) < 38 else err_msg[:35] + "…"
+        self.lbl_probe_status.configure(text=f"✗ {short}", fg="#c62828")
+
+    def save(self):
+        style_val = self.var_style.get().strip()
+        for sep in ("（", "("):
+            if sep in style_val:
+                style_val = style_val.split(sep)[0].strip()
+        self.panel.controller.apply_settings(
+            api_key=self.var_key.get(),
+            model=self.var_model.get(),
+            native_labels=self.var_native.get(),
+            compact_rows=self.var_compact.get(),
+            remember=self.var_remember.get(),
+            api_base=self.var_base.get(),
+            style=style_val,
+        )
+        self.destroy()
+        self.panel.show_message("设置已保存。", "info")
+        self.panel.focus_input()
+
+
+class Panel:
+    """实现 PanelController 需要的视图接口。"""
+
+    def __init__(self):
+        self.controller: PanelController | None = None
+        self.root = tk.Tk()
+        r = self.root
+        r.title("ChemChat")
+        r.overrideredirect(True)                       # 无边框，像视频里那样
+        r.attributes("-topmost", True)
+        r.configure(bg=BG, highlightthickness=1, highlightbackground="#d6d6d8", highlightcolor="#d6d6d8")
+        self.expanded = False
+        self.collapsed = False
+        self._placeholder_on = False
+        self._last_message = ("", "none")
+
+        # ---- 标题栏 ----
+        self.header = tk.Frame(r, bg=BG)
+        self.header.pack(fill="x", padx=14, pady=(10, 0))
+        tk.Label(self.header, text="ChemChat", font=FONT_TITLE, bg=BG, fg=FG).pack(side="left")
+        for text, cmd in (("×", self.quit), ("–", self.toggle_collapse), ("⤢", self.toggle_expand), ("···", self.open_menu)):
+            b = tk.Label(self.header, text=text, bg=BG, fg=MUTED, font=FONT_UI, cursor="hand2", padx=5)
+            b.pack(side="right")
+            b.bind("<Button-1>", lambda e, c=cmd: c())
+            if text == "···":
+                self.menu_btn = b
+        self.status = tk.Label(self.header, text="", bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 9))
+        self.status.pack(side="right", padx=(0, 8))
+        for w in (self.header,):
+            w.bind("<ButtonPress-1>", self._drag_start)
+            w.bind("<B1-Motion>", self._drag_move)
+
+        # ---- 输入行 ----
+        self.body = tk.Frame(r, bg=BG)
+        self.body.pack(fill="x", padx=14, pady=(8, 12))
+        self.entry = tk.Entry(self.body, relief="flat", bg=FIELD, fg=FG, font=("Microsoft YaHei UI", 11),
+                              insertbackground=FG, highlightthickness=1, highlightbackground=FIELD, highlightcolor="#bdbdc0")
+        self.entry.pack(side="left", fill="x", expand=True, ipady=7, padx=(0, 8))
+        self.entry.bind("<FocusIn>", self._focus_in)
+        self.entry.bind("<FocusOut>", self._focus_out)
+        self.entry.bind("<Return>", lambda e: self._on_send())
+        self.entry.bind("<Up>", self._on_history_up)
+        self.entry.bind("<Down>", self._on_history_down)
+        self.entry.bind("<Button-1>", lambda e: r.focus_force())          # 无边框窗口默认拿不到键盘焦点
+        r.bind("<Control-z>", lambda e: self._on_undo())
+        r.bind("<Control-Z>", lambda e: self._on_undo())
+        r.bind("<Control-l>", lambda e: (self.clear_input(), self.show_message("", "none")))
+        r.bind("<Control-L>", lambda e: (self.clear_input(), self.show_message("", "none")))
+        self.send_btn = tk.Button(self.body, text="发送 ↗", command=self._on_send, bg=DARK, fg="white",
+                                  activebackground="#000000", activeforeground="white", relief="flat",
+                                  font=FONT_UI, padx=14, pady=5, cursor="hand2")
+        self.send_btn.pack(side="right")
+        self.msg = tk.Label(r, text="", bg=BG, fg=LEVEL_COLOR["info"], font=("Microsoft YaHei UI", 9),
+                            justify="left", anchor="w", wraplength=W - 32)
+        self._show_placeholder()
+        self._place_window()
+        r.after(150, self._round_corners)
+        r.after(80, self._tick)
+
+    def bind_controller(self, controller: PanelController):
+        self.controller = controller
+
+    # ---------------------------------------------------------- 视图接口（给控制器用）
+    def get_input(self) -> str:
+        return "" if self._placeholder_on else self.entry.get()
+
+    def clear_input(self):
+        self.entry.delete(0, "end")
+        self._show_placeholder()
+
+    def set_status(self, text: str):
+        self.status.configure(text=text)
+
+    def set_busy(self, busy: bool):
+        self.send_btn.configure(state="disabled" if busy else "normal", bg="#8a8a8a" if busy else DARK)
+
+    def _adjust_height(self):
+        try:
+            self.root.update_idletasks()
+            h = self.root.winfo_reqheight()
+            x = self.root.winfo_x()
+            y = self.root.winfo_y()
+            self.root.geometry(f"{W}x{h}+{x}+{y}")
+        except Exception:                                            # noqa: BLE001
+            pass
+
+    def show_message(self, text: str, level: str = "info"):
+        self._last_message = (text, level)
+        if not text:
+            self.msg.pack_forget()
+            self._adjust_height()
+            return
+        shown = text if self.expanded else "\n".join(text.splitlines()[:3])
+        self.msg.configure(text=shown, fg=LEVEL_COLOR.get(level, LEVEL_COLOR["info"]))
+        self.msg.pack(fill="x", padx=14, pady=(0, 10))
+        self._adjust_height()
+
+    def focus_input(self):
+        self.root.focus_force()
+        self.entry.focus_set()
+        if self._placeholder_on:
+            self._hide_placeholder()
+
+    def open_settings(self):
+        SettingsDialog(self)
+
+    def after(self, ms, fn):
+        return self.root.after(ms, fn)
+
+    # ---------------------------------------------------------- 内部
+    def _on_send(self):
+        if self.controller:
+            self.controller.submit()
+
+    def _tick(self):
+        if self.controller:
+            self.controller.pump()
+        self.root.after(80, self._tick)
+
+    def _show_placeholder(self):
+        if not self.entry.get():
+            self._placeholder_on = True
+            self.entry.insert(0, PLACEHOLDER)
+            self.entry.configure(fg=MUTED)
+
+    def _hide_placeholder(self):
+        if self._placeholder_on:
+            self.entry.delete(0, "end")
+            self.entry.configure(fg=FG)
+            self._placeholder_on = False
+
+    def _focus_in(self, _=None):
+        self._hide_placeholder()
+
+    def _focus_out(self, _=None):
+        if not self.entry.get():
+            self._show_placeholder()
+
+    def toggle_collapse(self):
+        self.collapsed = not self.collapsed
+        if self.collapsed:
+            self.body.pack_forget()
+            self.msg.pack_forget()
+        else:
+            self.body.pack(fill="x", padx=14, pady=(8, 12))
+            self.show_message(*self._last_message)
+        self._adjust_height()
+
+    def toggle_expand(self):
+        self.expanded = not self.expanded
+        self.show_message(*self._last_message)
+
+    def open_menu(self):
+        m = tk.Menu(self.root, tearoff=0)
+        m.add_command(label="设置…", command=self.open_settings)
+        m.add_command(label="打开输出文件夹", command=self._open_output)
+        m.add_command(label="退出", command=self.quit)
+        x, y = self.menu_btn.winfo_rootx(), self.menu_btn.winfo_rooty() + 22
+        m.tk_popup(x, y)
+
+    def _on_undo(self):
+        if self.controller:
+            self.controller.undo()
+
+    def _on_read_selection(self):
+        if self.controller and self.controller.last_runner:
+            ctx = self.controller.last_runner.get_selection_context()
+            if ctx:
+                self._hide_placeholder()
+                self.entry.delete(0, "end")
+                self.entry.insert(0, ctx + " ")
+                self.show_message("已读取 ChemDraw 选区结构，可在此基础上继续输入编辑指令。", "info")
+            else:
+                self.show_message("未检测到选区或未选中有效结构，请在 ChemDraw 中框选结构后再试。", "warn")
+        else:
+            self.show_message("尚未连接 ChemDraw 或未就绪。", "info")
+
+    def _on_history_up(self, _=None):
+        if self.controller:
+            prev = self.controller.history_prev()
+            if prev is not None:
+                self._hide_placeholder()
+                self.entry.delete(0, "end")
+                self.entry.insert(0, prev)
+
+    def _on_history_down(self, _=None):
+        if self.controller:
+            nxt = self.controller.history_next()
+            if nxt is not None:
+                self._hide_placeholder()
+                self.entry.delete(0, "end")
+                self.entry.insert(0, nxt)
+
+    def _open_output(self):
+        from ..runner import default_out_dir
+        d = (self.controller.cfg.get("out_dir") if self.controller else None) or default_out_dir()
+        try:
+            os.makedirs(d, exist_ok=True)
+            os.startfile(d)                            # noqa: S606  仅 Windows
+        except (AttributeError, OSError):
+            self.show_message(f"输出文件夹：{d}", "info")
+
+    def quit(self):
+        self.root.destroy()
+
+    def _drag_start(self, e):
+        self._dx, self._dy = e.x_root - self.root.winfo_x(), e.y_root - self.root.winfo_y()
+
+    def _drag_move(self, e):
+        self.root.geometry(f"+{e.x_root - self._dx}+{e.y_root - self._dy}")
+
+    def _place_window(self):
+        """贴在 ChemDraw 窗口的右上角（和视频里一样）；找不到就放在屏幕右上角。"""
+        r = self.root
+        r.update_idletasks()
+        hw = winutil.find_chemdraw_window()
+        if hw:
+            rect = hw[1]
+            x, y = int(rect.right - W - 24), int(rect.top + 78)
+        else:
+            x, y = r.winfo_screenwidth() - W - 24, 80
+        r.geometry(f"{W}x{r.winfo_reqheight()}+{max(0, x)}+{max(0, y)}")
+
+    def _round_corners(self):
+        if not sys.platform.startswith("win"):
+            return
+        try:
+            import ctypes
+            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
+            pref = ctypes.c_int(2)                     # DWMWCP_ROUND（Windows 11）
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(pref), ctypes.sizeof(pref))
+        except Exception:                              # noqa: BLE001  装饰性的，失败就算了
+            pass
+
+
+def main():
+    from ..runner import Runner
+    cfg = load_config()
+    panel = Panel()
+    controller = PanelController(panel, cfg, save_cfg=save_config,
+                                 runner_factory=lambda c, emit: Runner(c, save_cfg=save_config, emit=emit))
+    panel.bind_controller(controller)
+    panel.focus_input()
+    panel.root.mainloop()

@@ -1,0 +1,109 @@
+# ChemChat：一句话，直接在 ChemDraw 里画结构式
+
+在 ChemDraw 上方浮一个小面板，输入一句话（例如"所有天然氨基酸的结构，附带中文名称"），发送。
+结构会**直接画进你打开的 ChemDraw 文档**，一个个出现，然后自动整理排版，没有任何确认环节。
+
+## 先看这里：哪些验证过，哪些没有
+
+| 部分 | 状态 |
+|---|---|
+| 规划（DeepSeek / 本地模型）、化学解析（PubChem + RDKit）、排版、版面检查、位置修正、读回核对、面板逻辑 | 有 179 个自动测试 |
+| 与 ChemDraw 的对话（`driver/com_port.py`） | 真实 ChemDraw 验证通过，带仿真假 COM 回归测试 |
+
+**已知教训**：第一份真实诊断报告显示，导出和所有插入都因为一行 `GetIDsOfNames(name)[0]` 失败——真实 pywin32 对单个名字返回
+整数，而假 ChemDraw 当时返回的是列表，把这个错误假设掩盖了。现在假对象已改成与真实 pywin32 一致，并有变异检查确认
+回归测试会失败。所以"假 ChemDraw 测试通过"仍然不等于"真实 ChemDraw 上可用"，**以 `diagnose.bat` 的报告为准**。
+
+假 ChemDraw（`tests/fakecom.py`）刻意复现了真实踩过的故障：错误格式的静默成功、刚改完读到旧计数、
+`ActiveDocument` 偶尔为 `None`、粘贴后被挪到视图中央、移动方向相反、对象比估计的大、ChemDraw 卡死。
+但真实 ChemDraw 是否完全如此，只有真的跑一遍才知道。所以**第一次请先运行 `diagnose.bat`**。
+
+## 快速开始（Windows）
+
+1. 安装 Python 3.10+（勾选 Add to PATH，自带 tkinter），安装 ChemDraw 桌面版。
+2. 打开 ChemDraw，**新建一个空白文档**。
+3. 双击 `diagnose.bat`。它会往文档里放一个很小的测试结构（乙醇），测试：连得上哪个 ProgID、
+   哪种插入格式有效、位置是否被保留、能否读到边界、移动是否生效、方向是否相反。
+   结果写成 `%APPDATA%\ChemChat\diagnose_report.json`（不含你的文档内容）。**请把它发给开发者。**
+4. 双击 `run.bat`（首次会安装 rdkit 和 pywin32）。面板出现在 ChemDraw 窗口右上角。
+5. 点 `···` → 设置，填 DeepSeek API Key。然后输入一句话，回车。
+
+## 它怎么工作
+
+```
+一句话 ─▶ DeepSeek：一次给出完整清单（顺序合乎逻辑、名称语言听你的）
+        ─▶ PubChem 并行查 SMILES + RDKit 画 2D 坐标（手性有 CIP 校验）
+        ─▶ 按页面大小排版（自动选列数；每列按本列最宽取宽度；末行居中；不缩放结构）
+        ─▶ 逐个插入 ChemDraw（每个单元 = 结构 + 名称，一次插入 = 一个组，名称跟着结构走）
+             · 每次插入后核对原子数；格式不对就换下一种
+        ─▶ 读回真实位置 → 修正（按原子坐标精确测量，位置对时零移动；移动方向相反会自动补偿）
+        ─▶ 检查重叠/出页 → 有就按真实尺寸重排
+        ─▶ 把 ChemDraw 里的文档导出，读回我们画的结构，与 SMILES 比对（含手性）
+```
+
+- **不动你已有的内容**：新内容放在已有内容的下方；操作前自动备份到 `<输出目录>\backups`
+  （ChemDraw 的撤销对 COM 发起的编辑无效，所以备份是必须的）。
+- **一键撤销（Undo / Ctrl+Z）**：随时撤销上一次生成结果，无感恢复到插入前的文档状态。
+- **本地与保密大模型**：设置中支持配置自定义 API Base URL（如本地 Ollama、vLLM 或第三方中转），无需 Key 亦可顺畅运行。
+- **期刊排版风格预设**：支持 ACS 1996、RSC、Wiley、Nature 一键切换键长、线宽与字体。
+- **化学反应方程式与箭头**：支持反应物 + 反应箭头（含催化剂/温度/条件标注）+ 产物规范方程式排版。
+- **选区反向读取与就地编辑**：可读取用户在 ChemDraw 中选中的结构，并根据指令进行衍生化定点修改。
+- **实时走不通会降级**：没有 pywin32、没装 ChemDraw、或 ChemDraw 不接受任何插入格式时，
+  退回"生成整页 .cdxml 再用 ChemDraw 打开"，并在面板里明确告诉你实际用了哪种方式。
+- **ChemDraw 卡住**（比如停在文字编辑状态或对话框）：超时后会先替你按一下 Esc，
+  还不行才报"ChemDraw 没有响应"，不会让面板一直停在 Thinking。
+
+## 用法示例
+
+- 所有天然氨基酸的结构，附带中文名称（用内置的教科书顺序和中文名）
+- 尿液的主要成分
+- 布洛芬、萘普生和对乙酰氨基酚，显示分子式
+- 画一个苯环，对位分别连硝基和甲氧基
+- 咖啡因和阿司匹林，每行两个
+
+列数只有你明确说了才会指定，否则按页面大小自动排。
+
+## 代码结构
+
+```
+app.py / run.bat / diagnose.bat
+chemchat/
+  agent.py        DeepSeek 规划（一次提交完整清单）
+  compounds.py    名称 → SMILES 解析（PubChem 并行 + 内置兜底 + 手性校验）
+  prepare.py      清单 → 待画单元
+  placement.py    页面感知的网格排版、版面检查、位置修正量（纯几何）
+  driver/
+    port.py       与 ChemDraw 对话的最小接口
+    com_port.py   COM 适配器（唯一直接碰 ChemDraw 的一层，很薄）
+    worker.py     COM 专用线程：超时、按 Esc、卡死检测与恢复
+    session.py    "画图并修正"的完整流程（只依赖 port，所以能用假 ChemDraw 测试）
+    payload.py    把单元写成可插入的数据
+    winutil.py    找 ChemDraw 窗口、发 Esc、前置（ctypes）
+  styles.py       学术期刊风格预设（ACS 1996、RSC、Wiley、Nature）
+  reactions.py    化学反应方程式与箭头排版支持
+  runner.py       一句话 → 结果；失败与降级；一键撤销与选区反向读取
+  filemode.py     兜底：生成文件再打开
+  selfcheck.py    把 CDXML 读回成分子，与 SMILES 比对
+  ui/controller.py  面板逻辑（纯 Python，含 Undo 与输入历史）；ui/panel.py  Tk 视图
+  diagnose.py     真实 ChemDraw 行为诊断
+tests/            179 个测试；fakecom.py 是假 ChemDraw
+```
+
+## 测试
+
+```
+python -m unittest discover -s tests -v
+```
+装了 RDKit 的机器会多跑 7 个端到端测试：20 种氨基酸经过真实化学解析 → 插入假 ChemDraw →
+读回 → 与 SMILES 比对（含手性），以及盐、药物、核苷酸等。
+
+## 隐私
+
+会发送出去的：你输入的那句话和（需要时）化合物名称/SMILES → DeepSeek；化合物名称 → PubChem。
+**不会**发送你的 ChemDraw 文档内容。API Key 默认不保存；勾选"记住"才会明文存到 `%APPDATA%\ChemChat\config.json`。
+
+## 致谢
+
+与 ChemDraw 的对话方式参考了 [live-chemdraw-mcp](https://github.com/MALeitch/live-chemdraw-mcp) 的 `AGENTS.md`
+（作者在 ChemDraw 26 / Windows 11 上逐条验证并记录的 COM 事实：`Objects.Data` 的用法与"静默失败"、
+文档级集合、撤销无效、说明文字是游离对象、卡死与恢复等）。本项目只借鉴了这些事实，代码是自己写的。

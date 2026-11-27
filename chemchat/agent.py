@@ -1,0 +1,242 @@
+"""自然语言 → 化合物清单。只使用 DeepSeek API（OpenAI 兼容格式，仅用标准库 urllib）。
+
+和之前不同：清单提交后会被**直接画进 ChemDraw，没有确认环节**，所以提示词要求模型一次做对——
+完整、顺序合乎逻辑、名称语言符合用户要求、列数只在用户明确指定时才填。"""
+from __future__ import annotations
+import json
+import re
+import socket
+import time
+import urllib.error
+import urllib.request
+
+from .compounds import Compound, compounds_from_preset, lookup
+from .data import PRESETS
+from .options import RenderOptions
+
+API_URL = "https://api.deepseek.com/chat/completions"
+DEFAULT_MODEL = "deepseek-chat"      # 模型名以 DeepSeek 官方文档为准，设置里可修改
+
+
+def resolve_api_url(api_base: str | None = None) -> str:
+    """标准化 API URL，支持 Ollama / vLLM / LM Studio / OpenAI 兼容中转。"""
+    if not api_base or not api_base.strip():
+        return API_URL
+    base = api_base.strip().rstrip("/")
+    if base.endswith("/chat/completions"):
+        return base
+    if base.endswith("/v1"):
+        return f"{base}/chat/completions"
+    return f"{base}/v1/chat/completions"
+
+
+_ITEM = {"type": "object", "properties": {
+    "name": {"type": "string", "description": "PubChem 能识别的英文名。已知化合物只给 name；手性化合物带 L-/D-/(R)-/(S)- 前缀"},
+    "smiles": {"type": "string", "description": "仅用于 PubChem 查不到的、新颖的或按结构描述的化合物；必须已用 check_smiles 核对"},
+    "label": {"type": "string", "description": "图上显示的名称（用户要中文名时写中文）；缺省用 name"},
+    "sublabel": {"type": "string", "description": "名称下方额外一行（缩写等），一般不需要"}}}
+
+TOOLS = [
+    {"name": "lookup_compound",
+     "description": "按名称在 PubChem 查询化合物，返回 SMILES、分子式、分子量、立体信息。不确定名称是否有效、结构是否是用户想要的时先用它。",
+     "input_schema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}},
+    {"name": "check_smiles",
+     "description": "校验一个 SMILES 是否合法，返回规范化 SMILES、分子式、分子量、立体信息。凡是你自己写的 SMILES，提交前先用它核对分子式。",
+     "input_schema": {"type": "object", "properties": {"smiles": {"type": "string"}}, "required": ["smiles"]}},
+    {"name": "draw",
+     "description": "提交要画的化合物清单或反应式。清单会被立即画进 ChemDraw，没有确认环节，所以必须完整、顺序合理、一次做对。这是最后一个动作。",
+     "input_schema": {"type": "object", "properties": {
+         "compounds": {"type": "array", "items": _ITEM},
+         "reaction": {
+             "type": "object",
+             "description": "化学反应方程式描述（当用户要求画化学反应方程式时填写）。注意：对于宽泛的反应类型指令（如'皂化反应'、'酯化反应'等），务必优先选择有机化学教科书中最经典、小巧的标准示范反应（如皂化反应选乙酸乙酯+NaOH，严禁选择三油酸甘油酯等巨大复杂分子）",
+             "properties": {
+                 "reactants": {"type": "array", "items": _ITEM, "description": "反应物列表"},
+                 "products": {"type": "array", "items": _ITEM, "description": "产物列表"},
+                 "reagents": {"type": "string", "description": "箭头上方标注：催化剂/试剂（如 NaOH, EtOH）"},
+                 "conditions": {"type": "string", "description": "箭头下方标注：温度/溶剂/时间等条件（如 80 °C, 2 h）"}
+             }
+         },
+         "preset": {"type": "string", "enum": list(PRESETS),
+                    "description": "氨基酸的内置清单（已按教科书顺序，含中文名）：standard_20 = 20 种标准氨基酸；proteinogenic_22 = 再加硒代半胱氨酸、吡咯赖氨酸。用了它，compounds 可为空"},
+         "preset_language": {"type": "string", "enum": ["zh", "en"], "description": "预设清单的名称语言；用户要中文名时用 zh"},
+         "columns": {"type": "integer", "description": "每行结构数。只有用户明确说了才填；不填则按页面大小自动排版"},
+         "show_english": {"type": "boolean", "description": "名称下方显示英文名。用户只要中文名时设 false；默认 true"},
+         "show_formula": {"type": "boolean", "description": "名称下方显示分子式。严禁主动设为 true，仅当用户提问中明确出现'分子式'或'化学式'时才设为 true；默认 false"},
+         "compact_rows": {"type": "boolean", "description": "紧凑行距；用户说\"紧凑\"时设 true"},
+         "style": {"type": "string", "enum": ["acs", "rsc", "wiley", "nature"],
+                   "description": "期刊排版风格预设：acs (默认 ACS 1996), rsc, wiley, nature"},
+         "title": {"type": "string", "description": "仅当用户明确要求标题时填"},
+         "notes": {"type": "string", "description": "一句话说明：选了哪些、顺序依据、舍去了什么（显示给用户）"}}}},
+]
+
+SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用户只会说一句话，你提交的清单会被**立即画进 ChemDraw，没有任何确认环节**，所以要像一位熟练的化学家那样一次做对：
+1. 完整：一类化合物（如"所有天然氨基酸""尿液的主要成分"）要列全该类公认的成员，包括占比最大却不起眼的（如水）；歧义处取最常见的理解，并在 notes 里说明。
+2. 顺序合乎逻辑，不是字母序：氨基酸用内置预设（教科书顺序 G A V L I P F W M S T C Y N Q D E K R H）；核苷/核苷酸 A G C T(U)；同系物按碳数；成分类按含量或类别。
+3. 名称语言听用户的：用户要"中文名称"就让 label 写中文并设 show_english=false；没说就用英文名，不用写 label。严禁主动显示分子式（show_formula=false），只有当用户明确要求"分子式"或"化学式"时才开启。
+4. 列数：用户没明确说就不要填 columns，程序会按页面大小排版。不要加 title，除非用户要求。
+5. 已知化合物只给英文名（PubChem 查询）；手性化合物带 L-/D-/(R)-/(S)-。按结构描述的、新颖的化合物自己写 SMILES，必须先 check_smiles 核对分子式；写不准就不要画并在 notes 里说明。
+6. 反应式与机理：用户要求画化学反应式时（如"苯甲醛与苯乙酮缩合"或"A + B -> C"），在 draw 的 reaction 字段填写 reactants, products, reagents, conditions。
+   - 核心原则（经典教学范例优先）：当用户提出宽泛/类别型的化学反应指令（如"画酯化反应"、"画皂化反应"、"画缩合反应"、"画水解反应"、"画傅克反应"等），必须优先选择化学教科书中最经典、结构清晰小巧的基准示范范例，切勿选择结构庞大、链条过长的复杂分子：
+     * 皂化反应（Saponification）：必须优先选择经典教学范例【乙酸乙酯 + 氢氧化钠 → 乙酸钠 + 乙醇】（或苯甲酸甲酯），严禁选择三油酸甘油酯（Triolein）、硬脂酸三甘油酯等包含多条巨型长碳链的复杂脂质；
+     * 酯化反应（Esterification）：优先选择经典 Fischer 酯化【乙酸 + 乙醇 → 乙酸乙酯 + 水】（浓硫酸催化）；
+     * 傅克酰基化/烷基化：优先选择【苯 + 乙酰氯 → 苯乙酮】或【苯 + 氯甲烷 → 甲苯】；
+     * 保持结构小巧典雅，便于在 ChemDraw 画布上清晰阅读和呈现反应机理，并在 notes 里简述所选典型反应。
+7. 选区感知：若用户输入中提供了 ChemDraw 当前选区结构，针对该选区进行衍生化修改，输出修改后的结构。
+8. 需要时先 lookup_compound 确认，然后调用一次 draw 提交，不要做别的。回复用纯文本。"""
+
+
+class LLMError(Exception):
+    """面向用户的错误信息（中文）。"""
+
+
+def strip_markdown(t: str) -> str:
+    """界面日志是纯文本：去掉模型偶尔输出的 Markdown 标记。"""
+    t = re.sub(r"\*\*(.+?)\*\*", r"\1", t, flags=re.S)
+    t = re.sub(r"`([^`]*)`", r"\1", t)
+    return re.sub(r"(?m)^\s{0,3}#{1,6}\s*", "", t)
+
+
+def _explain_http(code: int, body: str) -> str:
+    detail = ""
+    try:
+        detail = json.loads(body).get("error", {}).get("message", "")
+    except Exception:
+        pass
+    hint = {
+        400: "请求格式有误（可能是模型名不对，请检查界面里的模型名）",
+        401: "API Key 无效或填写有误，请到 DeepSeek 开放平台检查/重新创建",
+        402: "账户余额不足，请到 DeepSeek 开放平台充值",
+        422: "请求参数有误（可能是模型名不对）",
+        429: "请求太频繁，请稍后再试",
+    }.get(code, "DeepSeek 服务端错误，请稍后再试" if code >= 500 else "请求被拒绝")
+    return f"{hint}（HTTP {code}{'：' + detail if detail else ''}）"
+
+
+def _tools_openai(tools=None):
+    return [{"type": "function", "function": {"name": t["name"], "description": t["description"],
+                                              "parameters": t["input_schema"]}} for t in (tools or TOOLS)]
+
+
+def chat(messages, api_key: str, model: str = DEFAULT_MODEL, tools=None, timeout: float = 120.0,
+         temperature: float = 0.0, api_base: str = "") -> dict:
+    url = resolve_api_url(api_base)
+    is_local = any(h in url.lower() for h in ("localhost", "127.0.0.1", "::1", "192.168.", "10."))
+    effective_key = api_key or ("sk-local" if is_local else "")
+    if not effective_key and not is_local:
+        raise LLMError("请先在设置里填写 API Key")
+
+    body = json.dumps({"model": model, "messages": messages, "tools": _tools_openai(tools),
+                       "temperature": temperature, "stream": False}).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if effective_key:
+        headers["Authorization"] = f"Bearer {effective_key}"
+    req = urllib.request.Request(url, data=body, method="POST", headers=headers)
+    last = None
+    for attempt in range(2):                                   # 网络抖动重试一次
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            raise LLMError(_explain_http(e.code, e.read().decode("utf-8", "replace")))
+        except (urllib.error.URLError, socket.timeout, ConnectionError, TimeoutError) as e:
+            last = e
+            time.sleep(1.5)
+    raise LLMError(f"无法连接大模型服务 {url}（{last}）。请检查网络/本地模型设置后重试。")
+
+
+def _loop(request, api_key, model, system, tools, handle, log, chat_fn, max_rounds=12):
+    """通用的工具调用循环。handle(name, args) -> (给模型的工具结果 dict, 终止载荷或 None)。
+    任一工具返回非 None 的终止载荷时结束循环。返回 (最终文字, 终止载荷)。"""
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": request}]
+    for _ in range(max_rounds):
+        log("思考中…")
+        msg = chat_fn(messages, api_key, model, tools)["choices"][0]["message"]
+        calls = msg.get("tool_calls") or []
+        entry = {"role": "assistant", "content": msg.get("content") or ""}
+        if msg.get("reasoning_content"):
+            entry["reasoning_content"] = msg["reasoning_content"]
+        if calls:
+            entry["tool_calls"] = calls
+        messages.append(entry)
+        text = strip_markdown(msg.get("content") or "")
+        if not calls:
+            return text, None
+        payload = None
+        for c in calls:
+            fn = c["function"]
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+            except json.JSONDecodeError:
+                args = {}
+            log(f"调用工具：{fn['name']}  {json.dumps(args, ensure_ascii=False)[:120]}")
+            out, done = handle(fn["name"], args)
+            if out.get("error"):
+                log(f"  工具返回错误：{out['error']}")
+            if done is not None:
+                payload = done
+            messages.append({"role": "tool", "tool_call_id": c["id"],
+                             "content": json.dumps({k: v for k, v in out.items() if k != "preview"},
+                                                   ensure_ascii=False)})
+        if payload is not None:
+            return text, payload
+    return "工具调用轮数过多，请把需求拆小一些再试。", None
+
+def run_tool(name: str, args: dict, use_pubchem: bool = True) -> dict:
+    try:
+        if name == "lookup_compound":
+            return lookup(args["name"])
+        if name == "check_smiles":
+            from .chem2d import describe
+            return dict(valid=True, **describe(args["smiles"]))
+        return dict(error=f"unknown tool {name}")
+    except Exception as e:                       # 错误交还给模型，让它自己修正
+        return dict(error=str(e))
+
+
+def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: None,
+         use_pubchem: bool = True, chat_fn=None, api_base: str = "") -> dict:
+    """返回 dict(text=模型文字, plan=清单或 None)。plan = {compounds, preset, preset_language, columns, show_*, notes...}"""
+    url = resolve_api_url(api_base)
+    is_local = any(h in url.lower() for h in ("localhost", "127.0.0.1", "::1", "192.168.", "10."))
+    if not api_key and not is_local:
+        raise LLMError("请先在设置里填写 DeepSeek API Key")
+
+    def handle(name, args):
+        if name == "draw":
+            return {"ok": True, "note": "清单已提交，正在画"}, args
+        return run_tool(name, args, use_pubchem), None
+
+    fn = chat_fn or (lambda msgs, k, m, tls: chat(msgs, k, m, tls, api_base=api_base))
+    text, p = _loop(request, api_key, model, SYSTEM, TOOLS, handle, log, fn)
+    if p is not None:
+        p["compounds"] = [c for c in (p.get("compounds") or []) if c.get("name") or c.get("smiles")]
+    return dict(text=text, plan=p)
+
+
+def compounds_from_plan(p: dict) -> list[Compound]:
+    """预设清单在前（已是教科书顺序），其后是模型逐个列出的化合物。若为反应式，合并反应物与产物。"""
+    out = compounds_from_preset(p["preset"], p.get("preset_language") or "en") if p.get("preset") in PRESETS else []
+    for c in p.get("compounds") or []:
+        out.append(Compound(query=c.get("name", ""), display=c.get("label", ""),
+                            sub=c.get("sublabel", ""), smiles=c.get("smiles", "")))
+    if p.get("reaction"):
+        rxn = p["reaction"]
+        for c in rxn.get("reactants") or []:
+            out.append(Compound(query=c.get("name", ""), display=c.get("label", ""),
+                                sub=c.get("sublabel", ""), smiles=c.get("smiles", "")))
+        for c in rxn.get("products") or []:
+            out.append(Compound(query=c.get("name", ""), display=c.get("label", ""),
+                                sub=c.get("sublabel", ""), smiles=c.get("smiles", "")))
+    return out
+
+
+def options_from_plan(p: dict, base: RenderOptions | None = None, request: str = "") -> RenderOptions:
+    """模型只能设置白名单里的选项（列数、英文名、分子式、紧凑行距、标题）；native_labels 等用户偏好来自 base。
+    严格防误触：若用户提问未明确要求'分子式'或'化学式'，强制关闭 show_formula。"""
+    opts = RenderOptions.from_args(p, base)
+    if request:
+        req_lower = request.lower()
+        if not any(k in req_lower for k in ("分子式", "化学式", "formula")):
+            opts.show_formula = False
+    return opts

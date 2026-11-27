@@ -1,0 +1,242 @@
+"""SMILES → Mol2D（RDKit 适配层），含"Clean Up"：
+  · 无模板时用 CoordGen（排版更接近出版风格）+ StraightenDepiction（键角取 30° 整数倍）
+  · 含 N–Cα–COOH 主链的（氨基酸）统一主链朝向
+  · 同一批里的相似分子（核苷酸等）用最大公共子结构对齐到第一个分子，朝向一致
+  · 其余分子把长轴转到水平（按 30° 取整）
+  · 统一键长到 ChemDraw 默认的 14.4 pt
+每一步都有回退：某个 RDKit 功能在你的版本里不可用时，自动退回到更基础的做法。"""
+import math
+from typing import NamedTuple
+
+from rdkit import Chem, DataStructs
+from rdkit.Chem import Descriptors, rdCIPLabeler, rdDepictor, rdFingerprintGenerator, rdFMCS, rdMolDescriptors
+from rdkit.Geometry import Point2D, Point3D
+
+from .cdxml import BOND_LEN, Atom2D, Bond2D, Mol2D
+from .tidy import rotate, separate_fragments, snap_rotation
+
+try:
+    from rdkit.Chem import rdCoordGen
+except Exception:                      # 个别构建没有 CoordGen
+    rdCoordGen = None
+
+_BACKBONE = Chem.MolFromSmarts("[NX3;!$(N-C=O);!$(N=*)][CX4;H1,H2][CX3](=O)[OX2H1]")
+_TEMPLATE = [(0.0, 0.0), (1.3, 0.75), (2.6, 0.0), (2.6, -1.5), (3.9, 0.75)]   # N, Cα, C, =O, OH（y 向上）
+
+
+def cip_labels(smiles: str) -> str:
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        raise ValueError(f"invalid SMILES: {smiles}")
+    rdCIPLabeler.AssignCIPLabels(mol)
+    return "".join(sorted(a.GetProp("_CIPCode") for a in mol.GetAtoms() if a.HasProp("_CIPCode")))
+
+
+def describe(smiles: str) -> dict:
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        raise ValueError(f"invalid SMILES: {smiles}")
+    centers = Chem.FindMolChiralCenters(mol, includeUnassigned=True, useLegacyImplementation=False)
+    return dict(canonical=Chem.MolToSmiles(mol), formula=rdMolDescriptors.CalcMolFormula(mol),
+                mw=round(Descriptors.MolWt(mol), 2), stereocenters=len(centers),
+                undefined_stereocenters=sum(1 for _, t in centers if t == "?"),
+                charge=Chem.GetFormalCharge(mol))
+
+
+class Depiction(NamedTuple):
+    """一次出图的两样产物，分开保存，不往对象上临时挂属性：
+      mol2d  —— 排版/写文件用的纯数据（不含任何 RDKit 对象，可单独测试、序列化）；
+      rdmol  —— 带 2D 坐标、保留芳香性的 RDKit 分子，仅供后面的相似分子做对齐参考。"""
+    mol2d: Mol2D
+    rdmol: Chem.Mol
+
+
+class RefPool:
+    """已画好（带坐标）的分子池，为新分子挑选对齐参考。
+
+    只在值得时才做对齐：
+      · 太小的分子（< min_heavy 个重原子，如水、氨、各种离子）既不当参考也不被对齐；
+      · 先用 Morgan 指纹的 Tanimoto 相似度快速筛选（≥ min_sim），再选最相似的一个当参考，
+        避免对不相关的分子白白做耗时的最大公共子结构计算；
+      · 参考是"已画好的最相似分子"而不是固定的第一个，所以第一个分子是什么不影响后面。"""
+
+    def __init__(self, min_heavy: int = 8, min_sim: float = 0.30):
+        self.min_heavy, self.min_sim = min_heavy, min_sim
+        self._gen = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
+        self._items = []                       # [(带坐标的 rdkit 分子, 指纹)]
+
+    def pick(self, smiles: str):
+        try:
+            mol = Chem.MolFromSmiles(smiles)
+            if mol is None or mol.GetNumHeavyAtoms() < self.min_heavy:
+                return None
+            fp = self._gen.GetFingerprint(mol)
+            best, best_sim = None, self.min_sim
+            for rd, f in self._items:
+                sim = DataStructs.TanimotoSimilarity(fp, f)
+                if sim >= best_sim and (best is None or sim > best_sim):
+                    best, best_sim = rd, sim
+            return best
+        except Exception:
+            return None
+
+    def add(self, dep: Depiction) -> None:
+        rd = dep.rdmol
+        try:
+            if rd.GetNumHeavyAtoms() >= self.min_heavy:
+                self._items.append((rd, self._gen.GetFingerprint(rd)))
+        except Exception:
+            pass
+
+
+def _mcs_coordmap(mol, ref, min_atoms: int = 8, min_frac: float = 0.5) -> dict:
+    """用最大公共子结构，把 mol 的坐标固定成与 ref 一致。"""
+    res = rdFMCS.FindMCS([ref, mol], timeout=1, ringMatchesRingOnly=True, completeRingsOnly=True,
+                         atomCompare=rdFMCS.AtomCompare.CompareElements,
+                         bondCompare=rdFMCS.BondCompare.CompareOrder)
+    if res.numAtoms < min_atoms:
+        return {}
+    if res.numAtoms < min_frac * min(ref.GetNumHeavyAtoms(), mol.GetNumHeavyAtoms()):
+        return {}
+    q = Chem.MolFromSmarts(res.smartsString)
+    rm, mm = ref.GetSubstructMatch(q), mol.GetSubstructMatch(q)
+    if not rm or not mm:
+        return {}
+    conf = ref.GetConformer()
+    return {mi: Point2D(conf.GetAtomPosition(ri).x, conf.GetAtomPosition(ri).y) for ri, mi in zip(rm, mm)}
+
+
+def _depict(mol, coord_map: dict) -> None:
+    if coord_map:
+        try:
+            rdDepictor.Compute2DCoords(mol, coordMap=coord_map, canonOrient=False, useRingTemplates=True)
+        except TypeError:                                   # 旧版没有 useRingTemplates
+            rdDepictor.Compute2DCoords(mol, coordMap=coord_map, canonOrient=False)
+        return
+    if rdCoordGen is not None:
+        try:
+            rdCoordGen.AddCoords(mol)
+            if mol.GetNumConformers() > 0:
+                conf = mol.GetConformer()
+                has_nan = any(math.isnan(conf.GetAtomPosition(i).x) or math.isnan(conf.GetAtomPosition(i).y)
+                              for i in range(mol.GetNumAtoms()))
+                if not has_nan:
+                    return
+            mol.RemoveAllConformers()
+        except Exception:
+            mol.RemoveAllConformers()
+    try:
+        rdDepictor.Compute2DCoords(mol, useRingTemplates=True)
+    except TypeError:
+        rdDepictor.Compute2DCoords(mol)
+
+    if mol.GetNumConformers() > 0:
+        conf = mol.GetConformer()
+        for i in range(mol.GetNumAtoms()):
+            p = conf.GetAtomPosition(i)
+            if math.isnan(p.x) or math.isnan(p.y):
+                conf.SetAtomPosition(i, Point3D(0.0, 0.0, 0.0))
+
+
+def _orient(mol) -> None:
+    """Straighten 之后，把长轴转到水平（30° 取整）。直接改构象。"""
+    conf = mol.GetConformer()
+    pts = [(conf.GetAtomPosition(i).x, conf.GetAtomPosition(i).y) for i in range(mol.GetNumAtoms())]
+    ang = snap_rotation(pts)
+    if abs(ang) > 1e-6:
+        for i, (x, y) in enumerate(rotate(pts, ang)):
+            conf.SetAtomPosition(i, Point3D(x, y, 0.0))
+
+
+def _is_distorted(mol, threshold: float = 1.20) -> bool:
+    """检查 2D 坐标是否存在严重键长畸变（例如部分环约束导致的拉伸畸变）。"""
+    if mol.GetNumConformers() == 0:
+        return True
+    conf = mol.GetConformer()
+    lens = []
+    for b in mol.GetBonds():
+        p1 = conf.GetAtomPosition(b.GetBeginAtomIdx())
+        p2 = conf.GetAtomPosition(b.GetEndAtomIdx())
+        d = ((p1.x - p2.x) ** 2 + (p1.y - p2.y) ** 2) ** 0.5
+        lens.append(d)
+    if not lens or min(lens) < 1e-4:
+        return False
+    return (max(lens) / min(lens)) > threshold
+
+
+def depict(smiles: str, name: str = "", sub: str = "", align_backbone: bool = True, ref=None) -> Depiction:
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        raise ValueError(f"invalid SMILES: {smiles}")
+
+    # 显式标出醛基氢原子（IUPAC/ACS 1996 规范：醛基端部显式画出 H，避免与羰基混淆）
+    try:
+        ald_matches = mol.GetSubstructMatches(Chem.MolFromSmarts("[CH1](=O)"))
+        if ald_matches:
+            mol = Chem.AddHs(mol, onlyOnAtoms=[m[0] for m in ald_matches])
+    except Exception:
+        pass
+
+    coord_map = {}
+    if align_backbone:
+        m = mol.GetSubstructMatch(_BACKBONE)
+        if m:
+            coord_map = {idx: Point2D(*xy) for idx, xy in zip(m, _TEMPLATE)}
+    if not coord_map and ref is not None:
+        try:
+            coord_map = _mcs_coordmap(mol, ref)
+        except Exception:
+            coord_map = {}
+    try:
+        _depict(mol, coord_map)
+    except Exception:
+        mol.RemoveAllConformers()
+        rdDepictor.Compute2DCoords(mol)
+
+    # 约束对齐若导致键长严重畸变（如多环芳烃部分匹配导致的拉伸环），抛弃约束并退回纯净布局
+    if coord_map and _is_distorted(mol):
+        mol.RemoveAllConformers()
+        _depict(mol, {})
+        coord_map = {}
+
+    if not coord_map:
+        try:
+            rdDepictor.StraightenDepiction(mol)
+        except Exception:
+            pass
+        try:
+            _orient(mol)
+        except Exception:
+            pass
+    rd_copy = Chem.Mol(mol)                      # 带坐标的副本，供后续分子做 MCS 对齐
+    conf = mol.GetConformer()
+    Chem.WedgeMolBonds(mol, conf)
+    Chem.Kekulize(mol, clearAromaticFlags=True)
+
+    n = mol.GetNumAtoms()
+    pos = []
+    for i in range(n):
+        p = conf.GetAtomPosition(i)
+        px = 0.0 if math.isnan(p.x) else p.x
+        py = 0.0 if math.isnan(p.y) else -p.y
+        pos.append((px, py))
+    lens = [((pos[b.GetBeginAtomIdx()][0] - pos[b.GetEndAtomIdx()][0]) ** 2 +
+             (pos[b.GetBeginAtomIdx()][1] - pos[b.GetEndAtomIdx()][1]) ** 2) ** 0.5
+            for b in mol.GetBonds()]
+    # 没有键（如 Na+ / Cl- 这样的单原子离子）时，不能按键长缩放；RDKit 默认键长是 1.5
+    s = BOND_LEN / (sum(lens) / len(lens)) if lens else BOND_LEN / 1.5
+    atoms = [Atom2D(z=a.GetAtomicNum(), symbol=a.GetSymbol(), x=pos[a.GetIdx()][0] * s,
+                    y=pos[a.GetIdx()][1] * s, h=a.GetTotalNumHs(), charge=a.GetFormalCharge())
+             for a in mol.GetAtoms()]
+    bonds = []
+    for b in mol.GetBonds():
+        i, j = b.GetBeginAtomIdx(), b.GetEndAtomIdx()
+        stereo = {Chem.BondDir.BEGINWEDGE: "wedge", Chem.BondDir.BEGINDASH: "hash"}.get(b.GetBondDir())
+        if stereo and mol.GetAtomWithIdx(j).GetChiralTag() != Chem.ChiralType.CHI_UNSPECIFIED \
+                and mol.GetAtomWithIdx(i).GetChiralTag() == Chem.ChiralType.CHI_UNSPECIFIED:
+            i, j = j, i                          # 窄端必须是手性中心
+        order = max(1, int(round(b.GetBondTypeAsDouble())))
+        bonds.append(Bond2D(i, j, order, stereo))
+    separate_fragments(atoms, bonds)              # 盐/多片段：各片段水平排开，避免叠在一起
+    return Depiction(Mol2D(atoms, bonds, name=name, sub=sub), rd_copy)
+
