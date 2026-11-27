@@ -20,10 +20,13 @@ import re
 import time
 import traceback
 
+from ..log import get_logger
 from ..model import Rect
 from . import winutil
 from .port import ChemDrawError, ChemDrawPort, InsertResult, NotAvailable
 from .worker import ComWorker, WedgedError
+
+_LOG = get_logger(__name__)
 
 DISPATCH_PROPERTYGET = 2
 DISPATCH_PROPERTYPUT = 4
@@ -327,7 +330,8 @@ class ComPort(ChemDrawPort):
                 if target_hp > cur_hp:
                     doc.NumPagesHigh = target_hp
                 return (int(doc.NumPagesWide), int(doc.NumPagesHigh))
-            except Exception:                                        # noqa: BLE001
+            except Exception as e:                                        # noqa: BLE001
+                _LOG.debug("ensure_page_size 调整失败，回退 (1, 1): %s", e)
                 return (1, 1)
         return self._run(f)
 
@@ -363,7 +367,8 @@ class ComPort(ChemDrawPort):
                 if xml and ("<fragment" in xml or "<n " in xml):
                     return xml
                 return None
-            except Exception:
+            except Exception as e:
+                _LOG.debug("get_selection_cdxml 读取失败: %s", e)
                 return None
         return self._run(f)
 

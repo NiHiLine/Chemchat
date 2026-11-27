@@ -34,15 +34,21 @@ class ReactionStep:
     target_rect: Rect         # 在页面上的目标绝对外框
 
 
+def _replace_greek_prefixes(text: str, *, include_gamma: bool = True) -> str:
+    """将英文希腊字母前缀（epsilon-/alpha-/beta-/gamma-）替换为标准希腊符号。"""
+    t = re.sub(r"(?i)\bepsilon-", "ε-", text)
+    t = re.sub(r"(?i)\balpha-", "α-", t)
+    t = re.sub(r"(?i)\bbeta-", "β-", t)
+    if include_gamma:
+        t = re.sub(r"(?i)\bgamma-", "γ-", t)
+    return t
+
+
 def _clean_condition_text(text: str) -> str:
     """依据 IUPAC/ACS 规范清洗条件文本：规范希腊字母、清理机理名、清理多余中文与冗余 Δ。"""
     if not text:
         return ""
-    t = text.strip()
-    t = re.sub(r"(?i)\bepsilon-", "ε-", t)
-    t = re.sub(r"(?i)\balpha-", "α-", t)
-    t = re.sub(r"(?i)\bbeta-", "β-", t)
-    t = re.sub(r"(?i)\bgamma-", "γ-", t)
+    t = _replace_greek_prefixes(text.strip(), include_gamma=True)
     t = re.sub(r"(?i)\b(rearrangement|hydrolysis|重排|水解)\b", "", t).strip(" ,，")
     t = re.sub(r"\(或[^)]+\)", "", t).strip()
     if re.search(r"\d+\s*°C", t):
@@ -60,11 +66,7 @@ def _format_chem_label(name: str) -> str:
     """规范化化合物名称（如将英文单词 epsilon- 替换为希腊字母 ε-）。"""
     if not name:
         return ""
-    n = name.strip()
-    n = re.sub(r"(?i)\bepsilon-", "ε-", n)
-    n = re.sub(r"(?i)\balpha-", "α-", n)
-    n = re.sub(r"(?i)\bbeta-", "β-", n)
-    return n
+    return _replace_greek_prefixes(name.strip(), include_gamma=True)
 
 
 def _condition_text_el(tid: int, x: float, y: float, text: str, fs: float) -> str:
@@ -87,6 +89,62 @@ def _wrap_cdxml(body: str, preset: StylePreset, total_w: float, total_h: float, 
         f'<page id="{next(ids)}" BoundingBox="0 0 {pw} {ph}" HeightPages="1" WidthPages="1">\n'
     )
     return head + body + "\n</page>\n</CDXML>\n"
+
+
+def _measure_side(units: list[Unit], fs: float, gap: float, plus_gap: float) -> float:
+    """测量反应物或产物一侧的总水平宽度。"""
+    total = 0.0
+    for idx, u in enumerate(units):
+        uname = _format_chem_label(u.name)
+        bx0, _, bx1, _ = u.mol.bbox()
+        nw = text_width(uname, fs) if uname else 0.0
+        total += max(bx1 - bx0, nw) + gap
+        if idx < len(units) - 1:
+            total += plus_gap + gap
+    return total
+
+
+def _layout_side(units: list[Unit], role_label: str, start_x: float, yc: float, name_y: float,
+                 fs: float, gap: float, plus_gap: float, preset: StylePreset, ids,
+                 native_labels: bool) -> tuple[float, list[ReactionStep], list[str]]:
+    """排布反应物或产物一侧的所有分子、名称与加号，返回 (结束横坐标, 步骤列表, XML 片段列表)。"""
+    cur_x = start_x
+    side_steps: list[ReactionStep] = []
+    side_parts: list[str] = []
+    for idx, u in enumerate(units):
+        uname = _format_chem_label(u.name)
+        bx0, by0, bx1, by1 = u.mol.bbox()
+        w = max(1.0, bx1 - bx0)
+        h = max(1.0, by1 - by0)
+        nw = text_width(uname, fs) if uname else 0.0
+        comp_w = max(w, nw)
+
+        u_cx = cur_x + comp_w / 2.0
+        dx = u_cx - (bx0 + bx1) / 2.0
+        dy = yc - (by0 + by1) / 2.0
+
+        step_parts = [f'<group id="{next(ids)}">']
+        frag_el = _fragment(u.mol, dx, dy, ids, fs, native_labels)
+        step_parts.append(frag_el)
+        side_parts.append(frag_el)
+
+        if uname:
+            t_el = _text_el(next(ids), u_cx, name_y, uname, fs, face=1)
+            step_parts.append(t_el)
+            side_parts.append(t_el)
+
+        step_parts.append("</group>")
+        step_rect = Rect(cur_x, yc - h / 2.0, cur_x + comp_w, name_y + 4.0)
+        step_xml = _wrap_cdxml("".join(step_parts), preset, step_rect.width + 20, step_rect.height + 20, ids)
+        side_steps.append(ReactionStep(f"{role_label}: {uname}", step_xml, step_rect))
+
+        cur_x += comp_w + gap
+        if idx < len(units) - 1:
+            plus_cx = cur_x + plus_gap / 2.0
+            plus_el = _text_el(next(ids), plus_cx, yc + 3.0, "+", fs + 2, face=1)
+            side_parts.append(plus_el)
+            cur_x += plus_gap + gap
+    return cur_x, side_steps, side_parts
 
 
 def plan_reaction_layout(scheme: ReactionScheme, *, page_w: float = 540.0, page_h: float = 720.0,
@@ -128,65 +186,23 @@ def plan_reaction_layout(scheme: ReactionScheme, *, page_w: float = 540.0, page_
     eff_arrow_len = max(scheme.arrow_len, reagents_w + 24.0, conds_w + 24.0, 72.0)
 
     # 第一遍测量：计算总宽，实现页面水平居中
-    est_w = 0.0
-    for idx, u in enumerate(scheme.reactants):
-        uname = _format_chem_label(u.name)
-        bx0, _, bx1, _ = u.mol.bbox()
-        nw = text_width(uname, fs) if uname else 0.0
-        w = max(bx1 - bx0, nw)
-        est_w += w + scheme.gap
-        if idx < len(scheme.reactants) - 1:
-            est_w += scheme.plus_gap + scheme.gap
-    est_w += 8.0 + eff_arrow_len + scheme.gap + 8.0
-    for idx, u in enumerate(scheme.products):
-        uname = _format_chem_label(u.name)
-        bx0, _, bx1, _ = u.mol.bbox()
-        nw = text_width(uname, fs) if uname else 0.0
-        w = max(bx1 - bx0, nw)
-        est_w += w + scheme.gap
-        if idx < len(scheme.products) - 1:
-            est_w += scheme.plus_gap + scheme.gap
+    est_w = (
+        _measure_side(scheme.reactants, fs, scheme.gap, scheme.plus_gap)
+        + 8.0 + eff_arrow_len + scheme.gap + 8.0
+        + _measure_side(scheme.products, fs, scheme.gap, scheme.plus_gap)
+    )
 
     origin_x = max(36.0, (page_w - est_w) / 2.0)
-    cur_x = origin_x
-
     steps: list[ReactionStep] = []
     full_body_parts = [f'<group id="{next(ids)}">']
 
     # 1. 排布反应物
-    for idx, u in enumerate(scheme.reactants):
-        uname = _format_chem_label(u.name)
-        bx0, by0, bx1, by1 = u.mol.bbox()
-        w = max(1.0, bx1 - bx0)
-        h = max(1.0, by1 - by0)
-        nw = text_width(uname, fs) if uname else 0.0
-        comp_w = max(w, nw)
-
-        u_cx = cur_x + comp_w / 2.0
-        dx = u_cx - (bx0 + bx1) / 2.0
-        dy = yc - (by0 + by1) / 2.0
-
-        step_parts = [f'<group id="{next(ids)}">']
-        frag_el = _fragment(u.mol, dx, dy, ids, fs, native_labels)
-        step_parts.append(frag_el)
-        full_body_parts.append(frag_el)
-
-        if uname:
-            t_el = _text_el(next(ids), u_cx, name_y, uname, fs, face=1)
-            step_parts.append(t_el)
-            full_body_parts.append(t_el)
-
-        step_parts.append("</group>")
-        step_rect = Rect(cur_x, yc - h / 2.0, cur_x + comp_w, name_y + 4.0)
-        step_xml = _wrap_cdxml("".join(step_parts), preset, step_rect.width + 20, step_rect.height + 20, ids)
-        steps.append(ReactionStep(f"反应物: {uname}", step_xml, step_rect))
-
-        cur_x += comp_w + scheme.gap
-        if idx < len(scheme.reactants) - 1:
-            plus_cx = cur_x + scheme.plus_gap / 2.0
-            plus_el = _text_el(next(ids), plus_cx, yc + 3.0, "+", fs + 2, face=1)
-            full_body_parts.append(plus_el)
-            cur_x += scheme.plus_gap + scheme.gap
+    cur_x, r_steps, r_parts = _layout_side(
+        scheme.reactants, "反应物", origin_x, yc, name_y, fs,
+        scheme.gap, scheme.plus_gap, preset, ids, native_labels,
+    )
+    steps.extend(r_steps)
+    full_body_parts.extend(r_parts)
 
     # 2. 排布反应箭头与条件（箭头两端保留安全防护留白 8pt）
     cur_x += 8.0
@@ -225,39 +241,12 @@ def plan_reaction_layout(scheme: ReactionScheme, *, page_w: float = 540.0, page_
     cur_x = arrow_x1 + scheme.gap + 8.0
 
     # 3. 排布产物
-    for idx, u in enumerate(scheme.products):
-        uname = _format_chem_label(u.name)
-        bx0, by0, bx1, by1 = u.mol.bbox()
-        w = max(1.0, bx1 - bx0)
-        h = max(1.0, by1 - by0)
-        nw = text_width(uname, fs) if uname else 0.0
-        comp_w = max(w, nw)
-
-        u_cx = cur_x + comp_w / 2.0
-        dx = u_cx - (bx0 + bx1) / 2.0
-        dy = yc - (by0 + by1) / 2.0
-
-        step_parts = [f'<group id="{next(ids)}">']
-        frag_el = _fragment(u.mol, dx, dy, ids, fs, native_labels)
-        step_parts.append(frag_el)
-        full_body_parts.append(frag_el)
-
-        if uname:
-            t_el = _text_el(next(ids), u_cx, name_y, uname, fs, face=1)
-            step_parts.append(t_el)
-            full_body_parts.append(t_el)
-
-        step_parts.append("</group>")
-        step_rect = Rect(cur_x, yc - h / 2.0, cur_x + comp_w, name_y + 4.0)
-        step_xml = _wrap_cdxml("".join(step_parts), preset, step_rect.width + 20, step_rect.height + 20, ids)
-        steps.append(ReactionStep(f"产物: {uname}", step_xml, step_rect))
-
-        cur_x += comp_w + scheme.gap
-        if idx < len(scheme.products) - 1:
-            plus_cx = cur_x + scheme.plus_gap / 2.0
-            plus_el = _text_el(next(ids), plus_cx, yc + 3.0, "+", fs + 2, face=1)
-            full_body_parts.append(plus_el)
-            cur_x += scheme.plus_gap + scheme.gap
+    cur_x, p_steps, p_parts = _layout_side(
+        scheme.products, "产物", cur_x, yc, name_y, fs,
+        scheme.gap, scheme.plus_gap, preset, ids, native_labels,
+    )
+    steps.extend(p_steps)
+    full_body_parts.extend(p_parts)
 
     full_body_parts.append("</group>")
     total_w = cur_x - origin_x

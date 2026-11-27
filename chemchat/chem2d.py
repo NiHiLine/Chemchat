@@ -164,7 +164,8 @@ def _is_distorted(mol, threshold: float = 1.20) -> bool:
     return (max(lens) / min(lens)) > threshold
 
 
-def depict(smiles: str, name: str = "", sub: str = "", align_backbone: bool = True, ref=None) -> Depiction:
+def depict(smiles: str, name: str = "", sub: str = "", align_backbone: bool = True, ref=None,
+           bond_length: float = BOND_LEN) -> Depiction:
     mol = Chem.MolFromSmiles(smiles)
     if mol is None:
         raise ValueError(f"invalid SMILES: {smiles}")
@@ -224,7 +225,8 @@ def depict(smiles: str, name: str = "", sub: str = "", align_backbone: bool = Tr
              (pos[b.GetBeginAtomIdx()][1] - pos[b.GetEndAtomIdx()][1]) ** 2) ** 0.5
             for b in mol.GetBonds()]
     # 没有键（如 Na+ / Cl- 这样的单原子离子）时，不能按键长缩放；RDKit 默认键长是 1.5
-    s = BOND_LEN / (sum(lens) / len(lens)) if lens else BOND_LEN / 1.5
+    target_bl = float(bond_length) if bond_length and bond_length > 0 else BOND_LEN
+    s = target_bl / (sum(lens) / len(lens)) if lens else target_bl / 1.5
     atoms = [Atom2D(z=a.GetAtomicNum(), symbol=a.GetSymbol(), x=pos[a.GetIdx()][0] * s,
                     y=pos[a.GetIdx()][1] * s, h=a.GetTotalNumHs(), charge=a.GetFormalCharge())
              for a in mol.GetAtoms()]

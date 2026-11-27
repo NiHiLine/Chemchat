@@ -7,7 +7,7 @@
 
 | 部分 | 状态 |
 |---|---|
-| 规划（DeepSeek / 本地模型）、化学解析（PubChem + RDKit）、排版、版面检查、位置修正、读回核对、面板逻辑 | 有 179 个自动测试 |
+| 规划（DeepSeek / 本地模型）、化学解析（PubChem + RDKit）、排版、版面检查、位置修正、读回核对、面板逻辑 | 有 210+ 项自动测试 |
 | 与 ChemDraw 的对话（`driver/com_port.py`） | 真实 ChemDraw 验证通过，带仿真假 COM 回归测试 |
 
 **已知教训**：第一份真实诊断报告显示，导出和所有插入都因为一行 `GetIDsOfNames(name)[0]` 失败——真实 pywin32 对单个名字返回
@@ -43,11 +43,11 @@
 
 - **不动你已有的内容**：新内容放在已有内容的下方；操作前自动备份到 `<输出目录>\backups`
   （ChemDraw 的撤销对 COM 发起的编辑无效，所以备份是必须的）。
-- **一键撤销（Undo / Ctrl+Z）**：随时撤销上一次生成结果，无感恢复到插入前的文档状态。
-- **本地与保密大模型**：设置中支持配置自定义 API Base URL（如本地 Ollama、vLLM 或第三方中转），无需 Key 亦可顺畅运行。
-- **期刊排版风格预设**：支持 ACS 1996、RSC、Wiley、Nature 一键切换键长、线宽与字体。
-- **化学反应方程式与箭头**：支持反应物 + 反应箭头（含催化剂/温度/条件标注）+ 产物规范方程式排版。
-- **选区反向读取与就地编辑**：可读取用户在 ChemDraw 中选中的结构，并根据指令进行衍生化定点修改。
+- **一键撤销（Undo / Ctrl+Z）与多步快照栈**：支持在 `···` 菜单或按 `Ctrl+Z` 连续撤销最近多次生成结果，失败请求不会破坏已有撤销历史。
+- **本地与保密大模型**：设置中支持配置自定义 API Base URL（如本地 Ollama、vLLM 或第三方中转），也支持通过环境变量 `CHEMCHAT_API_BASE` / `OPENAI_BASE_URL` 注入，本地服务无需 Key。
+- **期刊排版风格预设**：支持 ACS 1996、RSC、Wiley、Nature 一键切换键长、线宽与字体，并联动 RDKit 2D 坐标缩放。
+- **化学反应方程式与箭头**：支持反应物 + 反应箭头（含催化剂/温度/条件标注）+ 产物规范方程式排版；实时不可用时自动降级为反应式 `.cdxml` 文件。
+- **选区反向读取与就地编辑**：可通过 `···` 菜单「读取当前选区」或在提示词中提及选区，读取 ChemDraw 当前选中结构进行衍生化修改。
 - **实时走不通会降级**：没有 pywin32、没装 ChemDraw、或 ChemDraw 不接受任何插入格式时，
   退回"生成整页 .cdxml 再用 ChemDraw 打开"，并在面板里明确告诉你实际用了哪种方式。
 - **ChemDraw 卡住**（比如停在文字编辑状态或对话框）：超时后会先替你按一下 Esc，
@@ -86,7 +86,7 @@ chemchat/
   selfcheck.py    把 CDXML 读回成分子，与 SMILES 比对
   ui/controller.py  面板逻辑（纯 Python，含 Undo 与输入历史）；ui/panel.py  Tk 视图
   diagnose.py     真实 ChemDraw 行为诊断
-tests/            179 个测试；fakecom.py 是假 ChemDraw
+tests/            210+ 项测试；fakecom.py 是假 ChemDraw
 ```
 
 ## 测试
@@ -94,13 +94,13 @@ tests/            179 个测试；fakecom.py 是假 ChemDraw
 ```
 python -m unittest discover -s tests -v
 ```
-装了 RDKit 的机器会多跑 7 个端到端测试：20 种氨基酸经过真实化学解析 → 插入假 ChemDraw →
+装了 RDKit 的机器会多跑端到端测试：20 种氨基酸经过真实化学解析 → 插入假 ChemDraw →
 读回 → 与 SMILES 比对（含手性），以及盐、药物、核苷酸等。
 
-## 隐私
+## 隐私与日志
 
 会发送出去的：你输入的那句话和（需要时）化合物名称/SMILES → DeepSeek；化合物名称 → PubChem。
-**不会**发送你的 ChemDraw 文档内容。API Key 默认不保存；勾选"记住"才会明文存到 `%APPDATA%\ChemChat\config.json`。
+**不会**发送你的 ChemDraw 文档内容。API Key 默认不保存；勾选"记住"时会存到 `%APPDATA%\ChemChat\config.json`（Windows 下自动使用当前用户 DPAPI 加密保护）。运行诊断日志位于 `%APPDATA%\ChemChat\chemchat.log`。
 
 ## 致谢
 

@@ -11,6 +11,7 @@ import urllib.error
 import urllib.request
 
 from .compounds import Compound, compounds_from_preset, lookup
+from .config import is_local_url
 from .data import PRESETS
 from .options import RenderOptions
 
@@ -121,7 +122,7 @@ def _tools_openai(tools=None):
 def chat(messages, api_key: str, model: str = DEFAULT_MODEL, tools=None, timeout: float = 120.0,
          temperature: float = 0.0, api_base: str = "") -> dict:
     url = resolve_api_url(api_base)
-    is_local = any(h in url.lower() for h in ("localhost", "127.0.0.1", "::1", "192.168.", "10."))
+    is_local = is_local_url(url)
     effective_key = api_key or ("sk-local" if is_local else "")
     if not effective_key and not is_local:
         raise LLMError("请先在设置里填写 API Key")
@@ -198,7 +199,7 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
          use_pubchem: bool = True, chat_fn=None, api_base: str = "") -> dict:
     """返回 dict(text=模型文字, plan=清单或 None)。plan = {compounds, preset, preset_language, columns, show_*, notes...}"""
     url = resolve_api_url(api_base)
-    is_local = any(h in url.lower() for h in ("localhost", "127.0.0.1", "::1", "192.168.", "10."))
+    is_local = is_local_url(url)
     if not api_key and not is_local:
         raise LLMError("请先在设置里填写 DeepSeek API Key")
 

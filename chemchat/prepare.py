@@ -6,6 +6,7 @@ from . import pubchem
 from .compounds import Compound, name_lines, resolve
 from .model import Mol2D
 from .options import RenderOptions
+from .styles import get_style
 
 
 @dataclass
@@ -26,6 +27,7 @@ def prepare_units(compounds: list[Compound], opts: RenderOptions | None = None) 
     """返回 (units, errors)。units 保持清单顺序；解析失败的化合物进 errors，不影响其他。"""
     from .chem2d import RefPool, depict          # RDKit 延迟导入，纯逻辑测试不需要它
     opts = opts or RenderOptions()
+    preset = get_style(getattr(opts, "style", None))
     units, errors = [], []
     pool = RefPool()
     prefetched = pubchem.fetch_many([c.query for c in compounds if c.query]) if opts.use_pubchem else {}
@@ -33,7 +35,7 @@ def prepare_units(compounds: list[Compound], opts: RenderOptions | None = None) 
         try:
             resolve(c, opts.use_pubchem, prefetched)
             name, sub = name_lines(c, opts.show_english)
-            dep = depict(c.smiles, name, sub, ref=pool.pick(c.smiles))
+            dep = depict(c.smiles, name, sub, ref=pool.pick(c.smiles), bond_length=preset.bond_length)
             pool.add(dep)
             m = dep.mol2d
             m.formula = c.info.get("formula", "") if opts.show_formula else ""

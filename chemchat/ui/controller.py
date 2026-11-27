@@ -10,8 +10,10 @@ import os
 import queue
 import threading
 
-from ..config import get_api_base
+from ..config import get_api_base, is_local_url
+from ..log import get_logger
 
+_LOG = get_logger(__name__)
 MAX_WARNINGS_SHOWN = 4
 MAX_UNDO = 20
 
@@ -156,7 +158,7 @@ class PanelController:
 
         # 检查是否为本地模型或需要 API Key（兼容环境变量配置的本地地址）
         effective_base = self.api_base or get_api_base(self.cfg)
-        is_local = any(h in effective_base.lower() for h in ("localhost", "127.0.0.1", "::1", "192.168.", "10."))
+        is_local = is_local_url(effective_base)
         if not self.api_key and not is_local:
             self.view.show_message("请先在设置里填写 API Key。", "warn")
             self.view.open_settings()
@@ -189,11 +191,12 @@ class PanelController:
                         sel_ctx = runner.get_selection_context()
                         if sel_ctx:
                             final_prompt = f"{sel_ctx} 用户要求：{text}"
-                    except Exception:                          # noqa: BLE001
-                        pass
+                    except Exception as e:                      # noqa: BLE001
+                        _LOG.warning("读取选区上下文失败: %s", e)
             res = runner.run(final_prompt, self.api_key)
             self._q.put(("result", res, runner))
         except Exception as e:                                    # noqa: BLE001  兜底，界面绝不能卡在 Thinking
+            _LOG.exception("后台执行异常")
             self._q.put(("crash", f"{type(e).__name__}: {e}", None))
 
     # ------------------------------------------------------------ 界面线程

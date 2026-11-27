@@ -14,8 +14,11 @@ from .driver.port import ChemDrawError, NotAvailable
 from .driver.session import DrawReport, DrawSession, LiveUnavailable, default_checker
 from .driver.worker import WedgedError
 from .filemode import open_with_default_app, write_file_mode, write_reaction_file_mode
+from .log import get_logger
 from .options import RenderOptions
 from .prepare import prepare_units
+
+_LOG = get_logger(__name__)
 
 
 @dataclass
@@ -63,8 +66,8 @@ class Runner:
         if callable(close):
             try:
                 close()
-            except Exception:                                  # noqa: BLE001
-                pass
+            except Exception as e:                                 # noqa: BLE001
+                _LOG.debug("关闭 COM 端口时出现异常: %s", e)
 
     def get_selection_context(self) -> str | None:
         """从当前 ChemDraw 选区提取结构信息，方便针对选区进行衍生化修改。"""
@@ -85,7 +88,8 @@ class Runner:
                 smi = Chem.MolToSmiles(m)
                 return f"[选中的结构 SMILES: {smi}]"
             return None
-        except Exception:
+        except Exception as e:
+            _LOG.debug("提取 ChemDraw 选区失败: %s", e)
             return None
         finally:
             self._close_port(port)
@@ -262,7 +266,8 @@ class Runner:
             path = d / f"ChemChat_{datetime.datetime.now():%Y%m%d_%H%M%S}.cdxml"
             path.write_text(xml, encoding="utf-8")
             return str(path)
-        except Exception:                                             # noqa: BLE001
+        except Exception as e:                                             # noqa: BLE001
+            _LOG.debug("导出备查 CDXML 失败: %s", e)
             return None
 
     # ------------------------------------------------------------ 文件模式
@@ -273,7 +278,8 @@ class Runner:
             port.attach()
             port.open_file(path)
             return True
-        except Exception:                                             # noqa: BLE001
+        except Exception as e:                                             # noqa: BLE001
+            _LOG.debug("通过 COM 打开文件失败 (%s)，改用系统默认程序", e)
             return self._open(path)
         finally:
             self._close_port(port)
