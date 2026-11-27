@@ -36,6 +36,21 @@ def write_file_mode(units: list[Unit], opts: RenderOptions, out_dir: str) -> tup
     return str(path), xml
 
 
+def write_reaction_file_mode(scheme, opts: RenderOptions, out_dir: str,
+                             font_size: float = 10.0, page=PAGE) -> tuple[str, str]:
+    """反应式离线兜底：生成整页反应式 .cdxml 并返回 (文件路径, CDXML 文本)。"""
+    from .reactions import plan_reaction_layout
+    _, xml, _ = plan_reaction_layout(
+        scheme, page_w=page[0], page_h=page[1], origin_y=MARGIN,
+        style=getattr(opts, "style", None), font_size=font_size, native_labels=opts.native_labels,
+    )
+    d = pathlib.Path(out_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / f"ChemChat_{datetime.datetime.now():%Y%m%d_%H%M%S}.cdxml"
+    path.write_text(xml, encoding="utf-8")
+    return str(path), xml
+
+
 def open_with_default_app(path: str) -> bool:
     """没有 COM 时的最后手段：交给系统用默认程序（通常就是 ChemDraw）打开。"""
     try:

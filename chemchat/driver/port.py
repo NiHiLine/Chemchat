@@ -68,3 +68,12 @@ class ChemDrawPort(ABC):
 
     def bring_to_front(self) -> None:
         return None
+
+    def close(self) -> None:
+        return None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()

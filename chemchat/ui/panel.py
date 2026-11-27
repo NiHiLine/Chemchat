@@ -220,6 +220,11 @@ class Panel:
     def get_input(self) -> str:
         return "" if self._placeholder_on else self.entry.get()
 
+    def set_input(self, text: str) -> None:
+        self._hide_placeholder()
+        self.entry.delete(0, "end")
+        self.entry.insert(0, text)
+
     def clear_input(self):
         self.entry.delete(0, "end")
         self._show_placeholder()
@@ -308,6 +313,8 @@ class Panel:
 
     def open_menu(self):
         m = tk.Menu(self.root, tearoff=0)
+        m.add_command(label="读取当前选区", command=self._on_read_selection)
+        m.add_command(label="撤销上一步", command=self._on_undo)
         m.add_command(label="设置…", command=self.open_settings)
         m.add_command(label="打开输出文件夹", command=self._open_output)
         m.add_command(label="退出", command=self.quit)
@@ -319,15 +326,8 @@ class Panel:
             self.controller.undo()
 
     def _on_read_selection(self):
-        if self.controller and self.controller.last_runner:
-            ctx = self.controller.last_runner.get_selection_context()
-            if ctx:
-                self._hide_placeholder()
-                self.entry.delete(0, "end")
-                self.entry.insert(0, ctx + " ")
-                self.show_message("已读取 ChemDraw 选区结构，可在此基础上继续输入编辑指令。", "info")
-            else:
-                self.show_message("未检测到选区或未选中有效结构，请在 ChemDraw 中框选结构后再试。", "warn")
+        if self.controller:
+            self.controller.read_selection()
         else:
             self.show_message("尚未连接 ChemDraw 或未就绪。", "info")
 

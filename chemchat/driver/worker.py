@@ -21,6 +21,7 @@ class ComWorker:
         self._init, self._nudge = init, nudge
         self.timeout, self.grace, self._name = timeout, grace, name
         self._wedged = False
+        self._closed = False
         self._lock = threading.Lock()
         self._start()
 
@@ -86,7 +87,11 @@ class ComWorker:
             old = self._q
             old.put(None)
             self._wedged = False
+            self._closed = False
             self._start()
 
     def close(self):
-        self._q.put(None)
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                self._q.put(None)

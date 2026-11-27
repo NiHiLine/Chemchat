@@ -20,6 +20,7 @@ from ..placement import choose_cols, compute_moves, fatal, find_violations, pack
 from ..prepare import Unit
 from .payload import unit_cdxml, unit_molfile
 from .port import ChemDrawError, ChemDrawPort, InsertFailed
+from .worker import WedgedError
 
 MARGIN = 36.0
 
@@ -115,7 +116,7 @@ class DrawSession:
                 if "没有响应" in str(e):
                     raise
                 continue                                                # 这个格式 COM 直接报错：换下一个
-            if res.atoms_added > 0 or res.groups_added > 0 or (unit is None and kind == "cdxml"):
+            if res.atoms_added > 0 or res.groups_added > 0:
                 self.preferred = (mime, kind)
                 return res, mime, kind
         raise InsertFailed("所有插入格式都没有真正插入内容")
@@ -295,6 +296,7 @@ class DrawSession:
         rep.backup = self._backup(before)
         page_w, page_h = parse_page_size(before)
         existing = content_bounds(before)
+        frags_before = count_fragments(before)
         # 页面顶部规范定位，已有内容则在其下方 36pt，空文档则置顶 36pt (MARGIN)，杜绝上部留白
         origin_y = MARGIN if existing is None else existing.bottom + 36.0
 
@@ -308,22 +310,28 @@ class DrawSession:
         # 原子化一次性写入整套反应方程式（full_cdxml），保证反应物、条件箭头与产物绝对几何对齐，永不漂移与遗漏
         try:
             res, mime, kind = self._insert_unit(None, full_cdxml)
-            rep.drawn = len(steps)
-            rep.mime, rep.kind = mime, kind
-            for k, step in enumerate(steps):
-                self._emit("drawn", index=k + 1, total=len(steps), name=step.name)
-            if res.group_index is not None:
-                actual = self.port.bounds_of(res.group_index)
-                if actual is not None:
-                    dx = full_rect.cx - actual.cx
-                    dy = full_rect.cy - actual.cy
-                    if abs(dx) > 0.5 or abs(dy) > 0.5:
-                        self._move_by(res.group_index, dx, dy)
-                        rep.moves += 1
-        except Exception as e:
-            rep.warnings.append(f"绘制方程式失败: {e}")
+        except InsertFailed:
+            raise LiveUnavailable("ChemDraw 没有接受任何一种插入格式") from None
+        rep.drawn = len(steps)
+        rep.mime, rep.kind = mime, kind
+        for k, step in enumerate(steps):
+            self._emit("drawn", index=k + 1, total=len(steps), name=step.name)
+        if res.group_index is not None:
+            actual = self.port.bounds_of(res.group_index)
+            if actual is not None:
+                dx = full_rect.cx - actual.cx
+                dy = full_rect.cy - actual.cy
+                if abs(dx) > 0.5 or abs(dy) > 0.5:
+                    self._move_by(res.group_index, dx, dy)
+                    rep.moves += 1
 
         self._emit("fixing")
+        self._emit("verifying")
+        rxn_units = list(scheme.reactants) + list(scheme.products)
+        try:
+            rep.checks = self.checker(rxn_units, self.port.export_cdxml(), frags_before)
+        except ChemDrawError as e:
+            rep.checks = [dict(status="unverified", detail=str(e)) for _ in rxn_units]
         self.port.bring_to_front()
         rep.elapsed = time.monotonic() - t0
         return rep

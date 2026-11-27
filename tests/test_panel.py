@@ -123,7 +123,34 @@ class PanelSmoke(unittest.TestCase):
     def test_menu_has_settings_output_and_quit(self):
         self.panel.open_menu()
         menus = [w for w in faketk.Widget.registry if isinstance(w, faketk.Menu)]
-        self.assertEqual([l for l, _ in menus[-1].items], ["设置…", "打开输出文件夹", "退出"])
+        self.assertEqual([l for l, _ in menus[-1].items],
+                         ["读取当前选区", "撤销上一步", "设置…", "打开输出文件夹", "退出"])
+
+    def test_menu_read_selection_works_before_any_draw(self):
+        p = self.panel
+        c, r = self.bind(RunResult(True, "ok", elapsed=1.0))
+        r.get_selection_context = lambda: "[选中的结构 SMILES: CCO]"
+        p.open_menu()
+        menus = [w for w in faketk.Widget.registry if isinstance(w, faketk.Menu)]
+        read_cmd = dict(menus[-1].items)["读取当前选区"]
+        read_cmd()
+        c.pump()
+        self.assertEqual(p.get_input(), "[选中的结构 SMILES: CCO] ")
+        self.assertIn("已读取", p.msg.text)
+
+    def test_menu_undo_triggers_controller_undo(self):
+        p = self.panel
+        c, r = self.bind(RunResult(True, "ok", elapsed=1.0))
+        r.last_snapshot = "<CDXML>before</CDXML>"
+        r.undo = lambda: RunResult(True, "已撤销上一次生成")
+        c.last_runner = r
+        p.open_menu()
+        menus = [w for w in faketk.Widget.registry if isinstance(w, faketk.Menu)]
+        undo_cmd = dict(menus[-1].items)["撤销上一步"]
+        undo_cmd()
+        c.pump()
+        self.assertIsNotNone(c.last_result)
+        self.assertIn("已撤销", c.last_result.summary)
 
     def test_tick_pumps_the_controller_and_reschedules(self):
         p = self.panel
