@@ -1,0 +1,69 @@
+{
+  "default": "acs",
+  "presets": [
+    {
+      "id": "acs",
+      "name": "ACS 1996",
+      "aliases": ["acs 1996", "acs document 1996", "acs1996", "jacs", "joc", "org. lett.", "orglett"],
+      "description": "ACS 1996（美国化学会标准，14.4pt 键长，Arial）",
+      "bond_length": 14.4,
+      "line_width": 0.6,
+      "bold_width": 2.0,
+      "bond_spacing": 18.0,
+      "hash_spacing": 2.5,
+      "margin_width": 1.6,
+      "font_name": "Arial",
+      "label_size": 10.0,
+      "caption_size": 10.0,
+      "condition_size": 10.0
+    },
+    {
+      "id": "rsc",
+      "name": "RSC",
+      "aliases": ["royal society of chemistry", "chem. commun.", "chem. sci."],
+      "description": "RSC（英国皇家化学会，18.0pt 键长，宽松美观）",
+      "bond_length": 18.0,
+      "line_width": 0.7,
+      "bold_width": 2.2,
+      "bond_spacing": 18.0,
+      "hash_spacing": 2.8,
+      "margin_width": 1.8,
+      "font_name": "Arial",
+      "label_size": 10.0,
+      "caption_size": 10.0,
+      "condition_size": 10.0
+    },
+    {
+      "id": "wiley",
+      "name": "Wiley",
+      "aliases": ["angewandte", "angew", "angewandte chemie", "chem. eur. j."],
+      "description": "Wiley（德国应化 Angewandte 等，Times 字体）",
+      "bond_length": 15.0,
+      "line_width": 0.6,
+      "bold_width": 2.0,
+      "bond_spacing": 18.0,
+      "hash_spacing": 2.5,
+      "margin_width": 1.6,
+      "font_name": "Times New Roman",
+      "label_size": 10.0,
+      "caption_size": 10.0,
+      "condition_size": 10.0
+    },
+    {
+      "id": "nature",
+      "name": "Nature",
+      "aliases": ["science", "nature chemistry", "nat. chem."],
+      "description": "Nature（Nature/Science 精细紧凑，0.55pt 线宽）",
+      "bond_length": 14.4,
+      "line_width": 0.55,
+      "bold_width": 1.8,
+      "bond_spacing": 18.0,
+      "hash_spacing": 2.3,
+      "margin_width": 1.5,
+      "font_name": "Arial",
+      "label_size": 9.0,
+      "caption_size": 9.0,
+      "condition_size": 9.0
+    }
+  ]
+}

@@ -15,10 +15,11 @@ from .driver.port import ChemDrawError, NotAvailable
 from .driver.session import DrawReport, DrawSession, LiveUnavailable, default_checker
 from .driver.worker import WedgedError
 from .filemode import open_with_default_app, write_file_mode, write_reaction_file_mode
-from .ir import IRValidationError, SpeciesIR, pathway_from_plan
+from .ir import IRValidationError, SpeciesIR, StyleFormatIR, pathway_from_plan, style_format_from_plan
 from .log import get_logger
 from .options import RenderOptions
 from .prepare import Unit, prepare_units
+from .styles import resolve_style, supported_style_names
 
 _LOG = get_logger(__name__)
 
@@ -128,6 +129,16 @@ class Runner:
         except agent.LLMError as e:
             return RunResult(False, str(e), elapsed=time.monotonic() - t0)
         p = res.get("plan")
+        out_dir = self.cfg.get("out_dir") or default_out_dir()
+        if p and (p.get("action") == "format_style" or p.get("format_style")):
+            try:
+                style_ir = style_format_from_plan(p)
+            except IRValidationError as e:
+                return RunResult(False, f"样式参数无效：{e}", notes=p.get("notes", ""),
+                                 elapsed=time.monotonic() - t0)
+            if style_ir is not None:
+                return self._run_format_style(style_ir, p, out_dir, t0)
+
         if not p or not (p.get("compounds") or p.get("preset") or p.get("reaction") or p.get("reaction_steps")):
             return RunResult(False, "没有得到要画的化合物，请换种说法再试。", notes=res.get("text", ""),
                              elapsed=time.monotonic() - t0)
@@ -135,7 +146,6 @@ class Runner:
                              compact_rows=bool(self.cfg.get("compact_rows", False)),
                              style=self.cfg.get("style", "ACS 1996"))
         opts = agent.options_from_plan(p, base, request=request)
-        out_dir = self.cfg.get("out_dir") or default_out_dir()
 
         # ---- 化学反应式排版支持（支持单步/多步 IR、严格未解析拦截、离线反应式文件降级与结构自检）----
         if p.get("reaction_steps") or p.get("reaction"):
@@ -272,6 +282,68 @@ class Runner:
         except (WedgedError, ChemDrawError) as e:
             return RunResult(False, str(e), warnings=warnings, errors=errors, notes=p.get("notes", ""),
                              elapsed=time.monotonic() - t0)
+
+    def _run_format_style(self, style_ir: StyleFormatIR, p: dict, out_dir: str, t0: float) -> RunResult:
+        preset = resolve_style(style_ir.style)
+        if preset is None:
+            self.last_snapshot = None
+            supported = "、".join(supported_style_names())
+            msg = f"未知期刊样式「{style_ir.style}」。当前支持的样式：{supported}。是否改用默认的 ACS 1996？"
+            return RunResult(False, msg, notes=p.get("notes", ""), elapsed=time.monotonic() - t0)
+
+        port = self._port_factory()
+        try:
+            session = DrawSession(
+                port,
+                on_event=lambda kind, info: self._emit(kind, **info),
+                native_labels=bool(self.cfg.get("native_labels", True)),
+                checker=self.checker,
+                backup_dir=str(pathlib.Path(out_dir) / "backups"),
+            )
+            rep = session.apply_style(style_ir, preset)
+            if rep.drawn == 0:
+                self.last_snapshot = None
+                msg = rep.warnings[0] if rep.warnings else "当前画布为空，没有可规范化的对象。"
+                return RunResult(False, msg, warnings=rep.warnings, notes=p.get("notes", ""),
+                                 elapsed=time.monotonic() - t0)
+            self.last_snapshot = rep.snapshot
+            saved = self._save_copy(port, out_dir)
+        except (NotAvailable, WedgedError, ChemDrawError) as e:
+            self.last_snapshot = None
+            return RunResult(False, str(e), notes=p.get("notes", ""), elapsed=time.monotonic() - t0)
+        finally:
+            self._close_port(port)
+
+        meta = rep.meta or {}
+        scope_applied = meta.get("scope_applied", "all")
+        scope_note = "已应用于全画布" if scope_applied == "all" else "已应用于选中对象"
+        detail_parts = []
+        if meta.get("fragments_styled"):
+            detail_parts.append(f"{meta['fragments_styled']} 个结构")
+        if meta.get("texts_styled"):
+            detail_parts.append(f"{meta['texts_styled']} 处文本")
+        detail = f"（{'、'.join(detail_parts)}）" if detail_parts else ""
+        summary = f"已按 {preset.name} 样式规范整理{detail} · {scope_note}。"
+        notes = p.get("notes") or summary
+        if scope_applied == "all" and "全画布" not in notes:
+            notes = f"{notes}（已应用于全画布）"
+        elapsed = time.monotonic() - t0
+        rep.elapsed = elapsed
+        return RunResult(
+            True,
+            summary,
+            "live",
+            rep.drawn,
+            rep.expected,
+            0,
+            0,
+            elapsed,
+            notes,
+            saved,
+            rep.warnings,
+            [],
+            rep,
+        )
 
     # ------------------------------------------------------------ 实时
     def _preferred_cdxml_format(self) -> tuple[str, str] | None:

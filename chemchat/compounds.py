@@ -7,6 +7,7 @@ SMILES 来源优先级：
 """
 from __future__ import annotations
 from dataclasses import dataclass, field
+import re
 
 from . import data, pubchem
 
@@ -53,14 +54,65 @@ def _fetch(name: str, prefetched: dict | None):
     return pubchem.fetch_smiles(name)
 
 
+_SINGLE_CIP_RE = re.compile(r"^\s*\(([RS])\)\s*-", re.IGNORECASE)
+_ANY_CIP_RE = re.compile(r"\((?:\d*[RS])(?:\s*,\s*\d*[RS])*\)")
+_RAW_SMILES_SYNTAX_RE = re.compile(
+    r"(?:\[C@+@?H?\]|\[[A-Z][a-z]?\d*[+-]\]|c1c|c2c|n1c|\(=O\)|\[O-\]|\[N\+\]|C\(F\)\(F\)F)"
+)
+
+
+def is_raw_smiles_label(text: str, smiles: str = "") -> bool:
+    """判断给定显示文本是否实际上是未脱敏的原始 SMILES 字符串。"""
+    t = (text or "").strip()
+    if not t or " " in t:
+        return False
+    if _RAW_SMILES_SYNTAX_RE.search(t):
+        return True
+    s = (smiles or "").strip()
+    if s and t == s and (len(t) >= 3 or any(ch in t for ch in "@=#\\/[]().+-")):
+        return True
+    return False
+
+
+def _expected_single_cip(name: str) -> str | None:
+    """从化合物名称前导 (R)- / (S)- 标记提取期望的单手性中心构型。"""
+    if not name:
+        return None
+    m = _SINGLE_CIP_RE.match(name)
+    if not m:
+        return None
+    all_tags = _ANY_CIP_RE.findall(name)
+    if len(all_tags) > 1:
+        return None
+    return m.group(1).upper()
+
+
+def _same_connectivity(smi_a: str, smi_b: str) -> bool:
+    try:
+        from rdkit import Chem
+        ma = Chem.MolFromSmiles(smi_a)
+        mb = Chem.MolFromSmiles(smi_b)
+        if ma is None or mb is None:
+            return False
+        return Chem.MolToSmiles(ma, isomericSmiles=False) == Chem.MolToSmiles(mb, isomericSmiles=False)
+    except Exception:
+        return False
+
+
 def resolve(c: Compound, use_pubchem: bool = True, prefetched: dict | None = None) -> Compound:
-    from .chem2d import cip_labels, describe
+    from .chem2d import cip_labels, describe, invert_single_stereocenter
     builtin = data.lookup_builtin(c.query) if c.query else None
     if builtin and not c.display:
         c.display = builtin["display"]
         if builtin.get("abbr3") or builtin.get("abbr1"):
             c.sub = c.sub or " · ".join(filter(None, [builtin.get("abbr3"), builtin.get("abbr1")]))
-    c.display = c.display or c.query or c.smiles
+    if c.smiles:
+        if is_raw_smiles_label(c.display, c.smiles):
+            c.display = ""
+        if is_raw_smiles_label(c.query, c.smiles):
+            c.query = ""
+    c.display = c.display or c.query
+    expected_cip = _expected_single_cip(c.query) or _expected_single_cip(c.display)
 
     if c.smiles:                                            # 1. 显式给定
         c.info = describe(c.smiles)
@@ -69,13 +121,44 @@ def resolve(c: Compound, use_pubchem: bool = True, prefetched: dict | None = Non
             try:
                 psmi, cid = _fetch(c.query, prefetched)
                 pinfo = describe(psmi)
-                if pinfo["formula"] != c.info["formula"]:
-                    c.warnings.append(f'名称 {c.query!r} 在 PubChem(CID {cid}) 的分子式 {pinfo["formula"]} '
-                                      f'与给定 SMILES 的 {c.info["formula"]} 不一致，请核对')
+                if pinfo["formula"] != c.info["formula"] or not _same_connectivity(c.smiles, psmi):
+                    c.warnings.append(
+                        f'给定 SMILES（{c.info["formula"]}）与 {c.query!r} 在 PubChem(CID {cid}, {pinfo["formula"]}) 不一致，'
+                        f'已自动改用 PubChem 标准结构'
+                    )
+                    c.smiles = psmi
+                    c.info = pinfo
+                    c.source = f"PubChem CID {cid} (replaced mismatched SMILES)"
+                elif (
+                    (c.info.get("undefined_stereocenters", 0) > 0 and pinfo.get("undefined_stereocenters", 0) == 0)
+                    or (
+                        expected_cip
+                        and c.info.get("stereocenters") == 1
+                        and c.info.get("cip") != expected_cip
+                        and pinfo.get("cip") == expected_cip
+                    )
+                ):
+                    c.smiles = psmi
+                    c.info = pinfo
+                    c.source = f"PubChem CID {cid} (corrected CIP to ({expected_cip or pinfo.get('cip')}))"
+                    c.warnings.append(
+                        f'给定 SMILES 手性构型与 {c.query!r} 不符，已自动采用 PubChem CID {cid} 的标准立体构型'
+                    )
                 else:
                     c.source = f"provided (formula matches PubChem CID {cid})"
             except Exception:
                 c.warnings.append("无法在 PubChem 交叉验证给定的 SMILES")
+        if (
+            expected_cip
+            and c.info.get("stereocenters") == 1
+            and c.info.get("cip") in ("R", "S")
+            and c.info.get("cip") != expected_cip
+        ):
+            fixed = invert_single_stereocenter(c.smiles)
+            if fixed and cip_labels(fixed) == expected_cip:
+                c.smiles = fixed
+                c.info = describe(fixed)
+                c.warnings.append(f"给定 SMILES 手性构型为对映异构体，已按名称 ({expected_cip}) 自动纠正")
     else:
         got = None
         if use_pubchem and c.query:                         # 2. PubChem
@@ -95,9 +178,28 @@ def resolve(c: Compound, use_pubchem: bool = True, prefetched: dict | None = Non
         if not c.smiles:
             raise LookupError(f"无法解析 {c.query!r}：PubChem 查不到、内置库没有，也未提供 SMILES")
         c.info = describe(c.smiles)
+        if (
+            expected_cip
+            and not builtin
+            and c.info.get("stereocenters") == 1
+            and c.info.get("cip") in ("R", "S")
+            and c.info.get("cip") != expected_cip
+        ):
+            fixed = invert_single_stereocenter(c.smiles)
+            if fixed and cip_labels(fixed) == expected_cip:
+                c.smiles = fixed
+                c.info = describe(fixed)
+                c.warnings.append(f"解析所得 SMILES 手性构型与名称 ({expected_cip}) 不符，已自动纠正")
         if c.info["undefined_stereocenters"] and not builtin:
             c.warnings.append(f'有 {c.info["undefined_stereocenters"]} 个手性中心未指定构型'
                               f'（若需特定构型，请在名称里写 L-/D-/(R)-/(S)- 或直接给出带手性的 SMILES）')
+    if not c.display and c.smiles and use_pubchem:
+        try:
+            rev = pubchem.fetch_name_by_smiles(c.smiles)
+            if rev and not is_raw_smiles_label(rev, c.smiles):
+                c.display = rev
+        except Exception:
+            pass
     if c.info.get("undefined_stereocenters") and c.source == "provided":
         c.warnings.append(f'给定 SMILES 有 {c.info["undefined_stereocenters"]} 个手性中心未指定构型')
     return c
@@ -111,10 +213,11 @@ def _pretty(name: str) -> str:
 
 def name_lines(c: Compound, show_english: bool = True) -> tuple[str, str]:
     """决定名称区前两行：(第一行名称, 第二行)。
-    第二行 = 英文名（show_english 且与第一行不重复）+ 备注（如氨基酸缩写 "Ala · A"）。
-    show_english=False 时，凡是与英文名相同的备注也一并去掉，使开关说了算。"""
-    eng = _pretty(c.query) if c.query else ""
-    name = c.display or eng or c.smiles
+    严禁将原始 SMILES 字符串回退为画布展示名称。"""
+    eng_raw = "" if is_raw_smiles_label(c.query, c.smiles) else c.query
+    disp_raw = "" if is_raw_smiles_label(c.display, c.smiles) else c.display
+    eng = _pretty(eng_raw) if eng_raw else ""
+    name = disp_raw or eng
     parts = []
     if show_english and eng and eng.lower() != name.lower():
         parts.append(eng)

@@ -32,9 +32,9 @@ def resolve_api_url(api_base: str | None = None) -> str:
 
 
 _ITEM = {"type": "object", "properties": {
-    "name": {"type": "string", "description": "PubChem 能识别的英文名。已知化合物只给 name；手性化合物带 L-/D-/(R)-/(S)- 前缀"},
-    "smiles": {"type": "string", "description": "仅用于 PubChem 查不到的、新颖的或按结构描述的化合物；必须已用 check_smiles 核对"},
-    "label": {"type": "string", "description": "图上显示的名称（用户要中文名时写中文）；缺省用 name"},
+    "name": {"type": "string", "description": "化合物的可读英文名称（用于 PubChem 查询及默认英文标题；即使同时提供了 smiles，也必须填写可读化学名称，严禁留空或填入 SMILES 串）"},
+    "smiles": {"type": "string", "description": "仅用于内部构象解析的 SMILES（不会作为标题显示；自己写 SMILES 时必须先用 check_smiles 核对分子式与手性构型 (cip)）"},
+    "label": {"type": "string", "description": "图上结构正下方展示的可读名称（用户要中文名时写中文，或填化合物编号如 3a；当仅靠 smiles 描述新结构时必须提供可读的 label 或 name，严禁填入 SMILES 串）"},
     "sublabel": {"type": "string", "description": "名称下方额外一行（缩写等），一般不需要"},
     "placeholder": {"type": "boolean", "description": "仅当用户明确要求用文本占位符表示未知/通用物种时设为 true；默认 false"}}}
 
@@ -89,6 +89,17 @@ TOOLS = [
                    "description": "期刊排版风格预设：acs (默认 ACS 1996), rsc, wiley, nature"},
          "title": {"type": "string", "description": "仅当用户明确要求标题时填"},
          "notes": {"type": "string", "description": "一句话说明：选了哪些、顺序依据、舍去了什么（显示给用户）"}}}},
+    {"name": "format_style",
+     "description": "按指定学术期刊样式规范化整理当前 ChemDraw 画布或选中对象（修改键长、线宽、字体、化学式上下标及同行对齐）。当用户要求对画布或选区做期刊格式/样式整理时调用此工具。",
+     "input_schema": {"type": "object", "properties": {
+         "style": {"type": "string", "description": "用户要求的期刊样式名称（如 ACS 1996, RSC, Wiley, Nature 或用户原话提到的期刊名，原样传递不要擅自替换）"},
+         "scope": {"type": "string", "enum": ["auto", "selection", "all"],
+                   "description": "作用范围：auto(默认，有选区时仅改选区否则全画布), selection(仅选中对象), all(全画布)"},
+         "align": {"type": "boolean", "description": "是否同步规整同行垂直居中与箭头安全间距，默认 true"},
+         "format_formulas": {"type": "boolean", "description": "是否自动对化学式与离子电荷应用上下标，默认 true"},
+         "reset_all_text": {"type": "boolean", "description": "是否强制重置自定义大字号标题与注释字号，默认 false"},
+         "notes": {"type": "string", "description": "简要说明"}
+     }, "required": ["style"]}},
 ]
 
 SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用户只会说一句话，你提交的清单会被**立即画进 ChemDraw，没有任何确认环节**，所以要像一位熟练的化学家那样一次做对：
@@ -96,7 +107,7 @@ SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用�
 2. 顺序合乎逻辑，不是字母序：氨基酸用内置预设（教科书顺序 G A V L I P F W M S T C Y N Q D E K R H）；核苷/核苷酸 A G C T(U)；同系物按碳数；成分类按含量或类别。
 3. 名称语言听用户的：用户要"中文名称"就让 label 写中文并设 show_english=false；没说就用英文名，不用写 label。严禁主动显示分子式（show_formula=false），只有当用户明确要求"分子式"或"化学式"时才开启。
 4. 列数：用户没明确说就不要填 columns，程序会按页面大小排版。不要加 title，除非用户要求。
-5. 已知化合物只给英文名（PubChem 查询）；手性化合物带 L-/D-/(R)-/(S)-。按结构描述的、新颖的化合物自己写 SMILES，必须先 check_smiles 核对分子式；写不准就不要画并在 notes 里说明。
+5. 已知化合物只给英文名（PubChem 查询）；手性化合物带 L-/D-/(R)-/(S)-。按结构描述的、新颖的化合物自己写 SMILES，必须先 check_smiles 核对分子式与手性构型 (cip)；无论是否提供 smiles，都必须在 name 或 label 中填写人类可读的化合物名称，严禁把原始 SMILES 串当作 name 或 label 展示在画布上；写不准就不要画并在 notes 里说明。
 6. 反应式与机理：用户要求画单步或多步化学反应式时（如"苯甲醛与苯乙酮缩合"、"A -> B -> C"），优先使用 draw 的 reaction_steps 数组（单步也可用 reaction 字段）：
    - 线性多步合成（ACS/JOC 出版规范）：reaction_steps 的 reactants/products 只放主链有机底物、中间体和目标产物；无机酸碱、气体、氧化还原剂及常见小分子试剂（如 dil. HNO3、HNO3、H2SO4、HCl、NaOH、H2、Pd/C、Ac2O、AcCl、SOCl2、NaBH4、LiAlH4、Br2、H2O2 等）必须写入 reagents_above（箭头上方），严禁在 reactants 里画成独立结构，也严禁在 reactants 和 reagents_above 两处重复列出同一试剂（例如写了 Ac2O 在 reagents_above 就绝不能再把 acetic anhydride 放进 reactants）。
    - 多步串联示例：phenol -> 4-nitrophenol（reagents_above=["dil. HNO3", "H2SO4"], conditions_below=["H2O", "20 °C", "2 h"], yield="45%"）-> 4-aminophenol（reagents_above=["H2", "10% Pd/C"], conditions_below=["EtOH", "rt", "4 h"], yield="92%"）-> acetaminophen（reagents_above=["Ac2O"], conditions_below=["H2O/AcOH", "60 °C", "1 h"], yield="88%"）。
@@ -109,7 +120,8 @@ SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用�
      * 傅克酰基化/烷基化：优先选择【苯 + 乙酰氯 → 苯乙酮】或【苯 + 氯甲烷 → 甲苯】；
      * 保持结构小巧典雅，便于在 ChemDraw 画布上清晰阅读和呈现反应机理，并在 notes 里简述所选典型反应。
 7. 选区感知：若用户输入中提供了 ChemDraw 当前选区结构，针对该选区进行衍生化修改，输出修改后的结构。
-8. 需要时先 lookup_compound 确认，然后调用一次 draw 提交，不要做别的。回复用纯文本。"""
+8. 样式规范化：若用户要求按指定期刊规范（如 ACS 1996、RSC、Wiley、Nature 等）整理、美化或统一当前画布或选中结构的格式/字体/键长/对齐，请调用 format_style 工具，并原样保留用户提到的期刊名（不要把未知期刊名擅自改成 ACS），不要调用 draw。
+9. 需要时先 lookup_compound 确认，然后调用一次 draw 或 format_style 提交，不要做别的。回复用纯文本。"""
 
 
 class LLMError(Exception):
@@ -231,11 +243,17 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
     def handle(name, args):
         if name == "draw":
             return {"ok": True, "note": "清单已提交，正在画"}, args
+        if name == "format_style":
+            return {"ok": True, "note": "样式规范化指令已提交"}, {
+                "action": "format_style",
+                "format_style": dict(args),
+                "notes": args.get("notes", ""),
+            }
         return run_tool(name, args, use_pubchem), None
 
     fn = chat_fn or (lambda msgs, k, m, tls: chat(msgs, k, m, tls, api_base=api_base))
     text, p = _loop(request, api_key, model, SYSTEM, TOOLS, handle, log, fn)
-    if p is not None:
+    if p is not None and p.get("action") != "format_style":
         p["compounds"] = [c for c in (p.get("compounds") or []) if c.get("name") or c.get("smiles")]
     return dict(text=text, plan=p)
 

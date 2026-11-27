@@ -40,7 +40,26 @@ def describe(smiles: str) -> dict:
     return dict(canonical=Chem.MolToSmiles(mol), formula=rdMolDescriptors.CalcMolFormula(mol),
                 mw=round(Descriptors.MolWt(mol), 2), stereocenters=len(centers),
                 undefined_stereocenters=sum(1 for _, t in centers if t == "?"),
-                charge=Chem.GetFormalCharge(mol))
+                charge=Chem.GetFormalCharge(mol), cip=cip_labels(smiles))
+
+
+def invert_single_stereocenter(smiles: str) -> str | None:
+    """当分子仅含 1 个确定手性中心 (R/S) 时，翻转该手性中心并返回规范化同分异构 SMILES。"""
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return None
+    centers = Chem.FindMolChiralCenters(mol, includeUnassigned=True, useLegacyImplementation=False)
+    if len(centers) != 1 or centers[0][1] not in ("R", "S"):
+        return None
+    atom = mol.GetAtomWithIdx(centers[0][0])
+    tag = atom.GetChiralTag()
+    if tag == Chem.ChiralType.CHI_TETRAHEDRAL_CW:
+        atom.SetChiralTag(Chem.ChiralType.CHI_TETRAHEDRAL_CCW)
+    elif tag == Chem.ChiralType.CHI_TETRAHEDRAL_CCW:
+        atom.SetChiralTag(Chem.ChiralType.CHI_TETRAHEDRAL_CW)
+    else:
+        return None
+    return Chem.MolToSmiles(mol, isomericSmiles=True)
 
 
 class Depiction(NamedTuple):

@@ -108,3 +108,36 @@ def fetch_many(names, max_workers: int = 4) -> dict:
             return k, e
     with ThreadPoolExecutor(max_workers=min(max_workers, len(keys))) as ex:
         return dict(ex.map(one, keys.items()))
+
+
+def fetch_name_by_smiles(smiles: str, timeout: float = 10.0) -> str | None:
+    """根据 SMILES 反查 PubChem 常见名称（Title/IUPACName），失败返回 None。"""
+    smi = (smiles or "").strip()
+    if not smi:
+        return None
+    key = f"smi_name:{smi}"
+    with _LOCK:
+        hit = _cache().get(key)
+    if isinstance(hit, dict) and "name" in hit:
+        return hit["name"] or None
+    url = "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/smiles/property/Title,IUPACName/JSON"
+    body = urllib.parse.urlencode({"smiles": smi}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    try:
+        _throttle()
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.load(r)
+        props = (data.get("PropertyTable") or {}).get("Properties") or []
+        if props:
+            title = (props[0].get("Title") or props[0].get("IUPACName") or "").strip()
+            if title:
+                _remember(key, {"name": title})
+                return title
+    except Exception:
+        pass
+    return None

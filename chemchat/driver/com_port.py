@@ -20,9 +20,11 @@ import re
 import time
 import traceback
 
+from ..cdxml_read import content_bounds
 from ..log import get_logger
 from ..model import Rect
 from . import winutil
+from .payload import strip_xml_header
 from .port import ChemDrawError, ChemDrawPort, InsertResult, NotAvailable
 from .worker import ComWorker, WedgedError
 
@@ -343,15 +345,34 @@ class ComPort(ChemDrawPort):
             pass
 
     def restore_snapshot(self, snapshot: str) -> None:
-        """恢复到指定 CDXML 快照（撤销当前所作的生成修改）。"""
+        """恢复到指定 CDXML 快照（撤销生成或写回局部 DOM 修改），并补偿 ChemDraw 自动居中偏移。"""
         def f():
             doc = self._find_doc()
             try:
                 doc.Objects.Clear()
             except Exception:
                 pass
-            if snapshot and ("<fragment" in snapshot or "<n " in snapshot):
-                data_put(doc.Objects, "text/xml", snapshot)
+            if snapshot and any(tag in snapshot for tag in ("<fragment", "<n ", "<t ", "<arrow", "<graphic")):
+                clean = strip_xml_header(snapshot)
+                expected = content_bounds(clean)
+                data_put(doc.Objects, "text/xml", clean)
+                if expected is not None:
+                    try:
+                        actual = content_bounds(_text(data_get(doc.Objects, "text/xml")))
+                        if actual is not None:
+                            dx = expected.cx - actual.cx
+                            dy = expected.cy - actual.cy
+                            if abs(dx) > 1.0 or abs(dy) > 1.0:
+                                doc.Objects.Move(dx, dy)
+                                actual2 = content_bounds(_text(data_get(doc.Objects, "text/xml")))
+                                if actual2 is not None:
+                                    ax, ay = actual2.cx - actual.cx, actual2.cy - actual.cy
+                                    sx = -1.0 if abs(dx) > 2.0 and ax * dx < 0 else 1.0
+                                    sy = -1.0 if abs(dy) > 2.0 and ay * dy < 0 else 1.0
+                                    if sx < 0 or sy < 0:
+                                        doc.Objects.Move((expected.cx - actual2.cx) * sx, (expected.cy - actual2.cy) * sy)
+                    except Exception as e:                                 # noqa: BLE001
+                        _LOG.debug("restore_snapshot 位置补偿跳过: %s", e)
         self._run(f)
 
     def get_selection_cdxml(self) -> str | None:
@@ -364,7 +385,7 @@ class ComPort(ChemDrawPort):
                     return None
                 objs = getattr(sel, "Objects", sel)
                 xml = _text(data_get(objs, "text/xml"))
-                if xml and ("<fragment" in xml or "<n " in xml):
+                if xml and any(tag in xml for tag in ("<fragment", "<n ", "<t ", "<arrow", "<graphic")):
                     return xml
                 return None
             except Exception as e:
