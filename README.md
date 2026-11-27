@@ -7,8 +7,8 @@
 
 | 部分 | 状态 |
 |---|---|
-| 规划（DeepSeek / 本地模型）、化学解析（PubChem + RDKit）、排版、版面检查、位置修正、读回核对、面板逻辑 | 有 210+ 项自动测试 |
-| 与 ChemDraw 的对话（`driver/com_port.py`） | 真实 ChemDraw 验证通过，带仿真假 COM 回归测试 |
+| 规划（DeepSeek / 本地模型）、化学解析（PubChem + RDKit）、排版、版面检查、位置修正、读回核对、面板逻辑 | 有 236 项自动测试 |
+| 与 ChemDraw 的对话（`driver/com_port.py`） | 已在 **ChemDraw 23.1.1 64-bit** 真实环境验证通过，带仿真假 COM 回归测试 |
 
 **已知教训**：第一份真实诊断报告显示，导出和所有插入都因为一行 `GetIDsOfNames(name)[0]` 失败——真实 pywin32 对单个名字返回
 整数，而假 ChemDraw 当时返回的是列表，把这个错误假设掩盖了。现在假对象已改成与真实 pywin32 一致，并有变异检查确认
@@ -45,9 +45,12 @@
   （ChemDraw 的撤销对 COM 发起的编辑无效，所以备份是必须的）。
 - **一键撤销（Undo / Ctrl+Z）与多步快照栈**：支持在 `···` 菜单或按 `Ctrl+Z` 连续撤销最近多次生成结果，失败请求不会破坏已有撤销历史。
 - **本地与保密大模型**：设置中支持配置自定义 API Base URL（如本地 Ollama、vLLM 或第三方中转），也支持通过环境变量 `CHEMCHAT_API_BASE` / `OPENAI_BASE_URL` 注入，本地服务无需 Key。
-- **期刊排版风格预设**：支持 ACS 1996、RSC、Wiley、Nature 一键切换键长、线宽与字体，并联动 RDKit 2D 坐标缩放。
-- **化学反应方程式与箭头**：支持反应物 + 反应箭头（含催化剂/温度/条件标注）+ 产物规范方程式排版；实时不可用时自动降级为反应式 `.cdxml` 文件。
-- **选区反向读取与就地编辑**：可通过 `···` 菜单「读取当前选区」或在提示词中提及选区，读取 ChemDraw 当前选中结构进行衍生化修改。
+- **期刊排版风格预设与一键样式规范化**：
+  - 内置 `ACS 1996`（默认）、`RSC`、`Wiley`、`Nature` 四套期刊预设（由 `chemchat/presets/styles.json` 配置驱动，并支持通过 `%APPDATA%\ChemChat\styles.json` 自定义扩展期刊参数）。
+  - 支持一句话对当前选区或全画布执行**原地期刊样式规范化**：统一键长、线宽、粗键宽、字体与字号，自动对化学式下标（如 `CH2Cl2`、`AlCl3`、`BH3·THF`、`(ClCH2CH2COCl)`）及离子电荷上标排版（同时保护 `20 °C`、`2 h`、`88%`、`96% ee`、`2.0 equiv` 与大字号标题），并规整同行垂直居中与箭头安全间距，整次格式化支持单步 `Undo` 完全还原。
+- **规范化单步与多步化学反应式**：
+  - 支持自然语言生成单步或连续多步反应路线：自动识别中英文化学名/俗名/SMILES、串联去重相邻步骤中间体、分层排布试剂（箭头上方）与溶剂/温度/时间/收率（箭头下方）、支持 5 种反应箭头（单向 `single`、可逆 `equilibrium`、共振 `resonance`、虚线 `dashed`、逆合成 `retrosynthesis`）及超宽自动折行；实时不可用时自动降级为反应式 `.cdxml` 文件。
+- **选区反向读取与就地编辑**：可通过 `···` 菜单「读取当前选区」或在提示词中提及选区，读取 ChemDraw 当前选中结构进行衍生化修改或局部样式规范化。
 - **实时走不通会降级**：没有 pywin32、没装 ChemDraw、或 ChemDraw 不接受任何插入格式时，
   退回"生成整页 .cdxml 再用 ChemDraw 打开"，并在面板里明确告诉你实际用了哪种方式。
 - **ChemDraw 卡住**（比如停在文字编辑状态或对话框）：超时后会先替你按一下 Esc，
@@ -55,11 +58,18 @@
 
 ## 用法示例
 
-- 所有天然氨基酸的结构，附带中文名称（用内置的教科书顺序和中文名）
-- 尿液的主要成分
-- 布洛芬、萘普生和对乙酰氨基酚，显示分子式
-- 画一个苯环，对位分别连硝基和甲氧基
-- 咖啡因和阿司匹林，每行两个
+- **化合物网格绘制**：
+  - `所有天然氨基酸的结构，附带中文名称`
+  - `尿液的主要成分`
+  - `布洛芬、萘普生和对乙酰氨基酚，显示分子式`
+  - `咖啡因和阿司匹林，每行两个`
+- **单步与多步反应方程式**：
+  - `苯甲醛和丙酮在 NaOH/EtOH 条件下室温反应 2h 生成查尔酮，收率 88%；随后在 Pd/C、H2 条件下还原 4h 得到产物，收率 95%`
+  - `苯酚硝化生成对硝基苯酚，催化氢化得对氨基苯酚，再与乙酸酐反应生成对乙酰氨基酚`
+- **一键期刊样式规范化**：
+  - `按 ACS 1996 规范整理当前画布，统一化学式上下标并对齐反应行`
+  - `把选中的结构改成 RSC 格式并水平对齐`
+  - `将当前反应路线转为 Wiley 期刊样式`
 
 列数只有你明确说了才会指定，否则按页面大小自动排。
 
@@ -68,25 +78,29 @@
 ```
 app.py / run.bat / diagnose.bat
 chemchat/
-  agent.py        DeepSeek 规划（一次提交完整清单）
-  compounds.py    名称 → SMILES 解析（PubChem 并行 + 内置兜底 + 手性校验）
-  prepare.py      清单 → 待画单元
+  presets/
+    styles.json   内置期刊样式预设（ACS 1996、RSC、Wiley、Nature）
+  agent.py        DeepSeek 规划（一次提交完整清单或样式规范化指令）
+  ir.py           纯 Python 中间表示与参数校验
+  compounds.py    名称 → SMILES 解析（PubChem 并行/反查 + 内置兜底 + 手性校验）
+  prepare.py      清单 → 待画单元（含 2D 立体构型回检）
   placement.py    页面感知的网格排版、版面检查、位置修正量（纯几何）
   driver/
     port.py       与 ChemDraw 对话的最小接口
     com_port.py   COM 适配器（唯一直接碰 ChemDraw 的一层，很薄）
     worker.py     COM 专用线程：超时、按 Esc、卡死检测与恢复
-    session.py    "画图并修正"的完整流程（只依赖 port，所以能用假 ChemDraw 测试）
+    session.py    "画图并修正 / 原地样式写回"的完整流程（只依赖 port）
     payload.py    把单元写成可插入的数据
     winutil.py    找 ChemDraw 窗口、发 Esc、前置（ctypes）
-  styles.py       学术期刊风格预设（ACS 1996、RSC、Wiley、Nature）
-  reactions.py    化学反应方程式与箭头排版支持
+  styles.py       JSON 驱动期刊样式加载器（支持 %APPDATA%\ChemChat\styles.json 扩展）
+  style_apply.py  CDXML DOM 样式规范化引擎（选区/全画布、键长缩放、上下标、行对齐）
+  reactions.py    单步与多步化学反应方程式排版
   runner.py       一句话 → 结果；失败与降级；一键撤销与选区反向读取
   filemode.py     兜底：生成文件再打开
   selfcheck.py    把 CDXML 读回成分子，与 SMILES 比对
   ui/controller.py  面板逻辑（纯 Python，含 Undo 与输入历史）；ui/panel.py  Tk 视图
   diagnose.py     真实 ChemDraw 行为诊断
-tests/            210+ 项测试；fakecom.py 是假 ChemDraw
+tests/            236 项测试；fakecom.py 是假 ChemDraw
 ```
 
 ## 测试

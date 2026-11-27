@@ -1,18 +1,18 @@
 # ChemChat — 产品路线图与技术方案设计（ISSUE-001 ~ ISSUE-008）
 
-> **当前基线**：`main` 分支（已合入 `ISSUE-001` 多步反应式生成 `6d4ca1e`，含稳定性修复 `23a739b` 与重构/CI `fd4f33b`，**223 / 223 项无头单元测试 100% 通过**）。  
-> **当前进度**：`ISSUE-001` 已完成（**`DONE`**）；`ISSUE-002` 为 **`NEXT / TODO`**；`ISSUE-003` ~ `ISSUE-008` 处于 **`TODO (0%)`** 状态。  
-> **下一阶段起点**：请**开启全新对话**，从最新 `main` 切出特性分支 `feat/issue-002-journal-style-presets`，按 `T2.1 → T2.4` 启动 `ISSUE-002`（禁止在同一对话内继续开发下一个 Issue）。  
+> **当前基线**：`main` 分支（已合入 `ISSUE-002` 一键期刊样式规范化 `8a51742` 与 `ISSUE-001` 多步反应式生成 `6d4ca1e`，**236 / 236 项无头单元测试 100% 通过**；已在本机 **ChemDraw 23.1.1 64-bit** 实测验证）。  
+> **当前进度**：`ISSUE-001`、`ISSUE-002` 已完成（**`DONE`**）；`ISSUE-003` 为 **`NEXT / TODO`**；`ISSUE-004` ~ `ISSUE-008` 处于 **`TODO (0%)`** 状态。  
+> **下一阶段起点**：请**开启全新对话**，从最新 `main` 切出特性分支 `feat/issue-003-substrate-scope`，按 `T3.1 → T3.4` 启动 `ISSUE-003`（禁止在同一对话内继续开发下一个 Issue）。  
 > **迭代协作规范（适用于 `ISSUE-001` ~ `ISSUE-008`）**：
 > - **一 Issue 一分支一对话**：`ISSUE-001` 到 `ISSUE-008` 严格实行“单个独立对话仅负责 1 个 Issue”。
-> - **标准闭环流程**：冷启动核对 `main` 基线 → 切出 `feat/issue-00X-...` 分支 → 输出计划待确认 → 编码与补齐回归测试 → 经用户验收后合入 `main` → 更新 `docs/roadmap_and_plan.md` 与 `docs/AI_HANDOFF.md` 并提交 `docs:` commit → 立即结束当前任务，明确提示用户开启新对话接手下一个 Issue，禁止在同一对话内继续开发下一个 Issue。
+> - **标准闭环流程**：冷启动核对 `main` 基线 → 切出 `feat/issue-00X-...` 分支 → 输出计划待确认 → 编码与补齐回归测试 → 经用户验收后合入 `main` → **同步更新项目根目录 `README.md`**（补充本 Issue 新增功能、典型对话指令示例、新增配置项及依赖/使用说明；保持面向最终用户简洁清晰，内部架构细节、commit 记录与开发坑点仅写入 `docs/AI_HANDOFF.md` 与 `docs/roadmap_and_plan.md`，不混入 `README.md`）→ 更新 `docs/roadmap_and_plan.md` 与 `docs/AI_HANDOFF.md` 并提交 `docs:` commit → 立即结束当前任务，明确提示用户开启新对话接手下一个 Issue，禁止在同一对话内继续开发下一个 Issue。
 
 ---
 
 ## 0. 全局工程约束与已确认设计决策（强制执行）
 
 ### 0.1 四项全局工程约束
-1. **一 Issue 一分支一对话**：`ISSUE-001` 到 `ISSUE-008` 严格实行“单个独立对话仅负责 1 个 Issue”，每个 Issue 独立从最新 `main` 拉取特性分支（如 `feat/issue-002-journal-style-presets`），禁止多个大功能混在同一个分支或同一个对话内继续开发下一个 Issue。标准闭环流程：冷启动核对 `main` 基线 → 切出 `feat/issue-00X-...` 分支 → 输出计划待确认 → 编码与补齐回归测试 → 经用户验收后合入 `main` → 更新 `docs/roadmap_and_plan.md` 与 `docs/AI_HANDOFF.md` 并提交 `docs:` commit → 立即结束当前任务，明确提示用户开启新对话接手下一个 Issue。
+1. **一 Issue 一分支一对话**：`ISSUE-001` 到 `ISSUE-008` 严格实行“单个独立对话仅负责 1 个 Issue”，每个 Issue 独立从最新 `main` 拉取特性分支（如 `feat/issue-003-substrate-scope`），禁止多个大功能混在同一个分支或同一个对话内继续开发下一个 Issue。标准闭环流程：冷启动核对 `main` 基线 → 切出 `feat/issue-00X-...` 分支 → 输出计划待确认 → 编码与补齐回归测试 → 经用户验收后合入 `main` → **同步更新项目根目录 `README.md`**（补充本 Issue 交付的新增功能、典型对话指令示例、新增配置项及依赖/使用说明；保持面向最终用户简洁清晰，内部架构细节、commit 记录与开发坑点仅写入 `docs/AI_HANDOFF.md` 和 `docs/roadmap_and_plan.md`）→ 更新 `docs/roadmap_and_plan.md` 与 `docs/AI_HANDOFF.md` 并提交 `docs:` commit → 立即结束当前任务，明确提示用户开启新对话接手下一个 Issue。
 2. **原子化撤销（Undo Atomicity）**：凡涉及画布写入、局部修改、批量排版、自动修复的操作，必须封装为单一事务压入 `PanelController` 的撤销栈（升级为 `UndoEntry(runner, before_snapshot, after_snapshot, description)` + `redo_stack`），确保用户一次 `Undo` 即可完整回滚；失败不入栈，空画布不产生空撤销记录。
 3. **中间表示解耦（IR-First）**：新建 `chemchat/ir.py`（纯 dataclass + schema 校验），将自然语言解析（LLM 输出结构化 JSON IR）与 ChemDraw 画布渲染/排版逻辑彻底解耦，确保所有布局、校验与 Patch 算法均可脱离 LLM 与 ChemDraw 独立单测。
 4. **回归测试必选**：每个 Issue 完成后必须补充对应的单元测试（`tests/test_issue_00X_*.py`）与稳定性回归测试，并确保既有 210+ 测试全部通过后再提交。
@@ -35,8 +35,8 @@
 | Sprint | Issue | 标题 | 优先级 | 特性分支 | 依赖模块 | 当前状态 |
 |---|---|---|---|---|---|---|
 | **Sprint 1** | **ISSUE-001** | 自然语言生成规范化多步反应式 | P0 | `feat/issue-001-reaction-scheme` | `runner`, `compounds`, `reactions`, `ir` | **DONE** (`6d4ca1e`) |
-| **Sprint 1** | **ISSUE-002** | 一键期刊样式规范化 | P0 | `feat/issue-002-journal-style-presets` | `PanelController`, `styles`, `style_apply` | **NEXT / TODO** |
-| **Sprint 2** | **ISSUE-003** | 底物拓展表批量生成 | P0 | `feat/issue-003-substrate-scope` | `PanelController`, `scope`, `placement` | **TODO (0%)** |
+| **Sprint 1** | **ISSUE-002** | 一键期刊样式规范化 | P0 | `feat/issue-002-journal-style-presets` | `PanelController`, `styles`, `style_apply` | **DONE** (`8a51742`) |
+| **Sprint 2** | **ISSUE-003** | 底物拓展表批量生成 | P0 | `feat/issue-003-substrate-scope` | `PanelController`, `scope`, `placement` | **NEXT / TODO** |
 | **Sprint 2** | **ISSUE-008a** | 对话式局部微调（基础局部 Patch） | P2(提前) | `feat/issue-008-conversational-editing` | `PanelController`, `selection`, `patcher` | **TODO (0%)** |
 | **Sprint 3** | **ISSUE-004** | 化学合理性自检与一键修复 | P1 | `feat/issue-004-chemistry-linter` | `linter`, `PanelController` | **TODO (0%)** |
 | **Sprint 3** | **ISSUE-005** | SI 理化性质一键标注 | P1 | `feat/issue-005-si-annotator` | `properties`, `PanelController` | **TODO (0%)** |
@@ -88,20 +88,23 @@
 ---
 
 ### [ISSUE-002] 一键期刊样式规范化（Journal Style Presets）
-- **优先级**：P0 ｜ **标签**：`feature, styling, panel-controller` ｜ **状态**：**`NEXT / TODO`**
+- **优先级**：P0 ｜ **标签**：`feature, styling, panel-controller` ｜ **状态**：**`DONE`**（已合入 `main`，merge commit `8a51742`）
 - **分支**：`feat/issue-002-journal-style-presets`
 - **依赖模块**：`PanelController`（选区读写、撤销栈）、画布样式配置层
 - **输入与输出规范**：`"按 ACS 1996 规范整理当前画布"` / `"把选中的结构改成 RSC 格式并水平对齐"` → 目标对象统一应用对应期刊的键参数、字体参数和对齐间距。
 - **功能需求与边界异常处理**：
   1. **标准库 JSON 样式配置**：`chemchat/presets/styles.json` 内置 `ACS Document 1996`（默认）、`RSC`、`Wiley`、`Nature`，支持 `%APPDATA%\ChemChat\styles.json` 用户扩展；涵盖固定键长、键宽、粗键宽、键间距、原子标签字体/字号、条件字号与化学式上下标规范。
   2. **作用范围判定**：有有效选区时仅规范化选区内对象（DOM ID 精准定位）；无选区时作用于全画布并在回复中提示“已应用于全画布”。
-  3. **拓扑与标题保护**：以片段质心为锚点缩放键长，不改变连接关系与楔形/虚线立体键；化学式（如 `CH2Cl2`）自动切分 `face="96"` 上下标，普通注释/自定义大字号标题默认保留字号（除非显式要求重置全部文本）；自动对齐同行基线与箭头间距。
+  3. **拓扑与标题保护**：以片段质心为锚点缩放键长，不改变连接关系与楔形/虚线立体键；化学式（如 `CH2Cl2`）自动切分 `face="32"`/`face="64"` 上下标，普通注释/自定义大字号标题默认保留字号（除非显式要求重置全部文本）；自动对齐同行基线与箭头间距。
   4. **异常边界**：空画布返回友好提示且不产生空撤销记录；未知期刊名返回支持列表并询问是否改用 `ACS 1996`。
 - **验收标准（Acceptance Criteria）**：
-  - [ ] 样式预设以 JSON 配置文件管理，新增期刊预设无需修改核心渲染代码。
-  - [ ] 对选区和全画布两种模式均能准确应用 ACS 1996 / RSC / Wiley 样式，手性键和相对位置不丢失。
-  - [ ] 化学式文本中的数字与电荷能正确应用上下标。
-  - [ ] 整次格式化操作支持单步 `Undo` 完全还原。
+  - [x] 样式预设以 JSON 配置文件管理，新增期刊预设无需修改核心渲染代码。
+  - [x] 对选区和全画布两种模式均能准确应用 ACS 1996 / RSC / Wiley 样式，手性键和相对位置不丢失。
+  - [x] 化学式文本中的数字与电荷能正确应用上下标。
+  - [x] 整次格式化操作支持单步 `Undo` 完全还原。
+- **实际落地摘要**（merge commit `8a51742`）：
+  - **关键文件**：新增 `chemchat/presets/styles.json`、`chemchat/style_apply.py`、`tests/test_issue_002_journal_styles.py`；更新 `chemchat/styles.py`、`chemchat/ir.py`、`chemchat/agent.py`、`chemchat/driver/com_port.py`、`chemchat/driver/session.py`、`chemchat/runner.py`、`chemchat/compounds.py`、`chemchat/chem2d.py`、`chemchat/prepare.py`、`chemchat/pubchem.py`、`chemchat/cdxml.py`、`pyproject.toml`、`tests/fakecom.py`、`tests/test_agent.py`。
+  - **核心实现要点**：① 标准库 JSON 样式配置与 `%APPDATA%\ChemChat\styles.json` 用户覆盖；② `style_apply.py` 实现 XML/DOCTYPE 头保留、`max_id + 1` 全局分配、选区模式 `<CDXML>` 根节点属性隔离、质心锚定键长缩放（同步平移内嵌原子标签 `<t>` 的 `p` 与 `BoundingBox`）、显式 `face="32"`/`face="64"` 上下标（兼容括号示性式如 `(ClCH2CH2COCl)`，排除 `0 °C`/`96% ee`/`5 mol%`/`2.0 equiv`/`Step 1`/`3a`）、大字号标题保护、多步反应 `<group>` 保护及同行/箭头对齐；③ `ComPort.restore_snapshot()` 剥离 COM XML 头并补偿 ChemDraw 自动居中偏移；④ `compounds.resolve()` + `prepare._verify_rendered_cip()` + `is_raw_smiles_label()` 闭环保护手性 CIP 一致性与 SMILES/展示名称分离；全量 236 项单测与 ChemDraw 23.1.1 实测通过。
 - **子任务拆解**：
   - `T2.1`：新增 `chemchat/presets/styles.json` 并重构 `chemchat/styles.py` 为配置驱动加载器。
   - `T2.2`：新增 `chemchat/style_apply.py` 实现 CDXML DOM 样式规范化（保留声明/DOCTYPE、选区过滤、质心锚定键长缩放、化学式上下标、基线/箭头间距规整）。
@@ -109,12 +112,12 @@
   - `T2.4`：编写 `tests/test_issue_002_journal_styles.py`（含真实 ChemDraw round-trip 格式校验）。
 - **受影响文件清单**：
   - **新增**：`chemchat/presets/styles.json`、`chemchat/style_apply.py`、`tests/test_issue_002_journal_styles.py`
-  - **修改**：`chemchat/styles.py`、`chemchat/ir.py`、`chemchat/agent.py`、`chemchat/runner.py`、`chemchat/driver/session.py`、`pyproject.toml`
+  - **修改**：`chemchat/styles.py`、`chemchat/ir.py`、`chemchat/agent.py`、`chemchat/runner.py`、`chemchat/driver/session.py`、`chemchat/driver/com_port.py`、`chemchat/compounds.py`、`chemchat/chem2d.py`、`chemchat/prepare.py`、`chemchat/pubchem.py`、`chemchat/cdxml.py`、`pyproject.toml`
 
 ---
 
 ### [ISSUE-003] 底物拓展表批量生成（Substrate Scope Grid Generator）
-- **优先级**：P0 ｜ **标签**：`feature, batch-generation, layout` ｜ **状态**：`TODO (0%)`
+- **优先级**：P0 ｜ **标签**：`feature, batch-generation, layout` ｜ **状态**：`NEXT / TODO`
 - **分支**：`feat/issue-003-substrate-scope`
 - **依赖模块**：`PanelController`（选区读取）、分子结构编辑引擎、网格排版器
 - **输入与输出规范**：`"以当前选中的分子为母核，把 R 分别替换为 H, Me, OMe, Cl, CF3, NO2，每行排 3 个，编号从 3a 开始，下方预留收率占位符"` → $2 \times 3$ 等距网格，居中标注 `3a–3f` 及 `XX%` 占位文本。
