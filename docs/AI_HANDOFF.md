@@ -64,8 +64,8 @@ diagnose.bat
 ChemChat1.0/
 ├── .github/workflows/ci.yml      # GitHub Actions CI（Ubuntu + Windows Python 3.12）
 ├── .gitignore                    # Git 忽略规则（__pycache__、临时 .cdxml 等）
-├── AI_HANDOFF.md                 # AI Agent 交接与架构技术文档（与工作区根同步）
 ├── docs/
+│   ├── AI_HANDOFF.md             # AI Agent 交接与架构技术文档
 │   └── roadmap_and_plan.md       # ISSUE-001 ~ ISSUE-008 PRD、Sprint 排期与技术方案
 ├── pyproject.toml                # PEP 621 打包配置、chemchat 脚本入口与 ruff 规范
 ├── app.py                        # 入口：调用 chemchat.ui.panel.main()
