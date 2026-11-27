@@ -20,6 +20,7 @@ class Compound:
     source: str = ""
     info: dict = field(default_factory=dict)
     warnings: list = field(default_factory=list)
+    placeholder: bool = False   # 允许在无结构时保留文本占位符
 
 
 def compounds_from_preset(preset: str, lang: str = "en") -> list[Compound]:

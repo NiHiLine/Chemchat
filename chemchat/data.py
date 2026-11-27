@@ -83,6 +83,14 @@ _COMMON_COMPOUNDS = [
     ("ethanol", "Ethanol", "乙醇", "CCO"),
     ("benzaldehyde", "Benzaldehyde", "苯甲醛", "C1=CC=C(C=C1)C=O"),
     ("acetone", "Acetone", "丙酮", "CC(=O)C"),
+    ("chalcone", "Chalcone", "查尔酮", "O=C(/C=C/c1ccccc1)c1ccccc1"),
+    ("dihydrochalcone", "Dihydrochalcone", "二氢查尔酮", "O=C(CCc1ccccc1)c1ccccc1"),
+    ("acetophenone", "Acetophenone", "苯乙酮", "CC(=O)c1ccccc1"),
+    ("acetic acid", "Acetic acid", "乙酸", "CC(=O)O"),
+    ("water", "Water", "水", "O"),
+    ("benzene", "Benzene", "苯", "c1ccccc1"),
+    ("toluene", "Toluene", "甲苯", "Cc1ccccc1"),
+    ("acetyl chloride", "Acetyl chloride", "乙酰氯", "CC(=O)Cl"),
 ]
 
 for _q, _d, _zh, _s in _COMMON_COMPOUNDS:

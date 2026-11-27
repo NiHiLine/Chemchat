@@ -44,6 +44,12 @@ def write_reaction_file_mode(scheme, opts: RenderOptions, out_dir: str,
         scheme, page_w=page[0], page_h=page[1], origin_y=MARGIN,
         style=getattr(opts, "style", None), font_size=font_size, native_labels=opts.native_labels,
     )
+    if not xml.lstrip().startswith("<?xml"):
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8" ?>\n'
+            '<!DOCTYPE CDXML SYSTEM "http://www.cambridgesoft.com/xml/cdxml.dtd" >\n'
+            + xml
+        )
     d = pathlib.Path(out_dir)
     d.mkdir(parents=True, exist_ok=True)
     path = d / f"ChemChat_{datetime.datetime.now():%Y%m%d_%H%M%S}.cdxml"

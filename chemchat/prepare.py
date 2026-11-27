@@ -17,6 +17,8 @@ class Unit:
     formula: str = ""
     mw: float | None = None
     warnings: list = field(default_factory=list)
+    is_placeholder: bool = False     # True 时仅渲染文本占位符（无 <fragment>）
+    query: str = ""                  # 原始查询名（用于多步去重归一化）
 
     @property
     def name(self) -> str:
@@ -30,8 +32,15 @@ def prepare_units(compounds: list[Compound], opts: RenderOptions | None = None) 
     preset = get_style(getattr(opts, "style", None))
     units, errors = [], []
     pool = RefPool()
-    prefetched = pubchem.fetch_many([c.query for c in compounds if c.query]) if opts.use_pubchem else {}
+    to_prefetch = [c.query for c in compounds if c.query and not (c.placeholder and not c.smiles)]
+    prefetched = pubchem.fetch_many(to_prefetch) if (opts.use_pubchem and to_prefetch) else {}
     for c in compounds:
+        if c.placeholder and not c.smiles:
+            label = c.display or c.query or "Placeholder"
+            m = Mol2D([], [], name=label)
+            units.append(Unit(m, "", "placeholder", "", None, list(c.warnings),
+                              is_placeholder=True, query=c.query))
+            continue
         try:
             resolve(c, opts.use_pubchem, prefetched)
             name, sub = name_lines(c, opts.show_english)
@@ -39,7 +48,8 @@ def prepare_units(compounds: list[Compound], opts: RenderOptions | None = None) 
             pool.add(dep)
             m = dep.mol2d
             m.formula = c.info.get("formula", "") if opts.show_formula else ""
-            units.append(Unit(m, c.smiles, c.source, c.info.get("formula", ""), c.info.get("mw"), list(c.warnings)))
+            units.append(Unit(m, c.smiles, c.source, c.info.get("formula", ""), c.info.get("mw"),
+                              list(c.warnings), is_placeholder=False, query=c.query))
         except Exception as e:
             errors.append(dict(name=c.query or c.smiles, error=str(e)))
     return units, errors

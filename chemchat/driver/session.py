@@ -18,7 +18,7 @@ from ..cdxml_read import content_bounds, count_fragments, fragment_centroids, pa
 from ..options import RenderOptions
 from ..placement import choose_cols, compute_moves, fatal, find_violations, pack_rects, plan_grid
 from ..prepare import Unit
-from .payload import unit_cdxml, unit_molfile
+from .payload import strip_xml_header, unit_cdxml, unit_molfile
 from .port import ChemDrawError, ChemDrawPort, InsertFailed
 from .worker import WedgedError
 
@@ -93,8 +93,8 @@ class DrawSession:
                 pass
 
     # ------------------------------------------------------------ 插入
-    def _candidates(self):
-        order = list(self.CANDIDATES)
+    def _candidates(self, *, cdxml_only: bool = False):
+        order = [c for c in self.CANDIDATES if c[1] == "cdxml"] if cdxml_only else list(self.CANDIDATES)
         if self.preferred in order:
             order.remove(self.preferred)
             order.insert(0, self.preferred)
@@ -103,13 +103,13 @@ class DrawSession:
     @staticmethod
     def _payload(kind: str, cdxml: str, unit: Unit | None) -> str:
         if kind == "cdxml":
-            return cdxml
+            return strip_xml_header(cdxml)
         if kind == "molfile":
             return unit_molfile(cdxml)
         return unit.smiles if unit is not None else ""
 
-    def _insert_unit(self, unit: Unit | None, cdxml: str):
-        for mime, kind in self._candidates():
+    def _insert_unit(self, unit: Unit | None, cdxml: str, *, cdxml_only: bool = False):
+        for mime, kind in self._candidates(cdxml_only=cdxml_only):
             try:
                 res = self.port.insert(self._payload(kind, cdxml, unit), mime)
             except ChemDrawError as e:
@@ -285,8 +285,7 @@ class DrawSession:
     # ------------------------------------------------------------ 化学反应式渐进式绘制
     def draw_reaction(self, scheme, opts: RenderOptions) -> DrawReport:
         t0 = time.monotonic()
-        all_count = len(scheme.reactants) + 1 + len(scheme.products)
-        rep = DrawReport(expected=all_count)
+        rep = DrawReport(expected=0)
         self._emit("attach")
         self.port.attach()
         rep.document = self.port.ensure_document()
@@ -300,18 +299,19 @@ class DrawSession:
         # 页面顶部规范定位，已有内容则在其下方 36pt，空文档则置顶 36pt (MARGIN)，杜绝上部留白
         origin_y = MARGIN if existing is None else existing.bottom + 36.0
 
-        from ..reactions import plan_reaction_layout
+        from ..reactions import plan_reaction_layout, reaction_drawn_units
         steps, full_cdxml, full_rect = plan_reaction_layout(
             scheme, page_w=page_w, page_h=page_h, origin_y=origin_y,
             style=getattr(opts, "style", None), font_size=self.fs, native_labels=self.native
         )
+        rep.expected = len(steps)
         wp, hp = self.port.ensure_page_size(full_rect.right + MARGIN, full_rect.bottom + MARGIN)
 
-        # 原子化一次性写入整套反应方程式（full_cdxml），保证反应物、条件箭头与产物绝对几何对齐，永不漂移与遗漏
+        # 原子化一次性写入整套反应方程式（full_cdxml），仅使用 CDXML（禁止退化为单分子 molfile/smiles）
         try:
-            res, mime, kind = self._insert_unit(None, full_cdxml)
+            res, mime, kind = self._insert_unit(None, full_cdxml, cdxml_only=True)
         except InsertFailed:
-            raise LiveUnavailable("ChemDraw 没有接受任何一种插入格式") from None
+            raise LiveUnavailable("ChemDraw 没有接受反应式 CDXML 插入格式") from None
         rep.drawn = len(steps)
         rep.mime, rep.kind = mime, kind
         for k, step in enumerate(steps):
@@ -327,7 +327,7 @@ class DrawSession:
 
         self._emit("fixing")
         self._emit("verifying")
-        rxn_units = list(scheme.reactants) + list(scheme.products)
+        rxn_units = reaction_drawn_units(scheme)
         try:
             rep.checks = self.checker(rxn_units, self.port.export_cdxml(), frags_before)
         except ChemDrawError as e:
