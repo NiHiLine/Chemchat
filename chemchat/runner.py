@@ -274,8 +274,14 @@ class Runner:
                              elapsed=time.monotonic() - t0)
 
     # ------------------------------------------------------------ 实时
+    def _preferred_cdxml_format(self) -> tuple[str, str] | None:
+        fmt = self.cfg.get("insert_format")
+        if isinstance(fmt, (list, tuple)) and len(fmt) == 2 and fmt[1] == "cdxml":
+            return (str(fmt[0]), "cdxml")
+        return None
+
     def _save_preferred_format(self, session: DrawSession, fmt) -> None:
-        if session.preferred and list(session.preferred) != fmt:       # 记住这次成功的格式，下次直接用
+        if session.preferred and session.preferred[1] == "cdxml" and list(session.preferred) != fmt:
             self.cfg["insert_format"] = list(session.preferred)
             if self._save_cfg:
                 try:
@@ -287,9 +293,10 @@ class Runner:
         port = self._port_factory()
         try:
             fmt = self.cfg.get("insert_format")
+            preferred = self._preferred_cdxml_format()
             # DrawSession 以 (kind, 信息字典) 回调，Runner._emit 用的是 (kind, **信息)：用适配器衔接。
             # （直接传 self._emit 会 TypeError，而 DrawSession 为了不让界面回调打断绘制会吞掉异常，进度就悄悄丢了。）
-            session = DrawSession(port, preferred=tuple(fmt) if fmt else None,
+            session = DrawSession(port, preferred=preferred,
                                   on_event=lambda kind, info: self._emit(kind, **info),
                                   native_labels=opts.native_labels, checker=self.checker,
                                   backup_dir=str(pathlib.Path(out_dir) / "backups"))
@@ -316,7 +323,8 @@ class Runner:
         port = self._port_factory()
         try:
             fmt = self.cfg.get("insert_format")
-            session = DrawSession(port, preferred=tuple(fmt) if fmt else None,
+            preferred = self._preferred_cdxml_format()
+            session = DrawSession(port, preferred=preferred,
                                   on_event=lambda kind, info: self._emit(kind, **info),
                                   native_labels=opts.native_labels, checker=self.checker,
                                   backup_dir=str(pathlib.Path(out_dir) / "backups"))

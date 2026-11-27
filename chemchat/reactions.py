@@ -22,7 +22,7 @@ from .styles import StylePreset, get_style
 from .tidy import text_width
 
 _CATALYST_SLASH_RE = re.compile(
-    r"(?i)^(?:Pd|Pt|Rh|Ru|Ni|Cu|Au|Ag|Fe|Co|Ir)/(?:C|SiO2|Al2O3|BaSO4|CaCO3|TiO2)$"
+    r"(?i)\b(?:Pd|Pt|Rh|Ru|Ni|Cu|Au|Ag|Fe|Co|Ir)/(?:C|SiO2|Al2O3|BaSO4|CaCO3|TiO2)\b"
 )
 
 
@@ -154,8 +154,6 @@ def _wrap_cdxml(
     hp = max(1, math.ceil(ph_val / max(1.0, page_h)))
     pw, ph = _fmt(wp * page_w), _fmt(hp * page_h)
     head = (
-        '<?xml version="1.0" encoding="UTF-8" ?>\n'
-        '<!DOCTYPE CDXML SYSTEM "http://www.cambridgesoft.com/xml/cdxml.dtd" >\n'
         f'<CDXML CreationProgram="ChemChat" '
         f'BondLength="{preset.bond_length}" BoldWidth="{preset.bold_width}" '
         f'LineWidth="{preset.line_width}" MarginWidth="{preset.margin_width}" '
@@ -309,32 +307,30 @@ def reaction_drawn_units(scheme: ReactionScheme | ReactionPathwayScheme) -> list
 
 
 def _tokenize_condition_item(item: str) -> list[str]:
-    """按 ', ' / '; ' / ' / ' 安全拆分条件片段，保护 'Pd/C' 与 '1,4-dioxane'。"""
+    """按 ', ' / '; ' / ' / ' 安全拆分条件片段，保留 '10% Pd/C' 与紧凑体系如 'H2O/AcOH'。"""
     cleaned = _clean_condition_text(item)
     if not cleaned:
         return []
-    sub_parts = re.split(r"(?:;\s*|,\s+|\s+/\s+)", cleaned)
-    tokens: list[str] = []
-    for sp in sub_parts:
-        s = sp.strip()
-        if not s:
-            continue
-        if "/" in s and not _CATALYST_SLASH_RE.match(s) and not re.search(r"\d/\d", s):
-            for p in s.split("/"):
-                p = p.strip()
-                if p:
-                    tokens.append(p)
-        else:
-            tokens.append(s)
-    return tokens
+    return [sp.strip() for sp in re.split(r"(?:;\s*|,\s+|\s+/\s+)", cleaned) if sp.strip()]
 
 
 def _wrap_condition_tokens(tokens: list[str], cfs: float, max_w: float) -> list[str]:
     if not tokens:
         return []
+    expanded: list[str] = []
+    for tok in tokens:
+        if (
+            text_width(tok, cfs) > max_w
+            and "/" in tok
+            and not _CATALYST_SLASH_RE.search(tok)
+            and not re.search(r"\d/\d", tok)
+        ):
+            expanded.extend(p.strip() for p in tok.split("/") if p.strip())
+        else:
+            expanded.append(tok)
     lines: list[str] = []
-    cur = tokens[0]
-    for tok in tokens[1:]:
+    cur = expanded[0]
+    for tok in expanded[1:]:
         cand = f"{cur}, {tok}"
         if text_width(cand, cfs) <= max_w:
             cur = cand

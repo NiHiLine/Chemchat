@@ -432,6 +432,107 @@ class TestRunnerControllerIntegration(unittest.TestCase):
             f_xml = fh.read()
         self.assertEqual(len(ET.fromstring(f_xml).findall(".//arrow")), 2)
 
+    def test_acetaminophen_three_step_com_cdxml_header_and_poisoned_config_healing(self):
+        """复现并回归：
+        1. 传给 COM Objects.Data 的反应式 CDXML 必须以 <CDXML 开头（严禁带 <?xml / <!DOCTYPE 头）；
+        2. 即使 config.json 已被历史污染为 insert_format=['chemical/x-mdl-molfile', 'molfile']，
+           反应式通道也绝不退化为单分子 molfile（否则 ChemDraw 只画出一个苯酚），而应走 CDXML 并自动自愈配置；
+        3. 若 COM 仅支持 molfile 不支持 CDXML，反应式应触发 LiveUnavailable 并降级为完整多步 .cdxml 文件；
+        4. '10% Pd/C' 与 'H2O/AcOH' 不被错误拆碎。
+        """
+        acetaminophen_plan = {
+            "reaction_steps": [
+                {
+                    "reactants": [{"name": "phenol", "label": "苯酚", "smiles": "Oc1ccccc1"}],
+                    "products": [{"name": "4-nitrophenol", "label": "对硝基苯酚", "smiles": "O=[N+]([O-])c1ccc(O)cc1"}],
+                    "reagents_above": ["dil. HNO3", "H2SO4"],
+                    "conditions_below": ["H2O", "20 °C", "2 h"],
+                    "yield": "45%",
+                },
+                {
+                    "reactants": [{"name": "4-nitrophenol", "label": "对硝基苯酚", "smiles": "O=[N+]([O-])c1ccc(O)cc1"}],
+                    "products": [{"name": "4-aminophenol", "label": "对氨基苯酚", "smiles": "Nc1ccc(O)cc1"}],
+                    "reagents_above": ["H2", "10% Pd/C"],
+                    "conditions_below": ["EtOH", "rt", "4 h"],
+                    "yield": "92%",
+                },
+                {
+                    "reactants": [{"name": "4-aminophenol", "label": "对氨基苯酚", "smiles": "Nc1ccc(O)cc1"}],
+                    "products": [{"name": "acetaminophen", "label": "对乙酰氨基酚", "smiles": "CC(=O)Nc1ccc(O)cc1"}],
+                    "reagents_above": ["Ac2O"],
+                    "conditions_below": ["H2O/AcOH", "60 °C", "1 h"],
+                    "yield": "88%",
+                },
+            ]
+        }
+
+        # 模拟真实 ChemDraw：拒绝带 <?xml 或 <!DOCTYPE 的 CDXML，同时支持 text/xml 和 molfile
+        app = FakeApp(supported_mimes=("text/xml", "chemical/x-mdl-molfile"))
+        orig_put = app.docs[0].Objects._put
+        seen_cdxml_payloads = []
+
+        def strict_put(mime, payload):
+            if mime in ("text/xml", "chemical/x-cdxml"):
+                seen_cdxml_payloads.append(payload)
+                if payload.lstrip().startswith(("<?xml", "<!DOCTYPE")):
+                    return None  # 模拟真实 ChemDraw 静默丢弃带 XML 声明的 CDXML
+            return orig_put(mime, payload)
+
+        app.docs[0].Objects._put = strict_put
+        saved_cfgs = []
+        poisoned_cfg = {
+            "out_dir": tempfile.mkdtemp(),
+            "style": "RSC",
+            "insert_format": ["chemical/x-mdl-molfile", "molfile"],
+        }
+        r = Runner(
+            poisoned_cfg,
+            port_factory=lambda: ComPort(
+                worker=ComWorker(timeout=2, grace=0.2), app_factory=lambda: app, settle=0.0
+            ),
+            plan_fn=lambda req, k, m, log=None, **kw: dict(text="", plan=acetaminophen_plan),
+            save_cfg=lambda c: saved_cfgs.append(dict(c)),
+        )
+        res = r.run("绘制对乙酰氨基酚的三步合成路线", "sk")
+        self.assertTrue(res.ok)
+        self.assertEqual(res.mode, "live")
+        self.assertTrue(seen_cdxml_payloads)
+        self.assertTrue(seen_cdxml_payloads[0].startswith("<CDXML"))
+        self.assertEqual(poisoned_cfg["insert_format"], ["text/xml", "cdxml"])
+        self.assertTrue(saved_cfgs and saved_cfgs[-1]["insert_format"] == ["text/xml", "cdxml"])
+
+        exported = app.docs[0]._export()
+        root = ET.fromstring(exported)
+        self.assertEqual(len(root.findall(".//fragment")), 4)
+        self.assertEqual(len(root.findall(".//arrow")), 3)
+        texts = [s.text for s in root.findall(".//t/s") if s.text]
+        joined = "\n".join(texts)
+        self.assertIn("10% Pd/C", joined)
+        self.assertIn("H2O/AcOH", joined)
+        for name in ("苯酚", "对硝基苯酚", "对氨基苯酚", "对乙酰氨基酚", "45%", "92%", "88%"):
+            self.assertIn(name, joined)
+
+        # 若 COM 仅支持 molfile 而完全不支持 CDXML，反应式绝不能只画 1 个苯酚，必须降级为完整多步 .cdxml 文件
+        app_mol_only = FakeApp(supported_mimes=("chemical/x-mdl-molfile",))
+        mol_cfg = {"out_dir": tempfile.mkdtemp(), "style": "RSC"}
+        r_fallback = Runner(
+            mol_cfg,
+            port_factory=lambda: ComPort(
+                worker=ComWorker(timeout=2, grace=0.2), app_factory=lambda: app_mol_only, settle=0.0
+            ),
+            plan_fn=lambda req, k, m, log=None, **kw: dict(text="", plan=acetaminophen_plan),
+        )
+        res_fb = r_fallback.run("绘制对乙酰氨基酚的三步合成路线", "sk")
+        self.assertTrue(res_fb.ok)
+        self.assertEqual(res_fb.mode, "file")
+        self.assertEqual(len(app_mol_only.docs[0].groups), 0)
+        with open(res_fb.file, encoding="utf-8") as fh:
+            fb_xml = fh.read()
+        self.assertTrue(fb_xml.startswith("<?xml"))
+        fb_root = ET.fromstring(fb_xml)
+        self.assertEqual(len(fb_root.findall(".//fragment")), 4)
+        self.assertEqual(len(fb_root.findall(".//arrow")), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
