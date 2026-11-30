@@ -7,7 +7,7 @@
 
 | 部分 | 状态 |
 |---|---|
-| 规划（DeepSeek / 本地模型）、化学解析（PubChem + RDKit）、排版、版面检查、位置修正、读回核对、面板逻辑 | 有 236 项自动测试 |
+| 规划（DeepSeek / 本地模型）、化学解析（PubChem + RDKit）、排版、版面检查、位置修正、读回核对、面板逻辑 | 有 256 项自动测试 |
 | 与 ChemDraw 的对话（`driver/com_port.py`） | 已在 **ChemDraw 23.1.1 64-bit** 真实环境验证通过，带仿真假 COM 回归测试 |
 
 **已知教训**：第一份真实诊断报告显示，导出和所有插入都因为一行 `GetIDsOfNames(name)[0]` 失败——真实 pywin32 对单个名字返回
@@ -43,7 +43,11 @@
 
 - **不动你已有的内容**：新内容放在已有内容的下方；操作前自动备份到 `<输出目录>\backups`
   （ChemDraw 的撤销对 COM 发起的编辑无效，所以备份是必须的）。
-- **一键撤销（Undo / Ctrl+Z）与多步快照栈**：支持在 `···` 菜单或按 `Ctrl+Z` 连续撤销最近多次生成结果，失败请求不会破坏已有撤销历史。
+- **一键撤销与重做（Undo / Redo）**：支持在 `···` 菜单、输入框为空时按 `Ctrl+Z` / `Ctrl+Y`（或 `Ctrl+Shift+Z`）以及输入 `/undo`、`/redo` 连续撤销或重做最近多次画布操作；失败请求不会破坏已有撤销历史。
+- **底物拓展表批量生成（Substrate Scope）**：
+  - 支持基于 ChemDraw 当前选区母核或指定 SMILES，批量替换 `R`、`R1`、`R2`、`X`、`Ar`、`*` 位点或指定卤素端基（如 `Br`、`Cl`、`I`、`F`）。
+  - 内置常见取代基缩写库（`H`、`Me`、`Et`、`t-Bu`、`Ph`、`2-Naph`、`OMe`、`CF3`、`NO2`、`CO2Et`、`NMe2`、`Boc`、`OTs`、`OTBS`、`Bpin` 等）并支持任意 SMILES 挂载；自动固定母核朝向与手性中心构型。
+  - 采用等距防重叠网格与左边界安全保护，支持自动编号（`3a–3z` 续 `3aa…`、或 `1–20`）、精简取代基与收率/ee 标注（含化学式下标）、多位点组合方式确认，以及 Pages/Poster 双模式画布自动扩页和离线 `.cdxml` 降级。
 - **本地与保密大模型**：设置中支持配置自定义 API Base URL（如本地 Ollama、vLLM 或第三方中转），也支持通过环境变量 `CHEMCHAT_API_BASE` / `OPENAI_BASE_URL` 注入，本地服务无需 Key。
 - **期刊排版风格预设与一键样式规范化**：
   - 内置 `ACS 1996`（默认）、`RSC`、`Wiley`、`Nature` 四套期刊预设（由 `chemchat/presets/styles.json` 配置驱动，并支持通过 `%APPDATA%\ChemChat\styles.json` 自定义扩展期刊参数）。
@@ -70,6 +74,10 @@
   - `按 ACS 1996 规范整理当前画布，统一化学式上下标并对齐反应行`
   - `把选中的结构改成 RSC 格式并水平对齐`
   - `将当前反应路线转为 Wiley 期刊样式`
+- **底物拓展表批量生成**：
+  - `以对位取代的苯乙酮（4-R-acetophenone）为母核生成底物拓展表，将 R 分别替换为 H、Me、OMe、Cl、CF3、NO2，每行 3 个，编号 3a–3f，下方预留收率占位符`
+  - `以当前选中的分子为母核，将苯环对位的 Br 替换为 t-Bu、Ph、2-naphthyl、CO2Et、NMe2、OTBS，每行 3 个，编号 4a–4f，分别标注收率 88%、91%、76%、84%、95%、82%`
+  - `以 (S)-1-苯乙醇为母核，在苯环对位引入 H、F、Me、OMe、CF3、CN，生成 2 行 3 列底物拓展表，编号 5a–5f，预留收率和 ee 占位符`
 
 列数只有你明确说了才会指定，否则按页面大小自动排。
 
@@ -95,12 +103,13 @@ chemchat/
   styles.py       JSON 驱动期刊样式加载器（支持 %APPDATA%\ChemChat\styles.json 扩展）
   style_apply.py  CDXML DOM 样式规范化引擎（选区/全画布、键长缩放、上下标、行对齐）
   reactions.py    单步与多步化学反应方程式排版
+  scope.py        底物拓展表批量生成（母核位点解析、取代基挂载、等距网格与编号）
   runner.py       一句话 → 结果；失败与降级；一键撤销与选区反向读取
   filemode.py     兜底：生成文件再打开
   selfcheck.py    把 CDXML 读回成分子，与 SMILES 比对
-  ui/controller.py  面板逻辑（纯 Python，含 Undo 与输入历史）；ui/panel.py  Tk 视图
+  ui/controller.py  面板逻辑（纯 Python，含 Undo/Redo 与输入历史）；ui/panel.py  Tk 视图
   diagnose.py     真实 ChemDraw 行为诊断
-tests/            236 项测试；fakecom.py 是假 ChemDraw
+tests/            256 项测试；fakecom.py 是假 ChemDraw
 ```
 
 ## 测试
