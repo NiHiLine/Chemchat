@@ -68,6 +68,7 @@ class PanelController:
         self.last_result = None
         self.last_runner = None
         self.undo_stack: list[tuple[object, str]] = []
+        self.redo_stack: list[tuple[object, str]] = []
         self.history: list[str] = []
         self.history_idx: int = -1
 
@@ -134,13 +135,42 @@ class PanelController:
 
         def _do_undo():
             try:
+                before_undo = target_runner.export_snapshot() if hasattr(target_runner, "export_snapshot") else None
                 target_runner.last_snapshot = snap
                 res = target_runner.undo()
-                self._q.put(("undo_result", res, (target_runner, snap, from_stack)))
+                self._q.put(("undo_result", res, (target_runner, snap, from_stack, before_undo)))
             except Exception as e:                             # noqa: BLE001
-                self._q.put(("undo_crash", f"撤销失败: {e}", (target_runner, snap, from_stack)))
+                self._q.put(("undo_crash", f"撤销失败: {e}", (target_runner, snap, from_stack, None)))
 
         self._thread(target=_do_undo, daemon=True).start()
+        return True
+
+    def redo(self) -> bool:
+        """重做上一次被撤销的画布操作。"""
+        if self.busy:
+            self.view.show_message("正在处理请求，请稍等。", "info")
+            return False
+        if not self.redo_stack:
+            self.view.show_message("没有可重做的操作记录。", "info")
+            return False
+        target_runner, redo_snap = self.redo_stack.pop()
+        self.busy = True
+        self.view.set_busy(True)
+        self.view.set_status("正在重做")
+        self.view.show_message("正在重做上一步操作…", "info")
+
+        def _do_redo():
+            try:
+                before_redo = target_runner.export_snapshot() if hasattr(target_runner, "export_snapshot") else None
+                if hasattr(target_runner, "restore"):
+                    res = target_runner.restore(redo_snap, message="已重做上一步操作。")
+                else:
+                    res = target_runner.undo(redo_snap)
+                self._q.put(("redo_result", res, (target_runner, redo_snap, before_redo)))
+            except Exception as e:                             # noqa: BLE001
+                self._q.put(("redo_crash", f"重做失败: {e}", (target_runner, redo_snap, None)))
+
+        self._thread(target=_do_redo, daemon=True).start()
         return True
 
     # ------------------------------------------------------------ 发送
@@ -150,7 +180,11 @@ class PanelController:
             return False
         # 快捷指令支持
         if text.lower() in ("/undo", "撤销", "undo"):
+            self.view.clear_input()
             return self.undo()
+        if text.lower() in ("/redo", "重做", "redo"):
+            self.view.clear_input()
+            return self.redo()
 
         if self.busy:
             self.view.show_message("正在处理上一个请求，请稍等。", "info")
@@ -216,13 +250,37 @@ class PanelController:
                 self._finish(item[1], item[2])
             elif kind == "undo_result":
                 res, meta = item[1], item[2]
-                if not res.ok and meta and meta[2]:
+                if res.ok:
+                    if meta and len(meta) >= 4 and meta[3]:
+                        self.redo_stack.append((meta[0], meta[3]))
+                        if len(self.redo_stack) > MAX_UNDO:
+                            self.redo_stack.pop(0)
+                elif meta and meta[2]:
                     self.undo_stack.append((meta[0], meta[1]))
                 self._finish(res, None)
             elif kind == "undo_crash":
                 msg, meta = item[1], item[2]
                 if meta and meta[2]:
                     self.undo_stack.append((meta[0], meta[1]))
+                self.busy = False
+                self.view.set_busy(False)
+                self.view.set_status("出错了")
+                self.view.show_message(f"程序出错：{msg}", "error")
+            elif kind == "redo_result":
+                res, meta = item[1], item[2]
+                if res.ok:
+                    if meta and meta[2]:
+                        self.undo_stack.append((meta[0], meta[2]))
+                        if len(self.undo_stack) > MAX_UNDO:
+                            self.undo_stack.pop(0)
+                        self.last_runner = meta[0]
+                elif meta:
+                    self.redo_stack.append((meta[0], meta[1]))
+                self._finish(res, None)
+            elif kind == "redo_crash":
+                msg, meta = item[1], item[2]
+                if meta:
+                    self.redo_stack.append((meta[0], meta[1]))
                 self.busy = False
                 self.view.set_busy(False)
                 self.view.set_status("出错了")
@@ -261,6 +319,7 @@ class PanelController:
                 self.undo_stack.append((runner, snap))
                 if len(self.undo_stack) > MAX_UNDO:
                     self.undo_stack.pop(0)
+                self.redo_stack.clear()
                 self.last_runner = runner
         self.view.set_busy(False)
         self.view.set_status(f"{res.elapsed:.1f} s" if res.ok else "失败")        # 视频里完成后显示总耗时

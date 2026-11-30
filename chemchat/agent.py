@@ -100,6 +100,25 @@ TOOLS = [
          "reset_all_text": {"type": "boolean", "description": "是否强制重置自定义大字号标题与注释字号，默认 false"},
          "notes": {"type": "string", "description": "简要说明"}
      }, "required": ["style"]}},
+    {"name": "generate_scope",
+     "description": "基于 ChemDraw 当前选区母核或指定母核 SMILES，批量替换 R/R1/R2/X/Ar/* 位点并生成等距对齐的底物拓展表（Substrate Scope Grid），附带自动编号与收率占位符。",
+     "input_schema": {"type": "object", "properties": {
+         "core_smiles": {"type": "string", "description": "母核 SMILES（含 [R], [R1], [R2], [X], [Ar] 或 * 位点）；当基于当前 ChemDraw 选区生成时可留空"},
+         "use_selection": {"type": "boolean", "description": "是否从当前 ChemDraw 选区读取母核（默认 true）"},
+         "substituents": {"description": "待替换取代基：单位点时传字符串数组如 [\"H\", \"Me\", \"OMe\", \"Cl\", \"CF3\", \"NO2\"]；多位点时传位点字典如 {\"R1\": [...], \"R2\": [...]}"},
+         "replace_group": {"type": "string", "description": "当母核没有 R/X/* 占位符、而是要替换已有卤素/端基（如 \"Br\", \"Cl\", \"I\", \"F\"）时填写该基团符号"},
+         "combination": {"type": "string", "enum": ["zip", "product"], "description": "多位点组合模式：zip=一一对应，product=全组合笛卡尔积。用户未明确说明时必须留空，交由程序向用户反问确认"},
+         "columns": {"type": "integer", "description": "每行排列的底物数量（如 3）；用户未指定时留空"},
+         "label_start": {"type": "string", "description": "起始编号（默认 \"3a\"，也支持 \"1\" 等数字编号）"},
+         "yield_placeholder": {"type": "string", "description": "收率占位文本（默认 \"XX% yield\"；不需要时传 \"\"）"},
+         "yields": {"type": "array", "items": {"type": "string"}, "description": "用户明确指定了每个底物的具体收率时填写（如 [\"88%\", \"91%\", \"76%\", \"84%\", \"95%\", \"82%\"]）"},
+         "show_substituent": {"type": "boolean", "description": "是否在副标签中附带取代基简称（有 yields 时默认 true，显示如 \"t-Bu, 88%\"）"},
+         "show_ee": {"type": "boolean", "description": "是否同时标注对映体过量占位符（XX% ee），默认 false"},
+         "on_invalid": {"type": "string", "enum": ["skip", "abort"], "description": "遇到非法取代基时的策略：skip=跳过并提示（默认），abort=整表中止"},
+         "style": {"type": "string", "description": "期刊排版样式预设，如 ACS 1996, RSC, Wiley, Nature"},
+         "title": {"type": "string", "description": "仅当用户明确要求表格标题时填写（严禁填 SMILES）"},
+         "notes": {"type": "string", "description": "简要说明"}
+     }, "required": ["substituents"]}},
 ]
 
 SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用户只会说一句话，你提交的清单会被**立即画进 ChemDraw，没有任何确认环节**，所以要像一位熟练的化学家那样一次做对：
@@ -121,7 +140,8 @@ SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用�
      * 保持结构小巧典雅，便于在 ChemDraw 画布上清晰阅读和呈现反应机理，并在 notes 里简述所选典型反应。
 7. 选区感知：若用户输入中提供了 ChemDraw 当前选区结构，针对该选区进行衍生化修改，输出修改后的结构。
 8. 样式规范化：若用户要求按指定期刊规范（如 ACS 1996、RSC、Wiley、Nature 等）整理、美化或统一当前画布或选中结构的格式/字体/键长/对齐，请调用 format_style 工具，并原样保留用户提到的期刊名（不要把未知期刊名擅自改成 ACS），不要调用 draw。
-9. 需要时先 lookup_compound 确认，然后调用一次 draw 或 format_style 提交，不要做别的。回复用纯文本。"""
+9. 底物拓展表批量生成：当用户要求基于当前选区分子或指定母核批量替换 R/R1/R2/X/Ar/* 或特定基团（如 Br/Cl/I/F）生成底物拓展表（Substrate Scope）、并附带 3a/4a 等编号与收率时，必须调用 generate_scope 工具（严禁回退到 draw 工具去拼冗长 IUPAC 全名）。若替换的是特定卤素如 Br，请填 replace_group="Br"；若用户给出了具体收率列表（如 88%、91%...），请填入 yields 数组；若存在多个可变位点（如 R1 和 R2）且用户未明确说“一一对应”还是“全组合”，请将 combination 留空，由程序向用户确认。
+10. 需要时先 lookup_compound 确认，然后调用一次 draw、format_style 或 generate_scope 提交，不要做别的。回复用纯文本。"""
 
 
 class LLMError(Exception):
@@ -249,11 +269,17 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
                 "format_style": dict(args),
                 "notes": args.get("notes", ""),
             }
+        if name == "generate_scope":
+            return {"ok": True, "note": "底物拓展表生成指令已提交"}, {
+                "action": "generate_scope",
+                "generate_scope": dict(args),
+                "notes": args.get("notes", ""),
+            }
         return run_tool(name, args, use_pubchem), None
 
     fn = chat_fn or (lambda msgs, k, m, tls: chat(msgs, k, m, tls, api_base=api_base))
     text, p = _loop(request, api_key, model, SYSTEM, TOOLS, handle, log, fn)
-    if p is not None and p.get("action") != "format_style":
+    if p is not None and p.get("action") not in ("format_style", "generate_scope"):
         p["compounds"] = [c for c in (p.get("compounds") or []) if c.get("name") or c.get("smiles")]
     return dict(text=text, plan=p)
 

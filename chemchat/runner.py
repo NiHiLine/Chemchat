@@ -14,8 +14,16 @@ from .driver.com_port import ComPort
 from .driver.port import ChemDrawError, NotAvailable
 from .driver.session import DrawReport, DrawSession, LiveUnavailable, default_checker
 from .driver.worker import WedgedError
-from .filemode import open_with_default_app, write_file_mode, write_reaction_file_mode
-from .ir import IRValidationError, SpeciesIR, StyleFormatIR, pathway_from_plan, style_format_from_plan
+from .filemode import open_with_default_app, write_file_mode, write_reaction_file_mode, write_scope_file_mode
+from .ir import (
+    IRValidationError,
+    SpeciesIR,
+    StyleFormatIR,
+    SubstrateScopeIR,
+    pathway_from_plan,
+    scope_from_plan,
+    style_format_from_plan,
+)
 from .log import get_logger
 from .options import RenderOptions
 from .prepare import Unit, prepare_units
@@ -81,11 +89,21 @@ class Runner:
             xml = port.get_selection_cdxml()
             if not xml:
                 return None
-            from .selfcheck import cdxml_to_molblocks
+            from rdkit import Chem
+            from .selfcheck import cdxml_to_core, cdxml_to_molblocks
+            try:
+                core = cdxml_to_core(xml)
+                m = Chem.MolFromMolBlock(core.molblock, sanitize=True, removeHs=True)
+                if m is not None:
+                    smi = Chem.MolToSmiles(m)
+                    if core.site_order:
+                        return f"[选中的结构 SMILES: {smi}（含替换位点: {', '.join(core.site_order)}）]"
+                    return f"[选中的结构 SMILES: {smi}]"
+            except Exception:
+                pass
             blocks = cdxml_to_molblocks(xml)
             if not blocks:
                 return None
-            from rdkit import Chem
             m = Chem.MolFromMolBlock(blocks[0])
             if m is not None:
                 smi = Chem.MolToSmiles(m)
@@ -115,7 +133,32 @@ class Runner:
         finally:
             self._close_port(port)
 
-    # ------------------------------------------------------------ 主流程
+    def export_snapshot(self) -> str | None:
+        """导出当前 ChemDraw 文档快照（用于 Undo/Redo 栈交换）。"""
+        port = None
+        try:
+            port = self._port_factory()
+            port.attach()
+            return port.export_cdxml()
+        except Exception:                                      # noqa: BLE001
+            return None
+        finally:
+            self._close_port(port)
+
+    def restore(self, snapshot: str, *, message: str = "已重做上一步操作。") -> RunResult:
+        """将 ChemDraw 文档恢复到指定快照（用于 Redo）。"""
+        if not snapshot:
+            return RunResult(False, "没有可重做的快照记录")
+        port = None
+        try:
+            port = self._port_factory()
+            port.attach()
+            port.restore_snapshot(snapshot)
+            return RunResult(True, message)
+        except Exception as e:                                 # noqa: BLE001
+            return RunResult(False, f"重做失败：{e}")
+        finally:
+            self._close_port(port)
     def run(self, request: str, api_key: str) -> RunResult:
         t0 = time.monotonic()
         model = self.cfg.get("model") or agent.DEFAULT_MODEL
@@ -138,6 +181,19 @@ class Runner:
                                  elapsed=time.monotonic() - t0)
             if style_ir is not None:
                 return self._run_format_style(style_ir, p, out_dir, t0)
+
+        if p and (p.get("action") == "generate_scope" or p.get("generate_scope")):
+            try:
+                scope_ir = scope_from_plan(p)
+            except IRValidationError as e:
+                self.last_snapshot = None
+                return RunResult(False, f"底物拓展表参数无效：{e}", notes=p.get("notes", ""),
+                                 elapsed=time.monotonic() - t0)
+            if scope_ir is not None:
+                base = RenderOptions(native_labels=bool(self.cfg.get("native_labels", True)),
+                                     compact_rows=bool(self.cfg.get("compact_rows", False)),
+                                     style=scope_ir.style or self.cfg.get("style", "ACS 1996"))
+                return self._run_scope(scope_ir, p, base, out_dir, t0)
 
         if not p or not (p.get("compounds") or p.get("preset") or p.get("reaction") or p.get("reaction_steps")):
             return RunResult(False, "没有得到要画的化合物，请换种说法再试。", notes=res.get("text", ""),
@@ -344,6 +400,110 @@ class Runner:
             [],
             rep,
         )
+
+    def _run_scope(self, scope_ir: SubstrateScopeIR, p: dict, opts: RenderOptions, out_dir: str, t0: float) -> RunResult:
+        from .scope import ScopeCoreError, ScopeError, ScopeNeedsCombination, ScopeNeedsSite, generate_scope_units
+
+        sel_xml = ""
+        if not scope_ir.core_smiles and scope_ir.use_selection:
+            port = None
+            try:
+                port = self._port_factory()
+                port.attach()
+                sel_xml = port.get_selection_cdxml() or ""
+            except Exception:                                  # noqa: BLE001
+                sel_xml = ""
+            finally:
+                self._close_port(port)
+            if not sel_xml:
+                self.last_snapshot = None
+                return RunResult(
+                    False,
+                    "未检测到 ChemDraw 选区。请先在 ChemDraw 中选中含 R/R1/X/* 替换位点的母核分子，或在指令中直接提供母核 SMILES。",
+                    notes=p.get("notes", ""),
+                    elapsed=time.monotonic() - t0,
+                )
+
+        self._emit("resolving", total=len(scope_ir.substituents) if isinstance(scope_ir.substituents, list) else 1)
+        try:
+            built = generate_scope_units(
+                core_smiles=scope_ir.core_smiles,
+                selection_cdxml=sel_xml,
+                substituents=scope_ir.substituents,
+                replace_group=scope_ir.replace_group,
+                combination=scope_ir.combination,
+                label_start=scope_ir.label_start,
+                yield_placeholder=scope_ir.yield_placeholder,
+                yields=scope_ir.yields,
+                show_substituent=scope_ir.show_substituent,
+                show_ee=scope_ir.show_ee,
+                on_invalid=scope_ir.on_invalid,
+                opts=opts,
+            )
+        except (ScopeNeedsSite, ScopeNeedsCombination, ScopeCoreError, ScopeError, IRValidationError) as e:
+            self.last_snapshot = None
+            return RunResult(False, str(e), notes=p.get("notes", ""), elapsed=time.monotonic() - t0)
+
+        units = built.units
+        warnings = list(built.warnings)
+        self._emit("drawing", total=len(units))
+        try:
+            return self._draw_scope_live(units, opts, scope_ir, out_dir, p, warnings, t0)
+        except (LiveUnavailable, NotAvailable) as e:
+            self.last_snapshot = None
+            warnings.append(f"无法实时画进 ChemDraw（{e}），已改为生成底物拓展表文件再打开。")
+            return self._draw_scope_file(units, opts, scope_ir, out_dir, p, warnings, t0)
+        except (WedgedError, ChemDrawError) as e:
+            self.last_snapshot = None
+            return RunResult(False, str(e), warnings=warnings, notes=p.get("notes", ""),
+                             elapsed=time.monotonic() - t0)
+
+    def _draw_scope_live(self, units, opts: RenderOptions, scope_ir: SubstrateScopeIR,
+                         out_dir: str, p: dict, warnings: list, t0: float) -> RunResult:
+        port = self._port_factory()
+        try:
+            fmt = self.cfg.get("insert_format")
+            preferred = self._preferred_cdxml_format()
+            session = DrawSession(
+                port,
+                preferred=preferred,
+                on_event=lambda kind, info: self._emit(kind, **info),
+                native_labels=opts.native_labels,
+                checker=self.checker,
+                backup_dir=str(pathlib.Path(out_dir) / "backups"),
+            )
+            rep = session.draw_scope(units, opts, cols=scope_ir.columns, title=scope_ir.title)
+            self.last_snapshot = getattr(rep, "snapshot", None) or getattr(session, "last_snapshot", None)
+            self._save_preferred_format(session, fmt)
+            saved = self._save_copy(port, out_dir)
+        finally:
+            self._close_port(port)
+
+        warnings = warnings + rep.warnings
+        bad = [(u.name, c) for u, c in zip(units, rep.checks) if c.get("status") not in ("ok", "unverified")]
+        for name, c in bad:
+            warnings.append(f"“{name}”自检未通过：{c.get('detail') or c.get('status')}")
+        checked = sum(1 for c in rep.checks if c.get("status") != "unverified")
+        elapsed = time.monotonic() - t0
+        rep.elapsed = elapsed
+        summary = f"底物拓展表已生成（{rep.drawn}/{rep.expected} 个）"
+        if checked:
+            summary += f" · 自检 {rep.checks_ok}/{checked}"
+        return RunResult(rep.drawn > 0, summary, "live", rep.drawn, rep.expected,
+                         rep.checks_ok, checked, elapsed, p.get("notes", ""), saved, warnings, [], rep)
+
+    def _draw_scope_file(self, units, opts: RenderOptions, scope_ir: SubstrateScopeIR,
+                         out_dir: str, p: dict, warnings: list, t0: float) -> RunResult:
+        path, xml = write_scope_file_mode(units, opts, out_dir, cols=scope_ir.columns, title=scope_ir.title)
+        opened = self._open_file_in_chemdraw(path)
+        checks = self.checker(units, xml, 0)
+        ok = sum(1 for c in checks if c.get("status") == "ok")
+        checked = sum(1 for c in checks if c.get("status") != "unverified")
+        if not opened:
+            warnings.append(f"请手动用 ChemDraw 打开：{path}")
+        summary = f"已生成底物拓展表文件 · {len(units)} 个" + (f" · 自检 {ok}/{checked}" if checked else "")
+        return RunResult(True, summary, "file", len(units), len(units), ok, checked,
+                         time.monotonic() - t0, p.get("notes", ""), path, warnings, [])
 
     # ------------------------------------------------------------ 实时
     def _preferred_cdxml_format(self) -> tuple[str, str] | None:

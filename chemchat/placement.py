@@ -33,16 +33,22 @@ class Plan:
     page_h: float
 
 
-def _col_row_layout(sizes_w: list[float], cols: int, gap_x: float):
+def _col_row_layout(sizes_w: list[float], cols: int, gap_x: float, uniform_cols: bool = False):
     n = len(sizes_w)
-    col_w = [max(sizes_w[i] for i in range(c, n, cols)) for c in range(min(cols, n))]
+    k = min(cols, n)
+    if uniform_cols:
+        max_w = max(sizes_w)
+        col_w = [max_w] * k
+    else:
+        col_w = [max(sizes_w[i] for i in range(c, n, cols)) for c in range(k)]
     content_w = sum(col_w) + gap_x * (len(col_w) - 1)
     return col_w, content_w
 
 
 def pack_grid(mols: list[Mol2D], cols: int, *, page_w: float, page_h: float, margin: float = 36,
               origin_y: float | None = None, font_size: float = 10, gap_x: float = 30, gap_y: float = 26,
-              name_gap: float = 12, uniform_rows: bool = True, center: bool = True) -> Plan:
+              name_gap: float = 12, uniform_rows: bool = True, uniform_cols: bool = False,
+              center: bool = True) -> Plan:
     if not mols:
         raise ValueError("no molecules")
     n = len(mols)
@@ -60,13 +66,13 @@ def pack_grid(mols: list[Mol2D], cols: int, *, page_w: float, page_h: float, mar
     extra = step * ((1 if any_sub else 0) + (1 if any_formula else 0))
     all_band = max(sh)
 
-    col_w, content_w = _col_row_layout(uw, cols, gap_x)
+    col_w, content_w = _col_row_layout(uw, cols, gap_x, uniform_cols=uniform_cols)
     avail_w = page_w - 2 * margin
     if cols > 1 and content_w < avail_w:
         spare_w = avail_w - content_w
         extra_gap = min(40.0, spare_w / (cols - 1))
         gap_x += extra_gap
-        col_w, content_w = _col_row_layout(uw, cols, gap_x)
+        col_w, content_w = _col_row_layout(uw, cols, gap_x, uniform_cols=uniform_cols)
 
     band = []
     for r in range(rows):
@@ -75,7 +81,7 @@ def pack_grid(mols: list[Mol2D], cols: int, *, page_w: float, page_h: float, mar
     row_h = [b + name_gap + fs + extra + 3 for b in band]
     content_h = sum(row_h) + gap_y * (rows - 1)
 
-    x0 = (page_w - content_w) / 2 if center else margin
+    x0 = max(margin, (page_w - content_w) / 2) if center else margin
     y0 = margin if origin_y is None else origin_y
     placed = []
     top = y0
@@ -126,12 +132,14 @@ def choose_cols(n: int, pack, page_w: float, page_h: float, margin: float, max_c
 
 
 def plan_grid(mols: list[Mol2D], *, page_w: float, page_h: float, cols: int | None = None, margin: float = 36,
-              origin_y: float | None = None, **kw) -> Plan:
+              origin_y: float | None = None, uniform_cols: bool = False, **kw) -> Plan:
     """cols 为 None 时自动选列数；用户明确指定时不改。"""
     if cols is None:
         cols = choose_cols(len(mols), lambda c: pack_grid(mols, c, page_w=page_w, page_h=page_h, margin=margin,
-                                                          origin_y=origin_y, **kw), page_w, page_h, margin)
-    return pack_grid(mols, cols, page_w=page_w, page_h=page_h, margin=margin, origin_y=origin_y, **kw)
+                                                          origin_y=origin_y, uniform_cols=uniform_cols, **kw),
+                           page_w, page_h, margin)
+    return pack_grid(mols, cols, page_w=page_w, page_h=page_h, margin=margin, origin_y=origin_y,
+                     uniform_cols=uniform_cols, **kw)
 
 
 # ---------------------------------------------------------------- 版面检查
@@ -169,7 +177,7 @@ def pack_rects(sizes: list[tuple[float, float]], cols: int, *, page_w: float, ma
     rows = math.ceil(n / cols)
     col_w, content_w = _col_row_layout([w for w, _ in sizes], cols, gap_x)
     row_h = [max(sizes[i][1] for i in range(r * cols, min((r + 1) * cols, n))) for r in range(rows)]
-    x0 = (page_w - content_w) / 2 if center else margin
+    x0 = max(margin, (page_w - content_w) / 2) if center else margin
     placed, top = [], origin_y
     for r in range(rows):
         k = min(cols, n - r * cols)

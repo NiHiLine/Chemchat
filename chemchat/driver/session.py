@@ -306,7 +306,9 @@ class DrawSession:
             style=getattr(opts, "style", None), font_size=self.fs, native_labels=self.native
         )
         rep.expected = len(steps)
-        wp, hp = self.port.ensure_page_size(full_rect.right + MARGIN, full_rect.bottom + MARGIN)
+        need_w = max(full_rect.right, existing.right if existing else 0.0) + MARGIN
+        need_h = max(full_rect.bottom, existing.bottom if existing else 0.0) + MARGIN
+        wp, hp = self.port.ensure_page_size(need_w, need_h)
 
         # 原子化一次性写入整套反应方程式（full_cdxml），仅使用 CDXML（禁止退化为单分子 molfile/smiles）
         try:
@@ -325,6 +327,16 @@ class DrawSession:
                 if abs(dx) > 0.5 or abs(dy) > 0.5:
                     self._move_by(res.group_index, dx, dy)
                     rep.moves += 1
+                after_bounds = self.port.bounds_of(res.group_index)
+                if after_bounds is not None and after_bounds.left < MARGIN - 0.5:
+                    self._move_by(res.group_index, MARGIN - after_bounds.left, 0.0)
+                    rep.moves += 1
+                    after_bounds = self.port.bounds_of(res.group_index)
+                if after_bounds is not None:
+                    real_w = max(need_w, after_bounds.right + MARGIN)
+                    real_h = max(need_h, after_bounds.bottom + MARGIN)
+                    if real_w > need_w + 0.5 or real_h > need_h + 0.5:
+                        self.port.ensure_page_size(real_w, real_h)
 
         self._emit("fixing")
         self._emit("verifying")
@@ -333,6 +345,79 @@ class DrawSession:
             rep.checks = self.checker(rxn_units, self.port.export_cdxml(), frags_before)
         except ChemDrawError as e:
             rep.checks = [dict(status="unverified", detail=str(e)) for _ in rxn_units]
+        self.port.bring_to_front()
+        rep.elapsed = time.monotonic() - t0
+        return rep
+
+    # ------------------------------------------------------------ 底物拓展表整表原子写入
+    def draw_scope(self, units: list[Unit], opts: RenderOptions, *, cols: int | None = None,
+                   title: str = "") -> DrawReport:
+        if not units:
+            raise ValueError("没有要画的底物")
+        t0 = time.monotonic()
+        rep = DrawReport(expected=len(units))
+        self._emit("attach")
+        self.port.attach()
+        rep.document = self.port.ensure_document()
+        before = self.port.export_cdxml()
+        self.last_snapshot = before
+        rep.snapshot = before
+        rep.backup = self._backup(before)
+        page_w, page_h = parse_page_size(before)
+        existing = content_bounds(before)
+        frags_before = count_fragments(before)
+        origin_y = MARGIN if existing is None else existing.bottom + 36.0
+
+        from ..scope import build_scope_cdxml
+        full_cdxml, plan = build_scope_cdxml(
+            units,
+            page_w=page_w,
+            page_h=page_h,
+            cols=cols,
+            origin_y=origin_y,
+            font_size=self.fs,
+            native_labels=self.native,
+            style=getattr(opts, "style", None),
+            title=title,
+        )
+        rep.cols = plan.cols
+        need_w = max(plan.content.right, existing.right if existing else 0.0) + MARGIN
+        need_h = max(plan.content.bottom, existing.bottom if existing else 0.0) + MARGIN
+        self.port.ensure_page_size(need_w, need_h)
+
+        try:
+            res, mime, kind = self._insert_unit(None, full_cdxml, cdxml_only=True)
+        except InsertFailed:
+            raise LiveUnavailable("ChemDraw 没有接受底物拓展表 CDXML 插入格式") from None
+        rep.drawn = len(units)
+        rep.mime, rep.kind = mime, kind
+        for k, u in enumerate(units):
+            self._emit("drawn", index=k + 1, total=len(units), name=u.name)
+        if res.group_index is not None:
+            actual = self.port.bounds_of(res.group_index)
+            if actual is not None:
+                dx = plan.content.cx - actual.cx
+                dy = plan.content.cy - actual.cy
+                if abs(dx) > 0.5 or abs(dy) > 0.5:
+                    self._move_by(res.group_index, dx, dy)
+                    rep.moves += 1
+                after_bounds = self.port.bounds_of(res.group_index)
+                if after_bounds is not None and after_bounds.left < MARGIN - 0.5:
+                    self._move_by(res.group_index, MARGIN - after_bounds.left, 0.0)
+                    rep.moves += 1
+                    after_bounds = self.port.bounds_of(res.group_index)
+                if after_bounds is not None:
+                    real_w = max(need_w, after_bounds.right + MARGIN)
+                    real_h = max(need_h, after_bounds.bottom + MARGIN)
+                    if real_w > need_w + 0.5 or real_h > need_h + 0.5:
+                        self.port.ensure_page_size(real_w, real_h)
+
+        self._emit("fixing")
+        self._emit("verifying")
+        try:
+            rep.checks = self.checker(units, self.port.export_cdxml(), frags_before)
+        except ChemDrawError as e:
+            rep.checks = [dict(status="unverified", detail=str(e)) for _ in units]
         self.port.bring_to_front()
         rep.elapsed = time.monotonic() - t0
         return rep

@@ -4,7 +4,9 @@ cdxml_to_molblocks 是纯 Python（可单独测试）：解析我们自己生成
 楔形/虚线键按 MolBlock 约定（窄端在前）。compare 用 RDKit 读 MolBlock——和读 .mol 文件走同一条
 RDKit 路径（含楔形键 → 手性、坐标 → 双键 E/Z 的识别）。这样检查的是最终写出的文件，而不是中间变量。"""
 from __future__ import annotations
+import re
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
 
 _SYMBOLS = ("H He Li Be B C N O F Ne Na Mg Al Si P S Cl Ar K Ca Sc Ti V Cr Mn Fe Co Ni Cu Zn Ga Ge As Se Br Kr "
             "Rb Sr Y Zr Nb Mo Tc Ru Rh Pd Ag Cd In Sn Sb Te I Xe Cs Ba La Ce Pr Nd Pm Sm Eu Gd Tb Dy Ho Er Tm Yb Lu "
@@ -85,4 +87,148 @@ def compare(expected_smiles: str, molblock: str) -> dict:
         return dict(status="stereo_mismatch", expected=e, got=g,
                     detail="平面结构一致，但立体构型不一致（可能画成了对映体/异构体）")
     return dict(status="mismatch", expected=e, got=g, detail="读回的结构与期望不一致")
+
+
+_SITE_RE = re.compile(r"^(?:R\d*|R'+|X|Ar|\*)$")
+_SITE_NODE_TYPES = frozenset({"GenericNickname", "Unspecified", "Variable", "ExternalConnectionPoint"})
+
+
+@dataclass
+class CoreParse:
+    """从选区或文档 CDXML 解析出的母核信息。"""
+    molblock: str
+    sites: dict[int, str] = field(default_factory=dict)
+    site_order: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def _node_text(node: ET.Element) -> str:
+    parts: list[str] = []
+    for t in node.findall("t"):
+        runs = [s.text or "" for s in t.findall("s")]
+        if runs:
+            parts.append("".join(runs))
+        elif t.text:
+            parts.append(t.text)
+    return "".join(parts).strip()
+
+
+def _detect_site_label(node: ET.Element) -> str | None:
+    txt = _node_text(node)
+    node_type = (node.get("NodeType") or "").strip()
+    gn = (node.get("GenericNickname") or "").strip()
+    if node_type in _SITE_NODE_TYPES:
+        cand = gn or txt
+        if not cand and node_type == "ExternalConnectionPoint":
+            cand = "*"
+        return cand or "R"
+    if gn:
+        return gn
+    if txt and _SITE_RE.match(txt):
+        return txt
+    return None
+
+
+def _frag_to_core(frag: ET.Element) -> tuple[str, dict[int, str], list[str]]:
+    idx: dict[str, int] = {}
+    atoms: list[tuple[float, float, str]] = []
+    charges: list[int] = []
+    rgps: list[tuple[int, int]] = []
+    sites: dict[int, str] = {}
+    site_order: list[str] = []
+
+    for n in frag.findall("n"):
+        site_label = _detect_site_label(n)
+        if site_label is None and n.find("fragment") is not None:
+            raise ValueError(
+                "母核包含未展开的缩写基团（Nickname），请先在 ChemDraw 中执行 Structure → Expand Label 展开后再试，或直接提供母核 SMILES。"
+            )
+        p_attr = n.get("p") or "0 0"
+        x, y = (float(v) for v in p_attr.split()[:2])
+        idx[n.get("id")] = len(atoms) + 1
+        if site_label is not None:
+            rgp_id = len(rgps) + 1
+            atoms.append((x / _SCALE, -y / _SCALE, "R#"))
+            charges.append(0)
+            rgps.append((len(atoms), rgp_id))
+            sites[rgp_id] = site_label
+            if site_label not in site_order:
+                site_order.append(site_label)
+        else:
+            z = int(n.get("Element", "6"))
+            if z < 1 or z > len(_SYMBOLS):
+                raise ValueError(f"unsupported element number {z}")
+            atoms.append((x / _SCALE, -y / _SCALE, _SYMBOLS[z - 1]))
+            charges.append(int(n.get("Charge", "0")))
+
+    bonds = []
+    for b in frag.findall("b"):
+        a_id, b_id = b.get("B"), b.get("E")
+        if a_id not in idx or b_id not in idx:
+            continue
+        flag, swap = _WEDGE.get(b.get("Display", ""), (0, False))
+        if swap:
+            a_id, b_id = b_id, a_id
+        order = b.get("Order", "1")
+        o = 4 if order == "1.5" else int(float(order))
+        bonds.append((idx[a_id], idx[b_id], o, flag))
+
+    lines = [
+        "",
+        "  chemchat core",
+        "",
+        f"{len(atoms):3d}{len(bonds):3d}  0  0  1  0  0  0  0  0999 V2000",
+    ]
+    for x, y, sym in atoms:
+        lines.append(f"{x:10.4f}{y:10.4f}{0.0:10.4f} {sym:<3} 0  0  0  0  0  0  0  0  0  0  0  0")
+    for a, b, o, s_ in bonds:
+        lines.append(f"{a:3d}{b:3d}{o:3d}{s_:3d}")
+    chg = [(i + 1, c) for i, c in enumerate(charges) if c]
+    for k in range(0, len(chg), 8):
+        part = chg[k:k + 8]
+        lines.append(f"M  CHG{len(part):3d}" + "".join(f" {i:3d} {c:3d}" for i, c in part))
+    for k in range(0, len(rgps), 8):
+        part = rgps[k:k + 8]
+        lines.append(f"M  RGP{len(part):3d}" + "".join(f" {a_idx:3d} {rgp_id:3d}" for a_idx, rgp_id in part))
+    lines.append("M  END")
+    return "\n".join(lines) + "\n", sites, site_order
+
+
+def cdxml_to_core(xml: str) -> CoreParse:
+    """解析含 R/R1/R2/X/Ar/* 替换位点的母核 CDXML 为带 M  RGP 的 V2000 MolBlock。"""
+    root = ET.fromstring(xml)
+    frags = top_fragments(root)
+    if not frags:
+        raise ValueError("选区中未找到有效的化学结构")
+    if len(frags) == 1:
+        mb, sites, site_order = _frag_to_core(frags[0])
+        return CoreParse(molblock=mb, sites=sites, site_order=site_order)
+
+    first_valid: tuple[str, dict[int, str], list[str]] | None = None
+    first_err: Exception | None = None
+    for frag in frags:
+        try:
+            parsed = _frag_to_core(frag)
+        except ValueError as e:
+            if first_err is None:
+                first_err = e
+            continue
+        if first_valid is None:
+            first_valid = parsed
+        if parsed[1]:
+            return CoreParse(
+                molblock=parsed[0],
+                sites=parsed[1],
+                site_order=parsed[2],
+                warnings=["选区包含多个结构，已自动选用首个含替换位点的结构作为母核"],
+            )
+    if first_valid is not None:
+        return CoreParse(
+            molblock=first_valid[0],
+            sites=first_valid[1],
+            site_order=first_valid[2],
+            warnings=["选区包含多个结构，已自动选用第一个结构"],
+        )
+    assert first_err is not None
+    raise first_err
 
