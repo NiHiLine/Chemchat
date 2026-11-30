@@ -200,12 +200,38 @@ def _is_distorted(mol, threshold: float = 1.20) -> bool:
     return (max(lens) / min(lens)) > threshold
 
 
-def depict(smiles: str, name: str = "", sub: str = "", align_backbone: bool = True, ref=None,
-           bond_length: float = BOND_LEN) -> Depiction:
-    mol = Chem.MolFromSmiles(smiles)
-    if mol is None:
-        raise ValueError(f"invalid SMILES: {smiles}")
+def _has_clash(mol, threshold: float = 0.50) -> bool:
+    """检查 2D 坐标中非直接成键的重原子间是否存在严重碰撞（基于 1.5 Å 键长基准）。"""
+    if mol.GetNumConformers() == 0 or mol.GetNumBonds() == 0:
+        return False
+    conf = mol.GetConformer()
+    n = mol.GetNumAtoms()
+    bonded = set()
+    for b in mol.GetBonds():
+        i, j = b.GetBeginAtomIdx(), b.GetEndAtomIdx()
+        bonded.add((min(i, j), max(i, j)))
+    pts = [(conf.GetAtomPosition(i).x, conf.GetAtomPosition(i).y) for i in range(n)]
+    thr2 = threshold * threshold
+    for i in range(n):
+        if mol.GetAtomWithIdx(i).GetAtomicNum() <= 1:
+            continue
+        xi, yi = pts[i]
+        for j in range(i + 1, n):
+            if mol.GetAtomWithIdx(j).GetAtomicNum() <= 1:
+                continue
+            if (i, j) in bonded:
+                continue
+            dx, dy = xi - pts[j][0], yi - pts[j][1]
+            if dx * dx + dy * dy < thr2:
+                return True
+    return False
 
+
+def depict_mol(mol: Chem.Mol, name: str = "", sub: str = "", align_backbone: bool = True, ref=None,
+               bond_length: float = BOND_LEN, coord_map: dict | None = None,
+               check_clash: bool = False, fallback_on_distort: bool = True) -> Depiction:
+    """从 RDKit Mol 生成 2D 坐标与 Mol2D（支持外部传入 coord_map 固定母核朝向）。"""
+    mol = Chem.Mol(mol)
     # 显式标出醛基氢原子（IUPAC/ACS 1996 规范：醛基端部显式画出 H，避免与羰基混淆）
     try:
         ald_matches = mol.GetSubstructMatches(Chem.MolFromSmarts("[CH1](=O)"))
@@ -214,29 +240,31 @@ def depict(smiles: str, name: str = "", sub: str = "", align_backbone: bool = Tr
     except Exception:
         pass
 
-    coord_map = {}
-    if align_backbone:
+    cmap = dict(coord_map) if coord_map else {}
+    if not cmap and align_backbone:
         m = mol.GetSubstructMatch(_BACKBONE)
         if m:
-            coord_map = {idx: Point2D(*xy) for idx, xy in zip(m, _TEMPLATE)}
-    if not coord_map and ref is not None:
+            cmap = {idx: Point2D(*xy) for idx, xy in zip(m, _TEMPLATE)}
+    if not cmap and ref is not None:
         try:
-            coord_map = _mcs_coordmap(mol, ref)
+            cmap = _mcs_coordmap(mol, ref)
         except Exception:
-            coord_map = {}
+            cmap = {}
     try:
-        _depict(mol, coord_map)
+        _depict(mol, cmap)
     except Exception:
         mol.RemoveAllConformers()
         rdDepictor.Compute2DCoords(mol)
 
-    # 约束对齐若导致键长严重畸变（如多环芳烃部分匹配导致的拉伸环），抛弃约束并退回纯净布局
-    if coord_map and _is_distorted(mol):
+    # 约束对齐若导致键长严重畸变或重原子碰撞，按配置回退或抛弃约束
+    if cmap and (_is_distorted(mol) or (check_clash and _has_clash(mol))):
+        if not fallback_on_distort:
+            raise ValueError("coord_map_distorted_or_clashed")
         mol.RemoveAllConformers()
         _depict(mol, {})
-        coord_map = {}
+        cmap = {}
 
-    if not coord_map:
+    if not cmap:
         try:
             rdDepictor.StraightenDepiction(mol)
         except Exception:
@@ -277,4 +305,13 @@ def depict(smiles: str, name: str = "", sub: str = "", align_backbone: bool = Tr
         bonds.append(Bond2D(i, j, order, stereo))
     separate_fragments(atoms, bonds)              # 盐/多片段：各片段水平排开，避免叠在一起
     return Depiction(Mol2D(atoms, bonds, name=name, sub=sub), rd_copy)
+
+
+def depict(smiles: str, name: str = "", sub: str = "", align_backbone: bool = True, ref=None,
+           bond_length: float = BOND_LEN, coord_map: dict | None = None) -> Depiction:
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        raise ValueError(f"invalid SMILES: {smiles}")
+    return depict_mol(mol, name=name, sub=sub, align_backbone=align_backbone, ref=ref,
+                      bond_length=bond_length, coord_map=coord_map)
 

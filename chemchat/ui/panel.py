@@ -198,8 +198,12 @@ class Panel:
         self.entry.bind("<Up>", self._on_history_up)
         self.entry.bind("<Down>", self._on_history_down)
         self.entry.bind("<Button-1>", lambda e: r.focus_force())          # 无边框窗口默认拿不到键盘焦点
-        r.bind("<Control-z>", lambda e: self._on_undo())
-        r.bind("<Control-Z>", lambda e: self._on_undo())
+        r.bind("<Control-z>", self._on_ctrl_z)
+        r.bind("<Control-Z>", self._on_ctrl_z)
+        r.bind("<Control-y>", self._on_ctrl_redo)
+        r.bind("<Control-Y>", self._on_ctrl_redo)
+        r.bind("<Control-Shift-z>", self._on_ctrl_redo)
+        r.bind("<Control-Shift-Z>", self._on_ctrl_redo)
         r.bind("<Control-l>", lambda e: (self.clear_input(), self.show_message("", "none")))
         r.bind("<Control-L>", lambda e: (self.clear_input(), self.show_message("", "none")))
         self.send_btn = tk.Button(self.body, text="发送 ↗", command=self._on_send, bg=DARK, fg="white",
@@ -314,7 +318,8 @@ class Panel:
     def open_menu(self):
         m = tk.Menu(self.root, tearoff=0)
         m.add_command(label="读取当前选区", command=self._on_read_selection)
-        m.add_command(label="撤销上一步", command=self._on_undo)
+        m.add_command(label="撤销上一步 (Ctrl+Z)", command=self._on_undo)
+        m.add_command(label="重做下一步 (Ctrl+Y)", command=self._on_redo)
         m.add_command(label="设置…", command=self.open_settings)
         m.add_command(label="打开输出文件夹", command=self._open_output)
         m.add_command(label="退出", command=self.quit)
@@ -324,6 +329,22 @@ class Panel:
     def _on_undo(self):
         if self.controller:
             self.controller.undo()
+
+    def _on_redo(self):
+        if self.controller:
+            self.controller.redo()
+
+    def _on_ctrl_z(self, _=None):
+        if not self.get_input().strip():
+            self._on_undo()
+            return "break"
+        return None
+
+    def _on_ctrl_redo(self, _=None):
+        if not self.get_input().strip():
+            self._on_redo()
+            return "break"
+        return None
 
     def _on_read_selection(self):
         if self.controller:

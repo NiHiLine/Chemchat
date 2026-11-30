@@ -57,6 +57,29 @@ def write_reaction_file_mode(scheme, opts: RenderOptions, out_dir: str,
     return str(path), xml
 
 
+def write_scope_file_mode(units: list[Unit], opts: RenderOptions, out_dir: str,
+                          *, cols: int | None = None, title: str = "",
+                          font_size: float = 10.0, page=PAGE) -> tuple[str, str]:
+    """底物拓展表离线兜底：生成整表 .cdxml 并返回 (文件路径, CDXML 文本)。"""
+    from .scope import build_scope_cdxml
+    xml, _ = build_scope_cdxml(
+        units,
+        page_w=page[0],
+        page_h=page[1],
+        cols=cols,
+        origin_y=MARGIN,
+        font_size=font_size,
+        native_labels=opts.native_labels,
+        style=getattr(opts, "style", None),
+        title=title,
+    )
+    d = pathlib.Path(out_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / f"ChemChat_{datetime.datetime.now():%Y%m%d_%H%M%S}.cdxml"
+    path.write_text(xml, encoding="utf-8")
+    return str(path), xml
+
+
 def open_with_default_app(path: str) -> bool:
     """没有 COM 时的最后手段：交给系统用默认程序（通常就是 ChemDraw）打开。"""
     try:

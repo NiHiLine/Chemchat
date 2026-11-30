@@ -326,3 +326,161 @@ def style_format_from_plan(plan: dict) -> StyleFormatIR | None:
     if plan.get("action") == "format_style":
         return StyleFormatIR.from_dict(plan)
     return None
+
+
+SCOPE_COMBINATIONS: tuple[str, ...] = ("zip", "product")
+SCOPE_ON_INVALID: tuple[str, ...] = ("skip", "abort")
+_SCOPE_LABEL_RE = re.compile(r"^(?:.*[A-Za-z]+|.*\d+)$")
+
+
+@dataclass
+class SubstrateScopeIR:
+    """底物拓展表批量生成中间表示。"""
+
+    core_smiles: str = ""
+    use_selection: bool = True
+    substituents: list[str] | dict[str, list[str]] = field(default_factory=list)
+    replace_group: str = ""
+    combination: str | None = None
+    columns: int | None = None
+    label_start: str = "3a"
+    yield_placeholder: str = "XX% yield"
+    yields: list[str] = field(default_factory=list)
+    show_substituent: bool | None = None
+    show_ee: bool = False
+    on_invalid: str = "skip"
+    title: str = ""
+    style: str = ""
+
+    def validate(self) -> None:
+        if not isinstance(self.core_smiles, str):
+            raise IRValidationError(f"core_smiles 必须为字符串，收到 {type(self.core_smiles).__name__}")
+        self.core_smiles = self.core_smiles.strip()
+        self.use_selection = bool(self.use_selection)
+        if not isinstance(self.replace_group, str):
+            raise IRValidationError("replace_group 必须为字符串")
+        self.replace_group = self.replace_group.strip()
+
+        if isinstance(self.substituents, list):
+            cleaned = [str(x).strip() for x in self.substituents if isinstance(x, str) and x.strip()]
+            if not cleaned or len(cleaned) != len(self.substituents):
+                raise IRValidationError("substituents 列表不能为空且每项须为非空字符串")
+            self.substituents = cleaned
+        elif isinstance(self.substituents, dict):
+            if not self.substituents:
+                raise IRValidationError("substituents 字典不能为空")
+            cleaned_dict: dict[str, list[str]] = {}
+            for k, v in self.substituents.items():
+                if not isinstance(k, str) or not k.strip():
+                    raise IRValidationError("substituents 字典键必须为非空位点名")
+                if not isinstance(v, list) or not v:
+                    raise IRValidationError(f"位点 {k!r} 的取代基列表不能为空")
+                vals = [str(x).strip() for x in v if isinstance(x, str) and x.strip()]
+                if len(vals) != len(v):
+                    raise IRValidationError(f"位点 {k!r} 包含空取代基")
+                cleaned_dict[k.strip()] = vals
+            self.substituents = cleaned_dict
+        else:
+            raise IRValidationError(f"substituents 必须为列表或字典，收到 {type(self.substituents).__name__}")
+
+        if self.combination is not None:
+            if not isinstance(self.combination, str):
+                raise IRValidationError(f"combination 必须为字符串或 None，收到 {type(self.combination).__name__}")
+            comb = self.combination.strip().lower()
+            if not comb:
+                self.combination = None
+            elif comb not in SCOPE_COMBINATIONS:
+                raise IRValidationError(f"不支持的 combination {self.combination!r}，可选值：{', '.join(SCOPE_COMBINATIONS)}")
+            else:
+                self.combination = comb
+
+        if self.columns is not None:
+            if isinstance(self.columns, bool) or not isinstance(self.columns, int) or self.columns < 1:
+                raise IRValidationError(f"columns 必须为正整数，收到 {self.columns!r}")
+
+        if not isinstance(self.label_start, str) or not self.label_start.strip():
+            raise IRValidationError("label_start 不能为空")
+        self.label_start = self.label_start.strip()
+        if not _SCOPE_LABEL_RE.match(self.label_start):
+            raise IRValidationError(f"不支持的编号起始格式 {self.label_start!r}（示例：3a, 1, S1）")
+
+        if not isinstance(self.yield_placeholder, str):
+            raise IRValidationError("yield_placeholder 必须为字符串")
+        self.yield_placeholder = self.yield_placeholder.strip()
+        if not isinstance(self.yields, list):
+            raise IRValidationError("yields 必须为列表")
+        self.yields = [str(x).strip() for x in self.yields if str(x).strip()]
+        if self.show_substituent is not None:
+            self.show_substituent = bool(self.show_substituent)
+        self.show_ee = bool(self.show_ee)
+
+        if not isinstance(self.on_invalid, str):
+            raise IRValidationError("on_invalid 必须为字符串")
+        oi = self.on_invalid.strip().lower() or "skip"
+        if oi not in SCOPE_ON_INVALID:
+            raise IRValidationError(f"不支持的 on_invalid {self.on_invalid!r}，可选值：{', '.join(SCOPE_ON_INVALID)}")
+        self.on_invalid = oi
+
+        self.title = str(self.title or "").strip()
+        self.style = str(self.style or "").strip()
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "SubstrateScopeIR":
+        if not isinstance(d, dict):
+            raise IRValidationError(f"SubstrateScopeIR 必须为字典，收到 {type(d).__name__}")
+        raw_cols = d.get("columns")
+        if raw_cols is not None and not isinstance(raw_cols, (int, bool)):
+            try:
+                raw_cols = int(raw_cols)
+            except (TypeError, ValueError) as e:
+                raise IRValidationError(f"columns 必须为正整数，收到 {d.get('columns')!r}") from e
+        yp = d.get("yield_placeholder")
+        raw_yields = d.get("yields")
+        raw_show_sub = d.get("show_substituent")
+        ir = cls(
+            core_smiles=str(d.get("core_smiles") or ""),
+            use_selection=bool(d.get("use_selection", True)),
+            substituents=d.get("substituents") if d.get("substituents") is not None else [],
+            replace_group=str(d.get("replace_group") or ""),
+            combination=d.get("combination"),
+            columns=raw_cols,
+            label_start=str(d.get("label_start") or "3a"),
+            yield_placeholder="XX% yield" if yp is None else str(yp),
+            yields=list(raw_yields) if isinstance(raw_yields, list) else [],
+            show_substituent=None if raw_show_sub is None else bool(raw_show_sub),
+            show_ee=bool(d.get("show_ee", False)),
+            on_invalid=str(d.get("on_invalid") or "skip"),
+            title=str(d.get("title") or ""),
+            style=str(d.get("style") or ""),
+        )
+        ir.validate()
+        return ir
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "core_smiles": self.core_smiles,
+            "use_selection": self.use_selection,
+            "substituents": self.substituents,
+            "replace_group": self.replace_group,
+            "combination": self.combination,
+            "columns": self.columns,
+            "label_start": self.label_start,
+            "yield_placeholder": self.yield_placeholder,
+            "yields": list(self.yields),
+            "show_substituent": self.show_substituent,
+            "show_ee": self.show_ee,
+            "on_invalid": self.on_invalid,
+            "title": self.title,
+            "style": self.style,
+        }
+
+
+def scope_from_plan(plan: dict) -> SubstrateScopeIR | None:
+    """从 agent.plan() 输出字典中提取 SubstrateScopeIR。"""
+    if not isinstance(plan, dict):
+        return None
+    if isinstance(plan.get("generate_scope"), dict):
+        return SubstrateScopeIR.from_dict(plan["generate_scope"])
+    if plan.get("action") == "generate_scope":
+        return SubstrateScopeIR.from_dict(plan)
+    return None

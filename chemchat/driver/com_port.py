@@ -309,15 +309,32 @@ class ComPort(ChemDrawPort):
         self._run(f)
 
     def ensure_page_size(self, needed_w: float, needed_h: float) -> tuple[int, int]:
-        """根据内容所需的宽高，确保 ChemDraw 文档页面数足够（扩大 NumPagesWide / NumPagesHigh）。返回 (wp, hp)。"""
+        """根据内容所需的宽高，确保 ChemDraw 文档画布足够（兼容 Pages 与 Poster 双模式）。返回 (wp, hp)。"""
         def f():
             doc = self._find_doc()
             try:
                 import math
-                cur_wp = max(1, int(getattr(doc, "NumPagesWide", 1)))
-                cur_hp = max(1, int(getattr(doc, "NumPagesHigh", 1)))
-                doc_w = float(getattr(doc, "Width", 540.0))
-                doc_h = float(getattr(doc, "Height", 720.0))
+                drawing_space = int(getattr(doc, "DrawingSpace", 0) or 0)
+                cur_wp = max(1, int(getattr(doc, "NumPagesWide", 1) or 1))
+                cur_hp = max(1, int(getattr(doc, "NumPagesHigh", 1) or 1))
+                doc_w = float(getattr(doc, "Width", 540.0) or 540.0)
+                doc_h = float(getattr(doc, "Height", 720.0) or 720.0)
+
+                if drawing_space == 1:
+                    # Poster 模式：NumPagesWide/High 写操作会被忽略，需直接扩展 doc.Width / doc.Height
+                    base_w = doc_w / cur_wp if cur_wp > 0 else 540.0
+                    base_h = doc_h / cur_hp if cur_hp > 0 else 720.0
+                    if needed_w > doc_w:
+                        doc.Width = float(math.ceil(needed_w))
+                    if needed_h > doc_h:
+                        doc.Height = float(math.ceil(needed_h))
+                    final_w = float(getattr(doc, "Width", doc_w) or doc_w)
+                    final_h = float(getattr(doc, "Height", doc_h) or doc_h)
+                    return (
+                        max(1, int(math.ceil(final_w / base_w))) if base_w > 0 else cur_wp,
+                        max(1, int(math.ceil(final_h / base_h))) if base_h > 0 else cur_hp,
+                    )
+
                 single_w = doc_w / cur_wp if cur_wp > 0 else 540.0
                 single_h = doc_h / cur_hp if cur_hp > 0 else 720.0
 
@@ -333,7 +350,7 @@ class ComPort(ChemDrawPort):
                     doc.NumPagesHigh = target_hp
                 return (int(doc.NumPagesWide), int(doc.NumPagesHigh))
             except Exception as e:                                        # noqa: BLE001
-                _LOG.debug("ensure_page_size 调整失败，回退 (1, 1): %s", e)
+                _LOG.warning("ensure_page_size 调整失败，回退 (1, 1): %s", e)
                 return (1, 1)
         return self._run(f)
 

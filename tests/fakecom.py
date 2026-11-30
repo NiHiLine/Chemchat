@@ -18,6 +18,7 @@
    假对象必须和真实接口的"形状"一致，否则测试只是在验证我自己的假设。
 """
 import copy
+import math
 import re
 import xml.etree.ElementTree as ET
 
@@ -156,15 +157,58 @@ class FakeDoc:
         self.Objects = FakeObjects(self)
         self.Groups = _Groups(self)
         self.Atoms = _Count(self._atom_count)
-        self.NumPagesWide = 1
-        self.NumPagesHigh = 1
-        self.Width = 540.0
-        self.Height = 720.0
+        self._num_pages_wide = 1
+        self._num_pages_high = 1
+        self._width = float(app.page[0])
+        self._height = float(app.page[1])
+        self.DrawingSpace = int(getattr(app, "drawing_space", 0))
         self._stale = 0
         self._last = (0, 0)
         self.selected_xml = None
         self._root_attrs: dict[str, str] = {}
         self._fonttable: ET.Element | None = None
+
+    @property
+    def NumPagesWide(self):
+        return self._num_pages_wide
+
+    @NumPagesWide.setter
+    def NumPagesWide(self, val):
+        if self.DrawingSpace == 1:
+            return
+        self._num_pages_wide = max(1, int(val))
+        self._width = float(self.app.page[0]) * self._num_pages_wide
+
+    @property
+    def NumPagesHigh(self):
+        return self._num_pages_high
+
+    @NumPagesHigh.setter
+    def NumPagesHigh(self, val):
+        if self.DrawingSpace == 1:
+            return
+        self._num_pages_high = max(1, int(val))
+        self._height = float(self.app.page[1]) * self._num_pages_high
+
+    @property
+    def Width(self):
+        return self._width
+
+    @Width.setter
+    def Width(self, val):
+        self._width = float(val)
+        if self.DrawingSpace == 1:
+            self._num_pages_wide = max(1, int(math.ceil(self._width / float(self.app.page[0]))))
+
+    @property
+    def Height(self):
+        return self._height
+
+    @Height.setter
+    def Height(self, val):
+        self._height = float(val)
+        if self.DrawingSpace == 1:
+            self._num_pages_high = max(1, int(math.ceil(self._height / float(self.app.page[1]))))
 
     @property
     def Selection(self):
@@ -249,8 +293,16 @@ class FakeDoc:
         self._mutated()
 
     def _export(self):
-        page = ET.Element("page", BoundingBox=f"0 0 {self.app.page[0]} {self.app.page[1]}",
-                          WidthPages="1", HeightPages="1")
+        attrs = {
+            "BoundingBox": f"0 0 {self._width:g} {self._height:g}",
+            "WidthPages": str(self._num_pages_wide),
+            "HeightPages": str(self._num_pages_high),
+        }
+        if self.DrawingSpace == 1:
+            attrs["Width"] = f"{self._width:g}"
+            attrs["Height"] = f"{self._height:g}"
+            attrs["DrawingSpace"] = "poster"
+        page = ET.Element("page", attrs)
         for g in self.groups:
             page.append(copy.deepcopy(g.el))
         root = ET.Element("CDXML", dict(self._root_attrs))
@@ -296,8 +348,9 @@ class FakeApp:
     def __init__(self, *, supported_mimes=("text/xml",), recenter=None, stale_reads=0, active_none=0,
                  move_sign=(1, 1), inflate=0.0, put_error=None, move_noop=False, bounds_missing=False,
                  page=(540, 720), preload_cdxml=None, doc_name="Untitled Document", counts_broken=False,
-                 tuple_ids=False, version_error=False):
+                 tuple_ids=False, version_error=False, drawing_space=0):
         self.counts_broken, self.tuple_ids, self.version_error = counts_broken, tuple_ids, version_error
+        self.drawing_space = drawing_space
         self.supported_mimes = set(supported_mimes)
         self.recenter, self.stale_reads, self._active_none = recenter, stale_reads, active_none
         self.move_sign, self.inflate, self.put_error = move_sign, inflate, put_error
