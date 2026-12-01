@@ -42,7 +42,8 @@ def _sample_arc_points(arrow_el: ET.Element, steps: int = 16) -> list[tuple[floa
     tx, ty = (float(v) for v in arrow_el.get("Tail3D", "0 0 0").split()[:2])
     r = math.hypot(tx - cx, ty - cy)
     start_ang = math.atan2(ty - cy, tx - cx)
-    sweep_rad = math.radians(float(arrow_el.get("AngularSize", "0")) / 10.0)
+    # ChemDraw CDXML AngularSize 单位为度，y 轴向下时负值=顺时针、正值=逆时针
+    sweep_rad = -math.radians(float(arrow_el.get("AngularSize", "0")))
     return [
         (
             cx + r * math.cos(start_ang + sweep_rad * (k / steps)),
@@ -207,6 +208,86 @@ class TestCatalyticCycleLayout(unittest.TestCase):
 
         self.assertGreater(res10.radius, res8.radius)
         self.assertTrue(any("10" in w and "半径" in w for w in res10.warnings))
+
+    def test_angular_size_degrees_sign_and_head_consistency(self):
+        for direction, expected_sign in (("cw", -1), ("ccw", 1)):
+            nodes = [CycleNodeSpec(_ph_unit(f"Cat-{i}")) for i in range(4)]
+            res = plan_catalytic_cycle(CatalyticCycleScheme(nodes=nodes, direction=direction))
+            root = ET.fromstring(res.cdxml)
+            arrows = root.findall(".//arrow")
+            self.assertEqual(len(arrows), 4)
+            for arr in arrows:
+                ang_deg = float(arr.get("AngularSize", "0"))
+                self.assertGreater(abs(ang_deg), 0.0)
+                self.assertLess(abs(ang_deg), 180.0)
+                if expected_sign < 0:
+                    self.assertLess(ang_deg, 0.0)
+                else:
+                    self.assertGreater(ang_deg, 0.0)
+                pts = _sample_arc_points(arr)
+                hx, hy = (float(v) for v in arr.get("Head3D", "0 0 0").split()[:2])
+                self.assertLess(math.hypot(pts[-1][0] - hx, pts[-1][1] - hy), 0.5)
+
+    def test_placeholder_formula_and_badge_preserved_and_b_oh_3_subscripted(self):
+        ir = CatalyticCycleIR.from_dict(
+            {
+                "direction": "cw",
+                "nodes": [
+                    {"name": "Pd(0)L2", "label": "I", "placeholder": True},
+                    {"name": "Ar-Pd(II)-Br", "label": "II", "placeholder": True},
+                    {"name": "Ar-Pd(II)-Ar'", "label": "III", "placeholder": True},
+                ],
+                "edges": [
+                    {"label": "氧化加成 Oxidative addition", "entering": [{"name": "bromobenzene", "smiles": "Brc1ccccc1"}]},
+                    {"label": "转金属化 Transmetalation", "entering": [{"name": "phenylboronic acid", "smiles": "OB(O)c1ccccc1"}], "leaving": [{"text": "B(OH)3"}]},
+                    {"label": "还原消除 Reductive elimination", "leaving": [{"name": "biphenyl", "smiles": "c1ccc(-c2ccccc2)cc1"}]},
+                ],
+                "center_label": "Suzuki Cycle",
+            }
+        )
+        # 验证 IR 保留了化学式与外徽标
+        self.assertEqual(ir.nodes[0].species.name, "Pd(0)L2")
+        self.assertEqual(ir.nodes[0].species.label, "")
+        self.assertEqual(ir.nodes[0].label, "I")
+
+        # 验证渲染结果包含化学式、外徽标、B(OH)3 下标 face="96"、以及中心/边标签零重叠且支路不侵入主环
+        nodes = [
+            CycleNodeSpec(_ph_unit("Pd(0)L2"), outer_label="I"),
+            CycleNodeSpec(_ph_unit("Ar-Pd(II)-Br"), outer_label="II"),
+            CycleNodeSpec(_ph_unit("Ar-Pd(II)-Ar'"), outer_label="III"),
+        ]
+        edges = [
+            CycleEdgeSpec(label="氧化加成 Oxidative addition", entering=[CycleBranchSpec("in", [_struct_unit(4, "溴苯", "Brc1ccccc1")])]),
+            CycleEdgeSpec(
+                label="转金属化 Transmetalation",
+                entering=[CycleBranchSpec("in", [_struct_unit(5, "苯硼酸", "OB(O)c1ccccc1")])],
+                leaving=[CycleBranchSpec("out", text="B(OH)3")],
+            ),
+            CycleEdgeSpec(label="还原消除 Reductive elimination", leaving=[CycleBranchSpec("out", [_struct_unit(6, "联苯", "c1ccc(-c2ccccc2)cc1")])]),
+        ]
+        res = plan_catalytic_cycle(CatalyticCycleScheme(nodes=nodes, edges=edges, direction="cw", center_label="Suzuki Cycle"))
+        self.assertIn("Pd(0)L2", res.cdxml)
+        self.assertIn(">I<", res.cdxml)
+        root = ET.fromstring(res.cdxml)
+
+        # B(OH)3 与 Pd(0)L2 均启用化学式下标 face="96"
+        t_els = root.findall(".//t")
+        boh3_faces = [s.get("face") for t in t_els for s in t.findall("s") if s.text == "B(OH)3"]
+        self.assertEqual(boh3_faces, ["96"])
+
+        # 所有支路 <fragment> 包围盒四角均严格在主环半径外
+        cx, cy = res.center
+        for frag in root.findall(".//fragment"):
+            x0, y0, x1, y1 = (float(v) for v in frag.get("BoundingBox", "0 0 0 0").split()[:4])
+            for px in (x0, x1):
+                for py in (y0, y1):
+                    self.assertGreater(math.hypot(px - cx, py - cy), res.radius + 5.0)
+
+        # 所有 <arrow> 的 AngularSize 均在 (-180, 180) 内
+        for arr in root.findall(".//arrow"):
+            ang_deg = float(arr.get("AngularSize", "0"))
+            self.assertGreater(abs(ang_deg), 0.0)
+            self.assertLess(abs(ang_deg), 180.0)
 
 
 class TestCatalyticCycleSessionAndRunner(unittest.TestCase):

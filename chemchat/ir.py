@@ -1247,9 +1247,21 @@ class CycleNodeIR:
             outer_label = str(d.get("node_label") or d.get("label") or "").strip()
             outer_sub = str(d.get("oxidation_state") or d.get("sublabel") or "").strip()
         else:
-            sp = SpeciesIR.from_dict(d)
-            outer_label = str(d.get("node_label") or "").strip()
-            outer_sub = str(d.get("oxidation_state") or "").strip()
+            raw_name = str(d.get("name") or "").strip()
+            raw_label = str(d.get("label") or "").strip()
+            raw_smiles = str(d.get("smiles") or "").strip()
+            raw_sub = str(d.get("sublabel") or "").strip()
+            is_ph = bool(d.get("placeholder", False))
+            if not is_ph and not raw_smiles and raw_name and _METAL_OR_COMPLEX_RE.search(raw_name):
+                is_ph = True
+            if is_ph and raw_name and raw_label and raw_label != raw_name:
+                sp = SpeciesIR(name=raw_name, smiles=raw_smiles, label="", sublabel="", placeholder=True)
+                outer_label = str(d.get("node_label") or raw_label).strip()
+                outer_sub = str(d.get("oxidation_state") or raw_sub).strip()
+            else:
+                sp = SpeciesIR.from_dict(d)
+                outer_label = str(d.get("node_label") or "").strip()
+                outer_sub = str(d.get("oxidation_state") or "").strip()
         ir = cls(species=sp, label=outer_label, sublabel=outer_sub)
         ir.validate()
         return ir

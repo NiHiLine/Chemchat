@@ -2,7 +2,7 @@
 
 核心特性：
   - 3–8 节点顺/逆时针（cw / ccw）环形布局，12 点钟起始
-  - 基于节点最大包围盒与外偏移标签求解最小安全半径，杜绝结构重叠
+  - 基于节点最大包围盒、外偏移标签与边机理标注联合求解最小安全半径，杜绝重叠
   - 节点级自适应 Trim Angle（逐节点计算入射/出射裁剪角），防止弧形箭头刺入结构
   - 边中点外切支路箭头（entering / leaving / both）与径向外偏移物种标签
   - >8 节点自动放大安全半径并附带清晰提示
@@ -19,11 +19,12 @@ from .cdxml import _fmt, _fragment, _text_el
 from .ir import normalize_arrow_type, normalize_cycle_direction
 from .model import Rect
 from .prepare import Unit
-from .reactions import _condition_text_el, _format_chem_label, _wrap_cdxml
+from .reactions import _format_chem_label, _wrap_cdxml
 from .styles import StylePreset, get_style
 from .tidy import text_width
 
 MARGIN = 36.0
+_FORMULA_RE = re.compile(r"(?:[A-Z][a-z]?|\))\d")
 
 
 @dataclass
@@ -95,29 +96,84 @@ def cycle_drawn_units(scheme: CatalyticCycleScheme) -> list[Unit]:
     return units
 
 
-def _node_core_size(node: CycleNodeSpec, fs: float) -> tuple[float, float]:
-    """估算环上节点核心结构或占位符文本的包围盒尺寸 (w, h)。"""
+def _formula_text_el(
+    tid: int,
+    x: float,
+    y: float,
+    text: str,
+    fs: float,
+    *,
+    just: str = "Center",
+    bold: bool = False,
+) -> str:
+    """生成带化学式下标识别的文本 XML（支持 B(OH)3 / Pd(0)L2 / H2 等）。"""
+    has_formula = bool(_FORMULA_RE.search(text))
+    face = 96 if has_formula else (1 if bold else 0)
+    return _text_el(tid, x, y, text, fs, face=face, just=just)
+
+
+def _wrap_cycle_text(text: str, fs: float, max_w: float) -> list[str]:
+    """将较长的步骤机理或中心标签按中英分界与单词边界智能折行。"""
+    s = (text or "").strip()
+    if not s:
+        return []
+    if text_width(s, fs) <= max_w:
+        return [s]
+
+    # 若同时包含中文与英文单词，先按中英边界拆行
+    parts = re.split(r"(?<=[\u4e00-\u9fff])\s+(?=[A-Za-z])|(?<=[A-Za-z])\s+(?=[\u4e00-\u9fff])", s)
+    lines: list[str] = []
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        if text_width(part, fs) <= max_w:
+            lines.append(part)
+            continue
+        words = part.split()
+        if len(words) <= 1:
+            lines.append(part)
+            continue
+        cur = words[0]
+        for w in words[1:]:
+            cand = f"{cur} {w}"
+            if text_width(cand, fs) <= max_w:
+                cur = cand
+            else:
+                lines.append(cur)
+                cur = w
+        if cur:
+            lines.append(cur)
+    return lines
+
+
+def _node_display_and_outer(node: CycleNodeSpec) -> tuple[str, str, str]:
+    """返回 (占位符主显示文本, 环外主标签, 环外副标签)。"""
     u = node.unit
     if u.is_placeholder:
-        disp = _format_chem_label(u.name or u.query or "Species")
-        return max(38.0, text_width(disp, fs) + 12.0), fs + 12.0
+        if u.query and u.name and u.name != u.query and not node.outer_label:
+            main_disp = _format_chem_label(u.query)
+            outer_badge = _format_chem_label(u.name)
+        else:
+            main_disp = _format_chem_label(u.name or u.query or "Species")
+            outer_badge = _format_chem_label(node.outer_label)
+        sub = _format_chem_label(node.outer_sublabel)
+        if outer_badge == main_disp:
+            outer_badge = ""
+        return main_disp, outer_badge, sub
+    outer_badge = _format_chem_label(node.outer_label or u.name)
+    sub = _format_chem_label(node.outer_sublabel or u.mol.sub)
+    return "", outer_badge, sub
+
+
+def _node_core_size(node: CycleNodeSpec, fs: float) -> tuple[float, float]:
+    """估算环上节点核心结构或占位符文本的包围盒尺寸 (w, h)。"""
+    main_disp, _, _ = _node_display_and_outer(node)
+    u = node.unit
+    if u.is_placeholder:
+        return max(42.0, text_width(main_disp, fs) + 16.0), fs + 14.0
     bx0, by0, bx1, by1 = u.mol.bbox()
     return max(16.0, bx1 - bx0), max(16.0, by1 - by0)
-
-
-def _node_outer_texts(node: CycleNodeSpec) -> tuple[str, str]:
-    """返回环上节点的外偏移主标签与副标签。"""
-    u = node.unit
-    if node.outer_label:
-        lbl = _format_chem_label(node.outer_label)
-    elif not u.is_placeholder and u.name:
-        lbl = _format_chem_label(u.name)
-    else:
-        lbl = ""
-    sub = _format_chem_label(node.outer_sublabel or (u.mol.sub if not u.is_placeholder else ""))
-    if u.is_placeholder and lbl and lbl == _format_chem_label(u.name or u.query):
-        lbl = ""
-    return lbl, sub
 
 
 def _point_in_rect(x: float, y: float, r: Rect) -> bool:
@@ -133,10 +189,7 @@ def _compute_trim_angle(
     padded_box: Rect,
     max_delta: float,
 ) -> float:
-    """计算单个节点沿 dir_sign (+1/-1) 方向的最小安全裁剪角（弧度）。
-
-    保证从 theta + dir_sign * delta 出发的圆弧端点与整段圆弧均严格位于 padded_box 之外。
-    """
+    """计算单个节点沿 dir_sign (+1/-1) 方向的最小安全裁剪角（弧度）。"""
     step = 0.005
     prev_d = 0.0
     d = 0.0
@@ -188,7 +241,7 @@ def _curved_arrow_el(
     arrow_type: str,
     ids,
 ) -> list[str]:
-    """生成带 AngularSize / Center3D / MajorAxisEnd3D / MinorAxisEnd3D 的弧形 <arrow>。"""
+    """生成带 AngularSize（单位：度，正=CCW 负=CW）/ Center3D / MajorAxisEnd3D / MinorAxisEnd3D 的弧形 <arrow>。"""
     if arrow_type == "equilibrium":
         return (
             _single_curved_arrow(
@@ -244,14 +297,15 @@ def _single_curved_arrow(
     hy = cy + radius * math.sin(start_rad + sweep_rad)
     mx, my = cx + radius, cy
     nx, ny = cx, cy + radius
-    angular_size = int(round(math.degrees(sweep_rad) * 10.0))
+    # ChemDraw CDXML <arrow> AngularSize 单位为度（非 0.1 度），且在 y 轴向下坐标系中负值为顺时针、正值为逆时针
+    angular_deg = -math.degrees(sweep_rad)
     bb = _arc_bbox(cx, cy, radius, start_rad, sweep_rad, pad)
     return [
         (
             f'<arrow id="{next(ids)}" '
             f'BoundingBox="{_fmt(bb.left)} {_fmt(bb.top)} {_fmt(bb.right)} {_fmt(bb.bottom)}" '
             f'FillType="None" {head_attr} '
-            f'AngularSize="{angular_size}" '
+            f'AngularSize="{angular_deg:.1f}" '
             f'Head3D="{_fmt(hx)} {_fmt(hy)} 0.0" Tail3D="{_fmt(tx)} {_fmt(ty)} 0.0" '
             f'Center3D="{_fmt(cx)} {_fmt(cy)} 0.0" '
             f'MajorAxisEnd3D="{_fmt(mx)} {_fmt(my)} 0.0" '
@@ -268,6 +322,16 @@ def _text_rect(x: float, y: float, text: str, fs: float, just: str) -> Rect:
     if just == "Right":
         return Rect(x - w, y - h + 2.0, x, y + 2.0)
     return Rect(x - w / 2.0, y - h + 2.0, x + w / 2.0, y + 2.0)
+
+
+def _multiline_rect(x: float, cy: float, lines: list[str], fs: float, just: str) -> Rect:
+    w = max((text_width(ln, fs) for ln in lines), default=8.0)
+    h = len(lines) * (fs + 3.0)
+    if just == "Left":
+        return Rect(x, cy - h / 2.0, x + w, cy + h / 2.0)
+    if just == "Right":
+        return Rect(x - w, cy - h / 2.0, x, cy + h / 2.0)
+    return Rect(x - w / 2.0, cy - h / 2.0, x + w / 2.0, cy + h / 2.0)
 
 
 def _outer_label_placement(
@@ -307,39 +371,70 @@ def _rects_overlap(a: Rect, b: Rect, pad: float = 0.0) -> bool:
     )
 
 
-def _place_unit_at(
-    u: Unit,
-    cx: float,
-    cy: float,
-    fs: float,
-) -> tuple[Rect, str]:
-    """在绝对中心 (cx, cy) 构造节点或支路物种的矩形框与描述（占位符用文本，否则返回尺寸）。"""
-    if u.is_placeholder:
-        disp = _format_chem_label(u.name or u.query or "Species")
-        w = max(28.0, text_width(disp, fs) + 8.0)
-        h = fs + 8.0
-        return Rect(cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0), disp
-    bx0, by0, bx1, by1 = u.mol.bbox()
-    w = max(12.0, bx1 - bx0)
-    h = max(12.0, by1 - by0)
-    return Rect(cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0), ""
+def _rect_outside_circle(r: Rect, min_radius: float) -> bool:
+    for px in (r.left, r.right):
+        for py in (r.top, r.bottom):
+            if math.hypot(px, py) < min_radius:
+                return False
+    return True
 
 
-def _branch_species_size(br: CycleBranchSpec, fs: float) -> tuple[float, float]:
-    """估算单个支路（可能含多个物种或纯文本）的总包围盒尺寸 (w, h)。"""
+def _branch_species_size(br: CycleBranchSpec, fs: float, cfs: float) -> tuple[float, float]:
+    """估算单个支路（可能含多个物种+下方名称或纯文本）的总包围盒尺寸 (w, h)。"""
     if br.units:
         total_w = 0.0
         max_h = 0.0
         for idx, u in enumerate(br.units):
-            r, _ = _place_unit_at(u, 0.0, 0.0, fs)
-            total_w += r.width + (14.0 if idx < len(br.units) - 1 else 0.0)
-            max_h = max(max_h, r.height)
-            if not u.is_placeholder and u.name:
-                total_w = max(total_w, text_width(_format_chem_label(u.name), fs))
-                max_h += fs + 6.0
-        return max(24.0, total_w), max(16.0, max_h)
+            if u.is_placeholder:
+                disp = _format_chem_label(u.name or u.query or "Species")
+                uw = max(28.0, text_width(disp, fs) + 8.0)
+                uh = fs + 8.0
+            else:
+                bx0, by0, bx1, by1 = u.mol.bbox()
+                uw = max(14.0, bx1 - bx0)
+                uh = max(14.0, by1 - by0)
+                if u.name:
+                    uw = max(uw, text_width(_format_chem_label(u.name), cfs))
+                    uh += cfs + 8.0
+            total_w += uw + (14.0 if idx < len(br.units) - 1 else 0.0)
+            max_h = max(max_h, uh)
+        return max(26.0, total_w), max(18.0, max_h)
     txt = _format_chem_label(br.text)
-    return max(24.0, text_width(txt, fs) + 6.0), fs + 6.0
+    return max(26.0, text_width(txt, cfs) + 8.0), cfs + 8.0
+
+
+def _compute_edge_label_layout(
+    ux: float,
+    uy: float,
+    radius: float,
+    has_branches: bool,
+    elines: list[str],
+    cfs: float,
+) -> tuple[float, float, str, Rect]:
+    """计算边机理/条件标签的位置、对齐方式及包围盒。"""
+    lh = len(elines) * (cfs + 3.0)
+    if has_branches:
+        lr_dist = max(24.0, radius - 16.0)
+        if ux > 0.35:
+            just = "Right"
+            lx, ly = lr_dist * ux, lr_dist * uy
+        elif ux < -0.35:
+            just = "Left"
+            lx, ly = lr_dist * ux, lr_dist * uy
+        else:
+            just = "Center"
+            lx = lr_dist * ux
+            ly = lr_dist * uy - math.copysign(0.5 * lh + 8.0, uy if abs(uy) > 0.1 else 1.0)
+    else:
+        lr_dist = radius + 18.0
+        lx, ly = lr_dist * ux, lr_dist * uy
+        if abs(ux) < 0.35:
+            just = "Center"
+        elif ux > 0:
+            just = "Left"
+        else:
+            just = "Right"
+    return lx, ly, just, _multiline_rect(lx, ly, elines, cfs, just)
 
 
 def plan_catalytic_cycle(
@@ -372,12 +467,29 @@ def plan_catalytic_cycle(
     step_angle = 2.0 * math.pi / n
     angles = [theta_0 + s_dir * step_angle * i for i in range(n)]
 
+    node_displays = [_node_display_and_outer(nd) for nd in scheme.nodes]
     core_sizes = [_node_core_size(nd, fs) for nd in scheme.nodes]
-    outer_texts = [_node_outer_texts(nd) for nd in scheme.nodes]
     half_diags = [0.5 * math.hypot(w, h) for w, h in core_sizes]
 
+    center_lines = _wrap_cycle_text(scheme.center_label, fs, 115.0) if scheme.center_label else []
+    center_rect = _multiline_rect(0.0, 0.0, center_lines, fs, "Center") if center_lines else None
+
+    edge_lines_list: list[list[str]] = []
+    for edge in edges:
+        elines: list[str] = []
+        if edge.label:
+            elines.extend(_wrap_cycle_text(_format_chem_label(edge.label), cfs, 96.0))
+        for r in edge.reagents:
+            if r:
+                elines.extend(_wrap_cycle_text(_format_chem_label(r), cfs, 96.0))
+        edge_lines_list.append(elines)
+
+    has_edge_extras = any(e.label or e.reagents or e.entering or e.leaving for e in edges)
     g_arc = 44.0
-    r_floor = 85.0
+    r_floor = 115.0 if (has_edge_extras or center_lines) else 90.0
+    if center_rect is not None:
+        r_floor = max(r_floor, 0.5 * center_rect.width + 52.0)
+
     min_arc_len = 32.0
     if n > 8:
         warnings.append(
@@ -396,38 +508,29 @@ def plan_catalytic_cycle(
         radius = max(radius, need_r)
 
     trim_pad = 10.0
-    pair_pad = 10.0
+    pair_pad = 12.0
     delta_out = [0.0] * n
     delta_in = [0.0] * n
     core_boxes: list[Rect] = []
+    edge_label_layouts: list[tuple[float, float, str, Rect] | None] = []
 
-    for _ in range(18):
+    for _ in range(24):
         core_boxes = []
-        label_boxes: list[Rect] = []
         for i in range(n):
             nx = radius * math.cos(angles[i])
             ny = radius * math.sin(angles[i])
             w, h = core_sizes[i]
-            cbox = Rect(nx - w / 2.0, ny - h / 2.0, nx + w / 2.0, ny + h / 2.0)
-            core_boxes.append(cbox)
-            lbl, sub = outer_texts[i]
-            if lbl:
-                _, _, _, lrect = _outer_label_placement(cbox, angles[i], lbl, fs)
-                label_boxes.append(lrect)
-            if sub:
-                _, _, _, srect = _outer_label_placement(cbox, angles[i], sub, cfs)
-                label_boxes.append(srect)
+            core_boxes.append(Rect(nx - w / 2.0, ny - h / 2.0, nx + w / 2.0, ny + h / 2.0))
 
-        overlap = False
+        collision = False
         for i in range(n):
             for j in range(i + 1, n):
                 if _rects_overlap(core_boxes[i], core_boxes[j], pad=pair_pad):
-                    overlap = True
+                    collision = True
                     break
-            if overlap:
+            if collision:
                 break
 
-        arc_too_short = False
         for i in range(n):
             pbox = Rect(
                 core_boxes[i].left - trim_pad,
@@ -438,18 +541,48 @@ def plan_catalytic_cycle(
             delta_out[i] = _compute_trim_angle(0.0, 0.0, radius, angles[i], s_dir, pbox, step_angle * 0.85)
             delta_in[i] = _compute_trim_angle(0.0, 0.0, radius, angles[i], -s_dir, pbox, step_angle * 0.85)
 
+        min_sweep = 0.12 if n > 8 else 0.20
         for i in range(n):
             j = (i + 1) % n
             sweep = step_angle - delta_out[i] - delta_in[j]
-            if sweep <= 0.08 or radius * sweep < min_arc_len:
-                arc_too_short = True
+            if sweep < min_sweep or radius * sweep < min_arc_len:
+                collision = True
                 break
 
-        if not overlap and not arc_too_short:
-            break
-        radius *= 1.14
+        edge_label_layouts = []
+        edge_label_rects: list[Rect] = []
+        for i, edge in enumerate(edges):
+            elines = edge_lines_list[i]
+            if not elines:
+                edge_label_layouts.append(None)
+                continue
+            theta_m = angles[i] + s_dir * (0.5 * step_angle)
+            ux, uy = math.cos(theta_m), math.sin(theta_m)
+            has_br = bool(edge.entering or edge.leaving)
+            el_layout = _compute_edge_label_layout(ux, uy, radius, has_br, elines, cfs)
+            edge_label_layouts.append(el_layout)
+            edge_label_rects.append(el_layout[3])
 
-    # 计算最终节点中心、Trim Angle 弧段及所有待渲染元素（先在 (0,0) 局部坐标系收集）
+        if not collision:
+            for a_idx in range(len(edge_label_rects)):
+                ra = edge_label_rects[a_idx]
+                if center_rect is not None and _rects_overlap(ra, center_rect, pad=8.0):
+                    collision = True
+                    break
+                if any(_rects_overlap(ra, cb, pad=6.0) for cb in core_boxes):
+                    collision = True
+                    break
+                for b_idx in range(a_idx + 1, len(edge_label_rects)):
+                    if _rects_overlap(ra, edge_label_rects[b_idx], pad=10.0):
+                        collision = True
+                        break
+                if collision:
+                    break
+
+        if not collision:
+            break
+        radius *= 1.12
+
     arc_spans: list[tuple[float, float]] = []
     for i in range(n):
         j = (i + 1) % n
@@ -457,14 +590,12 @@ def plan_catalytic_cycle(
         sweep = s_dir * (step_angle - delta_out[i] - delta_in[j])
         arc_spans.append((a_start, sweep))
 
-    # 收集所有元素的局部包围盒，用于统一平移并满足左边界 >= 36 pt
     all_rects: list[Rect] = list(core_boxes)
-    if scheme.center_label:
-        cw = text_width(scheme.center_label, fs)
-        all_rects.append(Rect(-cw / 2.0, -fs, cw / 2.0, fs))
+    if center_rect is not None:
+        all_rects.append(center_rect)
 
     for i, cbox in enumerate(core_boxes):
-        lbl, sub = outer_texts[i]
+        _, lbl, sub = node_displays[i]
         if lbl:
             _, _, _, lr = _outer_label_placement(cbox, angles[i], lbl, fs)
             all_rects.append(lr)
@@ -477,94 +608,95 @@ def plan_catalytic_cycle(
     for a_start, sweep in arc_spans:
         all_rects.append(_arc_bbox(0.0, 0.0, radius, a_start, sweep, 5.0))
 
-    # 预计算每条边的外切支路几何与标签位置
-    r_b = max(34.0, min(48.0, 0.32 * radius))
+    # 预计算每条边的外切支路几何与防侵入物种位置
+    r_b = max(36.0, min(48.0, 0.30 * radius))
     branch_meta: list[dict] = []
+    placed_branch_boxes: list[Rect] = []
+
+    def _place_branch_species(
+        br: CycleBranchSpec,
+        end_ang: float,
+        cbx: float,
+        cby: float,
+        ux: float,
+        uy: float,
+        arc_bb: Rect,
+    ) -> tuple[float, float, Rect]:
+        bw, bh = _branch_species_size(br, fs, cfs)
+        tx_dir, ty_dir = math.cos(end_ang), math.sin(end_ang)
+        ex, ey = 0.65 * tx_dir + 0.35 * ux, 0.65 * ty_dir + 0.35 * uy
+        elen = math.hypot(ex, ey) or 1.0
+        ex, ey = ex / elen, ey / elen
+
+        base_x = cbx + r_b * tx_dir
+        base_y = cby + r_b * ty_dir
+        dist = 0.5 * (abs(ex) * bw + abs(ey) * bh) + 12.0
+        bx = base_x + ex * dist
+        by = base_y + ey * dist
+        box = Rect(bx - bw / 2.0, by - bh / 2.0, bx + bw / 2.0, by + bh / 2.0)
+
+        for _ in range(20):
+            outside_ring = _rect_outside_circle(box, radius + 14.0)
+            hits_node = any(_rects_overlap(box, cb, pad=8.0) for cb in core_boxes)
+            hits_arc = _rects_overlap(box, arc_bb, pad=4.0)
+            hits_other = any(_rects_overlap(box, pb, pad=8.0) for pb in placed_branch_boxes)
+            if outside_ring and not hits_node and not hits_arc and not hits_other:
+                break
+            dist += 8.0
+            bx = base_x + ex * dist
+            by = base_y + ey * dist
+            box = Rect(bx - bw / 2.0, by - bh / 2.0, bx + bw / 2.0, by + bh / 2.0)
+
+        placed_branch_boxes.append(box)
+        all_rects.append(box)
+        return bx, by, box
+
     for i, edge in enumerate(edges):
         theta_m = angles[i] + s_dir * (0.5 * step_angle)
         ux, uy = math.cos(theta_m), math.sin(theta_m)
-        cbx = (radius + r_b) * ux
-        cby = (radius + r_b) * uy
+        cbx = (radius + r_b + 3.0) * ux
+        cby = (radius + r_b + 3.0) * uy
         phi_0 = theta_m + math.pi
 
         has_in = bool(edge.entering)
         has_out = bool(edge.leaving)
         b_start = b_sweep = 0.0
         if has_in and has_out:
-            alpha = math.radians(58.0)
+            alpha = math.radians(48.0)
             b_start = phi_0 + s_dir * alpha
             b_sweep = -s_dir * 2.0 * alpha
         elif has_in:
-            alpha = math.radians(65.0)
+            alpha = math.radians(55.0)
             b_start = phi_0 + s_dir * alpha
             b_sweep = -s_dir * alpha
         elif has_out:
-            alpha = math.radians(65.0)
+            alpha = math.radians(55.0)
             b_start = phi_0
             b_sweep = -s_dir * alpha
 
+        arc_bb = Rect(0.0, 0.0, 0.0, 0.0)
         if has_in or has_out:
-            all_rects.append(_arc_bbox(cbx, cby, r_b, b_start, b_sweep, 4.0))
+            arc_bb = _arc_bbox(cbx, cby, r_b, b_start, b_sweep, 4.0)
+            all_rects.append(arc_bb)
 
-        # 支路物种坐标估算
         in_positions: list[tuple[CycleBranchSpec, float, float]] = []
         out_positions: list[tuple[CycleBranchSpec, float, float]] = []
         if has_in:
-            tail_ang = b_start
-            tx_dir, ty_dir = math.cos(tail_ang), math.sin(tail_ang)
-            off = 16.0
             for br in edge.entering:
-                bw, bh = _branch_species_size(br, fs)
-                dist = off + 0.5 * math.hypot(bw, bh) * 0.65
-                bx = cbx + r_b * tx_dir + dist * (0.6 * tx_dir + 0.4 * ux)
-                by = cby + r_b * ty_dir + dist * (0.6 * ty_dir + 0.4 * uy)
+                bx, by, _ = _place_branch_species(br, b_start, cbx, cby, ux, uy, arc_bb)
                 in_positions.append((br, bx, by))
-                all_rects.append(Rect(bx - bw / 2.0, by - bh / 2.0, bx + bw / 2.0, by + bh / 2.0))
-                off += max(bw, bh) + 10.0
 
         if has_out:
-            head_ang = b_start + b_sweep
-            hx_dir, hy_dir = math.cos(head_ang), math.sin(head_ang)
-            off = 16.0
             for br in edge.leaving:
-                bw, bh = _branch_species_size(br, fs)
-                dist = off + 0.5 * math.hypot(bw, bh) * 0.65
-                bx = cbx + r_b * hx_dir + dist * (0.6 * hx_dir + 0.4 * ux)
-                by = cby + r_b * hy_dir + dist * (0.6 * hy_dir + 0.4 * uy)
+                bx, by, _ = _place_branch_species(br, b_start + b_sweep, cbx, cby, ux, uy, arc_bb)
                 out_positions.append((br, bx, by))
-                all_rects.append(Rect(bx - bw / 2.0, by - bh / 2.0, bx + bw / 2.0, by + bh / 2.0))
-                off += max(bw, bh) + 10.0
 
-        # 边机理/条件标签位置：有支路放内侧，无支路放外侧
-        edge_lines: list[str] = []
-        if edge.label:
-            edge_lines.append(_format_chem_label(edge.label))
-        edge_lines.extend(_format_chem_label(r) for r in edge.reagents if r)
+        el_layout = edge_label_layouts[i]
         edge_label_pos = None
-        if edge_lines:
-            if has_in or has_out:
-                lr_dist = max(24.0, radius - 22.0)
-            else:
-                lr_dist = radius + 18.0
-            lx = lr_dist * ux
-            ly = lr_dist * uy
-            if has_in or has_out:
-                just = "Center"
-            elif abs(ux) < 0.35:
-                just = "Center"
-            elif ux > 0:
-                just = "Left"
-            else:
-                just = "Right"
-            max_lw = max(text_width(ln, cfs) for ln in edge_lines)
-            lh = len(edge_lines) * (cfs + 3.0)
-            if just == "Left":
-                all_rects.append(Rect(lx, ly - lh / 2.0, lx + max_lw, ly + lh / 2.0))
-            elif just == "Right":
-                all_rects.append(Rect(lx - max_lw, ly - lh / 2.0, lx, ly + lh / 2.0))
-            else:
-                all_rects.append(Rect(lx - max_lw / 2.0, ly - lh / 2.0, lx + max_lw / 2.0, ly + lh / 2.0))
-            edge_label_pos = (lx, ly, just, edge_lines)
+        if el_layout is not None:
+            lx, ly, just, el_rect = el_layout
+            all_rects.append(el_rect)
+            edge_label_pos = (lx, ly, just, edge_lines_list[i])
 
         branch_meta.append(
             {
@@ -609,9 +741,9 @@ def plan_catalytic_cycle(
         u = node.unit
         cbox = core_boxes[i].moved(dx, dy)
         shifted_node_boxes.append(cbox)
+        main_disp, lbl, sub = node_displays[i]
         if u.is_placeholder:
-            disp = _format_chem_label(u.name or u.query or "Species")
-            parts.append(_condition_text_el(next(ids), cbox.cx, cbox.cy + fs * 0.35, disp, fs))
+            parts.append(_formula_text_el(next(ids), cbox.cx, cbox.cy + fs * 0.35, main_disp, fs, bold=True))
         else:
             bx0, by0, bx1, by1 = u.mol.bbox()
             fx = cbox.cx - (bx0 + bx1) / 2.0
@@ -619,23 +751,21 @@ def plan_catalytic_cycle(
             parts.append(_fragment(u.mol, fx, fy, ids, fs, native_labels))
             drawn_units.append(u)
 
-        lbl, sub = outer_texts[i]
         if lbl:
-            lx, ly, just, lr = _outer_label_placement(cbox, angles[i], lbl, fs)
-            parts.append(_text_el(next(ids), lx, ly, lbl, fs, face=1, just=just))
+            lx, ly, just, _ = _outer_label_placement(cbox, angles[i], lbl, fs)
+            parts.append(_formula_text_el(next(ids), lx, ly, lbl, fs, just=just, bold=True))
             if sub:
-                parts.append(_condition_text_el(next(ids), lx, ly + cfs + 3.0, sub, cfs))
+                parts.append(_formula_text_el(next(ids), lx, ly + cfs + 3.0, sub, cfs, just=just))
         elif sub:
             sx, sy, just, _ = _outer_label_placement(cbox, angles[i], sub, cfs)
-            parts.append(_text_el(next(ids), sx, sy, sub, cfs, face=0, just=just))
+            parts.append(_formula_text_el(next(ids), sx, sy, sub, cfs, just=just))
 
     # 2. 中心标签
-    if scheme.center_label:
-        clines = [ln.strip() for ln in scheme.center_label.splitlines() if ln.strip()]
+    if center_lines:
         line_h = fs + 3.0
-        start_cy = dy - 0.5 * (len(clines) - 1) * line_h + fs * 0.35
-        for li, ln in enumerate(clines):
-            parts.append(_condition_text_el(next(ids), dx, start_cy + li * line_h, ln, fs))
+        start_cy = dy - 0.5 * (len(center_lines) - 1) * line_h + fs * 0.35
+        for li, ln in enumerate(center_lines):
+            parts.append(_formula_text_el(next(ids), dx, start_cy + li * line_h, ln, fs))
 
     # 3. 环上主弧形箭头（已按节点级 Trim Angle 裁剪）
     for i, edge in enumerate(edges):
@@ -659,39 +789,46 @@ def plan_catalytic_cycle(
         for br, bx, by in meta["in_positions"] + meta["out_positions"]:
             abx, aby = bx + dx, by + dy
             if br.units:
-                total_w = 0.0
+                total_bw = 0.0
                 sizes: list[tuple[float, float]] = []
                 for u in br.units:
-                    ur, _ = _place_unit_at(u, 0.0, 0.0, fs)
-                    sizes.append((ur.width, ur.height))
-                    total_w += ur.width
-                total_w += 14.0 * max(0, len(br.units) - 1)
-                cur_x = abx - total_w / 2.0
+                    if u.is_placeholder:
+                        disp = _format_chem_label(u.name or u.query or "Species")
+                        uw = max(28.0, text_width(disp, fs) + 8.0)
+                        uh = fs + 8.0
+                    else:
+                        bx0, by0, bx1, by1 = u.mol.bbox()
+                        uw = max(14.0, bx1 - bx0)
+                        uh = max(14.0, by1 - by0)
+                    sizes.append((uw, uh))
+                    total_bw += uw
+                total_bw += 14.0 * max(0, len(br.units) - 1)
+                cur_x = abx - total_bw / 2.0
                 for idx, (u, (uw, uh)) in enumerate(zip(br.units, sizes)):
                     ucx = cur_x + uw / 2.0
                     if u.is_placeholder:
                         disp = _format_chem_label(u.name or u.query or "Species")
-                        parts.append(_condition_text_el(next(ids), ucx, aby + fs * 0.35, disp, fs))
+                        parts.append(_formula_text_el(next(ids), ucx, aby + fs * 0.35, disp, fs))
                     else:
+                        struct_cy = aby - (cfs + 4.0) / 2.0 if u.name else aby
                         bx0, by0, bx1, by1 = u.mol.bbox()
-                        parts.append(_fragment(u.mol, ucx - (bx0 + bx1) / 2.0, aby - (by0 + by1) / 2.0, ids, fs, native_labels))
+                        parts.append(_fragment(u.mol, ucx - (bx0 + bx1) / 2.0, struct_cy - (by0 + by1) / 2.0, ids, fs, native_labels))
                         drawn_units.append(u)
                         if u.name:
-                            parts.append(_text_el(next(ids), ucx, aby + uh / 2.0 + fs + 4.0, _format_chem_label(u.name), cfs, face=1))
+                            parts.append(_text_el(next(ids), ucx, struct_cy + uh / 2.0 + cfs + 4.0, _format_chem_label(u.name), cfs, face=1))
                     cur_x += uw
                     if idx < len(br.units) - 1:
                         parts.append(_text_el(next(ids), cur_x + 7.0, aby + 3.0, "+", fs, face=1))
                         cur_x += 14.0
             elif br.text:
-                parts.append(_condition_text_el(next(ids), abx, aby + cfs * 0.35, _format_chem_label(br.text), cfs))
+                parts.append(_formula_text_el(next(ids), abx, aby + cfs * 0.35, _format_chem_label(br.text), cfs))
 
         if meta["edge_label_pos"] is not None:
             lx, ly, just, elines = meta["edge_label_pos"]
             line_h = cfs + 3.0
             start_ly = (ly + dy) - 0.5 * (len(elines) - 1) * line_h + cfs * 0.35
             for li, ln in enumerate(elines):
-                has_formula = bool(re.search(r"[A-Z][a-z]?\d", ln))
-                parts.append(_text_el(next(ids), lx + dx, start_ly + li * line_h, ln, cfs, face=96 if has_formula else 0, just=just))
+                parts.append(_formula_text_el(next(ids), lx + dx, start_ly + li * line_h, ln, cfs, just=just))
 
     parts.append("</group>")
     full_rect = Rect(min_x + dx, origin_y, max_x + dx, max_y + dy)
