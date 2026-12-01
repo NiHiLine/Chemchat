@@ -17,7 +17,15 @@ import xml.etree.ElementTree as ET
 
 from .ir import DEFAULT_PROPERTY_FIELDS, PropertiesIR
 from .model import Rect
-from .selfcheck import _SITE_NODE_TYPES, _SYMBOLS, _detect_site_label, _node_text, top_fragments
+from .selfcheck import (
+    _SCALE,
+    _SITE_NODE_TYPES,
+    _SYMBOLS,
+    _WEDGE,
+    _detect_site_label,
+    _node_text,
+    top_fragments,
+)
 from .style_apply import (
     element_bbox,
     extract_xml_header,
@@ -633,7 +641,80 @@ def _expand_nested_fragment(
     return True
 
 
-def fragment_to_mol(frag: ET.Element, *, polymer_ids: set[str] | None = None):
+def _apply_2d_stereo(
+    mol,
+    coords: dict[int, tuple[float, float]],
+    wedge_bonds: list[tuple[int, int, int]],
+):
+    """将 2D 坐标与楔形/虚线键写入分子并感知 R/S 与 E/Z 立体化学。"""
+    from rdkit import Chem
+    from rdkit.Geometry import Point3D
+
+    conf = Chem.Conformer(mol.GetNumAtoms())
+    conf.Set3D(False)
+    for idx in range(mol.GetNumAtoms()):
+        x, y = coords.get(idx, (0.0, 0.0))
+        conf.SetAtomPosition(idx, Point3D(x, y, 0.0))
+    mol.RemoveAllConformers()
+    mol.AddConformer(conf, assignId=True)
+
+    for begin_idx, end_idx, flag in wedge_bonds:
+        b = mol.GetBondBetweenAtoms(begin_idx, end_idx)
+        if b is None:
+            continue
+        # RDKit 约定：BondDir 总是从 BeginAtom 指向 EndAtom
+        if b.GetBeginAtomIdx() != begin_idx:
+            # 键在 RWMol 中的方向与楔形窄端相反时，无法用单一 BondDir 表示，
+            # 通过写 MolBlock（可直接指定窄端在前）读回即可准确感知。
+            pass
+        if flag == 1:
+            b.SetBondDir(Chem.BondDir.BEGINWEDGE)
+        elif flag == 6:
+            b.SetBondDir(Chem.BondDir.BEGINDASH)
+
+    # 优先走 MolBlock 往返路径：直接按窄端在前的顺序写入 V2000 键表，
+    # 与 selfcheck.py 已验证的立体感知路径完全一致。
+    if wedge_bonds:
+        try:
+            mb = Chem.MolToMolBlock(mol, kekulize=False)
+            lines = mb.splitlines()
+            if len(lines) > 4:
+                counts = lines[3]
+                n_atoms = int(counts[:3])
+                n_bonds = int(counts[3:6])
+                bond_start = 4 + n_atoms
+                wedge_map = {(a, b): fl for a, b, fl in wedge_bonds}
+                wedge_rev = {(b, a): fl for a, b, fl in wedge_bonds}
+                for bi in range(n_bonds):
+                    ln = lines[bond_start + bi]
+                    a1 = int(ln[:3]) - 1
+                    a2 = int(ln[3:6]) - 1
+                    bo_str = ln[6:9]
+                    rest = ln[12:]
+                    if (a1, a2) in wedge_map:
+                        fl = wedge_map[(a1, a2)]
+                        lines[bond_start + bi] = f"{a1 + 1:3d}{a2 + 1:3d}{bo_str}{fl:3d}{rest}"
+                    elif (a1, a2) in wedge_rev:
+                        fl = wedge_rev[(a1, a2)]
+                        lines[bond_start + bi] = f"{a2 + 1:3d}{a1 + 1:3d}{bo_str}{fl:3d}{rest}"
+                mol_from_mb = Chem.MolFromMolBlock("\n".join(lines) + "\n", sanitize=True, removeHs=False)
+                if mol_from_mb is not None:
+                    return mol_from_mb
+        except Exception:                                           # noqa: BLE001
+            pass
+
+    Chem.AssignChiralTypesFromBondDirs(mol)
+    Chem.DetectBondStereochemistry(mol)
+    Chem.AssignStereochemistry(mol, cleanIt=True, force=True)
+    return mol
+
+
+def fragment_to_mol(
+    frag: ET.Element,
+    *,
+    polymer_ids: set[str] | None = None,
+    keep_stereo: bool = False,
+):
     """将 CDXML <fragment> 转为 RDKit Mol；含 R/Ar/聚合物或无效结构时返回 (None, reason)。"""
     from rdkit import Chem
 
@@ -651,7 +732,16 @@ def fragment_to_mol(frag: ET.Element, *, polymer_ids: set[str] | None = None):
 
     # 第一遍：检查 R/Ar/聚合物占位符及识别 Nickname
     nicknames: dict[str, ET.Element] = {}
+    node_coords: dict[str, tuple[float, float]] = {}
     for n in nodes:
+        if keep_stereo:
+            p_raw = n.get("p") or ""
+            parts = p_raw.split()
+            if len(parts) >= 2:
+                try:
+                    node_coords[n.get("id") or ""] = (float(parts[0]) / _SCALE, -float(parts[1]) / _SCALE)
+                except ValueError:
+                    pass
         nt = (n.get("NodeType") or "").strip()
         if nt in ("ExternalConnectionPoint", "PolymerBead", "MultiAttachment"):
             return None, f"含连接点或聚合物节点 ({nt})，已跳过"
@@ -675,6 +765,7 @@ def fragment_to_mol(frag: ET.Element, *, polymer_ids: set[str] | None = None):
     # 建图：先添加非 Nickname 真实原子
     rw = Chem.RWMol()
     atom_map: dict[str, int] = {}
+    coords: dict[int, tuple[float, float]] = {}
     for n in nodes:
         nid = n.get("id") or ""
         if nid in nicknames:
@@ -703,25 +794,47 @@ def fragment_to_mol(frag: ET.Element, *, polymer_ids: set[str] | None = None):
             atom.SetNumRadicalElectrons(1)
         elif rad in ("Singlet", "Triplet"):
             atom.SetNumRadicalElectrons(2)
-        atom_map[nid] = rw.AddAtom(atom)
+        idx = rw.AddAtom(atom)
+        atom_map[nid] = idx
+        if keep_stereo and nid in node_coords:
+            coords[idx] = node_coords[nid]
 
     # 收集连接键（普通键直接添加，连向 Nickname 的键延后展开）
     nick_links: dict[str, list[tuple[int, object]]] = {nid: [] for nid in nicknames}
+    nick_wedges: dict[str, list[tuple[int, int, bool]]] = {nid: [] for nid in nicknames}
+    wedge_bonds: list[tuple[int, int, int]] = []
     for b in frag.findall("b"):
         a_id, b_id = b.get("B") or "", b.get("E") or ""
         bo = _bond_order_enum(b.get("Order", "1"))
+        flag, swap = _WEDGE.get(b.get("Display", ""), (0, False)) if keep_stereo else (0, False)
         if a_id in atom_map and b_id in atom_map:
-            rw.AddBond(atom_map[a_id], atom_map[b_id], bo)
+            ai, bi = atom_map[a_id], atom_map[b_id]
+            if swap:
+                rw.AddBond(bi, ai, bo)
+                if flag:
+                    wedge_bonds.append((bi, ai, flag))
+            else:
+                rw.AddBond(ai, bi, bo)
+                if flag:
+                    wedge_bonds.append((ai, bi, flag))
         elif a_id in nicknames and b_id in atom_map:
             nick_links[a_id].append((atom_map[b_id], bo))
+            if flag:
+                # 窄端在 a_id（nickname）当 swap=False，否则窄端在 b_id（真实原子）
+                nick_wedges[a_id].append((atom_map[b_id], flag, swap))
         elif b_id in nicknames and a_id in atom_map:
             nick_links[b_id].append((atom_map[a_id], bo))
+            if flag:
+                # 原始 B=a_id(真实), E=b_id(nick): swap=False 时窄端在真实原子
+                nick_wedges[b_id].append((atom_map[a_id], flag, not swap))
         elif a_id in nicknames and b_id in nicknames:
             return None, "含两个缩写基团直接相连，已跳过"
 
     # 展开 Nickname
     for nid, n_el in nicknames.items():
         links = nick_links.get(nid, [])
+        before_n = rw.GetNumAtoms()
+        before_bonds = rw.GetNumBonds()
         sub_frag = n_el.find("fragment")
         if sub_frag is not None:
             if not _expand_nested_fragment(sub_frag, rw, links):
@@ -731,12 +844,34 @@ def fragment_to_mol(frag: ET.Element, *, polymer_ids: set[str] | None = None):
             lbl = _node_text(n_el)
             if len(links) != 1 or not _graft_nickname(rw, links[0][0], lbl):
                 return None, f"未展开的缩写基团 ({lbl or 'Nickname'})，已跳过"
+        if keep_stereo:
+            nx, ny = node_coords.get(nid, (0.0, 0.0))
+            after_n = rw.GetNumAtoms()
+            for k, new_idx in enumerate(range(before_n, after_n)):
+                if k == 0:
+                    coords[new_idx] = (nx, ny)
+                else:
+                    coords[new_idx] = (nx + 0.35 * math.cos(k * 0.9), ny + 0.35 * math.sin(k * 0.9))
+            for ext_idx, flag, narrow_on_ext in nick_wedges.get(nid, []):
+                # 找到刚添加的连接 ext_idx 与新原子的键
+                for bi in range(before_bonds, rw.GetNumBonds()):
+                    bond = rw.GetBondWithIdx(bi)
+                    u_i, v_i = bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()
+                    other = v_i if u_i == ext_idx else (u_i if v_i == ext_idx else None)
+                    if other is not None and other >= before_n:
+                        if narrow_on_ext:
+                            wedge_bonds.append((ext_idx, other, flag))
+                        else:
+                            wedge_bonds.append((other, ext_idx, flag))
+                        break
 
     mol = rw.GetMol()
     try:
         Chem.SanitizeMol(mol)
     except Exception as e:                                           # noqa: BLE001
         return None, f"结构化合价异常（{e}），请先运行化学合理性自检"
+    if keep_stereo:
+        mol = _apply_2d_stereo(mol, coords, wedge_bonds)
     return mol, None
 
 

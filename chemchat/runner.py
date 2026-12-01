@@ -17,17 +17,28 @@ from .driver.session import DrawReport, DrawSession, LiveUnavailable, default_ch
 from .driver.worker import WedgedError
 from .filemode import open_with_default_app, write_file_mode, write_reaction_file_mode, write_scope_file_mode
 from .ir import (
+    ExportIR,
     IRValidationError,
+    ImportIR,
     LinterIR,
     PropertiesIR,
     SpeciesIR,
     StyleFormatIR,
     SubstrateScopeIR,
+    export_from_plan,
+    import_from_plan,
     lint_from_plan,
     pathway_from_plan,
     properties_from_plan,
     scope_from_plan,
     style_format_from_plan,
+)
+from .io_bridge import (
+    enrich_pathway_with_text,
+    format_export_report,
+    format_import_report,
+    load_import_source,
+    parse_structures,
 )
 from .log import get_logger
 from .options import RenderOptions
@@ -220,6 +231,26 @@ class Runner:
             if prop_ir is not None:
                 return self._run_properties(prop_ir, p, out_dir, t0)
 
+        if p and (p.get("action") == "export_structures" or p.get("export_structures")):
+            try:
+                exp_ir = export_from_plan(p)
+            except IRValidationError as e:
+                self.last_snapshot = None
+                return RunResult(False, f"导出参数无效：{e}", notes=p.get("notes", ""),
+                                 elapsed=time.monotonic() - t0)
+            if exp_ir is not None:
+                return self._run_export(exp_ir, p, t0)
+
+        if p and (p.get("action") == "import_structures" or p.get("import_structures")):
+            try:
+                imp_ir = import_from_plan(p)
+            except IRValidationError as e:
+                self.last_snapshot = None
+                return RunResult(False, f"导入参数无效：{e}", notes=p.get("notes", ""),
+                                 elapsed=time.monotonic() - t0)
+            if imp_ir is not None:
+                return self._run_import(imp_ir, p, request, out_dir, t0)
+
         if not p or not (p.get("compounds") or p.get("preset") or p.get("reaction") or p.get("reaction_steps")):
             return RunResult(False, "没有得到要画的化合物，请换种说法再试。", notes=res.get("text", ""),
                              elapsed=time.monotonic() - t0)
@@ -233,12 +264,25 @@ class Runner:
             return self._run_reaction(p, opts, out_dir, t0)
 
         compounds = agent.compounds_from_plan(p)
+        return self._draw_compounds(compounds, opts, out_dir, p, [], t0)
+
+    def _draw_compounds(
+        self,
+        compounds: list[Compound],
+        opts: RenderOptions,
+        out_dir: str,
+        p: dict,
+        extra_warnings: list[str],
+        t0: float,
+    ) -> RunResult:
         self._emit("resolving", total=len(compounds))
         units, errors = self._prepare(compounds, opts)
         if not units:
+            self.last_snapshot = None
             return RunResult(False, "所有化合物都解析失败：" + "；".join(f"{e['name']}：{e['error']}" for e in errors[:3]),
-                             errors=errors, notes=p.get("notes", ""), elapsed=time.monotonic() - t0)
-        warnings = [f"{e['name']}：{e['error']}" for e in errors]
+                             warnings=list(extra_warnings), errors=errors, notes=p.get("notes", ""),
+                             elapsed=time.monotonic() - t0)
+        warnings = list(extra_warnings) + [f"{e['name']}：{e['error']}" for e in errors]
         warnings += [f"“{u.name}”：{w}" for u in units for w in u.warnings]
 
         self._emit("drawing", total=len(units))
@@ -280,6 +324,8 @@ class Runner:
                 return RunResult(False, "没有得到有效的反应式结构。", notes=p.get("notes", ""),
                                  elapsed=time.monotonic() - t0)
             pathway.validate()
+            if p.get("experimental_text"):
+                pathway = enrich_pathway_with_text(pathway, str(p["experimental_text"]))
         except IRValidationError as e:
             return RunResult(False, f"反应式参数无效：{e}", notes=p.get("notes", ""),
                              elapsed=time.monotonic() - t0)
@@ -561,6 +607,95 @@ class Runner:
             [],
             rep,
         )
+
+    def _run_export(self, exp_ir: ExportIR, p: dict, t0: float) -> RunResult:
+        self.last_snapshot = None
+        port = self._port_factory()
+        try:
+            session = DrawSession(
+                port,
+                on_event=lambda kind, info: self._emit(kind, **info),
+                native_labels=bool(self.cfg.get("native_labels", True)),
+                checker=self.checker,
+            )
+            rep = session.export_structures(exp_ir)
+        except (NotAvailable, WedgedError, ChemDrawError) as e:
+            return RunResult(False, str(e), notes=p.get("notes", ""), elapsed=time.monotonic() - t0)
+        finally:
+            self._close_port(port)
+
+        meta = rep.meta or {}
+        exported_count = meta.get("exported_count", 0)
+        skipped_count = meta.get("skipped_count", 0)
+        if exported_count == 0:
+            msg = rep.warnings[0] if rep.warnings else (
+                f"未找到可导出的有效结构（已跳过 {skipped_count} 个片段）。" if skipped_count else "当前画布为空，没有可导出的结构。"
+            )
+            return RunResult(False, msg, warnings=rep.warnings, notes=p.get("notes", ""), elapsed=time.monotonic() - t0)
+
+        out_dir_str = meta.get("out_dir") or ""
+        summary = f"已导出 {exported_count} 个结构"
+        if skipped_count:
+            summary += f"（跳过 {skipped_count} 个含 R/Ar/聚合物或无效片段）"
+        if out_dir_str:
+            summary += f"，文件已保存至：{out_dir_str}"
+        else:
+            summary += "。"
+
+        report_text = meta.get("report_text") or summary
+        elapsed = time.monotonic() - t0
+        rep.elapsed = elapsed
+        return RunResult(
+            True,
+            summary,
+            "live",
+            rep.drawn,
+            rep.expected,
+            0,
+            0,
+            elapsed,
+            report_text,
+            None,
+            rep.warnings,
+            [],
+            rep,
+        )
+
+    def _run_import(self, imp_ir: ImportIR, p: dict, request: str, out_dir: str, t0: float) -> RunResult:
+        try:
+            content, fmt = load_import_source(imp_ir)
+        except IRValidationError as e:
+            self.last_snapshot = None
+            return RunResult(False, str(e), notes=p.get("notes", ""), elapsed=time.monotonic() - t0)
+
+        res = parse_structures(content, fmt=fmt)
+        rep_text = format_import_report(res)
+        if not res.rows:
+            self.last_snapshot = None
+            return RunResult(False, rep_text, notes=rep_text, elapsed=time.monotonic() - t0)
+
+        compounds = [
+            Compound(
+                query=row.name,
+                display=row.label or row.name,
+                smiles=row.smiles,
+            )
+            for row in res.rows
+        ]
+        line_warnings = [f"第 {e.line_no} 行：`{e.raw}` → {e.reason}" for e in res.errors]
+        base = RenderOptions(
+            native_labels=bool(self.cfg.get("native_labels", True)),
+            compact_rows=bool(self.cfg.get("compact_rows", False)),
+            style=self.cfg.get("style", "ACS 1996"),
+        )
+        opts = agent.options_from_plan(p, base, request=request)
+        if imp_ir.title and not opts.title:
+            opts.title = imp_ir.title
+
+        run_res = self._draw_compounds(compounds, opts, out_dir, p, line_warnings, t0)
+        if run_res.ok:
+            run_res.notes = f"{rep_text}\n\n{run_res.notes}".strip() if run_res.notes else rep_text
+        return run_res
 
     def _run_scope(self, scope_ir: SubstrateScopeIR, p: dict, opts: RenderOptions, out_dir: str, t0: float) -> RunResult:
         from .scope import ScopeCoreError, ScopeError, ScopeNeedsCombination, ScopeNeedsSite, generate_scope_units

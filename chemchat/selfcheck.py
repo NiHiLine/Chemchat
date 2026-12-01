@@ -232,3 +232,25 @@ def cdxml_to_core(xml: str) -> CoreParse:
     assert first_err is not None
     raise first_err
 
+
+def cdxml_to_mols(xml: str, scope_ids: set[str] | None = None) -> list[tuple[str, object | None, str | None]]:
+    """从 CDXML 中解析每个顶层片段为保留立体化学的 RDKit Mol。
+
+    返回 ``[(frag_id, mol_or_none, skip_reason), ...]``。
+    若提供 ``scope_ids``，仅处理片段自身 id 或任意子节点 id 在其中的片段。
+    """
+    from .properties import _collect_polymer_ids, fragment_to_mol
+
+    root = ET.fromstring(xml)
+    polymer_ids = _collect_polymer_ids(root)
+    results: list[tuple[str, object | None, str | None]] = []
+    for frag in top_fragments(root):
+        fid = frag.get("id") or ""
+        if scope_ids is not None:
+            matched = fid in scope_ids or any((sub.get("id") or "") in scope_ids for sub in frag.iter())
+            if not matched:
+                continue
+        mol, reason = fragment_to_mol(frag, polymer_ids=polymer_ids, keep_stereo=True)
+        results.append((fid, mol, reason))
+    return results
+
