@@ -996,3 +996,373 @@ def export_from_plan(plan: dict) -> ExportIR | None:
     if plan.get("action") == "export_structures":
         return ExportIR.from_dict(plan)
     return None
+
+
+CYCLE_DIRECTIONS: tuple[str, ...] = ("cw", "ccw")
+
+_CYCLE_DIRECTION_ALIASES: dict[str, str] = {
+    "": "cw",
+    "cw": "cw",
+    "clockwise": "cw",
+    "顺时针": "cw",
+    "ccw": "ccw",
+    "counterclockwise": "ccw",
+    "counter-clockwise": "ccw",
+    "anticlockwise": "ccw",
+    "anti-clockwise": "ccw",
+    "逆时针": "ccw",
+}
+
+CYCLE_BRANCH_DIRECTIONS: tuple[str, ...] = ("in", "out")
+
+_CYCLE_BRANCH_ALIASES: dict[str, str] = {
+    "": "in",
+    "in": "in",
+    "enter": "in",
+    "entering": "in",
+    "input": "in",
+    "out": "out",
+    "exit": "out",
+    "leaving": "out",
+    "output": "out",
+}
+
+_METAL_OR_COMPLEX_RE = re.compile(
+    r"(?:\b(?:Pd|Pt|Rh|Ru|Ni|Cu|Fe|Co|Ir|Au|Ag|Mn|Cr|Mo|W|Ti|Zr|Zn|B|Al|Si)\s*\(|"
+    r"\[(?:Pd|Pt|Rh|Ru|Ni|Cu|Fe|Co|Ir|Au|Ag|Mn|Cr|Mo|W|Ti|Zr)\b|"
+    r"(?:Pd|Pt|Rh|Ru|Ni|Cu|Fe|Co|Ir)(?:0|I|II|III|IV|V|\(0\)|\(I\)|\(II\)|\(III\)|\(IV\)))"
+)
+
+
+def normalize_cycle_direction(val: Any) -> str:
+    """规范化催化循环旋转方向（cw / ccw）。"""
+    if val is None:
+        return "cw"
+    if not isinstance(val, str):
+        raise IRValidationError(f"direction 必须为字符串，收到 {type(val).__name__}")
+    key = val.strip().lower()
+    if key in _CYCLE_DIRECTION_ALIASES:
+        return _CYCLE_DIRECTION_ALIASES[key]
+    raise IRValidationError(
+        f"不支持的循环方向 {val!r}，可选值：{', '.join(CYCLE_DIRECTIONS)}（或 顺时针/逆时针）"
+    )
+
+
+def normalize_branch_direction(val: Any, default: str = "in") -> str:
+    """规范化支路进出方向（in / out）。"""
+    if val is None:
+        return default
+    if not isinstance(val, str):
+        raise IRValidationError(f"branch direction 必须为字符串，收到 {type(val).__name__}")
+    key = val.strip().lower()
+    if not key:
+        return default
+    if key in _CYCLE_BRANCH_ALIASES:
+        return _CYCLE_BRANCH_ALIASES[key]
+    raise IRValidationError(
+        f"不支持的支路方向 {val!r}，可选值：{', '.join(CYCLE_BRANCH_DIRECTIONS)}"
+    )
+
+
+def _species_from_any(raw: Any, *, infer_placeholder: bool = False) -> SpeciesIR:
+    if isinstance(raw, SpeciesIR):
+        return raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            raise IRValidationError("物种名称不能为空")
+        is_ph = bool(infer_placeholder and _METAL_OR_COMPLEX_RE.search(s))
+        return SpeciesIR(name=s, placeholder=is_ph)
+    if isinstance(raw, dict):
+        return SpeciesIR.from_dict(raw)
+    raise IRValidationError(f"物种描述必须为字典或字符串，收到 {type(raw).__name__}")
+
+
+@dataclass
+class CycleBranchIR:
+    """催化循环边上的外切支路（entering / leaving）。"""
+
+    direction: str = "in"
+    species: list[SpeciesIR] = field(default_factory=list)
+    text: str = ""
+
+    def validate(self) -> None:
+        self.direction = normalize_branch_direction(self.direction, default="in")
+        if not isinstance(self.text, str):
+            raise IRValidationError(f"支路 text 必须为字符串，收到 {type(self.text).__name__}")
+        self.text = self.text.strip()
+        if not isinstance(self.species, list):
+            raise IRValidationError(f"支路 species 必须为列表，收到 {type(self.species).__name__}")
+        for sp in self.species:
+            sp.validate()
+        if not self.species and not self.text:
+            raise IRValidationError("催化循环支路至少需要提供 species 或 text")
+
+    @classmethod
+    def from_dict(cls, d: dict | str, *, default_direction: str = "in") -> "CycleBranchIR":
+        if isinstance(d, str):
+            s = d.strip()
+            if not s:
+                raise IRValidationError("支路文本不能为空")
+            ir = cls(direction=default_direction, text=s)
+            ir.validate()
+            return ir
+        if not isinstance(d, dict):
+            raise IRValidationError(f"CycleBranchIR 必须为字典或字符串，收到 {type(d).__name__}")
+        direction = d.get("direction") if d.get("direction") is not None else default_direction
+        raw_species = d.get("species")
+        species_list: list[SpeciesIR] = []
+        if raw_species is not None:
+            if isinstance(raw_species, (list, tuple)):
+                species_list = [_species_from_any(item) for item in raw_species]
+            else:
+                species_list = [_species_from_any(raw_species)]
+        elif d.get("name") or d.get("smiles") or d.get("label"):
+            species_list = [SpeciesIR.from_dict(d)]
+        text = str(d.get("text") or "").strip()
+        ir = cls(direction=direction, species=species_list, text=text)
+        ir.validate()
+        return ir
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"direction": self.direction}
+        if self.species:
+            out["species"] = [sp.to_dict() for sp in self.species]
+        if self.text:
+            out["text"] = self.text
+        return out
+
+
+def _parse_branch_list(raw: Any, default_direction: str) -> list[CycleBranchIR]:
+    if raw is None:
+        return []
+    if isinstance(raw, (str, dict)):
+        return [CycleBranchIR.from_dict(raw, default_direction=default_direction)]
+    if not isinstance(raw, (list, tuple)):
+        raise IRValidationError(f"支路列表必须为数组，收到 {type(raw).__name__}")
+    return [CycleBranchIR.from_dict(item, default_direction=default_direction) for item in raw]
+
+
+@dataclass
+class CycleEdgeIR:
+    """催化循环相邻节点之间的机理步骤与支路。"""
+
+    label: str = ""
+    reagents: list[str] = field(default_factory=list)
+    arrow_type: str = "single"
+    entering: list[CycleBranchIR] = field(default_factory=list)
+    leaving: list[CycleBranchIR] = field(default_factory=list)
+
+    def validate(self) -> None:
+        if not isinstance(self.label, str):
+            raise IRValidationError(f"edge label 必须为字符串，收到 {type(self.label).__name__}")
+        self.label = self.label.strip()
+        if not isinstance(self.reagents, list):
+            raise IRValidationError(f"edge reagents 必须为列表，收到 {type(self.reagents).__name__}")
+        self.reagents = [str(r).strip() for r in self.reagents if r is not None and str(r).strip()]
+        self.arrow_type = normalize_arrow_type(self.arrow_type)
+        for br in self.entering:
+            br.direction = "in"
+            br.validate()
+        for br in self.leaving:
+            br.direction = "out"
+            br.validate()
+
+    @classmethod
+    def from_dict(cls, d: dict | str | None) -> "CycleEdgeIR":
+        if d is None:
+            return cls()
+        if isinstance(d, str):
+            ir = cls(label=d.strip())
+            ir.validate()
+            return ir
+        if not isinstance(d, dict):
+            raise IRValidationError(f"CycleEdgeIR 必须为字典或字符串，收到 {type(d).__name__}")
+        entering = _parse_branch_list(d.get("entering"), "in")
+        leaving = _parse_branch_list(d.get("leaving"), "out")
+        raw_branches = d.get("branches")
+        if raw_branches is not None:
+            if not isinstance(raw_branches, (list, tuple)):
+                raise IRValidationError(f"branches 必须为数组，收到 {type(raw_branches).__name__}")
+            for item in raw_branches:
+                br = CycleBranchIR.from_dict(item, default_direction="in")
+                if br.direction == "out":
+                    leaving.append(br)
+                else:
+                    entering.append(br)
+        reagents = split_condition_items(d.get("reagents"))
+        ir = cls(
+            label=str(d.get("label") or d.get("step") or "").strip(),
+            reagents=reagents,
+            arrow_type=d.get("arrow_type") if d.get("arrow_type") is not None else "single",
+            entering=entering,
+            leaving=leaving,
+        )
+        ir.validate()
+        return ir
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        if self.label:
+            out["label"] = self.label
+        if self.reagents:
+            out["reagents"] = list(self.reagents)
+        if self.arrow_type != "single":
+            out["arrow_type"] = self.arrow_type
+        if self.entering:
+            out["entering"] = [b.to_dict() for b in self.entering]
+        if self.leaving:
+            out["leaving"] = [b.to_dict() for b in self.leaving]
+        return out
+
+
+@dataclass
+class CycleNodeIR:
+    """催化循环环上的单个物种/中间体节点。"""
+
+    species: SpeciesIR
+    label: str = ""
+    sublabel: str = ""
+
+    def validate(self) -> None:
+        self.species.validate()
+        if not isinstance(self.label, str):
+            raise IRValidationError(f"node label 必须为字符串，收到 {type(self.label).__name__}")
+        if not isinstance(self.sublabel, str):
+            raise IRValidationError(f"node sublabel 必须为字符串，收到 {type(self.sublabel).__name__}")
+        self.label = self.label.strip()
+        self.sublabel = self.sublabel.strip()
+
+    @classmethod
+    def from_dict(cls, d: dict | str) -> "CycleNodeIR":
+        if isinstance(d, str):
+            sp = _species_from_any(d, infer_placeholder=True)
+            ir = cls(species=sp)
+            ir.validate()
+            return ir
+        if not isinstance(d, dict):
+            raise IRValidationError(f"CycleNodeIR 必须为字典或字符串，收到 {type(d).__name__}")
+        if "species" in d and d["species"] is not None:
+            sp = _species_from_any(d["species"], infer_placeholder=True)
+            outer_label = str(d.get("node_label") or d.get("label") or "").strip()
+            outer_sub = str(d.get("oxidation_state") or d.get("sublabel") or "").strip()
+        else:
+            raw_name = str(d.get("name") or "").strip()
+            raw_label = str(d.get("label") or "").strip()
+            raw_smiles = str(d.get("smiles") or "").strip()
+            raw_sub = str(d.get("sublabel") or "").strip()
+            is_ph = bool(d.get("placeholder", False))
+            if not is_ph and not raw_smiles and raw_name and _METAL_OR_COMPLEX_RE.search(raw_name):
+                is_ph = True
+            if is_ph and raw_name and raw_label and raw_label != raw_name:
+                sp = SpeciesIR(name=raw_name, smiles=raw_smiles, label="", sublabel="", placeholder=True)
+                outer_label = str(d.get("node_label") or raw_label).strip()
+                outer_sub = str(d.get("oxidation_state") or raw_sub).strip()
+            else:
+                sp = SpeciesIR.from_dict(d)
+                outer_label = str(d.get("node_label") or "").strip()
+                outer_sub = str(d.get("oxidation_state") or "").strip()
+        ir = cls(species=sp, label=outer_label, sublabel=outer_sub)
+        ir.validate()
+        return ir
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"species": self.species.to_dict()}
+        if self.label:
+            out["label"] = self.label
+        if self.sublabel:
+            out["sublabel"] = self.sublabel
+        return out
+
+
+@dataclass
+class CatalyticCycleIR:
+    """催化循环与环形反应机理中间表示。"""
+
+    nodes: list[CycleNodeIR]
+    edges: list[CycleEdgeIR] = field(default_factory=list)
+    direction: str = "cw"
+    title: str = ""
+    center_label: str = ""
+    style: str = ""
+
+    def validate(self) -> None:
+        self.direction = normalize_cycle_direction(self.direction)
+        if not isinstance(self.title, str):
+            raise IRValidationError(f"title 必须为字符串，收到 {type(self.title).__name__}")
+        if not isinstance(self.center_label, str):
+            raise IRValidationError(f"center_label 必须为字符串，收到 {type(self.center_label).__name__}")
+        if not isinstance(self.style, str):
+            raise IRValidationError(f"style 必须为字符串，收到 {type(self.style).__name__}")
+        self.title = self.title.strip()
+        self.center_label = self.center_label.strip()
+        self.style = self.style.strip()
+
+        if not isinstance(self.nodes, list) or len(self.nodes) < 3:
+            cnt = len(self.nodes) if isinstance(self.nodes, list) else 0
+            raise IRValidationError(f"催化循环至少需要 3 个节点，当前仅 {cnt} 个")
+        for n in self.nodes:
+            n.validate()
+
+        if not isinstance(self.edges, list):
+            raise IRValidationError(f"edges 必须为列表，收到 {type(self.edges).__name__}")
+        if not self.edges:
+            self.edges = [CycleEdgeIR() for _ in range(len(self.nodes))]
+        elif len(self.edges) != len(self.nodes):
+            raise IRValidationError(
+                f"催化循环边数 ({len(self.edges)}) 必须与节点数 ({len(self.nodes)}) 一致"
+            )
+        for e in self.edges:
+            e.validate()
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "CatalyticCycleIR":
+        if not isinstance(d, dict):
+            raise IRValidationError(f"CatalyticCycleIR 必须为字典，收到 {type(d).__name__}")
+        raw_nodes = d.get("nodes")
+        if not isinstance(raw_nodes, (list, tuple)):
+            raise IRValidationError("催化循环缺少 nodes 数组")
+        nodes = [CycleNodeIR.from_dict(item) for item in raw_nodes]
+        raw_edges = d.get("edges")
+        edges: list[CycleEdgeIR] = []
+        if raw_edges is not None:
+            if not isinstance(raw_edges, (list, tuple)):
+                raise IRValidationError("edges 必须为数组")
+            edges = [CycleEdgeIR.from_dict(item) for item in raw_edges]
+        ir = cls(
+            nodes=nodes,
+            edges=edges,
+            direction=d.get("direction") if d.get("direction") is not None else "cw",
+            title=str(d.get("title") or "").strip(),
+            center_label=str(d.get("center_label") or "").strip(),
+            style=str(d.get("style") or "").strip(),
+        )
+        ir.validate()
+        return ir
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "nodes": [n.to_dict() for n in self.nodes],
+            "edges": [e.to_dict() for e in self.edges],
+            "direction": self.direction,
+        }
+        if self.title:
+            out["title"] = self.title
+        if self.center_label:
+            out["center_label"] = self.center_label
+        if self.style:
+            out["style"] = self.style
+        return out
+
+
+def cycle_from_plan(plan: dict) -> CatalyticCycleIR | None:
+    """从 agent.plan() 输出字典中提取 CatalyticCycleIR。"""
+    if not isinstance(plan, dict):
+        return None
+    if isinstance(plan.get("draw_catalytic_cycle"), dict):
+        return CatalyticCycleIR.from_dict(plan["draw_catalytic_cycle"])
+    if isinstance(plan.get("catalytic_cycle"), dict):
+        return CatalyticCycleIR.from_dict(plan["catalytic_cycle"])
+    if plan.get("action") == "draw_catalytic_cycle":
+        return CatalyticCycleIR.from_dict(plan)
+    return None

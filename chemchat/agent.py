@@ -179,6 +179,63 @@ TOOLS = [
          "include_h": {"type": "boolean", "description": "3D 构象导出时是否保留显式氢原子（默认 true）"},
          "notes": {"type": "string", "description": "简要说明"}
      }}},
+    {"name": "draw_catalytic_cycle",
+     "description": "绘制催化循环或环形反应机理（3–8 节点顺/逆时针环形布局、节点级 Trim Angle 防弧形箭头穿透结构、外切支路箭头与外偏移物种标签；>8 节点自动放大半径并提示）。",
+     "input_schema": {"type": "object", "properties": {
+         "nodes": {
+             "type": "array",
+             "description": "按循环顺序排列的节点列表（至少 3 个；有机金属配合物或通式中间体可设 placeholder=true 并填可读化学式如 Pd(0)L2、Ar-Pd(II)-Br）",
+             "items": {
+                 "type": "object",
+                 "properties": {
+                     "name": {"type": "string", "description": "物种可读名称或化学式（必须填物种本身如 Pd(0)L2、Ar-Pd(II)-Br，严禁只填 I/II/III 或原始 SMILES）"},
+                     "smiles": {"type": "string", "description": "可选 2D 结构 SMILES（仅当需要画出完整二维结构时填写）"},
+                     "label": {"type": "string", "description": "可选的环外编号徽标（如 I、II、1），不要用来替代 name 里的化学式"},
+                     "sublabel": {"type": "string", "description": "环外副标签（如氧化态 Pd(II)）"},
+                     "placeholder": {"type": "boolean", "description": "纯化学式/文字节点设为 true；需渲染 2D 结构设为 false"},
+                 },
+             },
+         },
+         "edges": {
+             "type": "array",
+             "description": "与 nodes 等长的有向弧边列表（第 i 条边连接 node[i] -> node[(i+1)%N]）",
+             "items": {
+                 "type": "object",
+                 "properties": {
+                     "label": {"type": "string", "description": "机理步骤名称（保持简短且单语种，如 Oxidative addition 或 氧化加成，避免中英双语混排过长）"},
+                     "reagents": {"type": "array", "items": {"type": "string"}, "description": "可选条件或试剂文本"},
+                     "arrow_type": {"type": "string", "enum": ["single", "equilibrium", "resonance", "dashed", "retrosynthesis"]},
+                     "entering": {
+                         "type": "array",
+                         "description": "从环外切入本步的底物/试剂支路",
+                         "items": {
+                             "type": "object",
+                             "properties": {
+                                 "species": {"type": "array", "items": _ITEM},
+                                 "text": {"type": "string", "description": "纯文本试剂标注（如 base, H2O）"},
+                             },
+                         },
+                     },
+                     "leaving": {
+                         "type": "array",
+                         "description": "从本步切出离去的产物/副产物支路",
+                         "items": {
+                             "type": "object",
+                             "properties": {
+                                 "species": {"type": "array", "items": _ITEM},
+                                 "text": {"type": "string", "description": "纯文本副产物标注（如 HX, CO2）"},
+                             },
+                         },
+                     },
+                 },
+             },
+         },
+         "direction": {"type": "string", "enum": ["cw", "ccw"], "description": "循环方向：cw（顺时针，默认）或 ccw（逆时针）"},
+         "title": {"type": "string", "description": "可选催化循环标题"},
+         "center_label": {"type": "string", "description": "可选环中心文字（如 Suzuki-Miyaura Cycle）"},
+         "style": {"type": "string", "description": "期刊排版样式预设，如 ACS 1996, RSC, Wiley, Nature"},
+         "notes": {"type": "string", "description": "简要说明"}
+     }, "required": ["nodes"]}},
 ]
 
 SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用户只会说一句话，你提交的清单会被**立即画进 ChemDraw，没有任何确认环节**，所以要像一位熟练的化学家那样一次做对：
@@ -207,7 +264,8 @@ SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用�
    - 当用户粘贴多行 SMILES / InChI / CSV / TSV 或给出本地文件路径（.smi/.csv/.tsv/.txt）要求批量导入画图时，调用 import_structures（kind="structures"），**原样**把内容传入 content 或把路径传入 path，严禁自行删除或改写疑似非法的行（由程序逐行校验并报告行号）；
    - 当用户粘贴英文 Experimental Section 实验描述段落要求转为反应式时，调用 import_structures（kind="experimental"），同时在 content 中保留原文并在 reaction_steps 中抽取出 reactants/products（名称）、reagents_above、conditions_below 与 yield。
 13. 多格式导出（含 3D 构象）：当用户要求导出当前画布或选中结构的 SMILES、InChI、InChIKey、IUPAC 名称、SVG、PNG、MOL、SDF、XYZ 或 3D 构象时，调用 export_structures 工具；用户明确说“选中/选区”时设 scope="selection"，说“全画布/全部”时设 scope="all"，否则默认 scope="auto"。
-14. 需要时先 lookup_compound 确认，然后调用一次 draw、format_style、generate_scope、lint_chemistry、annotate_properties、import_structures 或 export_structures 提交，不要做别的。回复用纯文本。"""
+14. 催化循环与环形反应机理：当用户要求绘制催化循环（如 Suzuki-Miyaura、Heck、Buchwald-Hartwig、Sonogashira、光催化/电催化循环等）或环形机理时，调用 draw_catalytic_cycle 工具。环上有机金属中间体或通式（如 Pd(0)L2、Ar-Pd(II)-X）必须将化学式写在 nodes[i].name 并设 placeholder=true（可选用 label="I"/"II" 作环外编号徽标）；edges[i].label 保持简短单语种（与用户语言一致，避免冗长双语拼接）；H2、CO、C2H6 等 1–2 重原子小分子气体优先用 placeholder=true 化学式文本展示；严禁把原始 SMILES 串当作节点或支路标签展示。
+15. 需要时先 lookup_compound 确认，然后调用一次 draw、format_style、generate_scope、lint_chemistry、annotate_properties、import_structures、export_structures 或 draw_catalytic_cycle 提交，不要做别的。回复用纯文本。"""
 
 
 class LLMError(Exception):
@@ -372,6 +430,12 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
                 "export_structures": dict(args),
                 "notes": args.get("notes", ""),
             }
+        if name == "draw_catalytic_cycle":
+            return {"ok": True, "note": "催化循环绘制指令已提交"}, {
+                "action": "draw_catalytic_cycle",
+                "draw_catalytic_cycle": dict(args),
+                "notes": args.get("notes", ""),
+            }
         return run_tool(name, args, use_pubchem), None
 
     fn = chat_fn or (lambda msgs, k, m, tls: chat(msgs, k, m, tls, api_base=api_base))
@@ -383,6 +447,7 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
         "annotate_properties",
         "import_structures",
         "export_structures",
+        "draw_catalytic_cycle",
     ):
         p["compounds"] = [c for c in (p.get("compounds") or []) if c.get("name") or c.get("smiles")]
     return dict(text=text, plan=p)

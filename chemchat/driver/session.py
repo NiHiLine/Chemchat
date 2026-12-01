@@ -422,6 +422,84 @@ class DrawSession:
         rep.elapsed = time.monotonic() - t0
         return rep
 
+    # ------------------------------------------------------------ 催化循环单事务原子写入
+    def draw_cycle(self, scheme, opts: RenderOptions) -> DrawReport:
+        """规划催化循环几何排版并以单顶层 <group> full_cdxml 原子化写入 ChemDraw。"""
+        t0 = time.monotonic()
+        rep = DrawReport(expected=len(scheme.nodes))
+        self._emit("attach")
+        self.port.attach()
+        rep.document = self.port.ensure_document()
+        before = self.port.export_cdxml()
+        self.last_snapshot = before
+        rep.snapshot = before
+        rep.backup = self._backup(before)
+        page_w, page_h = parse_page_size(before)
+        existing = content_bounds(before)
+        frags_before = count_fragments(before)
+        origin_y = MARGIN if existing is None else existing.bottom + 36.0
+
+        from ..cycle import plan_catalytic_cycle
+        layout = plan_catalytic_cycle(
+            scheme,
+            page_w=page_w,
+            page_h=page_h,
+            origin_y=origin_y,
+            style=getattr(opts, "style", None),
+            font_size=self.fs,
+            native_labels=self.native,
+        )
+        rep.warnings.extend(layout.warnings)
+        need_w = max(layout.rect.right, existing.right if existing else 0.0) + MARGIN
+        need_h = max(layout.rect.bottom, existing.bottom if existing else 0.0) + MARGIN
+        self.port.ensure_page_size(need_w, need_h)
+
+        try:
+            res, mime, kind = self._insert_unit(None, layout.cdxml, cdxml_only=True)
+        except InsertFailed:
+            raise LiveUnavailable("ChemDraw 没有接受催化循环 CDXML 插入格式") from None
+
+        rep.drawn = len(scheme.nodes)
+        rep.mime, rep.kind = mime, kind
+        for k, node in enumerate(scheme.nodes):
+            self._emit("drawn", index=k + 1, total=len(scheme.nodes), name=node.unit.name or node.outer_label)
+
+        if res.group_index is not None:
+            actual = self.port.bounds_of(res.group_index)
+            if actual is not None:
+                dx = layout.rect.cx - actual.cx
+                dy = layout.rect.cy - actual.cy
+                if abs(dx) > 0.5 or abs(dy) > 0.5:
+                    self._move_by(res.group_index, dx, dy)
+                    rep.moves += 1
+                after_bounds = self.port.bounds_of(res.group_index)
+                if after_bounds is not None and after_bounds.left < MARGIN - 0.5:
+                    self._move_by(res.group_index, MARGIN - after_bounds.left, 0.0)
+                    rep.moves += 1
+                    after_bounds = self.port.bounds_of(res.group_index)
+                if after_bounds is not None:
+                    real_w = max(need_w, after_bounds.right + MARGIN)
+                    real_h = max(need_h, after_bounds.bottom + MARGIN)
+                    if real_w > need_w + 0.5 or real_h > need_h + 0.5:
+                        self.port.ensure_page_size(real_w, real_h)
+
+        self._emit("fixing")
+        self._emit("verifying")
+        if layout.drawn_units:
+            try:
+                rep.checks = self.checker(layout.drawn_units, self.port.export_cdxml(), frags_before)
+            except ChemDrawError as e:
+                rep.checks = [dict(status="unverified", detail=str(e)) for _ in layout.drawn_units]
+        rep.meta = {
+            "node_count": len(scheme.nodes),
+            "direction": scheme.direction,
+            "radius": layout.radius,
+            "warnings": list(layout.warnings),
+        }
+        self.port.bring_to_front()
+        rep.elapsed = time.monotonic() - t0
+        return rep
+
     # ------------------------------------------------------------ 原地期刊样式规范化
     def apply_style(self, ir, preset) -> DrawReport:
         """导出当前文档并按期刊预设做 CDXML DOM 局部/全局规范化，再通过 restore_snapshot 原子写回。"""
