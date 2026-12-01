@@ -23,11 +23,11 @@ import xml.etree.ElementTree as ET
 from .model import Rect
 from .selfcheck import _SYMBOLS, _detect_site_label, _node_text, top_fragments
 from .style_apply import (
-    _element_bbox,
-    _floats,
-    _resolve_target_elements,
+    element_bbox,
     extract_xml_header,
     has_drawable_content,
+    parse_floats,
+    resolve_target_elements,
     serialize_cdxml,
 )
 
@@ -205,7 +205,7 @@ class LintReport:
 
 
 def _node_pos(n: ET.Element) -> tuple[float, float] | None:
-    p = _floats(n.get("p"), 2)
+    p = parse_floats(n.get("p"), 2)
     return (p[0], p[1]) if p else None
 
 
@@ -688,12 +688,12 @@ def _segment_intersects_rect(
 
 
 def _estimate_text_bbox(t: ET.Element) -> Rect | None:
-    bb = _element_bbox(t)
+    bb = element_bbox(t)
     if bb is not None and (bb.width > 1.0 or bb.height > 1.0):
         if bb.width > 4.0 and bb.height > 4.0:
             return Rect(bb.left + 1.0, bb.top + 1.0, bb.right - 1.0, bb.bottom - 1.0)
         return bb
-    tp = _floats(t.get("p"), 2)
+    tp = parse_floats(t.get("p"), 2)
     if tp is None:
         return None
     txt = "".join(t.itertext()).strip()
@@ -811,7 +811,7 @@ def lint_cdxml(
 
     _, body = extract_xml_header(cdxml)
     root = ET.fromstring(body)
-    scope_applied, targets = _resolve_target_elements(root, selection_cdxml, scope)
+    scope_applied, targets = resolve_target_elements(root, selection_cdxml, scope)
     if scope_applied == "selection" and not targets:
         return LintReport(
             cdxml=cdxml,

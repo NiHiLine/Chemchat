@@ -145,7 +145,8 @@ def extract_selection_ids(selection_cdxml: str | None) -> set[str]:
     return ids
 
 
-def _floats(s: str | None, n: int) -> list[float] | None:
+def parse_floats(s: str | None, n: int) -> list[float] | None:
+    """解析空格分隔的浮点数属性（如 p、BoundingBox、Head3D），不足 n 个返回 None。"""
     if not s:
         return None
     try:
@@ -153,6 +154,9 @@ def _floats(s: str | None, n: int) -> list[float] | None:
         return vals if len(vals) >= n else None
     except ValueError:
         return None
+
+
+_floats = parse_floats
 
 
 def _fmt(v: float) -> str:
@@ -190,7 +194,8 @@ def _fragment_centroid(frag: ET.Element) -> tuple[float, float] | None:
     return (sum(x for x, _ in pts) / len(pts), sum(y for _, y in pts) / len(pts))
 
 
-def _element_bbox(el: ET.Element) -> Rect | None:
+def element_bbox(el: ET.Element) -> Rect | None:
+    """计算 CDXML 元素的外接矩形（优先读取 BoundingBox，否则回退子元素坐标汇总）。"""
     bb = _floats(el.get("BoundingBox"), 4)
     if bb:
         return Rect(min(bb[0], bb[2]), min(bb[1], bb[3]), max(bb[0], bb[2]), max(bb[1], bb[3]))
@@ -215,6 +220,9 @@ def _element_bbox(el: ET.Element) -> Rect | None:
     for q in pts[1:]:
         r = r.union(q)
     return r
+
+
+_element_bbox = element_bbox
 
 
 def _collect_targets_by_geometry(root: ET.Element, selection_cdxml: str) -> set[ET.Element]:
@@ -259,7 +267,7 @@ def _collect_targets_by_geometry(root: ET.Element, selection_cdxml: str) -> set[
     return matched
 
 
-def _resolve_target_elements(
+def resolve_target_elements(
     root: ET.Element,
     selection_cdxml: str | None,
     scope: str,
@@ -297,6 +305,9 @@ def _resolve_target_elements(
     if scope == "selection":
         return "selection", set()
     return "all", set(root.iter())
+
+
+_resolve_target_elements = resolve_target_elements
 
 
 def _scale_fragment_tree(

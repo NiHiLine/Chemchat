@@ -6,19 +6,14 @@ import unittest
 import xml.etree.ElementTree as ET
 
 from chemchat import agent
-from chemchat.driver.com_port import ComPort
 from chemchat.driver.session import DrawSession
-from chemchat.driver.worker import ComWorker
 from chemchat.ir import IRValidationError, LinterIR, lint_from_plan
 from chemchat.linter import apply_safe_fixes, format_lint_report, lint_cdxml
 from chemchat.runner import Runner
 from chemchat.style_apply import STANDARD_CDXML_HEADER, extract_xml_header
 from chemchat.ui.controller import PanelController, format_result
 from tests.fakecom import FakeApp
-
-
-def _fake_port(app: FakeApp) -> ComPort:
-    return ComPort(ComWorker(init=lambda: None, nudge=lambda: None), app_factory=lambda: app, settle=0)
+from tests.helpers import FakeView, SyncThread, make_fake_port
 
 
 def _wrap_cdxml(
@@ -28,47 +23,6 @@ def _wrap_cdxml(
     root_attrs: str = 'BondLength="14.4" LabelFont="3" CaptionFont="3"',
 ) -> str:
     return f'{header}<CDXML {root_attrs}><page id="1" BoundingBox="0 0 540 720">{inner}</page></CDXML>'
-
-
-class _FakeView:
-    def __init__(self):
-        self.messages: list[tuple[str, str]] = []
-        self.statuses: list[str] = []
-        self.busy_states: list[bool] = []
-        self.input_text = ""
-
-    def set_status(self, text: str) -> None:
-        self.statuses.append(text)
-
-    def set_busy(self, busy: bool) -> None:
-        self.busy_states.append(busy)
-
-    def show_message(self, text: str, level: str) -> None:
-        self.messages.append((text, level))
-
-    def clear_input(self) -> None:
-        self.input_text = ""
-
-    def get_input(self) -> str:
-        return self.input_text
-
-    def focus_input(self) -> None:
-        pass
-
-    def open_settings(self) -> None:
-        pass
-
-    def after(self, ms: int, fn) -> None:
-        pass
-
-
-class _SyncThread:
-    def __init__(self, target, args=(), daemon=True):
-        self._target = target
-        self._args = args
-
-    def start(self) -> None:
-        self._target(*self._args)
 
 
 class TestValenceAndWhitelist(unittest.TestCase):
@@ -405,7 +359,7 @@ class TestSessionRunnerAndControllerUndo(unittest.TestCase):
 
     def test_session_report_only_does_not_restore_snapshot(self):
         app = FakeApp(preload_cdxml=self._bad_and_fixable_cdxml())
-        port = _fake_port(app)
+        port = make_fake_port(app)
         session = DrawSession(port)
         puts_before = len(app.ActiveDocument.puts)
 
@@ -418,13 +372,13 @@ class TestSessionRunnerAndControllerUndo(unittest.TestCase):
 
     def test_session_fix_restores_snapshot_once_and_empty_canvas_warns(self):
         empty_app = FakeApp()
-        empty_port = _fake_port(empty_app)
+        empty_port = make_fake_port(empty_app)
         empty_rep = DrawSession(empty_port).lint_chemistry(LinterIR(scope="all", fix=True))
         self.assertIsNone(empty_rep.snapshot)
         self.assertTrue(empty_rep.warnings)
 
         app = FakeApp(preload_cdxml=self._bad_and_fixable_cdxml())
-        port = _fake_port(app)
+        port = make_fake_port(app)
         session = DrawSession(port)
         puts_before = len(app.ActiveDocument.puts)
 
@@ -441,7 +395,7 @@ class TestSessionRunnerAndControllerUndo(unittest.TestCase):
         def runner_factory(cfg, emit):
             return Runner(
                 cfg,
-                port_factory=lambda: _fake_port(app),
+                port_factory=lambda: make_fake_port(app),
                 plan_fn=lambda req, key, model, log=None, **kw: {
                     "text": "",
                     "plan": {
@@ -452,8 +406,8 @@ class TestSessionRunnerAndControllerUndo(unittest.TestCase):
                 emit=emit,
             )
 
-        view = _FakeView()
-        ctrl = PanelController(view, {"api_key": "sk-test"}, runner_factory=runner_factory, thread_factory=_SyncThread)
+        view = FakeView()
+        ctrl = PanelController(view, {"api_key": "sk-test"}, runner_factory=runner_factory, thread_factory=SyncThread)
 
         # 1. 仅报告：不入撤销栈
         ctrl.submit("检查结构")
