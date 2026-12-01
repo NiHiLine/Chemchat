@@ -119,6 +119,17 @@ TOOLS = [
          "title": {"type": "string", "description": "仅当用户明确要求表格标题时填写（严禁填 SMILES）"},
          "notes": {"type": "string", "description": "简要说明"}
      }, "required": ["substituents"]}},
+    {"name": "lint_chemistry",
+     "description": "对 ChemDraw 当前画布或选中结构执行化学合理性自检（价键异常、拓扑残点/悬空键/极近未连端点/未闭合环、标签拼写与方向、视觉重叠），并可选对确定性安全项（残点、悬空键、拼写大小写、极近端点）执行一键修复。当用户要求检查结构、化学自检、检查价键、修复残点或修正拼写时调用此工具。",
+     "input_schema": {"type": "object", "properties": {
+         "scope": {"type": "string", "enum": ["auto", "selection", "all"],
+                   "description": "作用范围：auto(默认，有选区时仅检查选区否则全画布), selection(仅选中对象), all(全画布)"},
+         "fix": {"type": "boolean", "description": "是否自动修复确定性安全项（孤立残点、悬空键、拼写大小写、极近端点），默认 false（仅报告）"},
+         "rules": {"type": "array", "items": {"type": "string", "enum": ["valence", "topology", "label", "overlap"]},
+                   "description": "要启用的检查规则子集，默认全部启用"},
+         "close_tol": {"type": "number", "description": "未连接极近端点的距离合并阈值（单位 pt），默认 3.5"},
+         "notes": {"type": "string", "description": "简要说明"}
+     }}},
 ]
 
 SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用户只会说一句话，你提交的清单会被**立即画进 ChemDraw，没有任何确认环节**，所以要像一位熟练的化学家那样一次做对：
@@ -141,7 +152,8 @@ SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用�
 7. 选区感知：若用户输入中提供了 ChemDraw 当前选区结构，针对该选区进行衍生化修改，输出修改后的结构。
 8. 样式规范化：若用户要求按指定期刊规范（如 ACS 1996、RSC、Wiley、Nature 等）整理、美化或统一当前画布或选中结构的格式/字体/键长/对齐，请调用 format_style 工具，并原样保留用户提到的期刊名（不要把未知期刊名擅自改成 ACS），不要调用 draw。
 9. 底物拓展表批量生成：当用户要求基于当前选区分子或指定母核批量替换 R/R1/R2/X/Ar/* 或特定基团（如 Br/Cl/I/F）生成底物拓展表（Substrate Scope）、并附带 3a/4a 等编号与收率时，必须调用 generate_scope 工具（严禁回退到 draw 工具去拼冗长 IUPAC 全名）。若替换的是特定卤素如 Br，请填 replace_group="Br"；若用户给出了具体收率列表（如 88%、91%...），请填入 yields 数组；若存在多个可变位点（如 R1 和 R2）且用户未明确说“一一对应”还是“全组合”，请将 combination 留空，由程序向用户确认。
-10. 需要时先 lookup_compound 确认，然后调用一次 draw、format_style 或 generate_scope 提交，不要做别的。回复用纯文本。"""
+10. 化学合理性自检与一键修复：当用户要求检查当前画布或选中结构是否存在化学错误、检查价键/残点/拼写/重叠、或要求一键修复安全问题时，调用 lint_chemistry 工具；仅当用户明确要求修复/清理/修正时将 fix 设为 true，否则默认 fix=false 仅出报告。
+11. 需要时先 lookup_compound 确认，然后调用一次 draw、format_style、generate_scope 或 lint_chemistry 提交，不要做别的。回复用纯文本。"""
 
 
 class LLMError(Exception):
@@ -275,11 +287,17 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
                 "generate_scope": dict(args),
                 "notes": args.get("notes", ""),
             }
+        if name == "lint_chemistry":
+            return {"ok": True, "note": "化学合理性自检指令已提交"}, {
+                "action": "lint_chemistry",
+                "lint_chemistry": dict(args),
+                "notes": args.get("notes", ""),
+            }
         return run_tool(name, args, use_pubchem), None
 
     fn = chat_fn or (lambda msgs, k, m, tls: chat(msgs, k, m, tls, api_base=api_base))
     text, p = _loop(request, api_key, model, SYSTEM, TOOLS, handle, log, fn)
-    if p is not None and p.get("action") not in ("format_style", "generate_scope"):
+    if p is not None and p.get("action") not in ("format_style", "generate_scope", "lint_chemistry"):
         p["compounds"] = [c for c in (p.get("compounds") or []) if c.get("name") or c.get("smiles")]
     return dict(text=text, plan=p)
 

@@ -17,9 +17,11 @@ from .driver.worker import WedgedError
 from .filemode import open_with_default_app, write_file_mode, write_reaction_file_mode, write_scope_file_mode
 from .ir import (
     IRValidationError,
+    LinterIR,
     SpeciesIR,
     StyleFormatIR,
     SubstrateScopeIR,
+    lint_from_plan,
     pathway_from_plan,
     scope_from_plan,
     style_format_from_plan,
@@ -194,6 +196,16 @@ class Runner:
                                      compact_rows=bool(self.cfg.get("compact_rows", False)),
                                      style=scope_ir.style or self.cfg.get("style", "ACS 1996"))
                 return self._run_scope(scope_ir, p, base, out_dir, t0)
+
+        if p and (p.get("action") == "lint_chemistry" or p.get("lint_chemistry")):
+            try:
+                lint_ir = lint_from_plan(p)
+            except IRValidationError as e:
+                self.last_snapshot = None
+                return RunResult(False, f"自检参数无效：{e}", notes=p.get("notes", ""),
+                                 elapsed=time.monotonic() - t0)
+            if lint_ir is not None:
+                return self._run_lint(lint_ir, p, out_dir, t0)
 
         if not p or not (p.get("compounds") or p.get("preset") or p.get("reaction") or p.get("reaction_steps")):
             return RunResult(False, "没有得到要画的化合物，请换种说法再试。", notes=res.get("text", ""),
@@ -395,6 +407,63 @@ class Runner:
             0,
             elapsed,
             notes,
+            saved,
+            rep.warnings,
+            [],
+            rep,
+        )
+
+    def _run_lint(self, lint_ir: LinterIR, p: dict, out_dir: str, t0: float) -> RunResult:
+        port = self._port_factory()
+        try:
+            session = DrawSession(
+                port,
+                on_event=lambda kind, info: self._emit(kind, **info),
+                native_labels=bool(self.cfg.get("native_labels", True)),
+                checker=self.checker,
+                backup_dir=str(pathlib.Path(out_dir) / "backups"),
+            )
+            rep = session.lint_chemistry(lint_ir)
+            if not rep.meta:
+                self.last_snapshot = None
+                msg = rep.warnings[0] if rep.warnings else "当前画布为空，没有可检查的结构。"
+                return RunResult(False, msg, warnings=rep.warnings, notes=p.get("notes", ""),
+                                 elapsed=time.monotonic() - t0)
+            if rep.snapshot:
+                self.last_snapshot = rep.snapshot
+                saved = self._save_copy(port, out_dir)
+            else:
+                self.last_snapshot = None
+                saved = None
+        except (NotAvailable, WedgedError, ChemDrawError) as e:
+            self.last_snapshot = None
+            return RunResult(False, str(e), notes=p.get("notes", ""), elapsed=time.monotonic() - t0)
+        finally:
+            self._close_port(port)
+
+        meta = rep.meta
+        fixed = meta.get("fixed", 0)
+        errs = meta.get("error_count", 0)
+        warns = meta.get("warning_count", 0)
+        if fixed > 0:
+            summary = f"已自动修复 {fixed} 项安全问题，剩余 {errs} Error / {warns} Warning。"
+        elif errs or warns:
+            summary = f"自检发现 {errs} Error / {warns} Warning。"
+        else:
+            summary = "化学合理性自检通过，未发现异常。"
+
+        elapsed = time.monotonic() - t0
+        rep.elapsed = elapsed
+        return RunResult(
+            True,
+            summary,
+            "live",
+            rep.drawn,
+            rep.expected,
+            0,
+            0,
+            elapsed,
+            meta.get("report_text") or summary,
             saved,
             rep.warnings,
             [],
