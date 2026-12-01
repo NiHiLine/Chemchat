@@ -145,6 +145,40 @@ TOOLS = [
                           "description": "Markdown 汇总表化学式格式：latex(默认，$\\mathrm{...}$ 兼容 LaTeX/Pandoc Word 公式) 或 plain(纯文本)"},
          "notes": {"type": "string", "description": "简要说明"}
      }}},
+    {"name": "import_structures",
+     "description": "批量导入多源化学结构（SMILES / InChI / CSV / TSV 文本或文件）为 2D 网格，或从英文 Experimental Section 实验段落抽取反应步骤并渲染为反应方程式。",
+     "input_schema": {"type": "object", "properties": {
+         "source": {"type": "string", "enum": ["text", "file"],
+                    "description": "输入来源：text（对话中直接粘贴的内容，默认）或 file（本地文件路径）"},
+         "content": {"type": "string",
+                     "description": "原样粘贴的批量 SMILES/InChI/CSV/TSV 文本或英文 Experimental Section 段落（不要改写或丢弃任何行）"},
+         "path": {"type": "string", "description": "本地文件路径（source='file' 时必填）"},
+         "format": {"type": "string", "enum": ["auto", "smiles", "inchi", "csv", "tsv"],
+                    "description": "格式：auto（默认自动识别）、smiles、inchi、csv、tsv"},
+         "kind": {"type": "string", "enum": ["structures", "experimental"],
+                  "description": "导入类型：structures（批量结构转 2D 网格，默认）或 experimental（英文实验段落转反应式）"},
+         "title": {"type": "string", "description": "可选标题"},
+         "reaction_steps": {
+             "type": "array",
+             "items": _RXN_STEP_ITEM,
+             "description": "当 kind='experimental' 时必填：从英文实验段落抽取的反应步骤数组（reactants/products 放主链底物与产物名称，reagents_above 放试剂/催化剂，conditions_below 放溶剂/温度/时间/气氛，yield 放收率）。",
+         },
+         "notes": {"type": "string", "description": "简要说明"}
+     }}},
+    {"name": "export_structures",
+     "description": "将 ChemDraw 当前画布或选中结构导出为 Canonical Isomeric SMILES、InChI、InChIKey、IUPAC 名称、SVG/PNG 图像或 3D 构象文件（MOL/SDF/XYZ，ETKDGv3 + MMFF/UFF 优化并保留 R/S 与 E/Z 立体化学）。",
+     "input_schema": {"type": "object", "properties": {
+         "scope": {"type": "string", "enum": ["auto", "selection", "all"],
+                   "description": "导出范围：auto（默认，有选区时导出选区否则全画布）、selection（仅选中对象）、all（全画布）"},
+         "formats": {"type": "array",
+                     "items": {"type": "string", "enum": ["smiles", "inchi", "inchikey", "iupac", "svg", "png", "mol", "sdf", "xyz"]},
+                     "description": "要导出的格式列表，默认 [\"smiles\", \"inchi\", \"inchikey\"]"},
+         "out_dir": {"type": "string", "description": "可选自定义输出目录，留空则使用默认 Exports 目录"},
+         "force_field": {"type": "string", "enum": ["auto", "mmff", "uff"],
+                         "description": "3D 优化力场：auto（优先 MMFF94，缺参回退 UFF，默认）、mmff、uff"},
+         "include_h": {"type": "boolean", "description": "3D 构象导出时是否保留显式氢原子（默认 true）"},
+         "notes": {"type": "string", "description": "简要说明"}
+     }}},
 ]
 
 SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用户只会说一句话，你提交的清单会被**立即画进 ChemDraw，没有任何确认环节**，所以要像一位熟练的化学家那样一次做对：
@@ -169,7 +203,11 @@ SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用�
 9. 底物拓展表批量生成：当用户要求基于当前选区分子或指定母核批量替换 R/R1/R2/X/Ar/* 或特定基团（如 Br/Cl/I/F）生成底物拓展表（Substrate Scope）、并附带 3a/4a 等编号与收率时，必须调用 generate_scope 工具（严禁回退到 draw 工具去拼冗长 IUPAC 全名）。若替换的是特定卤素如 Br，请填 replace_group="Br"；若用户给出了具体收率列表（如 88%、91%...），请填入 yields 数组；若存在多个可变位点（如 R1 和 R2）且用户未明确说“一一对应”还是“全组合”，请将 combination 留空，由程序向用户确认。
 10. 化学合理性自检与一键修复：当用户要求检查当前画布或选中结构是否存在化学错误、检查价键/残点/拼写/重叠、或要求一键修复安全问题时，调用 lint_chemistry 工具；仅当用户明确要求修复/清理/修正时将 fix 设为 true，否则默认 fix=false 仅出报告。
 11. SI 理化性质一键标注：当用户要求为当前画布或选中结构标注分子式、分子量（MW）、精确质量（Exact Mass）、高分辨质谱（HRMS 加合离子如 [M+H]+/[M+Na]+/[M-H]-）或生成 SI 性质汇总表时，调用 annotate_properties 工具；仅要求生成表格不写画布时设 annotate=false。
-12. 需要时先 lookup_compound 确认，然后调用一次 draw、format_style、generate_scope、lint_chemistry 或 annotate_properties 提交，不要做别的。回复用纯文本。"""
+12. 批量导入与实验段落抽取：
+   - 当用户粘贴多行 SMILES / InChI / CSV / TSV 或给出本地文件路径（.smi/.csv/.tsv/.txt）要求批量导入画图时，调用 import_structures（kind="structures"），**原样**把内容传入 content 或把路径传入 path，严禁自行删除或改写疑似非法的行（由程序逐行校验并报告行号）；
+   - 当用户粘贴英文 Experimental Section 实验描述段落要求转为反应式时，调用 import_structures（kind="experimental"），同时在 content 中保留原文并在 reaction_steps 中抽取出 reactants/products（名称）、reagents_above、conditions_below 与 yield。
+13. 多格式导出（含 3D 构象）：当用户要求导出当前画布或选中结构的 SMILES、InChI、InChIKey、IUPAC 名称、SVG、PNG、MOL、SDF、XYZ 或 3D 构象时，调用 export_structures 工具；用户明确说“选中/选区”时设 scope="selection"，说“全画布/全部”时设 scope="all"，否则默认 scope="auto"。
+14. 需要时先 lookup_compound 确认，然后调用一次 draw、format_style、generate_scope、lint_chemistry、annotate_properties、import_structures 或 export_structures 提交，不要做别的。回复用纯文本。"""
 
 
 class LLMError(Exception):
@@ -315,11 +353,37 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
                 "annotate_properties": dict(args),
                 "notes": args.get("notes", ""),
             }
+        if name == "import_structures":
+            if (args.get("kind") or "structures") == "experimental" and args.get("reaction_steps"):
+                return {"ok": True, "note": "实验段落反应式抽取指令已提交"}, {
+                    "reaction_steps": list(args["reaction_steps"]),
+                    "title": str(args.get("title") or "").strip(),
+                    "experimental_text": str(args.get("content") or ""),
+                    "notes": args.get("notes", ""),
+                }
+            return {"ok": True, "note": "批量导入指令已提交"}, {
+                "action": "import_structures",
+                "import_structures": dict(args),
+                "notes": args.get("notes", ""),
+            }
+        if name == "export_structures":
+            return {"ok": True, "note": "多格式导出指令已提交"}, {
+                "action": "export_structures",
+                "export_structures": dict(args),
+                "notes": args.get("notes", ""),
+            }
         return run_tool(name, args, use_pubchem), None
 
     fn = chat_fn or (lambda msgs, k, m, tls: chat(msgs, k, m, tls, api_base=api_base))
     text, p = _loop(request, api_key, model, SYSTEM, TOOLS, handle, log, fn)
-    if p is not None and p.get("action") not in ("format_style", "generate_scope", "lint_chemistry", "annotate_properties"):
+    if p is not None and p.get("action") not in (
+        "format_style",
+        "generate_scope",
+        "lint_chemistry",
+        "annotate_properties",
+        "import_structures",
+        "export_structures",
+    ):
         p["compounds"] = [c for c in (p.get("compounds") or []) if c.get("name") or c.get("smiles")]
     return dict(text=text, plan=p)
 

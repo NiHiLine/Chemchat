@@ -807,3 +807,192 @@ def properties_from_plan(plan: dict) -> PropertiesIR | None:
     if plan.get("action") == "annotate_properties":
         return PropertiesIR.from_dict(plan)
     return None
+
+
+IMPORT_SOURCES: tuple[str, ...] = ("text", "file")
+IMPORT_FORMATS: tuple[str, ...] = ("auto", "smiles", "inchi", "csv", "tsv")
+IMPORT_KINDS: tuple[str, ...] = ("structures", "experimental")
+
+EXPORT_FORMATS: tuple[str, ...] = ("smiles", "inchi", "inchikey", "iupac", "svg", "png", "mol", "sdf", "xyz")
+FORCE_FIELDS: tuple[str, ...] = ("auto", "mmff", "uff")
+
+
+@dataclass
+class ImportIR:
+    """多源化学格式导入中间表示（批量 SMILES/InChI/CSV/TSV 或实验段落）。"""
+
+    source: str = "text"
+    content: str = ""
+    path: str = ""
+    format: str = "auto"
+    kind: str = "structures"
+    title: str = ""
+
+    def validate(self) -> None:
+        if not isinstance(self.source, str):
+            raise IRValidationError(f"source 必须为字符串，收到 {type(self.source).__name__}")
+        src = self.source.strip().lower() or "text"
+        if src not in IMPORT_SOURCES:
+            raise IRValidationError(f"不支持的 source {self.source!r}，可选值：{', '.join(IMPORT_SOURCES)}")
+        self.source = src
+
+        if not isinstance(self.format, str):
+            raise IRValidationError(f"format 必须为字符串，收到 {type(self.format).__name__}")
+        fmt = self.format.strip().lower() or "auto"
+        if fmt not in IMPORT_FORMATS:
+            raise IRValidationError(f"不支持的 format {self.format!r}，可选值：{', '.join(IMPORT_FORMATS)}")
+        self.format = fmt
+
+        if not isinstance(self.kind, str):
+            raise IRValidationError(f"kind 必须为字符串，收到 {type(self.kind).__name__}")
+        knd = self.kind.strip().lower() or "structures"
+        if knd not in IMPORT_KINDS:
+            raise IRValidationError(f"不支持的 kind {self.kind!r}，可选值：{', '.join(IMPORT_KINDS)}")
+        self.kind = knd
+
+        if not isinstance(self.content, str):
+            raise IRValidationError(f"content 必须为字符串，收到 {type(self.content).__name__}")
+        if not isinstance(self.path, str):
+            raise IRValidationError(f"path 必须为字符串，收到 {type(self.path).__name__}")
+        self.path = self.path.strip()
+        if not isinstance(self.title, str):
+            raise IRValidationError(f"title 必须为字符串，收到 {type(self.title).__name__}")
+        self.title = self.title.strip()
+
+        if self.kind == "experimental":
+            if not self.content.strip():
+                raise IRValidationError("kind='experimental' 时 content 不能为空")
+        elif self.source == "text":
+            if not self.content.strip():
+                raise IRValidationError("source='text' 时 content 不能为空")
+        elif self.source == "file":
+            if not self.path:
+                raise IRValidationError("source='file' 时 path 不能为空")
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "ImportIR":
+        if not isinstance(d, dict):
+            raise IRValidationError(f"ImportIR 必须为字典，收到 {type(d).__name__}")
+        ir = cls(
+            source=d.get("source") if d.get("source") is not None else "text",
+            content=d.get("content") if d.get("content") is not None else "",
+            path=d.get("path") if d.get("path") is not None else "",
+            format=d.get("format") if d.get("format") is not None else "auto",
+            kind=d.get("kind") if d.get("kind") is not None else "structures",
+            title=d.get("title") if d.get("title") is not None else "",
+        )
+        ir.validate()
+        return ir
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "source": self.source,
+            "content": self.content,
+            "path": self.path,
+            "format": self.format,
+            "kind": self.kind,
+        }
+        if self.title:
+            out["title"] = self.title
+        return out
+
+
+@dataclass
+class ExportIR:
+    """选区或全画布多格式导出中间表示。"""
+
+    scope: str = "auto"
+    formats: list[str] = field(default_factory=lambda: ["smiles", "inchi", "inchikey"])
+    out_dir: str = ""
+    force_field: str = "auto"
+    include_h: bool = True
+
+    def validate(self) -> None:
+        if not isinstance(self.scope, str):
+            raise IRValidationError(f"scope 必须为字符串，收到 {type(self.scope).__name__}")
+        sc = self.scope.strip().lower() or "auto"
+        if sc not in STYLE_SCOPES:
+            raise IRValidationError(f"不支持的 scope {self.scope!r}，可选值：{', '.join(STYLE_SCOPES)}")
+        self.scope = sc
+
+        if not isinstance(self.formats, (list, tuple)):
+            raise IRValidationError(f"formats 必须为列表，收到 {type(self.formats).__name__}")
+        norm_fmts: list[str] = []
+        seen: set[str] = set()
+        for f in self.formats:
+            if not isinstance(f, str) or not f.strip():
+                raise IRValidationError(f"formats 项必须为非空字符串，收到 {f!r}")
+            fl = f.strip().lower()
+            if fl not in EXPORT_FORMATS:
+                raise IRValidationError(f"不支持的导出格式 {f!r}，可选值：{', '.join(EXPORT_FORMATS)}")
+            if fl not in seen:
+                seen.add(fl)
+                norm_fmts.append(fl)
+        if not norm_fmts:
+            raise IRValidationError("formats 不能为空")
+        self.formats = norm_fmts
+
+        if not isinstance(self.out_dir, str):
+            raise IRValidationError(f"out_dir 必须为字符串，收到 {type(self.out_dir).__name__}")
+        self.out_dir = self.out_dir.strip()
+
+        if not isinstance(self.force_field, str):
+            raise IRValidationError(f"force_field 必须为字符串，收到 {type(self.force_field).__name__}")
+        ff = self.force_field.strip().lower() or "auto"
+        if ff not in FORCE_FIELDS:
+            raise IRValidationError(f"不支持的 force_field {self.force_field!r}，可选值：{', '.join(FORCE_FIELDS)}")
+        self.force_field = ff
+
+        self.include_h = bool(self.include_h)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "ExportIR":
+        if not isinstance(d, dict):
+            raise IRValidationError(f"ExportIR 必须为字典，收到 {type(d).__name__}")
+        raw_fmts = d.get("formats")
+        if raw_fmts is None:
+            fmts = ["smiles", "inchi", "inchikey"]
+        elif isinstance(raw_fmts, (list, tuple)):
+            fmts = list(raw_fmts)
+        else:
+            raise IRValidationError(f"formats 必须为列表，收到 {type(raw_fmts).__name__}")
+        ir = cls(
+            scope=d.get("scope") if d.get("scope") is not None else "auto",
+            formats=fmts,
+            out_dir=d.get("out_dir") if d.get("out_dir") is not None else "",
+            force_field=d.get("force_field") if d.get("force_field") is not None else "auto",
+            include_h=bool(d.get("include_h", True)),
+        )
+        ir.validate()
+        return ir
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "scope": self.scope,
+            "formats": list(self.formats),
+            "out_dir": self.out_dir,
+            "force_field": self.force_field,
+            "include_h": self.include_h,
+        }
+
+
+def import_from_plan(plan: dict) -> ImportIR | None:
+    """从 agent.plan() 输出字典中提取 ImportIR。"""
+    if not isinstance(plan, dict):
+        return None
+    if isinstance(plan.get("import_structures"), dict):
+        return ImportIR.from_dict(plan["import_structures"])
+    if plan.get("action") == "import_structures":
+        return ImportIR.from_dict(plan)
+    return None
+
+
+def export_from_plan(plan: dict) -> ExportIR | None:
+    """从 agent.plan() 输出字典中提取 ExportIR。"""
+    if not isinstance(plan, dict):
+        return None
+    if isinstance(plan.get("export_structures"), dict):
+        return ExportIR.from_dict(plan["export_structures"])
+    if plan.get("action") == "export_structures":
+        return ExportIR.from_dict(plan)
+    return None

@@ -647,6 +647,55 @@ class DrawSession:
         rep.elapsed = time.monotonic() - t0
         return rep
 
+    def export_structures(self, ir) -> DrawReport:
+        """只读导出当前文档或选区结构为 SMILES/InChI/InChIKey/IUPAC/SVG/PNG/MOL/SDF/XYZ。"""
+        from ..io_bridge import export_from_cdxml, format_export_report
+        from ..style_apply import extract_selection_ids, has_drawable_content
+
+        t0 = time.monotonic()
+        rep = DrawReport(mode="live", kind="export", expected=0)
+        self._emit("attach")
+        self.port.attach()
+        rep.document = self.port.ensure_document()
+        xml = self.port.export_cdxml()
+        if not has_drawable_content(xml):
+            rep.warnings.append("当前画布为空，没有可导出的结构。")
+            rep.elapsed = time.monotonic() - t0
+            return rep
+
+        scope = getattr(ir, "scope", "auto")
+        scope_ids: set[str] | None = None
+        if scope in ("auto", "selection"):
+            sel_xml = self.port.get_selection_cdxml()
+            if scope == "selection" and not sel_xml:
+                rep.warnings.append("当前未检测到选区，请先在 ChemDraw 中选中对象，或指定导出全画布。")
+                rep.elapsed = time.monotonic() - t0
+                return rep
+            if sel_xml:
+                sel_ids = extract_selection_ids(sel_xml)
+                if sel_ids:
+                    scope_ids = sel_ids
+                elif scope == "selection":
+                    rep.warnings.append("未能识别选区中的对象 ID，请重新选择后再试。")
+                    rep.elapsed = time.monotonic() - t0
+                    return rep
+
+        exp_rep = export_from_cdxml(xml, ir, scope_ids=scope_ids)
+        rep.warnings.extend(exp_rep.warnings)
+        for lbl, reason in exp_rep.skipped:
+            rep.warnings.append(f"{lbl}: {reason}")
+        rep.drawn = len(exp_rep.entries)
+        rep.expected = rep.drawn
+        rep.meta = {
+            "export_report": exp_rep,
+            "report_text": format_export_report(exp_rep, getattr(ir, "formats", None)),
+            "exported_count": len(exp_rep.entries),
+            "skipped_count": len(exp_rep.skipped),
+            "out_dir": exp_rep.out_dir,
+        }
+        rep.elapsed = time.monotonic() - t0
+        return rep
+
     # ------------------------------------------------------------ 备份
     def _backup(self, cdxml: str) -> str | None:
         """操作前备份（ChemDraw 的撤销对 COM 发起的编辑无效）。只在文档里已有内容时才备份。"""
