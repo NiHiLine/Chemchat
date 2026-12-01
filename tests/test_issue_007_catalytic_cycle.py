@@ -340,24 +340,36 @@ class TestCatalyticCycleLayout(unittest.TestCase):
                     overlap = not (rect_b.right <= nr.left or nr.right <= rect_b.left or rect_b.bottom <= nr.top or nr.bottom <= rect_b.top)
                     self.assertFalse(overlap, f"B(OH)3 ({rect_b}) 与 {s.text} ({nr}) 发生重叠")
 
-        # 校验支路文本距其对应支路箭头端点距离 <= 32 pt
+        # 校验支路文本距其对应支路箭头端点距离 <= 40 pt，且严格位于支路箭头切线出射同侧（不交叉越过中心）
         arrows = root.findall(".//arrow")
         # 4 条主弧 + 第 0, 1, 3 条边的 3 条支路弧
         branch_arrows = arrows[4:]
+        cx, _ = res.center
         branch_checks = [
-            ("溴苯 (PhBr)", branch_arrows[0], "Tail3D"),
-            ("苯硼酸 PhB(OH)2, 碱", branch_arrows[1], "Tail3D"),
-            ("B(OH)3", branch_arrows[1], "Head3D"),
-            ("联苯 放出", branch_arrows[2], "Head3D"),
+            ("溴苯 (PhBr)", branch_arrows[0], "Tail3D", "right"),
+            ("苯硼酸 PhB(OH)2, 碱", branch_arrows[1], "Tail3D", "right"),
+            ("B(OH)3", branch_arrows[1], "Head3D", "right"),
+            ("联苯 放出", branch_arrows[2], "Head3D", "left"),
         ]
-        for txt, arr_el, end_attr in branch_checks:
+        for txt, arr_el, end_attr, side in branch_checks:
             tx, ty, just = _find_text_pos(txt)
             tr = _text_rect(tx, ty, txt, 9.0, just)
+            if side == "right":
+                self.assertGreater(tr.cx, cx, f"支路文本 {txt!r} 应位于环右侧，实际交叉到了左侧")
+            else:
+                self.assertLess(tr.cx, cx, f"支路文本 {txt!r} 应位于环左侧，实际交叉到了右侧")
             ex, ey = (float(v) for v in arr_el.get(end_attr, "0 0 0").split()[:2])
             # 点到矩形的最短距离（含避让节点外标签时的微小推离）
             dx_r = max(tr.left - ex, 0.0, ex - tr.right)
             dy_r = max(tr.top - ey, 0.0, ey - tr.bottom)
             self.assertLessEqual(math.hypot(dx_r, dy_r), 40.0, f"支路文本 {txt!r} 离箭头端点过远")
+
+        # 校验环上占位符节点字体权重统一（均不使用 face="1" 加粗，避免 Pd(0)L2 与 Ar-Pd(II)-Br 粗细不一致）
+        for ph_txt in ("Pd(0)L2", "Ar-Pd(II)-Br", "Ar-Pd(II)-Ar'"):
+            for t in root.findall(".//t"):
+                s = t.find("s")
+                if s is not None and s.text == ph_txt:
+                    self.assertNotEqual(s.get("face"), "1", f"占位符节点 {ph_txt!r} 不应混用 face=1 加粗")
 
         # 3. 左侧节点宽中文副标签不越过 36 pt 左边界
         ccw_nodes = [

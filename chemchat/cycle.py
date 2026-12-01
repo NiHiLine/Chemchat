@@ -108,7 +108,10 @@ def _formula_text_el(
 ) -> str:
     """生成带化学式下标识别的文本 XML（支持 B(OH)3 / Pd(0)L2 / H2 等）。"""
     has_formula = bool(_FORMULA_RE.search(text))
-    face = 96 if has_formula else (1 if bold else 0)
+    if has_formula:
+        face = 97 if bold else 96
+    else:
+        face = 1 if bold else 0
     return _text_el(tid, x, y, text, fs, face=face, just=just)
 
 
@@ -672,9 +675,15 @@ def plan_catalytic_cycle(
         ux: float,
         uy: float,
         arc_pts: list[tuple[float, float]],
+        *,
+        is_entering: bool,
     ) -> tuple[float, float, str, Rect]:
         tx_dir, ty_dir = math.cos(end_ang), math.sin(end_ang)
-        ex, ey = 0.75 * tx_dir + 0.25 * ux, 0.75 * ty_dir + 0.25 * uy
+        # 支路弧以 d(phi)/dt = -s_dir 扫过，前向切线为 (s_dir*sin(phi), -s_dir*cos(phi))
+        fwd_x = s_dir * ty_dir
+        fwd_y = -s_dir * tx_dir
+        tan_x, tan_y = (-fwd_x, -fwd_y) if is_entering else (fwd_x, fwd_y)
+        ex, ey = 0.72 * tan_x + 0.28 * ux, 0.72 * tan_y + 0.28 * uy
         elen = math.hypot(ex, ey) or 1.0
         ex, ey = ex / elen, ey / elen
 
@@ -758,12 +767,16 @@ def plan_catalytic_cycle(
         out_positions: list[tuple[CycleBranchSpec, float, float, str]] = []
         if has_in:
             for br in edge.entering:
-                bx, by, bjust, _ = _place_branch_species(br, b_start, cbx, cby, ux, uy, arc_pts)
+                bx, by, bjust, _ = _place_branch_species(
+                    br, b_start, cbx, cby, ux, uy, arc_pts, is_entering=True
+                )
                 in_positions.append((br, bx, by, bjust))
 
         if has_out:
             for br in edge.leaving:
-                bx, by, bjust, _ = _place_branch_species(br, b_start + b_sweep, cbx, cby, ux, uy, arc_pts)
+                bx, by, bjust, _ = _place_branch_species(
+                    br, b_start + b_sweep, cbx, cby, ux, uy, arc_pts, is_entering=False
+                )
                 out_positions.append((br, bx, by, bjust))
 
         el_layout = edge_label_layouts[i]
@@ -818,7 +831,7 @@ def plan_catalytic_cycle(
         shifted_node_boxes.append(cbox)
         main_disp, lbl, sub = node_displays[i]
         if u.is_placeholder:
-            parts.append(_formula_text_el(next(ids), cbox.cx, cbox.cy + fs * 0.35, main_disp, fs, bold=True))
+            parts.append(_formula_text_el(next(ids), cbox.cx, cbox.cy + fs * 0.35, main_disp, fs, bold=False))
         else:
             bx0, by0, bx1, by1 = u.mol.bbox()
             fx = cbox.cx - (bx0 + bx1) / 2.0
