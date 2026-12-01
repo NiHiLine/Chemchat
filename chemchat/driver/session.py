@@ -487,6 +487,89 @@ class DrawSession:
         rep.elapsed = time.monotonic() - t0
         return rep
 
+    # ------------------------------------------------------------ 化学合理性自检与一键修复
+    def lint_chemistry(self, ir) -> DrawReport:
+        """导出当前文档做化学合理性自检；仅当 fix=True 且存在确定性安全修复项时原子写回。"""
+        from ..linter import apply_safe_fixes, format_lint_report, lint_cdxml
+        from ..style_apply import has_drawable_content
+
+        t0 = time.monotonic()
+        rep = DrawReport(mode="live", kind="lint", expected=0)
+        self._emit("attach")
+        self.port.attach()
+        rep.document = self.port.ensure_document()
+        before = self.port.export_cdxml()
+        if not has_drawable_content(before):
+            rep.warnings.append("当前画布为空，没有可检查的结构。")
+            rep.elapsed = time.monotonic() - t0
+            return rep
+
+        scope = getattr(ir, "scope", "auto")
+        sel_xml = None
+        if scope in ("auto", "selection"):
+            sel_xml = self.port.get_selection_cdxml()
+            if scope == "selection" and not sel_xml:
+                rep.warnings.append("当前未检测到选区，请先在 ChemDraw 中选中对象，或直接要求检查全画布。")
+                rep.elapsed = time.monotonic() - t0
+                return rep
+
+        rules = getattr(ir, "rules", None)
+        close_tol = float(getattr(ir, "close_tol", 3.5))
+        fix_requested = bool(getattr(ir, "fix", False))
+
+        lint_rep = lint_cdxml(
+            before,
+            selection_cdxml=sel_xml,
+            scope=scope,
+            rules=rules,
+            close_tol=close_tol,
+        )
+        if scope == "selection" and lint_rep.scope_applied != "selection":
+            rep.warnings.extend(lint_rep.warnings or ["未在当前画布中匹配到选中对象。"])
+            rep.elapsed = time.monotonic() - t0
+            return rep
+        if lint_rep.warnings and not lint_rep.issues:
+            rep.warnings.extend(lint_rep.warnings)
+            rep.elapsed = time.monotonic() - t0
+            return rep
+
+        if fix_requested and lint_rep.fixable_count > 0:
+            lint_rep = apply_safe_fixes(
+                before,
+                lint_rep,
+                selection_cdxml=sel_xml,
+                scope=scope,
+                rules=rules,
+                close_tol=close_tol,
+            )
+
+        if lint_rep.fixed > 0:
+            self.last_snapshot = before
+            rep.snapshot = before
+            rep.backup = self._backup(before)
+            self._emit("fixing")
+            self.port.restore_snapshot(lint_rep.cdxml)
+            self.port.bring_to_front()
+            rep.drawn = lint_rep.fixed
+            rep.expected = lint_rep.fixed
+
+        report_text = format_lint_report(lint_rep, fixed_requested=fix_requested)
+        rep.warnings.extend(lint_rep.warnings)
+        rep.meta = {
+            "scope_applied": lint_rep.scope_applied,
+            "fix_requested": fix_requested,
+            "fixed": lint_rep.fixed,
+            "fixed_details": list(lint_rep.fixed_details),
+            "issues": [i.to_dict() for i in lint_rep.issues],
+            "error_count": lint_rep.error_count,
+            "warning_count": lint_rep.warning_count,
+            "fixable_count": lint_rep.fixable_count,
+            "report_text": report_text,
+            "fixed_cdxml": lint_rep.cdxml if lint_rep.fixed > 0 else "",
+        }
+        rep.elapsed = time.monotonic() - t0
+        return rep
+
     # ------------------------------------------------------------ 备份
     def _backup(self, cdxml: str) -> str | None:
         """操作前备份（ChemDraw 的撤销对 COM 发起的编辑无效）。只在文档里已有内容时才备份。"""

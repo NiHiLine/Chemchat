@@ -484,3 +484,102 @@ def scope_from_plan(plan: dict) -> SubstrateScopeIR | None:
     if plan.get("action") == "generate_scope":
         return SubstrateScopeIR.from_dict(plan)
     return None
+
+
+LINT_RULES: tuple[str, ...] = ("valence", "topology", "label", "overlap")
+
+
+@dataclass
+class LinterIR:
+    """化学合理性自检与一键修复指令中间表示。"""
+
+    scope: str = "auto"
+    fix: bool = False
+    rules: list[str] = field(default_factory=lambda: list(LINT_RULES))
+    close_tol: float = 3.5
+
+    def validate(self) -> None:
+        if not isinstance(self.scope, str):
+            raise IRValidationError(f"scope 必须为字符串，收到 {type(self.scope).__name__}")
+        sc = self.scope.strip().lower() or "auto"
+        if sc not in STYLE_SCOPES:
+            raise IRValidationError(f"不支持的 scope {self.scope!r}，可选值：{', '.join(STYLE_SCOPES)}")
+        self.scope = sc
+
+        self.fix = bool(self.fix)
+
+        if not isinstance(self.rules, (list, tuple)):
+            raise IRValidationError(f"rules 必须为列表，收到 {type(self.rules).__name__}")
+        norm_rules: list[str] = []
+        seen: set[str] = set()
+        for r in self.rules:
+            if not isinstance(r, str) or not r.strip():
+                raise IRValidationError(f"规则名必须为非空字符串，收到 {r!r}")
+            rl = r.strip().lower()
+            if rl not in LINT_RULES:
+                raise IRValidationError(f"不支持的检查规则 {r!r}，可选值：{', '.join(LINT_RULES)}")
+            if rl not in seen:
+                seen.add(rl)
+                norm_rules.append(rl)
+        if not norm_rules:
+            raise IRValidationError("rules 不能为空")
+        self.rules = norm_rules
+
+        if isinstance(self.close_tol, bool) or not isinstance(self.close_tol, (int, float)):
+            raise IRValidationError(f"close_tol 必须为数值，收到 {type(self.close_tol).__name__}")
+        tol = float(self.close_tol)
+        if not (0.0 < tol <= 10.0):
+            raise IRValidationError(f"close_tol 必须在 (0, 10] 范围内，收到 {self.close_tol!r}")
+        self.close_tol = tol
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "LinterIR":
+        if not isinstance(d, dict):
+            raise IRValidationError(f"LinterIR 必须为字典，收到 {type(d).__name__}")
+        raw_scope = d.get("scope")
+        if raw_scope is None:
+            raw_scope = "auto"
+        elif not isinstance(raw_scope, str):
+            raise IRValidationError(f"scope 必须为字符串，收到 {type(raw_scope).__name__}")
+
+        raw_rules = d.get("rules")
+        if raw_rules is None:
+            rules = list(LINT_RULES)
+        elif isinstance(raw_rules, (list, tuple)):
+            rules = list(raw_rules)
+        else:
+            raise IRValidationError(f"rules 必须为列表，收到 {type(raw_rules).__name__}")
+
+        raw_tol = d.get("close_tol")
+        if raw_tol is None:
+            close_tol: Any = 3.5
+        else:
+            close_tol = raw_tol
+
+        ir = cls(
+            scope=raw_scope.strip().lower() or "auto",
+            fix=bool(d.get("fix", False)),
+            rules=rules,
+            close_tol=close_tol,
+        )
+        ir.validate()
+        return ir
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "scope": self.scope,
+            "fix": self.fix,
+            "rules": list(self.rules),
+            "close_tol": self.close_tol,
+        }
+
+
+def lint_from_plan(plan: dict) -> LinterIR | None:
+    """从 agent.plan() 输出字典中提取 LinterIR。"""
+    if not isinstance(plan, dict):
+        return None
+    if isinstance(plan.get("lint_chemistry"), dict):
+        return LinterIR.from_dict(plan["lint_chemistry"])
+    if plan.get("action") == "lint_chemistry":
+        return LinterIR.from_dict(plan)
+    return None

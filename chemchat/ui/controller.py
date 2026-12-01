@@ -41,6 +41,10 @@ def format_result(res) -> tuple[str, str]:
     """RunResult → (要显示的消息, 级别)。级别：info / warn / error / none。成功且没有任何警告时不显示消息。"""
     if not res.ok:
         return res.summary, "error"
+    if getattr(getattr(res, "report", None), "kind", None) == "lint":
+        meta = getattr(res.report, "meta", None) or {}
+        has_issues = bool(meta.get("error_count") or meta.get("warning_count") or res.warnings)
+        return (res.notes or res.summary), ("warn" if has_issues else "info")
     lines = []
     if res.mode == "file":
         lines.append("实时插入不可用，已生成文件并打开。")

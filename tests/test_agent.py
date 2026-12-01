@@ -52,7 +52,7 @@ class Prompt(unittest.TestCase):
 
     def test_tools(self):
         names = [t["name"] for t in agent.TOOLS]
-        self.assertEqual(names, ["lookup_compound", "check_smiles", "draw", "format_style", "generate_scope"])
+        self.assertEqual(names, ["lookup_compound", "check_smiles", "draw", "format_style", "generate_scope", "lint_chemistry"])
         props = agent.TOOLS[2]["input_schema"]["properties"]
         for k in ("preset", "preset_language", "columns", "show_english", "show_formula", "compact_rows", "notes"):
             self.assertIn(k, props)
