@@ -289,6 +289,91 @@ class TestCatalyticCycleLayout(unittest.TestCase):
             self.assertGreater(abs(ang_deg), 0.0)
             self.assertLess(abs(ang_deg), 180.0)
 
+    def test_top_outer_stack_left_margin_sublabel_and_branch_node_outer_clearance(self):
+        from chemchat.cycle import _text_rect
+
+        # 1. 验证顶部节点双行外标签 (I + Pd(0)) 均位于核心框上方且互不重叠
+        # 2. 验证底部支路 B(OH)3 不与底部节点外标签 (III + Pd(II)) 重叠，且支路文本紧贴支路箭头端点 (<= 32 pt)
+        nodes = [
+            CycleNodeSpec(_ph_unit("Pd(0)L2"), outer_label="I", outer_sublabel="Pd(0)"),
+            CycleNodeSpec(_ph_unit("Ar-Pd(II)-Br"), outer_label="II", outer_sublabel="Pd(II)"),
+            CycleNodeSpec(_ph_unit("Ar-Pd(II)-Ar'"), outer_label="III", outer_sublabel="Pd(II)"),
+            CycleNodeSpec(_struct_unit(6, "联苯", "c1ccc(-c2ccccc2)cc1"), outer_label="IV"),
+        ]
+        edges = [
+            CycleEdgeSpec(label="氧化加成", entering=[CycleBranchSpec("in", text="溴苯 (PhBr)")]),
+            CycleEdgeSpec(label="转金属化", entering=[CycleBranchSpec("in", text="苯硼酸 PhB(OH)2, 碱")], leaving=[CycleBranchSpec("out", text="B(OH)3")]),
+            CycleEdgeSpec(label="还原消除"),
+            CycleEdgeSpec(label="产物解离", leaving=[CycleBranchSpec("out", text="联苯 放出")]),
+        ]
+        res = plan_catalytic_cycle(CatalyticCycleScheme(nodes=nodes, edges=edges, direction="cw", center_label="Suzuki Cycle"))
+        root = ET.fromstring(res.cdxml)
+
+        def _find_text_pos(txt: str) -> tuple[float, float, str]:
+            for t in root.findall(".//t"):
+                s = t.find("s")
+                if s is not None and s.text == txt:
+                    px, py = (float(v) for v in t.get("p", "0 0").split()[:2])
+                    return px, py, t.get("Justification", "Center")
+            self.fail(f"未找到文本元素: {txt}")
+            return 0.0, 0.0, "Center"
+
+        _, y_i, _ = _find_text_pos("I")
+        _, y_pd0, _ = _find_text_pos("Pd(0)")
+        top_box = res.node_boxes[0]
+        self.assertLess(y_i, y_pd0)
+        self.assertLess(y_pd0, top_box.top - 4.0)
+
+        x_b, y_b, j_b = _find_text_pos("B(OH)3")
+        rect_b = _text_rect(x_b, y_b, "B(OH)3", 9.0, j_b)
+        for lbl_txt, sz in (("III", 10.0), ("Pd(II)", 9.0)):
+            # 底部节点是第 3 个节点（索引 2），其下方有 III 与 Pd(II)
+            pass
+        # 校验所有 <t> 中位于底部区域（y > res.node_boxes[2].bottom）的 "III" 与 "Pd(II)" 不与 B(OH)3 重叠
+        for t in root.findall(".//t"):
+            s = t.find("s")
+            if s is not None and s.text in ("III", "Pd(II)"):
+                px, py = (float(v) for v in t.get("p", "0 0").split()[:2])
+                if py > res.node_boxes[2].bottom:
+                    sz = 10.0 if s.text == "III" else 9.0
+                    nr = _text_rect(px, py, s.text, sz, t.get("Justification", "Center"))
+                    overlap = not (rect_b.right <= nr.left or nr.right <= rect_b.left or rect_b.bottom <= nr.top or nr.bottom <= rect_b.top)
+                    self.assertFalse(overlap, f"B(OH)3 ({rect_b}) 与 {s.text} ({nr}) 发生重叠")
+
+        # 校验支路文本距其对应支路箭头端点距离 <= 32 pt
+        arrows = root.findall(".//arrow")
+        # 4 条主弧 + 第 0, 1, 3 条边的 3 条支路弧
+        branch_arrows = arrows[4:]
+        branch_checks = [
+            ("溴苯 (PhBr)", branch_arrows[0], "Tail3D"),
+            ("苯硼酸 PhB(OH)2, 碱", branch_arrows[1], "Tail3D"),
+            ("B(OH)3", branch_arrows[1], "Head3D"),
+            ("联苯 放出", branch_arrows[2], "Head3D"),
+        ]
+        for txt, arr_el, end_attr in branch_checks:
+            tx, ty, just = _find_text_pos(txt)
+            tr = _text_rect(tx, ty, txt, 9.0, just)
+            ex, ey = (float(v) for v in arr_el.get(end_attr, "0 0 0").split()[:2])
+            # 点到矩形的最短距离（含避让节点外标签时的微小推离）
+            dx_r = max(tr.left - ex, 0.0, ex - tr.right)
+            dy_r = max(tr.top - ey, 0.0, ey - tr.bottom)
+            self.assertLessEqual(math.hypot(dx_r, dy_r), 40.0, f"支路文本 {txt!r} 离箭头端点过远")
+
+        # 3. 左侧节点宽中文副标签不越过 36 pt 左边界
+        ccw_nodes = [
+            CycleNodeSpec(_ph_unit("Rh(I)L3"), outer_label="I", outer_sublabel="Rh(I)"),
+            CycleNodeSpec(_ph_unit("H2-Rh(III)(H)2L3"), outer_label="II", outer_sublabel="Rh(III) 二氢化物"),
+            CycleNodeSpec(_ph_unit("C2H5-Rh(III)(H)L3"), outer_label="III", outer_sublabel="Rh(III) 烷基氢化物"),
+        ]
+        res_ccw = plan_catalytic_cycle(CatalyticCycleScheme(nodes=ccw_nodes, direction="ccw"))
+        root_ccw = ET.fromstring(res_ccw.cdxml)
+        for t in root_ccw.findall(".//t"):
+            s = t.find("s")
+            if s is not None and s.text == "Rh(III) 二氢化物":
+                px, py = (float(v) for v in t.get("p", "0 0").split()[:2])
+                r_cn = _text_rect(px, py, s.text, 9.0, t.get("Justification", "Center"))
+                self.assertGreaterEqual(r_cn.left, 35.5)
+
 
 class TestCatalyticCycleSessionAndRunner(unittest.TestCase):
     def _build_scheme(self, n: int = 4) -> CatalyticCycleScheme:

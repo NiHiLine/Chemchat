@@ -334,32 +334,87 @@ def _multiline_rect(x: float, cy: float, lines: list[str], fs: float, just: str)
     return Rect(x - w / 2.0, cy - h / 2.0, x + w / 2.0, cy + h / 2.0)
 
 
-def _outer_label_placement(
+def _node_outer_label_layout(
     core_box: Rect,
     theta: float,
-    text: str,
+    lbl: str,
+    sub: str,
     fs: float,
-    gap: float = 8.0,
-) -> tuple[float, float, str, Rect]:
-    """根据节点方位角计算径向外偏移标签坐标与对齐方式。"""
+    cfs: float,
+    gap: float = 10.0,
+) -> list[tuple[float, float, str, str, float, bool, Rect]]:
+    """统一计算节点径向外偏移主标签与副标签的位置、对齐方式与精确包围盒。
+
+    返回列表每项为 (x, y, just, text, size, bold, rect)。
+    """
     cos_t = math.cos(theta)
     sin_t = math.sin(theta)
+    items: list[tuple[float, float, str, str, float, bool, Rect]] = []
+
     if abs(cos_t) < 0.35:
         just = "Center"
         x = core_box.cx
         if sin_t < 0:
-            y = core_box.top - gap
+            # 顶部节点：两行整体向上堆叠在 core_box.top - gap 之上，绝不掉进节点内部
+            if lbl and sub:
+                sub_y = core_box.top - gap
+                lbl_y = sub_y - (cfs + 3.0)
+                items.append((x, lbl_y, just, lbl, fs, True, _text_rect(x, lbl_y, lbl, fs, just)))
+                items.append((x, sub_y, just, sub, cfs, False, _text_rect(x, sub_y, sub, cfs, just)))
+            elif lbl:
+                y = core_box.top - gap
+                items.append((x, y, just, lbl, fs, True, _text_rect(x, y, lbl, fs, just)))
+            elif sub:
+                y = core_box.top - gap
+                items.append((x, y, just, sub, cfs, False, _text_rect(x, y, sub, cfs, just)))
         else:
-            y = core_box.bottom + gap + fs
-    elif cos_t >= 0.35:
-        just = "Left"
-        x = core_box.right + gap
-        y = core_box.cy + fs * 0.35 + sin_t * 4.0
+            # 底部节点：向下堆叠在 core_box.bottom + gap 之下
+            if lbl and sub:
+                lbl_y = core_box.bottom + gap + fs
+                sub_y = lbl_y + (cfs + 3.0)
+                items.append((x, lbl_y, just, lbl, fs, True, _text_rect(x, lbl_y, lbl, fs, just)))
+                items.append((x, sub_y, just, sub, cfs, False, _text_rect(x, sub_y, sub, cfs, just)))
+            elif lbl:
+                y = core_box.bottom + gap + fs
+                items.append((x, y, just, lbl, fs, True, _text_rect(x, y, lbl, fs, just)))
+            elif sub:
+                y = core_box.bottom + gap + cfs
+                items.append((x, y, just, sub, cfs, False, _text_rect(x, y, sub, cfs, just)))
     else:
-        just = "Right"
-        x = core_box.left - gap
-        y = core_box.cy + fs * 0.35 + sin_t * 4.0
-    return x, y, just, _text_rect(x, y, text, fs, just)
+        just = "Left" if cos_t >= 0.35 else "Right"
+        x = (core_box.right + gap) if cos_t >= 0.35 else (core_box.left - gap)
+        if lbl and sub:
+            lbl_y = core_box.cy - 2.0
+            sub_y = core_box.cy + cfs + 2.0
+            items.append((x, lbl_y, just, lbl, fs, True, _text_rect(x, lbl_y, lbl, fs, just)))
+            items.append((x, sub_y, just, sub, cfs, False, _text_rect(x, sub_y, sub, cfs, just)))
+        elif lbl:
+            y = core_box.cy + fs * 0.35
+            items.append((x, y, just, lbl, fs, True, _text_rect(x, y, lbl, fs, just)))
+        elif sub:
+            y = core_box.cy + cfs * 0.35
+            items.append((x, y, just, sub, cfs, False, _text_rect(x, y, sub, cfs, just)))
+
+    return items
+
+
+def _arc_sample_points(
+    cx: float, cy: float, radius: float, start_rad: float, sweep_rad: float, steps: int = 16
+) -> list[tuple[float, float]]:
+    return [
+        (
+            cx + radius * math.cos(start_rad + sweep_rad * (k / steps)),
+            cy + radius * math.sin(start_rad + sweep_rad * (k / steps)),
+        )
+        for k in range(steps + 1)
+    ]
+
+
+def _rect_clears_points(box: Rect, pts: list[tuple[float, float]], pad: float = 6.0) -> bool:
+    for px, py in pts:
+        if (box.left - pad) <= px <= (box.right + pad) and (box.top - pad) <= py <= (box.bottom + pad):
+            return False
+    return True
 
 
 def _rects_overlap(a: Rect, b: Rect, pad: float = 0.0) -> bool:
@@ -594,16 +649,12 @@ def plan_catalytic_cycle(
     if center_rect is not None:
         all_rects.append(center_rect)
 
+    node_outer_rects: list[Rect] = []
     for i, cbox in enumerate(core_boxes):
         _, lbl, sub = node_displays[i]
-        if lbl:
-            _, _, _, lr = _outer_label_placement(cbox, angles[i], lbl, fs)
-            all_rects.append(lr)
-            if sub:
-                all_rects.append(Rect(lr.left, lr.bottom + 2.0, lr.right, lr.bottom + cfs + 6.0))
-        elif sub:
-            _, _, _, sr = _outer_label_placement(cbox, angles[i], sub, cfs)
-            all_rects.append(sr)
+        for _, _, _, _, _, _, r in _node_outer_label_layout(cbox, angles[i], lbl, sub, fs, cfs):
+            node_outer_rects.append(r)
+            all_rects.append(r)
 
     for a_start, sweep in arc_spans:
         all_rects.append(_arc_bbox(0.0, 0.0, radius, a_start, sweep, 5.0))
@@ -620,36 +671,60 @@ def plan_catalytic_cycle(
         cby: float,
         ux: float,
         uy: float,
-        arc_bb: Rect,
-    ) -> tuple[float, float, Rect]:
-        bw, bh = _branch_species_size(br, fs, cfs)
+        arc_pts: list[tuple[float, float]],
+    ) -> tuple[float, float, str, Rect]:
         tx_dir, ty_dir = math.cos(end_ang), math.sin(end_ang)
-        ex, ey = 0.65 * tx_dir + 0.35 * ux, 0.65 * ty_dir + 0.35 * uy
+        ex, ey = 0.75 * tx_dir + 0.25 * ux, 0.75 * ty_dir + 0.25 * uy
         elen = math.hypot(ex, ey) or 1.0
         ex, ey = ex / elen, ey / elen
 
         base_x = cbx + r_b * tx_dir
         base_y = cby + r_b * ty_dir
-        dist = 0.5 * (abs(ex) * bw + abs(ey) * bh) + 12.0
-        bx = base_x + ex * dist
-        by = base_y + ey * dist
-        box = Rect(bx - bw / 2.0, by - bh / 2.0, bx + bw / 2.0, by + bh / 2.0)
+        is_text_only = (not br.units) and bool(br.text)
 
-        for _ in range(20):
-            outside_ring = _rect_outside_circle(box, radius + 14.0)
+        if is_text_only:
+            disp_text = _format_chem_label(br.text)
+            if ex > 0.25:
+                just = "Left"
+            elif ex < -0.25:
+                just = "Right"
+            else:
+                just = "Center"
+            dist = 10.0
+            y_off = cfs * 0.35 if just != "Center" else (0.0 if ey < 0 else cfs)
+            ax = base_x + ex * dist
+            ay = base_y + ey * dist + y_off
+            box = _text_rect(ax, ay, disp_text, cfs, just)
+        else:
+            just = "Center"
+            bw, bh = _branch_species_size(br, fs, cfs)
+            dist = 0.5 * (abs(ex) * bw + abs(ey) * bh) + 10.0
+            ax = base_x + ex * dist
+            ay = base_y + ey * dist
+            box = Rect(ax - bw / 2.0, ay - bh / 2.0, ax + bw / 2.0, ay + bh / 2.0)
+
+        for _ in range(24):
+            outside_ring = _rect_outside_circle(box, radius + 12.0)
+            clears_arc = _rect_clears_points(box, arc_pts, pad=6.0)
             hits_node = any(_rects_overlap(box, cb, pad=8.0) for cb in core_boxes)
-            hits_arc = _rects_overlap(box, arc_bb, pad=4.0)
+            hits_outer = any(_rects_overlap(box, nr, pad=8.0) for nr in node_outer_rects)
             hits_other = any(_rects_overlap(box, pb, pad=8.0) for pb in placed_branch_boxes)
-            if outside_ring and not hits_node and not hits_arc and not hits_other:
+            if outside_ring and clears_arc and not hits_node and not hits_outer and not hits_other:
                 break
-            dist += 8.0
-            bx = base_x + ex * dist
-            by = base_y + ey * dist
-            box = Rect(bx - bw / 2.0, by - bh / 2.0, bx + bw / 2.0, by + bh / 2.0)
+            if hits_outer:
+                ax += ux * 8.0
+                ay += uy * 8.0
+            else:
+                ax += ex * 6.0
+                ay += ey * 6.0
+            if is_text_only:
+                box = _text_rect(ax, ay, disp_text, cfs, just)
+            else:
+                box = Rect(ax - bw / 2.0, ay - bh / 2.0, ax + bw / 2.0, ay + bh / 2.0)
 
         placed_branch_boxes.append(box)
         all_rects.append(box)
-        return bx, by, box
+        return ax, ay, just, box
 
     for i, edge in enumerate(edges):
         theta_m = angles[i] + s_dir * (0.5 * step_angle)
@@ -674,22 +749,22 @@ def plan_catalytic_cycle(
             b_start = phi_0
             b_sweep = -s_dir * alpha
 
-        arc_bb = Rect(0.0, 0.0, 0.0, 0.0)
+        arc_pts: list[tuple[float, float]] = []
         if has_in or has_out:
-            arc_bb = _arc_bbox(cbx, cby, r_b, b_start, b_sweep, 4.0)
-            all_rects.append(arc_bb)
+            all_rects.append(_arc_bbox(cbx, cby, r_b, b_start, b_sweep, 4.0))
+            arc_pts = _arc_sample_points(cbx, cby, r_b, b_start, b_sweep)
 
-        in_positions: list[tuple[CycleBranchSpec, float, float]] = []
-        out_positions: list[tuple[CycleBranchSpec, float, float]] = []
+        in_positions: list[tuple[CycleBranchSpec, float, float, str]] = []
+        out_positions: list[tuple[CycleBranchSpec, float, float, str]] = []
         if has_in:
             for br in edge.entering:
-                bx, by, _ = _place_branch_species(br, b_start, cbx, cby, ux, uy, arc_bb)
-                in_positions.append((br, bx, by))
+                bx, by, bjust, _ = _place_branch_species(br, b_start, cbx, cby, ux, uy, arc_pts)
+                in_positions.append((br, bx, by, bjust))
 
         if has_out:
             for br in edge.leaving:
-                bx, by, _ = _place_branch_species(br, b_start + b_sweep, cbx, cby, ux, uy, arc_bb)
-                out_positions.append((br, bx, by))
+                bx, by, bjust, _ = _place_branch_species(br, b_start + b_sweep, cbx, cby, ux, uy, arc_pts)
+                out_positions.append((br, bx, by, bjust))
 
         el_layout = edge_label_layouts[i]
         edge_label_pos = None
@@ -751,14 +826,8 @@ def plan_catalytic_cycle(
             parts.append(_fragment(u.mol, fx, fy, ids, fs, native_labels))
             drawn_units.append(u)
 
-        if lbl:
-            lx, ly, just, _ = _outer_label_placement(cbox, angles[i], lbl, fs)
-            parts.append(_formula_text_el(next(ids), lx, ly, lbl, fs, just=just, bold=True))
-            if sub:
-                parts.append(_formula_text_el(next(ids), lx, ly + cfs + 3.0, sub, cfs, just=just))
-        elif sub:
-            sx, sy, just, _ = _outer_label_placement(cbox, angles[i], sub, cfs)
-            parts.append(_formula_text_el(next(ids), sx, sy, sub, cfs, just=just))
+        for lx, ly, just, text, size, bold, _ in _node_outer_label_layout(cbox, angles[i], lbl, sub, fs, cfs):
+            parts.append(_formula_text_el(next(ids), lx, ly, text, size, just=just, bold=bold))
 
     # 2. 中心标签
     if center_lines:
@@ -786,7 +855,7 @@ def plan_catalytic_cycle(
                     ids,
                 )
             )
-        for br, bx, by in meta["in_positions"] + meta["out_positions"]:
+        for br, bx, by, bjust in meta["in_positions"] + meta["out_positions"]:
             abx, aby = bx + dx, by + dy
             if br.units:
                 total_bw = 0.0
@@ -821,7 +890,7 @@ def plan_catalytic_cycle(
                         parts.append(_text_el(next(ids), cur_x + 7.0, aby + 3.0, "+", fs, face=1))
                         cur_x += 14.0
             elif br.text:
-                parts.append(_formula_text_el(next(ids), abx, aby + cfs * 0.35, _format_chem_label(br.text), cfs))
+                parts.append(_formula_text_el(next(ids), abx, aby, _format_chem_label(br.text), cfs, just=bjust))
 
         if meta["edge_label_pos"] is not None:
             lx, ly, just, elines = meta["edge_label_pos"]
