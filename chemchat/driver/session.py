@@ -570,6 +570,83 @@ class DrawSession:
         rep.elapsed = time.monotonic() - t0
         return rep
 
+    # ------------------------------------------------------------ SI 理化性质一键标注
+    def annotate_properties(self, ir) -> DrawReport:
+        """导出当前文档并计算 SI 理化性质，可选原子写回带防重标签的标注块。"""
+        from ..properties import annotate_cdxml
+        from ..style_apply import has_drawable_content
+
+        t0 = time.monotonic()
+        rep = DrawReport(mode="live", kind="properties", expected=0)
+        self._emit("attach")
+        self.port.attach()
+        rep.document = self.port.ensure_document()
+        before = self.port.export_cdxml()
+        if not has_drawable_content(before):
+            rep.warnings.append("当前画布为空，没有可标注的结构。")
+            rep.elapsed = time.monotonic() - t0
+            return rep
+
+        scope = getattr(ir, "scope", "auto")
+        sel_xml = None
+        if scope in ("auto", "selection"):
+            sel_xml = self.port.get_selection_cdxml()
+            if scope == "selection" and not sel_xml:
+                rep.warnings.append("当前未检测到选区，请先在 ChemDraw 中选中对象，或直接要求标注全画布。")
+                rep.elapsed = time.monotonic() - t0
+                return rep
+
+        prop_rep = annotate_cdxml(before, ir, selection_cdxml=sel_xml)
+        if scope == "selection" and prop_rep.scope_applied != "selection":
+            rep.warnings.extend(prop_rep.warnings or ["未在当前画布中匹配到选中对象。"])
+            rep.elapsed = time.monotonic() - t0
+            return rep
+
+        changed = bool(getattr(ir, "annotate", True)) and (prop_rep.annotated > 0 or prop_rep.replaced > 0)
+        if changed:
+            self.last_snapshot = before
+            rep.snapshot = before
+            rep.backup = self._backup(before)
+            new_bounds = content_bounds(prop_rep.cdxml)
+            if new_bounds is not None:
+                self.port.ensure_page_size(new_bounds.right + MARGIN, new_bounds.bottom + MARGIN)
+            self._emit("fixing")
+            self.port.restore_snapshot(prop_rep.cdxml)
+            self.port.bring_to_front()
+            rep.drawn = prop_rep.annotated + prop_rep.replaced
+            rep.expected = rep.drawn
+
+        rep.warnings.extend(prop_rep.warnings)
+        for sk in prop_rep.skipped:
+            rep.warnings.append(f"Fragment {sk.frag_id}: {sk.reason}")
+
+        summary_parts = [f"共计算 {len(prop_rep.results)} 个结构"]
+        if prop_rep.annotated:
+            summary_parts.append(f"新增标注 {prop_rep.annotated} 个")
+        if prop_rep.replaced:
+            summary_parts.append(f"原地更新 {prop_rep.replaced} 个")
+        if prop_rep.skipped:
+            summary_parts.append(f"跳过 {len(prop_rep.skipped)} 个")
+        summary_line = "，".join(summary_parts) + "。"
+        report_text = summary_line
+        if prop_rep.markdown_table:
+            report_text = summary_line + "\n\n" + prop_rep.markdown_table
+
+        rep.meta = {
+            "scope_applied": prop_rep.scope_applied,
+            "annotated": prop_rep.annotated,
+            "replaced": prop_rep.replaced,
+            "total_computed": len(prop_rep.results),
+            "skipped_count": len(prop_rep.skipped),
+            "skipped": [s.to_dict() for s in prop_rep.skipped],
+            "results": [r.to_dict() for r in prop_rep.results],
+            "markdown_table": prop_rep.markdown_table,
+            "report_text": report_text,
+            "annotated_cdxml": prop_rep.cdxml if changed else "",
+        }
+        rep.elapsed = time.monotonic() - t0
+        return rep
+
     # ------------------------------------------------------------ 备份
     def _backup(self, cdxml: str) -> str | None:
         """操作前备份（ChemDraw 的撤销对 COM 发起的编辑无效）。只在文档里已有内容时才备份。"""
