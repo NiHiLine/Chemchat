@@ -45,6 +45,8 @@ def format_result(res) -> tuple[str, str]:
         meta = getattr(res.report, "meta", None) or {}
         has_issues = bool(meta.get("error_count") or meta.get("warning_count") or res.warnings)
         return (res.notes or res.summary), ("warn" if has_issues else "info")
+    if getattr(getattr(res, "report", None), "kind", None) == "properties":
+        return (res.notes or res.summary), ("warn" if res.warnings else "info")
     lines = []
     if res.mode == "file":
         lines.append("实时插入不可用，已生成文件并打开。")
@@ -71,6 +73,7 @@ class PanelController:
         self._q: queue.Queue = queue.Queue()
         self.last_result = None
         self.last_runner = None
+        self.last_markdown_table: str = ""
         self.undo_stack: list[tuple[object, str]] = []
         self.redo_stack: list[tuple[object, str]] = []
         self.history: list[str] = []
@@ -315,6 +318,10 @@ class PanelController:
     def _finish(self, res, runner=None) -> None:
         self.busy = False
         self.last_result = res
+        rep = getattr(res, "report", None)
+        meta = getattr(rep, "meta", None) if rep is not None else None
+        if isinstance(meta, dict) and meta.get("markdown_table"):
+            self.last_markdown_table = str(meta["markdown_table"])
         if res.ok and runner is not None:
             snap = getattr(runner, "last_snapshot", None)
             if not snap and getattr(res, "report", None) is not None:

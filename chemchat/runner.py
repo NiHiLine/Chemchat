@@ -3,6 +3,7 @@
   规划（DeepSeek，一次给出完整清单）→ 解析（PubChem 并行 + RDKit 坐标）→ 实时绘制并修正（DrawSession）
   实时插入走不通时退回"生成文件再打开"，并如实告诉用户实际用了哪种方式。"""
 from __future__ import annotations
+import datetime
 import pathlib
 import time
 from dataclasses import dataclass, field
@@ -18,11 +19,13 @@ from .filemode import open_with_default_app, write_file_mode, write_reaction_fil
 from .ir import (
     IRValidationError,
     LinterIR,
+    PropertiesIR,
     SpeciesIR,
     StyleFormatIR,
     SubstrateScopeIR,
     lint_from_plan,
     pathway_from_plan,
+    properties_from_plan,
     scope_from_plan,
     style_format_from_plan,
 )
@@ -206,6 +209,16 @@ class Runner:
                                  elapsed=time.monotonic() - t0)
             if lint_ir is not None:
                 return self._run_lint(lint_ir, p, out_dir, t0)
+
+        if p and (p.get("action") == "annotate_properties" or p.get("annotate_properties")):
+            try:
+                prop_ir = properties_from_plan(p)
+            except IRValidationError as e:
+                self.last_snapshot = None
+                return RunResult(False, f"SI 性质标注参数无效：{e}", notes=p.get("notes", ""),
+                                 elapsed=time.monotonic() - t0)
+            if prop_ir is not None:
+                return self._run_properties(prop_ir, p, out_dir, t0)
 
         if not p or not (p.get("compounds") or p.get("preset") or p.get("reaction") or p.get("reaction_steps")):
             return RunResult(False, "没有得到要画的化合物，请换种说法再试。", notes=res.get("text", ""),
@@ -464,6 +477,85 @@ class Runner:
             0,
             elapsed,
             meta.get("report_text") or summary,
+            saved,
+            rep.warnings,
+            [],
+            rep,
+        )
+
+    def _run_properties(self, prop_ir: PropertiesIR, p: dict, out_dir: str, t0: float) -> RunResult:
+        port = self._port_factory()
+        try:
+            session = DrawSession(
+                port,
+                on_event=lambda kind, info: self._emit(kind, **info),
+                native_labels=bool(self.cfg.get("native_labels", True)),
+                checker=self.checker,
+                backup_dir=str(pathlib.Path(out_dir) / "backups"),
+            )
+            rep = session.annotate_properties(prop_ir)
+            if not rep.meta:
+                self.last_snapshot = None
+                msg = rep.warnings[0] if rep.warnings else "当前画布为空，没有可标注的结构。"
+                return RunResult(False, msg, warnings=rep.warnings, notes=p.get("notes", ""),
+                                 elapsed=time.monotonic() - t0)
+            if rep.snapshot:
+                self.last_snapshot = rep.snapshot
+                saved = self._save_copy(port, out_dir)
+            else:
+                self.last_snapshot = None
+                saved = None
+        except (NotAvailable, WedgedError, ChemDrawError) as e:
+            self.last_snapshot = None
+            return RunResult(False, str(e), notes=p.get("notes", ""), elapsed=time.monotonic() - t0)
+        finally:
+            self._close_port(port)
+
+        meta = rep.meta
+        total = meta.get("total_computed", 0)
+        annotated = meta.get("annotated", 0)
+        replaced = meta.get("replaced", 0)
+        skipped_cnt = meta.get("skipped_count", 0)
+        md_table = meta.get("markdown_table", "")
+
+        md_path: str | None = None
+        if md_table:
+            try:
+                out_p = pathlib.Path(out_dir)
+                out_p.mkdir(parents=True, exist_ok=True)
+                ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                md_file = out_p / f"si_properties_{ts}.md"
+                md_file.write_text(md_table + "\n", encoding="utf-8")
+                md_path = str(md_file)
+                meta["markdown_path"] = md_path
+            except OSError:
+                pass
+
+        if total == 0 and skipped_cnt > 0:
+            summary = f"未找到可计算理化性质的有效结构（已跳过 {skipped_cnt} 个含 R/Ar/聚合物片段）。"
+        elif not prop_ir.annotate:
+            summary = f"已计算 {total} 个结构的 SI 理化性质并生成汇总表。"
+        else:
+            summary = f"已计算 {total} 个结构（新增标注 {annotated} / 原地更新 {replaced}）。"
+        if md_path:
+            summary += f" 汇总表已保存：{md_path}"
+
+        notes_text = meta.get("report_text") or summary
+        if md_path:
+            notes_text = f"{notes_text}\n\n汇总表已保存：{md_path}"
+
+        elapsed = time.monotonic() - t0
+        rep.elapsed = elapsed
+        return RunResult(
+            True,
+            summary,
+            "live",
+            rep.drawn,
+            rep.expected,
+            0,
+            0,
+            elapsed,
+            notes_text,
             saved,
             rep.warnings,
             [],

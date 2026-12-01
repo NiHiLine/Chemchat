@@ -124,7 +124,7 @@ class PanelSmoke(unittest.TestCase):
         self.panel.open_menu()
         menus = [w for w in faketk.Widget.registry if isinstance(w, faketk.Menu)]
         self.assertEqual([l for l, _ in menus[-1].items],
-                         ["读取当前选区", "撤销上一步 (Ctrl+Z)", "重做下一步 (Ctrl+Y)", "设置…", "打开输出文件夹", "退出"])
+                         ["读取当前选区", "复制 SI 汇总表 / 最近消息", "撤销上一步 (Ctrl+Z)", "重做下一步 (Ctrl+Y)", "设置…", "打开输出文件夹", "退出"])
 
     def test_menu_read_selection_works_before_any_draw(self):
         p = self.panel

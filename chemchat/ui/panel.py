@@ -318,6 +318,7 @@ class Panel:
     def open_menu(self):
         m = tk.Menu(self.root, tearoff=0)
         m.add_command(label="读取当前选区", command=self._on_read_selection)
+        m.add_command(label="复制 SI 汇总表 / 最近消息", command=self._on_copy_last_report)
         m.add_command(label="撤销上一步 (Ctrl+Z)", command=self._on_undo)
         m.add_command(label="重做下一步 (Ctrl+Y)", command=self._on_redo)
         m.add_command(label="设置…", command=self.open_settings)
@@ -351,6 +352,16 @@ class Panel:
             self.controller.read_selection()
         else:
             self.show_message("尚未连接 ChemDraw 或未就绪。", "info")
+
+    def _on_copy_last_report(self):
+        table = getattr(self.controller, "last_markdown_table", "") if self.controller else ""
+        text = table or self._last_message[0]
+        if not text:
+            self.show_message("暂无可复制的 SI 汇总表或消息。", "info")
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.show_message("已复制到剪贴板。", "info")
 
     def _on_history_up(self, _=None):
         if self.controller:

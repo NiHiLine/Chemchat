@@ -130,6 +130,21 @@ TOOLS = [
          "close_tol": {"type": "number", "description": "未连接极近端点的距离合并阈值（单位 pt），默认 3.5"},
          "notes": {"type": "string", "description": "简要说明"}
      }}},
+    {"name": "annotate_properties",
+     "description": "为 ChemDraw 当前画布或选中结构一键计算并标注 SI 理化性质（Hill System 分子式上下标、分子量 MW、精确质量 Exact Mass、HRMS 加合离子计算值如 [M+H]+/[M+Na]+/[M-H]-、可选 IUPAC 名称），并生成 Word/LaTeX 兼容的 Markdown 汇总表。当用户要求标注理化性质、计算分子量/精确质量/HRMS、或生成 SI 性质汇总表时调用此工具。",
+     "input_schema": {"type": "object", "properties": {
+         "scope": {"type": "string", "enum": ["auto", "selection", "all"],
+                   "description": "作用范围：auto(默认，有选区时仅标注选区否则全画布), selection(仅选中对象), all(全画布)"},
+         "fields": {"type": "array", "items": {"type": "string", "enum": ["formula", "mw", "exact_mass", "hrms", "iupac"]},
+                    "description": "要计算和标注的性质字段，默认 [\"formula\", \"mw\", \"exact_mass\", \"hrms\"]"},
+         "adducts": {"type": "array", "items": {"type": "string"},
+                     "description": "HRMS 加合离子列表，如 [\"[M+H]+\", \"[M+Na]+\", \"[M+K]+\", \"[M-H]-\"]，默认 [\"[M+H]+\"]"},
+         "ion_source": {"type": "string", "description": "离子源标识，默认 ESI"},
+         "annotate": {"type": "boolean", "description": "是否将理化性质标注写入 ChemDraw 画布（默认 true；仅输出表格不写画布时设为 false）"},
+         "table_format": {"type": "string", "enum": ["latex", "plain"],
+                          "description": "Markdown 汇总表化学式格式：latex(默认，$\\mathrm{...}$ 兼容 LaTeX/Pandoc Word 公式) 或 plain(纯文本)"},
+         "notes": {"type": "string", "description": "简要说明"}
+     }}},
 ]
 
 SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用户只会说一句话，你提交的清单会被**立即画进 ChemDraw，没有任何确认环节**，所以要像一位熟练的化学家那样一次做对：
@@ -153,7 +168,8 @@ SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用�
 8. 样式规范化：若用户要求按指定期刊规范（如 ACS 1996、RSC、Wiley、Nature 等）整理、美化或统一当前画布或选中结构的格式/字体/键长/对齐，请调用 format_style 工具，并原样保留用户提到的期刊名（不要把未知期刊名擅自改成 ACS），不要调用 draw。
 9. 底物拓展表批量生成：当用户要求基于当前选区分子或指定母核批量替换 R/R1/R2/X/Ar/* 或特定基团（如 Br/Cl/I/F）生成底物拓展表（Substrate Scope）、并附带 3a/4a 等编号与收率时，必须调用 generate_scope 工具（严禁回退到 draw 工具去拼冗长 IUPAC 全名）。若替换的是特定卤素如 Br，请填 replace_group="Br"；若用户给出了具体收率列表（如 88%、91%...），请填入 yields 数组；若存在多个可变位点（如 R1 和 R2）且用户未明确说“一一对应”还是“全组合”，请将 combination 留空，由程序向用户确认。
 10. 化学合理性自检与一键修复：当用户要求检查当前画布或选中结构是否存在化学错误、检查价键/残点/拼写/重叠、或要求一键修复安全问题时，调用 lint_chemistry 工具；仅当用户明确要求修复/清理/修正时将 fix 设为 true，否则默认 fix=false 仅出报告。
-11. 需要时先 lookup_compound 确认，然后调用一次 draw、format_style、generate_scope 或 lint_chemistry 提交，不要做别的。回复用纯文本。"""
+11. SI 理化性质一键标注：当用户要求为当前画布或选中结构标注分子式、分子量（MW）、精确质量（Exact Mass）、高分辨质谱（HRMS 加合离子如 [M+H]+/[M+Na]+/[M-H]-）或生成 SI 性质汇总表时，调用 annotate_properties 工具；仅要求生成表格不写画布时设 annotate=false。
+12. 需要时先 lookup_compound 确认，然后调用一次 draw、format_style、generate_scope、lint_chemistry 或 annotate_properties 提交，不要做别的。回复用纯文本。"""
 
 
 class LLMError(Exception):
@@ -293,11 +309,17 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
                 "lint_chemistry": dict(args),
                 "notes": args.get("notes", ""),
             }
+        if name == "annotate_properties":
+            return {"ok": True, "note": "SI 理化性质标注指令已提交"}, {
+                "action": "annotate_properties",
+                "annotate_properties": dict(args),
+                "notes": args.get("notes", ""),
+            }
         return run_tool(name, args, use_pubchem), None
 
     fn = chat_fn or (lambda msgs, k, m, tls: chat(msgs, k, m, tls, api_base=api_base))
     text, p = _loop(request, api_key, model, SYSTEM, TOOLS, handle, log, fn)
-    if p is not None and p.get("action") not in ("format_style", "generate_scope", "lint_chemistry"):
+    if p is not None and p.get("action") not in ("format_style", "generate_scope", "lint_chemistry", "annotate_properties"):
         p["compounds"] = [c for c in (p.get("compounds") or []) if c.get("name") or c.get("smiles")]
     return dict(text=text, plan=p)
 

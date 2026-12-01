@@ -583,3 +583,227 @@ def lint_from_plan(plan: dict) -> LinterIR | None:
     if plan.get("action") == "lint_chemistry":
         return LinterIR.from_dict(plan)
     return None
+
+
+PROPERTY_FIELDS: tuple[str, ...] = ("formula", "mw", "exact_mass", "hrms", "iupac")
+DEFAULT_PROPERTY_FIELDS: tuple[str, ...] = ("formula", "mw", "exact_mass", "hrms")
+HRMS_ADDUCTS: tuple[str, ...] = (
+    "[M+H]+",
+    "[M+Na]+",
+    "[M+K]+",
+    "[M+NH4]+",
+    "[M-H]-",
+    "[M+Cl]-",
+    "[M+HCOO]-",
+    "[M+OAc]-",
+    "[M+2H]2+",
+    "[2M+H]+",
+    "[2M+Na]+",
+    "[M]+",
+    "[M]-",
+)
+TABLE_FORMATS: tuple[str, ...] = ("latex", "plain")
+
+_ADDUCT_ALIASES: dict[str, str] = {
+    "[m+h]+": "[M+H]+",
+    "m+h+": "[M+H]+",
+    "m+h": "[M+H]+",
+    "[mh]+": "[M+H]+",
+    "mh+": "[M+H]+",
+    "[m+na]+": "[M+Na]+",
+    "m+na+": "[M+Na]+",
+    "m+na": "[M+Na]+",
+    "[m+k]+": "[M+K]+",
+    "m+k+": "[M+K]+",
+    "m+k": "[M+K]+",
+    "[m+nh4]+": "[M+NH4]+",
+    "m+nh4+": "[M+NH4]+",
+    "m+nh4": "[M+NH4]+",
+    "[m-h]-": "[M-H]-",
+    "m-h-": "[M-H]-",
+    "m-h": "[M-H]-",
+    "[m+cl]-": "[M+Cl]-",
+    "m+cl-": "[M+Cl]-",
+    "m+cl": "[M+Cl]-",
+    "[m+hcoo]-": "[M+HCOO]-",
+    "m+hcoo-": "[M+HCOO]-",
+    "m+hcoo": "[M+HCOO]-",
+    "[m+hco2]-": "[M+HCOO]-",
+    "m+hco2-": "[M+HCOO]-",
+    "m+hco2": "[M+HCOO]-",
+    "[m+oac]-": "[M+OAc]-",
+    "m+oac-": "[M+OAc]-",
+    "m+oac": "[M+OAc]-",
+    "[m+ch3coo]-": "[M+OAc]-",
+    "m+ch3coo-": "[M+OAc]-",
+    "m+ch3coo": "[M+OAc]-",
+    "[m+2h]2+": "[M+2H]2+",
+    "m+2h2+": "[M+2H]2+",
+    "m+2h": "[M+2H]2+",
+    "[2m+h]+": "[2M+H]+",
+    "2m+h+": "[2M+H]+",
+    "2m+h": "[2M+H]+",
+    "[2m+na]+": "[2M+Na]+",
+    "2m+na+": "[2M+Na]+",
+    "2m+na": "[2M+Na]+",
+    "[m]+": "[M]+",
+    "m+": "[M]+",
+    "[m]-": "[M]-",
+    "m-": "[M]-",
+}
+
+_TABLE_FORMAT_ALIASES: dict[str, str] = {
+    "latex": "latex",
+    "md": "latex",
+    "markdown": "latex",
+    "plain": "plain",
+    "word": "plain",
+    "text": "plain",
+}
+
+
+def normalize_adduct(val: str) -> str:
+    """规范化 HRMS 加合离子写法并校验是否在支持列表中。"""
+    if not isinstance(val, str) or not val.strip():
+        raise IRValidationError(f"adduct 必须为非空字符串，收到 {val!r}")
+    key = re.sub(r"\s+", "", val.strip()).replace("−", "-").replace("–", "-").lower()
+    if key in _ADDUCT_ALIASES:
+        return _ADDUCT_ALIASES[key]
+    raise IRValidationError(f"不支持的加合离子 {val!r}，可选值：{', '.join(HRMS_ADDUCTS)}")
+
+
+@dataclass
+class PropertiesIR:
+    """SI 理化性质一键标注指令中间表示。"""
+
+    scope: str = "auto"
+    fields: list[str] = field(default_factory=lambda: list(DEFAULT_PROPERTY_FIELDS))
+    adducts: list[str] = field(default_factory=lambda: ["[M+H]+"])
+    ion_source: str = "ESI"
+    annotate: bool = True
+    table_format: str = "latex"
+
+    def validate(self) -> None:
+        if not isinstance(self.scope, str):
+            raise IRValidationError(f"scope 必须为字符串，收到 {type(self.scope).__name__}")
+        sc = self.scope.strip().lower() or "auto"
+        if sc not in STYLE_SCOPES:
+            raise IRValidationError(f"不支持的 scope {self.scope!r}，可选值：{', '.join(STYLE_SCOPES)}")
+        self.scope = sc
+
+        if not isinstance(self.fields, (list, tuple)):
+            raise IRValidationError(f"fields 必须为列表，收到 {type(self.fields).__name__}")
+        norm_fields: list[str] = []
+        seen_fields: set[str] = set()
+        for f in self.fields:
+            if not isinstance(f, str) or not f.strip():
+                raise IRValidationError(f"字段名必须为非空字符串，收到 {f!r}")
+            fl = f.strip().lower()
+            if fl not in PROPERTY_FIELDS:
+                raise IRValidationError(f"不支持的性质字段 {f!r}，可选值：{', '.join(PROPERTY_FIELDS)}")
+            if fl not in seen_fields:
+                seen_fields.add(fl)
+                norm_fields.append(fl)
+        if not norm_fields:
+            raise IRValidationError("fields 不能为空")
+        self.fields = norm_fields
+
+        if not isinstance(self.adducts, (list, tuple)):
+            raise IRValidationError(f"adducts 必须为列表，收到 {type(self.adducts).__name__}")
+        norm_adducts: list[str] = []
+        seen_adducts: set[str] = set()
+        for a in self.adducts:
+            na = normalize_adduct(a)
+            if na not in seen_adducts:
+                seen_adducts.add(na)
+                norm_adducts.append(na)
+        if "hrms" in self.fields and not norm_adducts:
+            raise IRValidationError("启用 hrms 时 adducts 不能为空")
+        self.adducts = norm_adducts
+
+        if not isinstance(self.ion_source, str):
+            raise IRValidationError(f"ion_source 必须为字符串，收到 {type(self.ion_source).__name__}")
+        self.ion_source = self.ion_source.strip() or "ESI"
+
+        self.annotate = bool(self.annotate)
+
+        if not isinstance(self.table_format, str):
+            raise IRValidationError(f"table_format 必须为字符串，收到 {type(self.table_format).__name__}")
+        tf = _TABLE_FORMAT_ALIASES.get(self.table_format.strip().lower(), "")
+        if tf not in TABLE_FORMATS:
+            raise IRValidationError(f"不支持的 table_format {self.table_format!r}，可选值：{', '.join(TABLE_FORMATS)}")
+        self.table_format = tf
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "PropertiesIR":
+        if not isinstance(d, dict):
+            raise IRValidationError(f"PropertiesIR 必须为字典，收到 {type(d).__name__}")
+        raw_scope = d.get("scope")
+        if raw_scope is None:
+            raw_scope = "auto"
+        elif not isinstance(raw_scope, str):
+            raise IRValidationError(f"scope 必须为字符串，收到 {type(raw_scope).__name__}")
+
+        raw_fields = d.get("fields")
+        if raw_fields is None:
+            fields = list(DEFAULT_PROPERTY_FIELDS)
+        elif isinstance(raw_fields, (list, tuple)):
+            fields = list(raw_fields)
+        else:
+            raise IRValidationError(f"fields 必须为列表，收到 {type(raw_fields).__name__}")
+
+        raw_adducts = d.get("adducts")
+        if raw_adducts is None:
+            adducts = ["[M+H]+"]
+        elif isinstance(raw_adducts, (list, tuple)):
+            adducts = list(raw_adducts)
+        else:
+            raise IRValidationError(f"adducts 必须为列表，收到 {type(raw_adducts).__name__}")
+
+        raw_ion_source = d.get("ion_source")
+        if raw_ion_source is None:
+            ion_source = "ESI"
+        elif isinstance(raw_ion_source, str):
+            ion_source = raw_ion_source
+        else:
+            raise IRValidationError(f"ion_source 必须为字符串，收到 {type(raw_ion_source).__name__}")
+
+        raw_table_format = d.get("table_format")
+        if raw_table_format is None:
+            table_format = "latex"
+        elif isinstance(raw_table_format, str):
+            table_format = raw_table_format
+        else:
+            raise IRValidationError(f"table_format 必须为字符串，收到 {type(raw_table_format).__name__}")
+
+        ir = cls(
+            scope=raw_scope.strip().lower() or "auto",
+            fields=fields,
+            adducts=adducts,
+            ion_source=ion_source,
+            annotate=bool(d.get("annotate", True)),
+            table_format=table_format,
+        )
+        ir.validate()
+        return ir
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "scope": self.scope,
+            "fields": list(self.fields),
+            "adducts": list(self.adducts),
+            "ion_source": self.ion_source,
+            "annotate": self.annotate,
+            "table_format": self.table_format,
+        }
+
+
+def properties_from_plan(plan: dict) -> PropertiesIR | None:
+    """从 agent.plan() 输出字典中提取 PropertiesIR。"""
+    if not isinstance(plan, dict):
+        return None
+    if isinstance(plan.get("annotate_properties"), dict):
+        return PropertiesIR.from_dict(plan["annotate_properties"])
+    if plan.get("action") == "annotate_properties":
+        return PropertiesIR.from_dict(plan)
+    return None
