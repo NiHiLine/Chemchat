@@ -7,7 +7,7 @@
 
 | 部分 | 状态 |
 |---|---|
-| 规划（DeepSeek / 本地模型）、化学解析（PubChem + RDKit）、排版、版面检查、位置修正、读回核对、面板逻辑 | 有 284 项自动测试 |
+| 规划（DeepSeek / 本地模型）、化学解析（PubChem + RDKit）、排版、版面检查、位置修正、读回核对、面板逻辑 | 有 298 项自动测试 |
 | 与 ChemDraw 的对话（`driver/com_port.py`） | 已在 **ChemDraw 23.1.1 64-bit** 真实环境验证通过，带仿真假 COM 回归测试 |
 
 **已知教训**：第一份真实诊断报告显示，导出和所有插入都因为一行 `GetIDsOfNames(name)[0]` 失败——真实 pywin32 对单个名字返回
@@ -60,6 +60,9 @@
   - **安全修复与单步撤销**：默认只出带坐标定位的分组自检报告；要求修复时仅自动清理确定性安全项（残点、悬空键、大小写拼写、极近端点合并）并支持单步 `Undo` 完整还原，五价碳等歧义项保留原样并提示人工核查。
 - **SI 理化性质一键标注（SI Property Annotator）**：
   - 支持对当前选区或全画布自动计算并标注 Hill System 分子式（含规范上下标）、分子量（MW）、精确质量（Exact Mass）、HRMS 加合离子（`[M+H]+`、`[M+Na]+`、`[M+K]+`、`[M+NH4]+`、`[M-H]-`、`[M+Cl]-` 等，严格计入电子质量修正）及可选 IUPAC 名称；重复标注自动原地更新防重复，含 `R`/`Ar` 或聚合物括号结构优雅跳过，同步导出 Word/LaTeX 兼容的 Markdown 汇总表（支持在 `···` 菜单一键复制），画布修改支持单步 `Undo` 还原。
+- **多源化学格式双向打通（Import & Export Bridge）**：
+  - **批量导入与实验段落抽取**：支持粘贴或读取本地文件（`.smi`/`.csv`/`.tsv`/`.txt`）中的 SMILES / InChI / CSV / TSV 一键转 2D 网格，非法行按物理行号逐行报错并保留其余合法条目，写入画布支持单步 `Undo`；支持英文 Experimental Section 段落抽取为规范化学反应式并自动补全反应条件与收率。
+  - **多格式与 3D 构象导出**：支持将当前选区或全画布导出为 Canonical Isomeric SMILES、InChI、InChIKey、IUPAC 名称、SVG / PNG 图像及 3D 初始构象（MOL / SDF / XYZ，`ETKDGv3` + `MMFF94`/`UFF` 力场优化并严格回检保留 R/S 与 E/Z 立体化学），默认保存至 `%USERPROFILE%\Documents\ChemChat\exports\<时间戳>\`。
 - **实时走不通会降级**：没有 pywin32、没装 ChemDraw、或 ChemDraw 不接受任何插入格式时，
   退回"生成整页 .cdxml 再用 ChemDraw 打开"，并在面板里明确告诉你实际用了哪种方式。
 - **ChemDraw 卡住**（比如停在文字编辑状态或对话框）：超时后会先替你按一下 Esc，
@@ -91,6 +94,11 @@
   - `帮我标注当前画布分子的分子式、分子量、精确质量和 HRMS`
   - `把 HRMS 改成同时标注 [M+Na]+ 和 [M+K]+`
   - `只计算当前画布的 SI 理化性质并生成汇总表，不要写入画布`
+- **多源格式导入与导出**：
+  - `帮我批量导入这些 SMILES：CCO ethanol / C[C@H](N)C(=O)O L-alanine / InChI=1S/C6H6/c1-2-4-6-5-3-1/h1-6H`
+  - `导入 D:\data\compounds.csv 中的结构`
+  - `把这段英文 Experimental Section 画成反应式：To a solution of benzaldehyde in dry THF under N2 was added NaBH4 at 0 °C. The mixture was stirred for 2 h to afford benzyl alcohol in 85% yield.`
+  - `把选中的结构导出 SMILES、InChIKey、SDF 和 XYZ`
 
 列数只有你明确说了才会指定，否则按页面大小自动排。
 
@@ -117,6 +125,7 @@ chemchat/
   style_apply.py  CDXML DOM 样式规范化引擎（选区/全画布、键长缩放、上下标、行对齐）
   linter.py       化学合理性自检与确定性安全修复（价键/拓扑/标签/重叠 + 白名单）
   properties.py   SI 理化性质一键标注（Hill 分子式、MW/Exact Mass/HRMS、防重标注与 Markdown 汇总表）
+  io_bridge.py    多源化学格式双向打通（SMILES/InChI/CSV/TSV 批量导入、实验段落条件补全、多格式与 3D 导出）
   reactions.py    单步与多步化学反应方程式排版
   scope.py        底物拓展表批量生成（母核位点解析、取代基挂载、等距网格与编号）
   runner.py       一句话 → 结果；失败与降级；一键撤销与选区反向读取
@@ -124,7 +133,7 @@ chemchat/
   selfcheck.py    把 CDXML 读回成分子，与 SMILES 比对
   ui/controller.py  面板逻辑（纯 Python，含 Undo/Redo 与输入历史）；ui/panel.py  Tk 视图
   diagnose.py     真实 ChemDraw 行为诊断
-tests/            284 项测试；fakecom.py 是假 ChemDraw
+tests/            298 项测试；fakecom.py 是假 ChemDraw
 ```
 
 ## 测试
