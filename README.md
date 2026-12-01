@@ -7,7 +7,7 @@
 
 | 部分 | 状态 |
 |---|---|
-| 规划（DeepSeek / 本地模型）、化学解析（PubChem + RDKit）、排版、版面检查、位置修正、读回核对、面板逻辑 | 有 298 项自动测试 |
+| 规划（DeepSeek / 本地模型）、化学解析（PubChem + RDKit）、排版、版面检查、位置修正、读回核对、面板逻辑 | 有 313 项自动测试 |
 | 与 ChemDraw 的对话（`driver/com_port.py`） | 已在 **ChemDraw 23.1.1 64-bit** 真实环境验证通过，带仿真假 COM 回归测试 |
 
 **已知教训**：第一份真实诊断报告显示，导出和所有插入都因为一行 `GetIDsOfNames(name)[0]` 失败——真实 pywin32 对单个名字返回
@@ -63,6 +63,8 @@
 - **多源化学格式双向打通（Import & Export Bridge）**：
   - **批量导入与实验段落抽取**：支持粘贴或读取本地文件（`.smi`/`.csv`/`.tsv`/`.txt`）中的 SMILES / InChI / CSV / TSV 一键转 2D 网格，非法行按物理行号逐行报错并保留其余合法条目，写入画布支持单步 `Undo`；支持英文 Experimental Section 段落抽取为规范化学反应式并自动补全反应条件与收率。
   - **多格式与 3D 构象导出**：支持将当前选区或全画布导出为 Canonical Isomeric SMILES、InChI、InChIKey、IUPAC 名称、SVG / PNG 图像及 3D 初始构象（MOL / SDF / XYZ，`ETKDGv3` + `MMFF94`/`UFF` 力场优化并严格回检保留 R/S 与 E/Z 立体化学），默认保存至 `%USERPROFILE%\Documents\ChemChat\exports\<时间戳>\`。
+- **催化循环与反应机理模板（Catalytic Cycle Builder）**：
+  - 支持 3–8 节点顺/逆时针环形布局（超过 8 节点自动放大半径并提示）、基于最大包围盒与标签的最小安全半径求解、节点级自适应 Trim Angle 防弧形箭头刺入结构、外切支路箭头（进入/离去/双切）与径向外偏移物种标签，支持有机金属配合物化学式文本与 2D 分子结构混排；整套循环单事务原子写入支持单步 `Undo`，离线时自动降级为 `.cdxml` 文件。
 - **实时走不通会降级**：没有 pywin32、没装 ChemDraw、或 ChemDraw 不接受任何插入格式时，
   退回"生成整页 .cdxml 再用 ChemDraw 打开"，并在面板里明确告诉你实际用了哪种方式。
 - **ChemDraw 卡住**（比如停在文字编辑状态或对话框）：超时后会先替你按一下 Esc，
@@ -99,6 +101,10 @@
   - `导入 D:\data\compounds.csv 中的结构`
   - `把这段英文 Experimental Section 画成反应式：To a solution of benzaldehyde in dry THF under N2 was added NaBH4 at 0 °C. The mixture was stirred for 2 h to afford benzyl alcohol in 85% yield.`
   - `把选中的结构导出 SMILES、InChIKey、SDF 和 XYZ`
+- **催化循环与反应机理**：
+  - `画一个顺时针 4 步 Suzuki-Miyaura 钯催化偶联循环：Pd(0)L2 经溴苯氧化加成生成 Ar-Pd(II)-Br，再与苯硼酸转金属化并放出 B(OH)3 生成 Ar-Pd(II)-Ar'，最后还原消除得到联苯并再生 Pd(0)L2，环中心标注 Suzuki Cycle`
+  - `用逆时针方向画一个三步烯烃氢化催化循环：Rh(I)L2 与 H2 氧化加成生成 H2Rh(III)L2，乙烯插入生成 H-Rh(III)(Et)L2，还原消除放出 C2H6`
+  - `画一个 9 节点的循环反应机理，节点分别为 A1 到 A9，顺时针排列`
 
 列数只有你明确说了才会指定，否则按页面大小自动排。
 
@@ -127,13 +133,14 @@ chemchat/
   properties.py   SI 理化性质一键标注（Hill 分子式、MW/Exact Mass/HRMS、防重标注与 Markdown 汇总表）
   io_bridge.py    多源化学格式双向打通（SMILES/InChI/CSV/TSV 批量导入、实验段落条件补全、多格式与 3D 导出）
   reactions.py    单步与多步化学反应方程式排版
+  cycle.py        催化循环环形布局、节点级 Trim Angle 与外切支路排版引擎
   scope.py        底物拓展表批量生成（母核位点解析、取代基挂载、等距网格与编号）
   runner.py       一句话 → 结果；失败与降级；一键撤销与选区反向读取
   filemode.py     兜底：生成文件再打开
   selfcheck.py    把 CDXML 读回成分子，与 SMILES 比对
   ui/controller.py  面板逻辑（纯 Python，含 Undo/Redo 与输入历史）；ui/panel.py  Tk 视图
   diagnose.py     真实 ChemDraw 行为诊断
-tests/            298 项测试；fakecom.py 是假 ChemDraw
+tests/            313 项测试；fakecom.py 是假 ChemDraw
 ```
 
 ## 测试
