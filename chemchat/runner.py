@@ -9,14 +9,21 @@ import time
 from dataclasses import dataclass, field
 
 from . import agent
-from .compounds import Compound
+from .compounds import Compound, is_raw_smiles_label
 from .config import get_api_base
 from .driver.com_port import ComPort
 from .driver.port import ChemDrawError, NotAvailable
 from .driver.session import DrawReport, DrawSession, LiveUnavailable, default_checker
 from .driver.worker import WedgedError
-from .filemode import open_with_default_app, write_file_mode, write_reaction_file_mode, write_scope_file_mode
+from .filemode import (
+    open_with_default_app,
+    write_cycle_file_mode,
+    write_file_mode,
+    write_reaction_file_mode,
+    write_scope_file_mode,
+)
 from .ir import (
+    CatalyticCycleIR,
     ExportIR,
     IRValidationError,
     ImportIR,
@@ -25,6 +32,7 @@ from .ir import (
     SpeciesIR,
     StyleFormatIR,
     SubstrateScopeIR,
+    cycle_from_plan,
     export_from_plan,
     import_from_plan,
     lint_from_plan,
@@ -250,6 +258,21 @@ class Runner:
                                  elapsed=time.monotonic() - t0)
             if imp_ir is not None:
                 return self._run_import(imp_ir, p, request, out_dir, t0)
+
+        if p and (p.get("action") == "draw_catalytic_cycle" or p.get("draw_catalytic_cycle") or p.get("catalytic_cycle")):
+            try:
+                cycle_ir = cycle_from_plan(p)
+            except IRValidationError as e:
+                self.last_snapshot = None
+                return RunResult(False, f"催化循环参数无效：{e}", notes=p.get("notes", ""),
+                                 elapsed=time.monotonic() - t0)
+            if cycle_ir is not None:
+                base = RenderOptions(
+                    native_labels=bool(self.cfg.get("native_labels", True)),
+                    compact_rows=bool(self.cfg.get("compact_rows", False)),
+                    style=cycle_ir.style or self.cfg.get("style", "ACS 1996"),
+                )
+                return self._run_cycle(cycle_ir, p, base, out_dir, t0)
 
         if not p or not (p.get("compounds") or p.get("preset") or p.get("reaction") or p.get("reaction_steps")):
             return RunResult(False, "没有得到要画的化合物，请换种说法再试。", notes=res.get("text", ""),
@@ -933,3 +956,203 @@ class Runner:
         summary = f"已生成反应式文件 · {total_rxn_items} 个单元" + (f" · 自检 {ok}/{checked}" if checked else "")
         return RunResult(True, summary, "file", total_rxn_items, total_rxn_items, ok, checked,
                          time.monotonic() - t0, p.get("notes", ""), path, warnings, errors)
+
+    def _run_cycle(self, cycle_ir: CatalyticCycleIR, p: dict, opts: RenderOptions, out_dir: str, t0: float) -> RunResult:
+        from .cycle import (
+            CatalyticCycleScheme,
+            CycleBranchSpec,
+            CycleEdgeSpec,
+            CycleNodeSpec,
+            cycle_drawn_units,
+        )
+        from .model import Mol2D
+
+        unique_species: list[SpeciesIR] = []
+        seen_keys: dict[tuple[str, str, bool, str], int] = {}
+
+        def _collect(sp: SpeciesIR) -> None:
+            k = self._species_key(sp)
+            if k not in seen_keys:
+                seen_keys[k] = len(unique_species)
+                unique_species.append(sp)
+
+        for node in cycle_ir.nodes:
+            _collect(node.species)
+        for edge in cycle_ir.edges:
+            for br in edge.entering + edge.leaving:
+                for sp in br.species:
+                    _collect(sp)
+
+        self._emit("resolving", total=len(unique_species))
+        resolved_map: dict[tuple[str, str, bool, str], Unit] = {}
+        warnings: list[str] = []
+        errors: list[dict] = []
+
+        # 逐个或批量解析；若有机金属中间体无法从 PubChem/RDKit 解析且有可读文本名称，优雅回退为文本节点
+        u_list, u_err = self._prepare([self._species_to_compound(s) for s in unique_species], opts)
+        if not u_err and len(u_list) == len(unique_species):
+            for sp, unit in zip(unique_species, u_list):
+                resolved_map[self._species_key(sp)] = unit
+        else:
+            for sp in unique_species:
+                k = self._species_key(sp)
+                one_u, one_err = self._prepare([self._species_to_compound(sp)], opts)
+                if one_u and not one_err:
+                    resolved_map[k] = one_u[0]
+                else:
+                    disp = (sp.label or sp.name or "").strip()
+                    if disp and not is_raw_smiles_label(disp):
+                        resolved_map[k] = Unit(
+                            Mol2D([], [], name=disp),
+                            smiles="",
+                            source="placeholder",
+                            is_placeholder=True,
+                            query=sp.name,
+                        )
+                        warnings.append(f"“{disp}”未匹配到 2D 结构，已自动渲染为化学式文本节点。")
+                    else:
+                        err_msg = one_err[0]["error"] if one_err else "无法解析结构"
+                        errors.append({"name": sp.name or sp.smiles or "未知", "error": err_msg})
+
+        if errors:
+            self.last_snapshot = None
+            failed_names = "、".join(e.get("name") or "未知" for e in errors)
+            msg = f"无法识别以下催化循环物种，已中止绘制（画布未修改）：{failed_names}。"
+            return RunResult(False, msg, warnings=warnings, errors=errors, notes=p.get("notes", ""),
+                             elapsed=time.monotonic() - t0)
+
+        node_specs = [
+            CycleNodeSpec(
+                unit=resolved_map[self._species_key(nd.species)],
+                outer_label=nd.label,
+                outer_sublabel=nd.sublabel,
+            )
+            for nd in cycle_ir.nodes
+        ]
+        edge_specs: list[CycleEdgeSpec] = []
+        for edge in cycle_ir.edges:
+            entering_specs = [
+                CycleBranchSpec(
+                    direction="in",
+                    units=[resolved_map[self._species_key(sp)] for sp in br.species],
+                    text=br.text,
+                )
+                for br in edge.entering
+            ]
+            leaving_specs = [
+                CycleBranchSpec(
+                    direction="out",
+                    units=[resolved_map[self._species_key(sp)] for sp in br.species],
+                    text=br.text,
+                )
+                for br in edge.leaving
+            ]
+            edge_specs.append(
+                CycleEdgeSpec(
+                    label=edge.label,
+                    reagents=list(edge.reagents),
+                    arrow_type=edge.arrow_type,
+                    entering=entering_specs,
+                    leaving=leaving_specs,
+                )
+            )
+
+        scheme = CatalyticCycleScheme(
+            nodes=node_specs,
+            edges=edge_specs,
+            direction=cycle_ir.direction,
+            title=cycle_ir.title,
+            center_label=cycle_ir.center_label,
+        )
+        drawn_units = cycle_drawn_units(scheme)
+        for u in resolved_map.values():
+            for w in u.warnings:
+                warnings.append(f"“{u.name}”：{w}")
+
+        self._emit("drawing", total=len(scheme.nodes))
+        try:
+            return self._draw_cycle_live(scheme, drawn_units, opts, out_dir, p, warnings, errors, t0)
+        except (LiveUnavailable, NotAvailable) as e:
+            self.last_snapshot = None
+            warnings.append(f"无法实时画进 ChemDraw（{e}），已改为生成催化循环文件再打开。")
+            return self._draw_cycle_file(scheme, drawn_units, opts, out_dir, p, warnings, errors, t0)
+        except (WedgedError, ChemDrawError) as e:
+            self.last_snapshot = None
+            return RunResult(False, str(e), warnings=warnings, errors=errors, notes=p.get("notes", ""),
+                             elapsed=time.monotonic() - t0)
+
+    def _draw_cycle_live(self, scheme, drawn_units, opts: RenderOptions, out_dir: str,
+                         p: dict, warnings: list, errors: list, t0: float) -> RunResult:
+        port = self._port_factory()
+        try:
+            fmt = self.cfg.get("insert_format")
+            preferred = self._preferred_cdxml_format()
+            session = DrawSession(
+                port,
+                preferred=preferred,
+                on_event=lambda kind, info: self._emit(kind, **info),
+                native_labels=opts.native_labels,
+                checker=self.checker,
+                backup_dir=str(pathlib.Path(out_dir) / "backups"),
+            )
+            rep = session.draw_cycle(scheme, opts)
+            self.last_snapshot = getattr(rep, "snapshot", None) or getattr(session, "last_snapshot", None)
+            self._save_preferred_format(session, fmt)
+            saved = self._save_copy(port, out_dir)
+        finally:
+            self._close_port(port)
+
+        warnings = warnings + rep.warnings
+        bad = [(u.name, c) for u, c in zip(drawn_units, rep.checks) if c.get("status") not in ("ok", "unverified")]
+        for name, c in bad:
+            warnings.append(f"“{name}”自检未通过：{c.get('detail') or c.get('status')}")
+        checked = sum(1 for c in rep.checks if c.get("status") != "unverified")
+        elapsed = time.monotonic() - t0
+        rep.elapsed = elapsed
+        dir_text = "顺时针" if scheme.direction == "cw" else "逆时针"
+        summary = f"催化循环已成功绘制到 ChemDraw（{len(scheme.nodes)} 节点 · {dir_text}）"
+        if checked:
+            summary += f" · 自检 {rep.checks_ok}/{checked}"
+        return RunResult(
+            rep.drawn > 0,
+            summary,
+            "live",
+            rep.drawn,
+            rep.expected,
+            rep.checks_ok,
+            checked,
+            elapsed,
+            p.get("notes", ""),
+            saved,
+            warnings,
+            errors,
+            rep,
+        )
+
+    def _draw_cycle_file(self, scheme, drawn_units, opts: RenderOptions, out_dir: str,
+                         p: dict, warnings: list, errors: list, t0: float) -> RunResult:
+        from .cycle import plan_catalytic_cycle
+        path, xml = write_cycle_file_mode(scheme, opts, out_dir)
+        opened = self._open_file_in_chemdraw(path)
+        checks = self.checker(drawn_units, xml, 0) if drawn_units else []
+        ok = sum(1 for c in checks if c.get("status") == "ok")
+        checked = sum(1 for c in checks if c.get("status") != "unverified")
+        layout = plan_catalytic_cycle(scheme, style=getattr(opts, "style", None), native_labels=opts.native_labels)
+        warnings = warnings + layout.warnings
+        if not opened:
+            warnings.append(f"请手动用 ChemDraw 打开：{path}")
+        summary = f"已生成催化循环文件 · {len(scheme.nodes)} 节点" + (f" · 自检 {ok}/{checked}" if checked else "")
+        return RunResult(
+            True,
+            summary,
+            "file",
+            len(scheme.nodes),
+            len(scheme.nodes),
+            ok,
+            checked,
+            time.monotonic() - t0,
+            p.get("notes", ""),
+            path,
+            warnings,
+            errors,
+        )
