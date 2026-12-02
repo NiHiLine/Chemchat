@@ -1,9 +1,10 @@
-"""名称 / SMILES → 解析（PubChem 并行 + 内置兜底）→ 校验 → 命名。不涉及任何输出。
+"""名称 / SMILES → 解析（本地词典优先 + PubChem 缓存/并行 + 内置兜底）→ 校验 → 命名。不涉及任何输出。
 
 SMILES 来源优先级：
-  1. 调用方显式给出的 SMILES（用户或 LLM 描述的结构；若同时有名称且 PubChem 能查到，会比对分子式，不一致则警告）
-  2. PubChem 按名称查询（若是内置氨基酸，还会校验 CIP 手性，不符则回退内置）
-  3. 内置库
+  1. 调用方显式给出的 SMILES（用户或 LLM 描述的结构；若同时有名称且未命中本地缩写词典、PubChem 能查到，会比对分子式，不一致则警告）
+  2. 本地扩展化学词典（常见配体、保护基、催化剂、试剂、溶剂，零出网即时命中）
+  3. PubChem 按名称查询（带本地持久化缓存；若是内置氨基酸，还会校验 CIP 手性，不符则回退内置）
+  4. 内置库兜底
 """
 from __future__ import annotations
 from dataclasses import dataclass, field
@@ -36,11 +37,50 @@ def compounds_from_preset(preset: str, lang: str = "en") -> list[Compound]:
     return out
 
 
-def lookup(name: str) -> dict:
-    """给 LLM 的查询工具：名称 → SMILES + 分子式 + 分子量 + 立体信息。"""
+def lookup(name: str, use_pubchem: bool = True) -> dict:
+    """给 LLM 的查询工具：名称 → SMILES + 分子式 + 分子量 + 立体信息（优先命中本地扩展词典）。"""
     from .chem2d import describe
-    smi, cid = pubchem.fetch_smiles(name)
-    return dict(name=name, cid=cid, smiles=smi, **describe(smi))
+    local = data.lookup_local_dict(name)
+    if local and local.get("prefer_local", True):
+        out = dict(
+            name=name,
+            cid=None,
+            smiles=local["smiles"],
+            source=f"local-dict ({local['category']})",
+            category=local["category"],
+            display=local["display"],
+            **describe(local["smiles"]),
+        )
+        if local.get("group_smiles"):
+            out["group_smiles"] = local["group_smiles"]
+        return out
+    if use_pubchem:
+        try:
+            smi, cid = pubchem.fetch_smiles(name)
+            return dict(name=name, cid=cid, smiles=smi, **describe(smi))
+        except Exception:
+            builtin = data.lookup_builtin(name)
+            if builtin:
+                return dict(
+                    name=name,
+                    cid=None,
+                    smiles=builtin["smiles"],
+                    source="built-in",
+                    display=builtin["display"],
+                    **describe(builtin["smiles"]),
+                )
+            raise
+    builtin = data.lookup_builtin(name)
+    if builtin:
+        return dict(
+            name=name,
+            cid=None,
+            smiles=builtin["smiles"],
+            source="built-in",
+            display=builtin["display"],
+            **describe(builtin["smiles"]),
+        )
+    raise LookupError(f"无法解析 {name!r}：本地词典与内置库均未收录")
 
 
 def _fetch(name: str, prefetched: dict | None):
@@ -101,11 +141,13 @@ def _same_connectivity(smi_a: str, smi_b: str) -> bool:
 
 def resolve(c: Compound, use_pubchem: bool = True, prefetched: dict | None = None) -> Compound:
     from .chem2d import cip_labels, describe, invert_single_stereocenter
+    local = data.lookup_local_dict(c.query) if c.query else None
     builtin = data.lookup_builtin(c.query) if c.query else None
-    if builtin and not c.display:
-        c.display = builtin["display"]
-        if builtin.get("abbr3") or builtin.get("abbr1"):
-            c.sub = c.sub or " · ".join(filter(None, [builtin.get("abbr3"), builtin.get("abbr1")]))
+    meta = local or builtin
+    if meta and not c.display:
+        c.display = meta["display"]
+        if meta.get("abbr3") or meta.get("abbr1"):
+            c.sub = c.sub or " · ".join(filter(None, [meta.get("abbr3"), meta.get("abbr1")]))
     if c.smiles:
         if is_raw_smiles_label(c.display, c.smiles):
             c.display = ""
@@ -117,7 +159,12 @@ def resolve(c: Compound, use_pubchem: bool = True, prefetched: dict | None = Non
     if c.smiles:                                            # 1. 显式给定
         c.info = describe(c.smiles)
         c.source = "provided"
-        if c.query and use_pubchem:
+        if c.query and local and local.get("prefer_local", True):
+            if local.get("category") != "protecting_group":
+                linfo = describe(local["smiles"])
+                if linfo["formula"] == c.info["formula"] and _same_connectivity(c.smiles, local["smiles"]):
+                    c.source = "provided (matches local-dict)"
+        elif c.query and use_pubchem:
             try:
                 psmi, cid = _fetch(c.query, prefetched)
                 pinfo = describe(psmi)
@@ -161,7 +208,11 @@ def resolve(c: Compound, use_pubchem: bool = True, prefetched: dict | None = Non
                 c.warnings.append(f"给定 SMILES 手性构型为对映异构体，已按名称 ({expected_cip}) 自动纠正")
     else:
         got = None
-        if use_pubchem and c.query:                         # 2. PubChem
+        if local and local.get("prefer_local", True):       # 2. 本地扩展词典优先（零出网）
+            c.smiles = local["smiles"]
+            c.source = f"local-dict ({local['category']})"
+            got = True
+        if not got and use_pubchem and c.query:             # 3. PubChem（带持久化缓存）
             try:
                 smi, cid = _fetch(c.query, prefetched)
                 if builtin and cip_labels(smi) != builtin["cip"]:
@@ -171,7 +222,7 @@ def resolve(c: Compound, use_pubchem: bool = True, prefetched: dict | None = Non
                     got = True
             except Exception as e:
                 c.warnings.append(f"PubChem 查询失败: {e}")
-        if not got and builtin:                             # 3. 内置
+        if not got and builtin:                             # 4. 内置兜底
             c.smiles, c.source = builtin["smiles"], "built-in"
             if cip_labels(c.smiles) != builtin["cip"]:
                 c.warnings.append("内置 SMILES 手性与期望不符，请人工核对")
@@ -181,6 +232,7 @@ def resolve(c: Compound, use_pubchem: bool = True, prefetched: dict | None = Non
         if (
             expected_cip
             and not builtin
+            and not local
             and c.info.get("stereocenters") == 1
             and c.info.get("cip") in ("R", "S")
             and c.info.get("cip") != expected_cip
@@ -190,7 +242,7 @@ def resolve(c: Compound, use_pubchem: bool = True, prefetched: dict | None = Non
                 c.smiles = fixed
                 c.info = describe(fixed)
                 c.warnings.append(f"解析所得 SMILES 手性构型与名称 ({expected_cip}) 不符，已自动纠正")
-        if c.info["undefined_stereocenters"] and not builtin:
+        if c.info["undefined_stereocenters"] and not builtin and not local:
             c.warnings.append(f'有 {c.info["undefined_stereocenters"]} 个手性中心未指定构型'
                               f'（若需特定构型，请在名称里写 L-/D-/(R)-/(S)- 或直接给出带手性的 SMILES）')
     if not c.display and c.smiles and use_pubchem:

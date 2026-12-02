@@ -2,7 +2,7 @@
 from __future__ import annotations
 from dataclasses import dataclass, field
 
-from . import pubchem
+from . import data, pubchem
 from .compounds import Compound, _expected_single_cip, name_lines, resolve
 from .log import get_logger
 from .model import Mol2D
@@ -84,7 +84,15 @@ def prepare_units(compounds: list[Compound], opts: RenderOptions | None = None) 
     preset = get_style(getattr(opts, "style", None))
     units, errors = [], []
     pool = RefPool()
-    to_prefetch = [c.query for c in compounds if c.query and not (c.placeholder and not c.smiles)]
+    def _needs_pubchem(c: Compound) -> bool:
+        if not c.query or (c.placeholder and not c.smiles):
+            return False
+        local = data.lookup_local_dict(c.query)
+        if local and local.get("prefer_local", True):
+            return False
+        return True
+
+    to_prefetch = [c.query for c in compounds if _needs_pubchem(c)]
     prefetched = pubchem.fetch_many(to_prefetch) if (opts.use_pubchem and to_prefetch) else {}
     for c in compounds:
         if c.placeholder and not c.smiles:
