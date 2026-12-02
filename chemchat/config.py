@@ -11,11 +11,21 @@ import sys
 import urllib.parse
 
 CONFIG_SCHEMA_VERSION = 1
+PUBCHEM_CACHE_ENV = "CHEMCHAT_PUBCHEM_CACHE"
 
 
 def config_path() -> pathlib.Path:
     base = os.environ.get("APPDATA") or str(pathlib.Path.home())
     return pathlib.Path(base) / "ChemChat" / "config.json"
+
+
+def pubchem_cache_path() -> pathlib.Path:
+    """返回 PubChem 本地解析缓存文件路径（支持环境变量覆盖，默认 %APPDATA%\\ChemChat\\pubchem_cache.json）。"""
+    override = (os.environ.get(PUBCHEM_CACHE_ENV) or "").strip()
+    if override:
+        return pathlib.Path(override).expanduser()
+    base = os.environ.get("APPDATA") or str(pathlib.Path.home())
+    return pathlib.Path(base) / "ChemChat" / "pubchem_cache.json"
 
 
 def _protect_secret(value: str) -> str:
