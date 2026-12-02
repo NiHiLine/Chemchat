@@ -24,7 +24,9 @@ from .filemode import (
 )
 from .ir import (
     CatalyticCycleIR,
+    EditCanvasIR,
     ExportIR,
+    HistoryControlIR,
     IRValidationError,
     ImportIR,
     LinterIR,
@@ -33,7 +35,9 @@ from .ir import (
     StyleFormatIR,
     SubstrateScopeIR,
     cycle_from_plan,
+    edit_canvas_from_plan,
     export_from_plan,
+    history_control_from_plan,
     import_from_plan,
     lint_from_plan,
     pathway_from_plan,
@@ -105,34 +109,24 @@ class Runner:
                 _LOG.debug("关闭 COM 端口时出现异常: %s", e)
 
     def get_selection_context(self) -> str | None:
-        """从当前 ChemDraw 选区提取结构信息，方便针对选区进行衍生化修改。"""
+        """从当前 ChemDraw 选区提取富语义信息（ID、类型、SMILES/文本/箭头长度），方便局部微调与衍生化。"""
         port = None
         try:
             port = self._port_factory()
             port.attach()
-            xml = port.get_selection_cdxml()
-            if not xml:
+            sel_xml = port.get_selection_cdxml()
+            if not sel_xml:
                 return None
-            from rdkit import Chem
-            from .selfcheck import cdxml_to_core, cdxml_to_molblocks
+            doc_xml = None
             try:
-                core = cdxml_to_core(xml)
-                m = Chem.MolFromMolBlock(core.molblock, sanitize=True, removeHs=True)
-                if m is not None:
-                    smi = Chem.MolToSmiles(m)
-                    if core.site_order:
-                        return f"[选中的结构 SMILES: {smi}（含替换位点: {', '.join(core.site_order)}）]"
-                    return f"[选中的结构 SMILES: {smi}]"
+                doc_xml = port.export_cdxml()
             except Exception:
-                pass
-            blocks = cdxml_to_molblocks(xml)
-            if not blocks:
-                return None
-            m = Chem.MolFromMolBlock(blocks[0])
-            if m is not None:
-                smi = Chem.MolToSmiles(m)
-                return f"[选中的结构 SMILES: {smi}]"
-            return None
+                doc_xml = None
+            from .selection import format_selection_context, inspect_selection
+
+            snap = inspect_selection(doc_xml, sel_xml)
+            ctx = format_selection_context(snap)
+            return ctx or None
         except Exception as e:
             _LOG.debug("提取 ChemDraw 选区失败: %s", e)
             return None
@@ -273,6 +267,34 @@ class Runner:
                     style=cycle_ir.style or self.cfg.get("style", "ACS 1996"),
                 )
                 return self._run_cycle(cycle_ir, p, base, out_dir, t0)
+
+        if p and (p.get("action") == "edit_canvas" or p.get("edit_canvas")):
+            try:
+                edit_ir = edit_canvas_from_plan(p)
+            except IRValidationError as e:
+                self.last_snapshot = None
+                return RunResult(False, f"局部微调参数无效：{e}", notes=p.get("notes", ""),
+                                 elapsed=time.monotonic() - t0)
+            if edit_ir is not None:
+                return self._run_edit_canvas(edit_ir, p, out_dir, t0)
+
+        if p and (p.get("action") == "history_control" or p.get("history_control")):
+            try:
+                hc_ir = history_control_from_plan(p)
+            except IRValidationError as e:
+                self.last_snapshot = None
+                return RunResult(False, f"历史控制参数无效：{e}", notes=p.get("notes", ""),
+                                 elapsed=time.monotonic() - t0)
+            if hc_ir is not None:
+                self.last_snapshot = None
+                rep = DrawReport(
+                    mode="live",
+                    kind="history_control",
+                    meta={"action": hc_ir.action, "steps": hc_ir.steps},
+                    elapsed=time.monotonic() - t0,
+                )
+                return RunResult(True, f"历史指令：{hc_ir.action} ({hc_ir.steps})", "live",
+                                 0, 0, 0, 0, rep.elapsed, p.get("notes", ""), None, [], [], rep)
 
         if not p or not (p.get("compounds") or p.get("preset") or p.get("reaction") or p.get("reaction_steps")):
             return RunResult(False, "没有得到要画的化合物，请换种说法再试。", notes=res.get("text", ""),
@@ -679,6 +701,77 @@ class Runner:
             elapsed,
             report_text,
             None,
+            rep.warnings,
+            [],
+            rep,
+        )
+
+    def _run_edit_canvas(self, edit_ir: EditCanvasIR, p: dict, out_dir: str, t0: float) -> RunResult:
+        port = self._port_factory()
+        try:
+            session = DrawSession(
+                port,
+                on_event=lambda kind, info: self._emit(kind, **info),
+                native_labels=bool(self.cfg.get("native_labels", True)),
+                checker=self.checker,
+                backup_dir=str(pathlib.Path(out_dir) / "backups"),
+            )
+            rep = session.patch_canvas(edit_ir)
+            meta = rep.meta or {}
+            if meta.get("needs_confirmation"):
+                self.last_snapshot = None
+                prompt = meta.get("confirmation_prompt") or (rep.warnings[0] if rep.warnings else "请确认要修改的目标对象。")
+                rep.elapsed = time.monotonic() - t0
+                return RunResult(
+                    True,
+                    prompt,
+                    "live",
+                    0,
+                    0,
+                    0,
+                    0,
+                    rep.elapsed,
+                    prompt,
+                    None,
+                    rep.warnings,
+                    [],
+                    rep,
+                )
+            if rep.drawn == 0:
+                self.last_snapshot = None
+                msg = rep.warnings[0] if rep.warnings else "未执行任何局部修改。"
+                return RunResult(False, msg, warnings=rep.warnings, notes=p.get("notes", ""),
+                                 elapsed=time.monotonic() - t0)
+            self.last_snapshot = rep.snapshot
+            saved = self._save_copy(port, out_dir)
+        except (NotAvailable, WedgedError, ChemDrawError) as e:
+            self.last_snapshot = None
+            return RunResult(False, str(e), notes=p.get("notes", ""), elapsed=time.monotonic() - t0)
+        finally:
+            self._close_port(port)
+
+        ops_applied = meta.get("operations_applied") or []
+        op_names = {
+            "replace_fragment": "替换结构",
+            "update_text": "更新文本",
+            "resize_arrow": "调整箭头",
+        }
+        desc = "、".join(op_names.get(o, o) for o in ops_applied) or "局部微调"
+        summary = f"已完成{desc}（共 {rep.drawn} 项原地修改）。"
+        notes = p.get("notes") or summary
+        elapsed = time.monotonic() - t0
+        rep.elapsed = elapsed
+        return RunResult(
+            True,
+            summary,
+            "live",
+            rep.drawn,
+            rep.expected,
+            0,
+            0,
+            elapsed,
+            notes,
+            saved,
             rep.warnings,
             [],
             rep,

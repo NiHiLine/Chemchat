@@ -36,6 +36,15 @@ def _shift(el, dx, dy):
         if bb and e.tag != "page":
             a = [float(v) for v in bb.split()[:4]]
             e.set("BoundingBox", f"{a[0] + dx:.2f} {a[1] + dy:.2f} {a[2] + dx:.2f} {a[3] + dy:.2f}")
+        if e.tag == "arrow":
+            for attr in ("Head3D", "Tail3D", "Center3D", "MajorAxisEnd3D", "MinorAxisEnd3D"):
+                val = e.get(attr)
+                if val:
+                    parts = val.split()
+                    if len(parts) >= 2:
+                        nx, ny = float(parts[0]) + dx, float(parts[1]) + dy
+                        tail = (" " + " ".join(parts[2:])) if len(parts) > 2 else ""
+                        e.set(attr, f"{nx:.2f} {ny:.2f}{tail}")
 
 
 class _Oleobj:
@@ -214,6 +223,38 @@ class FakeDoc:
     def Selection(self):
         return FakeSelection(self, self.selected_xml) if self.selected_xml else None
 
+    def select_ids(self, ids, *, renumber_offset: int = 0) -> str:
+        """从当前文档导出切片出指定 ID 集合的选区 CDXML，并可选模拟 ChemDraw 重编号。"""
+        id_set = {str(i) for i in ids}
+        root = ET.fromstring(self._export())
+        page = root.find("page")
+        sel_page = ET.Element("page", dict(page.attrib) if page is not None else {})
+        if page is not None:
+            for ch in list(page):
+                if ch.get("id") in id_set or any(sub.get("id") in id_set for sub in ch.iter()):
+                    copied = copy.deepcopy(ch)
+                    if renumber_offset:
+                        for el in copied.iter():
+                            raw = el.get("id")
+                            if raw and raw.isdigit():
+                                el.set("id", str(int(raw) + renumber_offset))
+                            if el.tag == "b":
+                                for ep in ("B", "E"):
+                                    ev = el.get(ep)
+                                    if ev and ev.isdigit():
+                                        el.set(ep, str(int(ev) + renumber_offset))
+                    sel_page.append(copied)
+        sel_root = ET.Element("CDXML", dict(root.attrib))
+        ft = root.find("fonttable")
+        if ft is not None:
+            sel_root.append(copy.deepcopy(ft))
+        sel_root.append(sel_page)
+        self.selected_xml = ET.tostring(sel_root, encoding="unicode")
+        return self.selected_xml
+
+    def clear_selection(self) -> None:
+        self.selected_xml = None
+
     # 计数（支持"刚改完读到旧值"）
     def _real(self):
         return sum(g.atoms for g in self.groups), len(self.groups)
@@ -269,7 +310,12 @@ class FakeDoc:
                 self._mutated()
                 return
             grp = root.find(".//group")
-            el = copy.deepcopy(grp if grp is not None else page_el)
+            if grp is not None:
+                el = copy.deepcopy(grp)
+            elif len(children) == 1:
+                el = copy.deepcopy(children[0])
+            else:
+                el = copy.deepcopy(page_el)
             rect = content_bounds(clean)
             atoms = len(el.findall(".//n"))
         elif mime == "chemical/x-mdl-molfile":

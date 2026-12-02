@@ -236,6 +236,46 @@ TOOLS = [
          "style": {"type": "string", "description": "期刊排版样式预设，如 ACS 1996, RSC, Wiley, Nature"},
          "notes": {"type": "string", "description": "简要说明"}
      }, "required": ["nodes"]}},
+    {"name": "edit_canvas",
+     "description": "对 ChemDraw 当前画布或选中对象执行原地差量局部微调（不重排其他对象）：替换选中/指定分子片段（质心锚定）、修改反应条件/标签/标题文本（支持化学式自动上下标）、或按倍率/长度/增量缩放反应箭头。当用户要求把某结构换成另一个结构、修改某段文字/温度/收率/试剂、或拉长/缩短箭头时调用此工具。",
+     "input_schema": {"type": "object", "properties": {
+         "operations": {
+             "type": "array",
+             "description": "按顺序执行的局部微调操作列表（至少 1 项）",
+             "items": {
+                 "type": "object",
+                 "properties": {
+                     "op": {"type": "string", "enum": ["replace_fragment", "update_text", "resize_arrow"],
+                            "description": "操作类型：replace_fragment(替换分子片段)、update_text(修改文本)、resize_arrow(缩放箭头)"},
+                     "target_id": {"type": "string", "description": "选区上下文中给出的精确对象 ID（如 '12'）"},
+                     "target_index": {"type": "integer", "description": "多候选消歧时用户回复的序号（从 1 开始）"},
+                     "target_text": {"type": "string", "description": "update_text 无选区时用于定位目标的原文片段"},
+                     "target_name": {"type": "string", "description": "replace_fragment 无选区时用于定位目标的原化合物名或标题"},
+                     "target_smiles": {"type": "string", "description": "replace_fragment 无选区时用于定位目标的原 SMILES"},
+                     "new_smiles": {"type": "string", "description": "replace_fragment 新结构的规范化 SMILES（自己写时请先 check_smiles）"},
+                     "new_name": {"type": "string", "description": "replace_fragment 新结构的英文/中文名称"},
+                     "new_label": {"type": "string", "description": "replace_fragment 可选：同步更新单分子组下方的标题文本"},
+                     "old_text": {"type": "string", "description": "update_text 仅局部替换文本中的某个子串时填写；全段替换则留空"},
+                     "new_text": {"type": "string", "description": "update_text 替换后的完整文本或新子串"},
+                     "format_formulas": {"type": "boolean", "description": "update_text 是否自动将化学式与电荷转为上下标，默认 true"},
+                     "scale": {"type": "number", "description": "resize_arrow 长度缩放倍率（如 1.3 或 0.8）"},
+                     "length_pt": {"type": "number", "description": "resize_arrow 目标绝对长度（单位 pt，如 90）"},
+                     "delta_pt": {"type": "number", "description": "resize_arrow 长度增量（单位 pt，可正可负，如 +20 或 -15）"},
+                     "anchor": {"type": "string", "enum": ["center", "tail", "head"], "description": "resize_arrow 锚点：center(默认居中缩放)、tail(固定箭尾)、head(固定箭头)"}
+                 },
+                 "required": ["op"]
+             }
+         },
+         "use_selection": {"type": "boolean", "description": "是否优先作用于当前 ChemDraw 选区（默认 true）"},
+         "notes": {"type": "string", "description": "简要说明"}
+     }, "required": ["operations"]}},
+    {"name": "history_control",
+     "description": "控制 ChemChat 的多步撤销/重做历史栈（支持一次撤销或重做 N 步，或列出操作历史）。当用户用自然语言要求撤销、撤回、回退、重做或查看操作历史时调用此工具。",
+     "input_schema": {"type": "object", "properties": {
+         "action": {"type": "string", "enum": ["undo", "redo", "list"], "description": "undo=撤销、redo=重做、list=查看历史"},
+         "steps": {"type": "integer", "description": "撤销或重做的步数（>= 1，默认 1）"},
+         "notes": {"type": "string", "description": "简要说明"}
+     }, "required": ["action"]}},
 ]
 
 SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用户只会说一句话，你提交的清单会被**立即画进 ChemDraw，没有任何确认环节**，所以要像一位熟练的化学家那样一次做对：
@@ -265,7 +305,10 @@ SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用�
    - 当用户粘贴英文 Experimental Section 实验描述段落要求转为反应式时，调用 import_structures（kind="experimental"），同时在 content 中保留原文并在 reaction_steps 中抽取出 reactants/products（名称）、reagents_above、conditions_below 与 yield。
 13. 多格式导出（含 3D 构象）：当用户要求导出当前画布或选中结构的 SMILES、InChI、InChIKey、IUPAC 名称、SVG、PNG、MOL、SDF、XYZ 或 3D 构象时，调用 export_structures 工具；用户明确说“选中/选区”时设 scope="selection"，说“全画布/全部”时设 scope="all"，否则默认 scope="auto"。
 14. 催化循环与环形反应机理：当用户要求绘制催化循环（如 Suzuki-Miyaura、Heck、Buchwald-Hartwig、Sonogashira、光催化/电催化循环等）或环形机理时，调用 draw_catalytic_cycle 工具。环上有机金属中间体或通式（如 Pd(0)L2、Ar-Pd(II)-X）必须将化学式写在 nodes[i].name 并设 placeholder=true（可选用 label="I"/"II" 作环外编号徽标）；edges[i].label 保持简短单语种（与用户语言一致，避免冗长双语拼接）；H2、CO、C2H6 等 1–2 重原子小分子气体优先用 placeholder=true 化学式文本展示；严禁把原始 SMILES 串当作节点或支路标签展示。
-15. 需要时先 lookup_compound 确认，然后调用一次 draw、format_style、generate_scope、lint_chemistry、annotate_properties、import_structures、export_structures 或 draw_catalytic_cycle 提交，不要做别的。回复用纯文本。"""
+15. 原地局部微调与多步历史控制：
+   - 当用户要求原地修改当前画布或选区中的某个部分（如“把选中的结构换成萘”“把反应条件里的 20 °C 改成 80 °C”“把箭头拉长 30%”），必须调用 edit_canvas 工具（不要用 draw 重新画整张图）。若上下文中有 `[ChemDraw 选区: ...]` 提供的 `fragment#ID`、`text#ID`、`arrow#ID`，优先把对应 ID 填入 `target_id`；替换结构时可先 lookup_compound/check_smiles 再填 `new_smiles` 与 `new_name`。若上下文没有 `[ChemDraw 选区: ...]` 且用户未指明具体要改哪一个对象（如只说“把结构换成萘”），请将 `target_id`/`target_name`/`target_smiles`/`target_text` 全部留空，由程序自动列出候选对象向用户确认，严禁自行猜测目标。
+   - 当用户用自然语言要求撤销/撤回/回退 N 步、重做 N 步或查看操作历史时，调用 history_control 工具。
+16. 需要时先 lookup_compound 确认，然后调用一次 draw、format_style、generate_scope、lint_chemistry、annotate_properties、import_structures、export_structures、draw_catalytic_cycle、edit_canvas 或 history_control 提交，不要做别的。回复用纯文本。"""
 
 
 class LLMError(Exception):
@@ -436,6 +479,18 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
                 "draw_catalytic_cycle": dict(args),
                 "notes": args.get("notes", ""),
             }
+        if name == "edit_canvas":
+            return {"ok": True, "note": "局部微调指令已提交"}, {
+                "action": "edit_canvas",
+                "edit_canvas": dict(args),
+                "notes": args.get("notes", ""),
+            }
+        if name == "history_control":
+            return {"ok": True, "note": "历史控制指令已提交"}, {
+                "action": "history_control",
+                "history_control": dict(args),
+                "notes": args.get("notes", ""),
+            }
         return run_tool(name, args, use_pubchem), None
 
     fn = chat_fn or (lambda msgs, k, m, tls: chat(msgs, k, m, tls, api_base=api_base))
@@ -448,6 +503,8 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
         "import_structures",
         "export_structures",
         "draw_catalytic_cycle",
+        "edit_canvas",
+        "history_control",
     ):
         p["compounds"] = [c for c in (p.get("compounds") or []) if c.get("name") or c.get("smiles")]
     return dict(text=text, plan=p)

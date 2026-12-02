@@ -6,9 +6,12 @@
 
 线程模型：绘制在后台线程里跑，进度事件放进队列；界面线程定时调用 pump() 取出来更新界面。"""
 from __future__ import annotations
+from dataclasses import dataclass, field
 import os
 import queue
+import re
 import threading
+import time
 
 from ..config import get_api_base, is_local_url
 from ..log import get_logger
@@ -16,6 +19,98 @@ from ..log import get_logger
 _LOG = get_logger(__name__)
 MAX_WARNINGS_SHOWN = 4
 MAX_UNDO = 20
+
+_CN_NUMS = {
+    "一": 1, "两": 2, "二": 2, "三": 3, "四": 4, "五": 5,
+    "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
+}
+
+
+def _parse_cn_or_int(token: str) -> int | None:
+    t = (token or "").strip()
+    if not t:
+        return None
+    if t.isdigit():
+        val = int(t)
+        return val if val >= 1 else None
+    if t in _CN_NUMS:
+        return _CN_NUMS[t]
+    if t.startswith("十") and len(t) == 2 and t[1] in _CN_NUMS:
+        return 10 + _CN_NUMS[t[1]]
+    if len(t) == 2 and t[0] in _CN_NUMS and t[1] == "十":
+        return _CN_NUMS[t[0]] * 10
+    if len(t) == 3 and t[0] in _CN_NUMS and t[1] == "十" and t[2] in _CN_NUMS:
+        return _CN_NUMS[t[0]] * 10 + _CN_NUMS[t[2]]
+    return None
+
+
+_SLASH_HISTORY_RE = re.compile(r"^/(undo|redo)(?:\s+(\d+))?$", re.IGNORECASE)
+_EN_HISTORY_RE = re.compile(r"^(undo|redo)(?:\s+(\d+)(?:\s+steps?)?)?$", re.IGNORECASE)
+_ZH_UNDO_RE = re.compile(
+    r"^(?:请|帮我)?(?:撤销|撤回|回退|退回|取消)\s*(?:上|最近)?\s*(?:([一两二三四五六七八九十\d]+)\s*步|刚才的操作|上一步|这一步)?$"
+)
+_ZH_REDO_RE = re.compile(
+    r"^(?:请|帮我)?(?:重做|恢复|重新执行)\s*(?:上|刚才)?\s*(?:([一两二三四五六七八九十\d]+)\s*步|下一步|这一步)?$"
+)
+_BACK_PREV_RE = re.compile(r"^(?:回到|恢复到)(?:上一步|刚才修改之前|修改前)$")
+_LIST_HISTORY_RE = re.compile(r"^(?:/history|history|查看历史|操作历史|撤销历史)$", re.IGNORECASE)
+
+
+def parse_history_command(text: str) -> tuple[str, int] | None:
+    """解析快捷指令或自然语言多步历史控制命令，返回 (action, steps) 或 None。"""
+    s = (text or "").strip()
+    if not s:
+        return None
+    if _LIST_HISTORY_RE.match(s):
+        return ("list", 0)
+    m = _SLASH_HISTORY_RE.match(s) or _EN_HISTORY_RE.match(s)
+    if m:
+        act = m.group(1).lower()
+        n = int(m.group(2)) if m.group(2) else 1
+        return (act, max(1, n))
+    if _BACK_PREV_RE.match(s):
+        return ("undo", 1)
+    m_zu = _ZH_UNDO_RE.match(s)
+    if m_zu:
+        n = _parse_cn_or_int(m_zu.group(1)) if m_zu.group(1) else 1
+        return ("undo", max(1, n or 1))
+    m_zr = _ZH_REDO_RE.match(s)
+    if m_zr:
+        n = _parse_cn_or_int(m_zr.group(1)) if m_zr.group(1) else 1
+        return ("redo", max(1, n or 1))
+    return None
+
+
+@dataclass
+class UndoEntry:
+    """撤销/重做历史栈单步记录（兼容二元组 (runner, snapshot) 解包）。"""
+
+    runner: object
+    snapshot: str
+    label: str = ""
+    action: str = ""
+    timestamp: float = field(default_factory=time.time)
+
+    def __iter__(self):
+        yield self.runner
+        yield self.snapshot
+
+    def __getitem__(self, idx: int):
+        if idx == 0:
+            return self.runner
+        if idx == 1:
+            return self.snapshot
+        raise IndexError(idx)
+
+    def __len__(self) -> int:
+        return 2
+
+
+def _as_undo_entry(item) -> UndoEntry:
+    if isinstance(item, UndoEntry):
+        return item
+    runner, snap = item[0], item[1]
+    return UndoEntry(runner=runner, snapshot=snap)
 
 
 def progress_text(kind: str, info: dict) -> str | None:
@@ -47,6 +142,11 @@ def format_result(res) -> tuple[str, str]:
         return (res.notes or res.summary), ("warn" if has_issues else "info")
     if getattr(getattr(res, "report", None), "kind", None) == "properties":
         return (res.notes or res.summary), ("warn" if res.warnings else "info")
+    if getattr(getattr(res, "report", None), "kind", None) == "edit":
+        meta = getattr(res.report, "meta", None) or {}
+        if meta.get("needs_confirmation"):
+            return (meta.get("confirmation_prompt") or res.summary), "warn"
+        return (res.notes or res.summary), ("warn" if res.warnings else "info")
     lines = []
     if res.mode == "file":
         lines.append("实时插入不可用，已生成文件并打开。")
@@ -74,10 +174,12 @@ class PanelController:
         self.last_result = None
         self.last_runner = None
         self.last_markdown_table: str = ""
-        self.undo_stack: list[tuple[object, str]] = []
-        self.redo_stack: list[tuple[object, str]] = []
+        self.undo_stack: list[UndoEntry] = []
+        self.redo_stack: list[UndoEntry] = []
         self.history: list[str] = []
         self.history_idx: int = -1
+        self.pending_confirmation: dict | None = None
+        self._pending_label: str = ""
 
     # ------------------------------------------------------------ 历史记录与辅助
     def history_prev(self) -> str | None:
@@ -121,15 +223,45 @@ class PanelController:
         self._thread(target=_do_read, daemon=True).start()
         return True
 
-    def undo(self) -> bool:
-        """撤销上一次生成，一键将 ChemDraw 恢复到生成前状态（支持多步快照栈）。"""
+    def history_summary(self) -> str:
+        """返回当前可撤销与可重做步骤摘要。"""
+        if not self.undo_stack and not self.redo_stack:
+            return "当前暂无可撤销或可重做的操作记录。"
+        lines: list[str] = []
+        if self.undo_stack:
+            lines.append(f"可撤销步骤（共 {len(self.undo_stack)} 步，由新到旧）：")
+            for idx, raw in enumerate(reversed(self.undo_stack), 1):
+                entry = _as_undo_entry(raw)
+                lbl = entry.label or entry.action or "画布操作"
+                lines.append(f"  {idx}. {lbl}")
+        if self.redo_stack:
+            lines.append(f"可重做步骤（共 {len(self.redo_stack)} 步）：")
+            for idx, raw in enumerate(reversed(self.redo_stack), 1):
+                entry = _as_undo_entry(raw)
+                lbl = entry.label or entry.action or "画布操作"
+                lines.append(f"  {idx}. {lbl}")
+        return "\n".join(lines)
+
+    def show_history(self) -> bool:
+        self.view.show_message(self.history_summary(), "info")
+        self.view.focus_input()
+        return True
+
+    def undo(self, steps: int = 1) -> bool:
+        """撤销最近 N 步操作，将 ChemDraw 恢复到目标步骤之前的状态（支持多步回退与逐级重做）。"""
         if self.busy:
             self.view.show_message("正在处理请求，请稍等。", "info")
             return False
+        req_steps = max(1, int(steps))
         if self.undo_stack:
-            target_runner, snap = self.undo_stack.pop()
+            actual_steps = min(req_steps, len(self.undo_stack))
+            popped = [_as_undo_entry(self.undo_stack.pop()) for _ in range(actual_steps)]
+            target_entry = popped[-1]
+            target_runner, snap = target_entry.runner, target_entry.snapshot
             from_stack = True
         elif self.last_runner and getattr(self.last_runner, "last_snapshot", None):
+            actual_steps = 1
+            popped = [UndoEntry(runner=self.last_runner, snapshot=self.last_runner.last_snapshot, label="上一步操作")]
             target_runner, snap = self.last_runner, self.last_runner.last_snapshot
             from_stack = False
         else:
@@ -138,44 +270,63 @@ class PanelController:
         self.busy = True
         self.view.set_busy(True)
         self.view.set_status("正在撤销")
-        self.view.show_message("正在恢复到生成前状态…", "info")
+        msg_prefix = f"正在撤销最近 {actual_steps} 步操作…" if actual_steps > 1 else "正在恢复到生成前状态…"
+        self.view.show_message(msg_prefix, "info")
 
         def _do_undo():
             try:
                 before_undo = target_runner.export_snapshot() if hasattr(target_runner, "export_snapshot") else None
                 target_runner.last_snapshot = snap
                 res = target_runner.undo()
-                self._q.put(("undo_result", res, (target_runner, snap, from_stack, before_undo)))
+                if getattr(res, "ok", False) and actual_steps > 1:
+                    clamped = f"（请求 {req_steps} 步，已按上限撤销 {actual_steps} 步）" if req_steps > actual_steps else ""
+                    msg = f"已连续撤销 {actual_steps} 步操作{clamped}。"
+                    res.summary = msg
+                    if not getattr(res, "notes", ""):
+                        res.notes = msg
+                self._q.put(("undo_result", res, (target_runner, snap, from_stack, before_undo, popped)))
             except Exception as e:                             # noqa: BLE001
-                self._q.put(("undo_crash", f"撤销失败: {e}", (target_runner, snap, from_stack, None)))
+                self._q.put(("undo_crash", f"撤销失败: {e}", (target_runner, snap, from_stack, None, popped)))
 
         self._thread(target=_do_undo, daemon=True).start()
         return True
 
-    def redo(self) -> bool:
-        """重做上一次被撤销的画布操作。"""
+    def redo(self, steps: int = 1) -> bool:
+        """重做最近被撤销的 N 步画布操作。"""
         if self.busy:
             self.view.show_message("正在处理请求，请稍等。", "info")
             return False
         if not self.redo_stack:
             self.view.show_message("没有可重做的操作记录。", "info")
             return False
-        target_runner, redo_snap = self.redo_stack.pop()
+        req_steps = max(1, int(steps))
+        actual_steps = min(req_steps, len(self.redo_stack))
+        popped = [_as_undo_entry(self.redo_stack.pop()) for _ in range(actual_steps)]
+        target_entry = popped[-1]
+        target_runner, redo_snap = target_entry.runner, target_entry.snapshot
         self.busy = True
         self.view.set_busy(True)
         self.view.set_status("正在重做")
-        self.view.show_message("正在重做上一步操作…", "info")
+        msg_prefix = f"正在重做 {actual_steps} 步操作…" if actual_steps > 1 else "正在重做上一步操作…"
+        self.view.show_message(msg_prefix, "info")
 
         def _do_redo():
             try:
                 before_redo = target_runner.export_snapshot() if hasattr(target_runner, "export_snapshot") else None
+                note_msg = (
+                    f"已重做 {actual_steps} 步操作。"
+                    if actual_steps > 1
+                    else "已重做上一步操作。"
+                )
+                if req_steps > actual_steps and actual_steps > 1:
+                    note_msg = f"已重做 {actual_steps} 步操作（请求 {req_steps} 步，已达最新状态）。"
                 if hasattr(target_runner, "restore"):
-                    res = target_runner.restore(redo_snap, message="已重做上一步操作。")
+                    res = target_runner.restore(redo_snap, message=note_msg)
                 else:
                     res = target_runner.undo(redo_snap)
-                self._q.put(("redo_result", res, (target_runner, redo_snap, before_redo)))
+                self._q.put(("redo_result", res, (target_runner, redo_snap, before_redo, popped)))
             except Exception as e:                             # noqa: BLE001
-                self._q.put(("redo_crash", f"重做失败: {e}", (target_runner, redo_snap, None)))
+                self._q.put(("redo_crash", f"重做失败: {e}", (target_runner, redo_snap, None, popped)))
 
         self._thread(target=_do_redo, daemon=True).start()
         return True
@@ -185,13 +336,16 @@ class PanelController:
         text = (text if text is not None else self.view.get_input()).strip()
         if not text:
             return False
-        # 快捷指令支持
-        if text.lower() in ("/undo", "撤销", "undo"):
+        # 快捷指令与自然语言历史控制拦截
+        hist_cmd = parse_history_command(text)
+        if hist_cmd is not None:
             self.view.clear_input()
-            return self.undo()
-        if text.lower() in ("/redo", "重做", "redo"):
-            self.view.clear_input()
-            return self.redo()
+            act, steps = hist_cmd
+            if act == "undo":
+                return self.undo(steps)
+            if act == "redo":
+                return self.redo(steps)
+            return self.show_history()
 
         if self.busy:
             self.view.show_message("正在处理上一个请求，请稍等。", "info")
@@ -211,6 +365,7 @@ class PanelController:
         self.history_idx = len(self.history)
 
         self.busy = True
+        self._pending_label = text[:48]
         self.view.set_busy(True)
         self.view.set_status("Thinking")
         self.view.show_message("", "none")
@@ -223,15 +378,50 @@ class PanelController:
     def _on_event(self, kind: str, info: dict) -> None:           # 在后台线程里被调用
         self._q.put(("event", kind, info))
 
+    @staticmethod
+    def _match_confirmation_reply(text: str, candidates: list[dict]) -> dict | None:
+        s = (text or "").strip()
+        m_idx = re.fullmatch(r"(?:第\s*)?(\d+)\s*(?:个|项|号)?", s)
+        if m_idx:
+            idx = int(m_idx.group(1)) - 1
+            if 0 <= idx < len(candidates):
+                return candidates[idx]
+        m_id = re.fullmatch(r"#?(\d+)", s)
+        if m_id:
+            tid = m_id.group(1)
+            for c in candidates:
+                if str(c.get("id")) == tid:
+                    return c
+        return None
+
     def _work(self, runner, text: str) -> None:
         try:
             final_prompt = text
-            if any(w in text for w in ("选中", "选区", "这几个结构", "当前结构", "修改它")):
+            if self.pending_confirmation:
+                cands = self.pending_confirmation.get("candidates") or []
+                orig_req = self.pending_confirmation.get("request") or ""
+                chosen = self._match_confirmation_reply(text, cands)
+                if chosen is not None:
+                    self._pending_label = f"{orig_req} (#{chosen.get('id')})"[:48]
+                    final_prompt = (
+                        f"[用户确认目标对象: id={chosen.get('id')} ({chosen.get('summary', '')})] "
+                        f"原请求：{orig_req}"
+                    )
+                else:
+                    cand_desc = "; ".join(f"{i+1}. id={c.get('id')} {c.get('summary', '')}" for i, c in enumerate(cands))
+                    final_prompt = f"[待消歧候选: {cand_desc}] 原请求：{orig_req}；用户补充：{text}"
+
+            sel_triggers = (
+                "选中", "选区", "这几个结构", "当前结构", "修改它",
+                "把它", "这个", "替换", "换成", "改为", "改成",
+                "拉长", "缩短", "加长", "箭头", "文字", "条件", "温度", "收率",
+            )
+            if any(w in text for w in sel_triggers):
                 if hasattr(runner, "get_selection_context"):
                     try:
                         sel_ctx = runner.get_selection_context()
                         if sel_ctx:
-                            final_prompt = f"{sel_ctx} 用户要求：{text}"
+                            final_prompt = f"{sel_ctx} 用户要求：{final_prompt}"
                     except Exception as e:                      # noqa: BLE001
                         _LOG.warning("读取选区上下文失败: %s", e)
             res = runner.run(final_prompt, self.api_key)
@@ -257,37 +447,86 @@ class PanelController:
                 self._finish(item[1], item[2])
             elif kind == "undo_result":
                 res, meta = item[1], item[2]
+                popped = list(meta[4]) if (meta and len(meta) >= 5 and meta[4]) else []
                 if res.ok:
-                    if meta and len(meta) >= 4 and meta[3]:
-                        self.redo_stack.append((meta[0], meta[3]))
-                        if len(self.redo_stack) > MAX_UNDO:
+                    before_undo = meta[3] if (meta and len(meta) >= 4) else None
+                    if before_undo and popped:
+                        # popped[0] 为最新操作，popped[-1] 为本次恢复到的目标快照
+                        newest = popped[0]
+                        self.redo_stack.append(
+                            UndoEntry(
+                                runner=newest.runner,
+                                snapshot=before_undo,
+                                label=newest.label,
+                                action=newest.action,
+                            )
+                        )
+                        for idx in range(len(popped) - 1):
+                            nxt = popped[idx + 1]
+                            cur = popped[idx]
+                            self.redo_stack.append(
+                                UndoEntry(
+                                    runner=nxt.runner,
+                                    snapshot=cur.snapshot,
+                                    label=nxt.label,
+                                    action=nxt.action,
+                                )
+                            )
+                        while len(self.redo_stack) > MAX_UNDO:
                             self.redo_stack.pop(0)
-                elif meta and meta[2]:
-                    self.undo_stack.append((meta[0], meta[1]))
+                elif meta and meta[2] and popped:
+                    for entry in reversed(popped):
+                        self.undo_stack.append(entry)
                 self._finish(res, None)
             elif kind == "undo_crash":
                 msg, meta = item[1], item[2]
-                if meta and meta[2]:
-                    self.undo_stack.append((meta[0], meta[1]))
+                popped = list(meta[4]) if (meta and len(meta) >= 5 and meta[4]) else []
+                if meta and meta[2] and popped:
+                    for entry in reversed(popped):
+                        self.undo_stack.append(entry)
                 self.busy = False
                 self.view.set_busy(False)
                 self.view.set_status("出错了")
                 self.view.show_message(f"程序出错：{msg}", "error")
             elif kind == "redo_result":
                 res, meta = item[1], item[2]
+                popped = list(meta[3]) if (meta and len(meta) >= 4 and meta[3]) else []
                 if res.ok:
-                    if meta and meta[2]:
-                        self.undo_stack.append((meta[0], meta[2]))
-                        if len(self.undo_stack) > MAX_UNDO:
+                    before_redo = meta[2] if (meta and len(meta) >= 3) else None
+                    if before_redo and popped:
+                        first_r = popped[0]
+                        self.undo_stack.append(
+                            UndoEntry(
+                                runner=first_r.runner,
+                                snapshot=before_redo,
+                                label=first_r.label,
+                                action=first_r.action,
+                            )
+                        )
+                        for idx in range(1, len(popped)):
+                            cur_r = popped[idx]
+                            prev_r = popped[idx - 1]
+                            self.undo_stack.append(
+                                UndoEntry(
+                                    runner=cur_r.runner,
+                                    snapshot=prev_r.snapshot,
+                                    label=cur_r.label,
+                                    action=cur_r.action,
+                                )
+                            )
+                        while len(self.undo_stack) > MAX_UNDO:
                             self.undo_stack.pop(0)
                         self.last_runner = meta[0]
-                elif meta:
-                    self.redo_stack.append((meta[0], meta[1]))
+                elif meta and popped:
+                    for entry in reversed(popped):
+                        self.redo_stack.append(entry)
                 self._finish(res, None)
             elif kind == "redo_crash":
                 msg, meta = item[1], item[2]
-                if meta:
-                    self.redo_stack.append((meta[0], meta[1]))
+                popped = list(meta[3]) if (meta and len(meta) >= 4 and meta[3]) else []
+                if meta and popped:
+                    for entry in reversed(popped):
+                        self.redo_stack.append(entry)
                 self.busy = False
                 self.view.set_busy(False)
                 self.view.set_status("出错了")
@@ -320,14 +559,39 @@ class PanelController:
         self.last_result = res
         rep = getattr(res, "report", None)
         meta = getattr(rep, "meta", None) if rep is not None else None
+        if getattr(rep, "kind", None) == "history_control" and isinstance(meta, dict):
+            self.view.set_busy(False)
+            act = meta.get("action", "undo")
+            steps = int(meta.get("steps", 1) or 1)
+            if act == "undo":
+                self.undo(steps)
+            elif act == "redo":
+                self.redo(steps)
+            else:
+                self.show_history()
+            return
+        if isinstance(meta, dict) and meta.get("needs_confirmation"):
+            self.pending_confirmation = {
+                "request": self._pending_label or "",
+                "candidates": list(meta.get("candidates") or []),
+            }
+            self.view.set_busy(False)
+            self.view.set_status("待确认")
+            msg, level = format_result(res)
+            self.view.show_message(msg, level)
+            self.view.focus_input()
+            return
         if isinstance(meta, dict) and meta.get("markdown_table"):
             self.last_markdown_table = str(meta["markdown_table"])
         if res.ok and runner is not None:
+            self.pending_confirmation = None
             snap = getattr(runner, "last_snapshot", None)
             if not snap and getattr(res, "report", None) is not None:
                 snap = getattr(res.report, "snapshot", None)
             if snap:
-                self.undo_stack.append((runner, snap))
+                action_kind = getattr(rep, "kind", "") or "draw"
+                label = self._pending_label or res.summary or action_kind
+                self.undo_stack.append(UndoEntry(runner=runner, snapshot=snap, label=label, action=action_kind))
                 if len(self.undo_stack) > MAX_UNDO:
                     self.undo_stack.pop(0)
                 self.redo_stack.clear()
