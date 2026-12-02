@@ -1,18 +1,43 @@
 """模型服务探测与推荐（API 地址预设、模型列表自动发现与推荐）。"""
 from __future__ import annotations
 import json
+import time
 import urllib.error
 import urllib.request
-from typing import Sequence
+
+from .config import ConfidentialModeError, assert_outbound_allowed, is_local_url
 
 # 常用兼容 API 地址预设
 API_BASE_PRESETS: list[tuple[str, str]] = [
     ("https://api.deepseek.com", "DeepSeek 官方"),
     ("https://api.siliconflow.cn", "SiliconFlow (硅基流动)"),
-    ("http://localhost:11434", "Ollama (本地)"),
-    ("http://localhost:8000", "vLLM / 本地服务"),
+    ("http://localhost:11434/v1", "Ollama (本地)"),
+    ("http://localhost:8000/v1", "vLLM (本地)"),
+    ("http://localhost:1234/v1", "LM Studio (本地)"),
     ("https://api.openai.com", "OpenAI 官方"),
 ]
+
+# 本地私有化模型一键预设
+LOCAL_LLM_PRESETS: dict[str, dict] = {
+    "ollama": {
+        "label": "Ollama (本机 :11434)",
+        "api_base": "http://localhost:11434/v1",
+        "default_model": "qwen2.5-coder:latest",
+        "confidential_mode": True,
+    },
+    "vllm": {
+        "label": "vLLM (本机 :8000)",
+        "api_base": "http://localhost:8000/v1",
+        "default_model": "Qwen/Qwen2.5-Coder-32B-Instruct",
+        "confidential_mode": True,
+    },
+    "lmstudio": {
+        "label": "LM Studio (本机 :1234)",
+        "api_base": "http://localhost:1234/v1",
+        "default_model": "qwen2.5-coder-7b-instruct",
+        "confidential_mode": True,
+    },
+}
 
 # 各厂商常用模型推荐
 RECOMMENDED_MODELS: dict[str, list[str]] = {
@@ -27,16 +52,23 @@ RECOMMENDED_MODELS: dict[str, list[str]] = {
         "Qwen/Qwen2.5-Coder-32B-Instruct",
     ],
     "ollama": [
-        "deepseek-r1:latest",
         "qwen2.5-coder:latest",
         "qwen2.5:latest",
+        "deepseek-r1:latest",
         "llama3.3:latest",
         "mistral:latest",
     ],
     "vllm": [
+        "Qwen/Qwen2.5-Coder-32B-Instruct",
         "deepseek-ai/DeepSeek-V3",
-        "qwen2.5-coder",
+        "Qwen/Qwen2.5-72B-Instruct",
         "default",
+    ],
+    "lmstudio": [
+        "qwen2.5-coder-7b-instruct",
+        "deepseek-r1-distill-qwen-7b",
+        "qwen2.5-14b-instruct",
+        "local-model",
     ],
     "openai": [
         "gpt-4o",
@@ -48,45 +80,71 @@ RECOMMENDED_MODELS: dict[str, list[str]] = {
 }
 
 
-def get_recommended_models(api_base: str = "", api_key: str = "") -> list[str]:
-    """根据 API 地址或 API Key 前缀智能推荐匹配的模型列表。"""
+def detect_provider(api_base: str = "", api_key: str = "") -> str:
+    """根据 API 地址或 Key 识别服务商类型。"""
     base = (api_base or "").strip().lower()
     key = (api_key or "").strip().lower()
-
     if "siliconflow" in base:
-        return list(RECOMMENDED_MODELS["siliconflow"])
+        return "siliconflow"
     if "11434" in base or "ollama" in base:
-        return list(RECOMMENDED_MODELS["ollama"])
+        return "ollama"
+    if "1234" in base or "lmstudio" in base or "lm-studio" in base:
+        return "lmstudio"
     if "8000" in base or "vllm" in base:
-        return list(RECOMMENDED_MODELS["vllm"])
+        return "vllm"
     if "openai" in base or key.startswith("sk-proj-"):
-        return list(RECOMMENDED_MODELS["openai"])
+        return "openai"
+    if not base or "deepseek" in base:
+        return "deepseek"
+    return "custom"
 
-    # 默认/DeepSeek
-    return list(RECOMMENDED_MODELS["deepseek"])
+
+def get_recommended_models(api_base: str = "", api_key: str = "") -> list[str]:
+    """根据 API 地址或 API Key 前缀智能推荐匹配的模型列表。"""
+    provider = detect_provider(api_base, api_key)
+    return list(RECOMMENDED_MODELS.get(provider, RECOMMENDED_MODELS["deepseek"]))
 
 
-def probe_models(api_base: str = "", api_key: str = "", timeout: float = 4.0) -> list[str]:
-    """向 API 端点探测可用模型列表（支持 OpenAI 兼容端点及 Ollama）。
-    
-    返回按名称排序的模型 ID 列表。若连接失败或返回异常则抛出相应异常。
-    """
+def _normalize_probe_base(api_base: str = "") -> str:
     base = (api_base or "").strip().rstrip("/")
     if not base:
-        base = "https://api.deepseek.com"
+        return "https://api.deepseek.com"
+    if base.endswith("/chat/completions"):
+        base = base[: -len("/chat/completions")].rstrip("/")
+    return base
+
+
+def probe_models(
+    api_base: str = "",
+    api_key: str = "",
+    timeout: float = 4.0,
+    *,
+    confidential: bool | None = None,
+) -> list[str]:
+    """向 API 端点探测可用模型列表（支持 OpenAI 兼容端点、vLLM、LM Studio 及 Ollama）。
+
+    返回按名称排序的模型 ID 列表。若保密模式拦截或连接失败则抛出相应异常。
+    """
+    base = _normalize_probe_base(api_base)
+    assert_outbound_allowed(base, service="模型列表探测", confidential=confidential)
+    provider = detect_provider(base, api_key)
 
     # 构建候选 URL
     candidates: list[str] = []
     if base.endswith("/v1"):
         candidates.append(f"{base}/models")
+        if provider == "ollama":
+            root_base = base[:-3].rstrip("/")
+            if root_base:
+                candidates.append(f"{root_base}/api/tags")
     else:
         candidates.append(f"{base}/v1/models")
         candidates.append(f"{base}/models")
-        if "11434" in base or "ollama" in base:
+        if provider == "ollama":
             candidates.append(f"{base}/api/tags")
 
     headers = {
-        "User-Agent": "ChemChat/1.0",
+        "User-Agent": "ChemChat/1.1",
         "Accept": "application/json",
     }
     if api_key and api_key.strip():
@@ -105,7 +163,6 @@ def probe_models(api_base: str = "", api_key: str = "", timeout: float = 4.0) ->
             last_err = e
             if e.code in (401, 403):
                 raise RuntimeError(f"认证失败 ({e.code})：请检查 API Key 是否正确") from e
-            # 404 则继续尝试下一个候选地址
             continue
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             last_err = e
@@ -117,6 +174,54 @@ def probe_models(api_base: str = "", api_key: str = "", timeout: float = 4.0) ->
     if last_err:
         raise RuntimeError(f"无法获取模型列表：{last_err}")
     raise RuntimeError("服务未返回任何可用模型")
+
+
+def probe_connection(
+    api_base: str = "",
+    api_key: str = "",
+    timeout: float = 4.0,
+    *,
+    confidential: bool | None = None,
+) -> dict:
+    """探测本地或远端 LLM 服务连通性与可用模型列表，返回结构化诊断结果。"""
+    base = _normalize_probe_base(api_base)
+    provider = detect_provider(base, api_key)
+    local = is_local_url(base)
+    t0 = time.monotonic()
+    try:
+        models = probe_models(base, api_key, timeout=timeout, confidential=confidential)
+        return {
+            "ok": True,
+            "provider": provider,
+            "url": base,
+            "is_local": local,
+            "models": models,
+            "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
+            "blocked": False,
+            "error": "",
+        }
+    except ConfidentialModeError as e:
+        return {
+            "ok": False,
+            "provider": provider,
+            "url": base,
+            "is_local": local,
+            "models": [],
+            "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
+            "blocked": True,
+            "error": str(e),
+        }
+    except Exception as e:
+        return {
+            "ok": False,
+            "provider": provider,
+            "url": base,
+            "is_local": local,
+            "models": [],
+            "latency_ms": round((time.monotonic() - t0) * 1000.0, 1),
+            "blocked": False,
+            "error": str(e),
+        }
 
 
 def _extract_model_ids(data: object) -> list[str]:

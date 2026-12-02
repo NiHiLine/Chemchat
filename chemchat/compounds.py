@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 import re
 
 from . import data, pubchem
+from .config import ConfidentialModeError
 
 
 @dataclass
@@ -58,6 +59,18 @@ def lookup(name: str, use_pubchem: bool = True) -> dict:
         try:
             smi, cid = pubchem.fetch_smiles(name)
             return dict(name=name, cid=cid, smiles=smi, **describe(smi))
+        except ConfidentialModeError:
+            builtin = data.lookup_builtin(name)
+            if builtin:
+                return dict(
+                    name=name,
+                    cid=None,
+                    smiles=builtin["smiles"],
+                    source="built-in",
+                    display=builtin["display"],
+                    **describe(builtin["smiles"]),
+                )
+            raise
         except Exception:
             builtin = data.lookup_builtin(name)
             if builtin:
@@ -193,6 +206,8 @@ def resolve(c: Compound, use_pubchem: bool = True, prefetched: dict | None = Non
                     )
                 else:
                     c.source = f"provided (formula matches PubChem CID {cid})"
+            except ConfidentialModeError:
+                c.warnings.append("保密离线模式已拦截 PubChem 交叉验证，已保留给定 SMILES 的本地 RDKit 解析结果")
             except Exception:
                 c.warnings.append("无法在 PubChem 交叉验证给定的 SMILES")
         if (
@@ -208,6 +223,7 @@ def resolve(c: Compound, use_pubchem: bool = True, prefetched: dict | None = Non
                 c.warnings.append(f"给定 SMILES 手性构型为对映异构体，已按名称 ({expected_cip}) 自动纠正")
     else:
         got = None
+        blocked_err: ConfidentialModeError | None = None
         if local and local.get("prefer_local", True):       # 2. 本地扩展词典优先（零出网）
             c.smiles = local["smiles"]
             c.source = f"local-dict ({local['category']})"
@@ -220,6 +236,9 @@ def resolve(c: Compound, use_pubchem: bool = True, prefetched: dict | None = Non
                 else:
                     c.smiles, c.source = smi, f"PubChem CID {cid}"
                     got = True
+            except ConfidentialModeError as e:
+                blocked_err = e
+                c.warnings.append(str(e))
             except Exception as e:
                 c.warnings.append(f"PubChem 查询失败: {e}")
         if not got and builtin:                             # 4. 内置兜底
@@ -227,6 +246,8 @@ def resolve(c: Compound, use_pubchem: bool = True, prefetched: dict | None = Non
             if cip_labels(c.smiles) != builtin["cip"]:
                 c.warnings.append("内置 SMILES 手性与期望不符，请人工核对")
         if not c.smiles:
+            if blocked_err is not None:
+                raise LookupError(f"无法解析 {c.query!r}：{blocked_err}（本地词典与缓存均未命中，请直接提供 SMILES）")
             raise LookupError(f"无法解析 {c.query!r}：PubChem 查不到、内置库没有，也未提供 SMILES")
         c.info = describe(c.smiles)
         if (

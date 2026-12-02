@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 
 from . import agent
 from .compounds import Compound, is_raw_smiles_label
-from .config import get_api_base
+from .config import ConfidentialModeError, confidential_scope, get_api_base, is_confidential_mode
 from .driver.com_port import ComPort
 from .driver.port import ChemDrawError, NotAvailable
 from .driver.session import DrawReport, DrawSession, LiveUnavailable, default_checker
@@ -178,6 +178,10 @@ class Runner:
         finally:
             self._close_port(port)
     def run(self, request: str, api_key: str) -> RunResult:
+        with confidential_scope(is_confidential_mode(self.cfg)):
+            return self._run_impl(request, api_key)
+
+    def _run_impl(self, request: str, api_key: str) -> RunResult:
         t0 = time.monotonic()
         model = self.cfg.get("model") or agent.DEFAULT_MODEL
         try:
@@ -187,7 +191,7 @@ class Runner:
             if api_base:
                 kw["api_base"] = api_base
             res = self._plan(request, api_key, model, log=lambda s: self._emit("log", text=s), **kw)
-        except agent.LLMError as e:
+        except (agent.LLMError, ConfidentialModeError) as e:
             return RunResult(False, str(e), elapsed=time.monotonic() - t0)
         p = res.get("plan")
         out_dir = self.cfg.get("out_dir") or default_out_dir()

@@ -11,7 +11,13 @@ import urllib.error
 import urllib.request
 
 from .compounds import Compound, compounds_from_preset, lookup
-from .config import is_local_url
+from .config import (
+    ConfidentialModeError,
+    assert_outbound_allowed,
+    confidential_scope,
+    is_confidential_mode,
+    is_local_url,
+)
 from .data import PRESETS
 from .options import RenderOptions
 
@@ -315,11 +321,205 @@ class LLMError(Exception):
     """面向用户的错误信息（中文）。"""
 
 
+_THINK_CLOSED_RE = re.compile(r"<(?:think|thinking)\b[^>]*>.*?</(?:think|thinking)>", re.IGNORECASE | re.DOTALL)
+_THINK_OPEN_TAIL_RE = re.compile(r"<(?:think|thinking)\b[^>]*>.*$", re.IGNORECASE | re.DOTALL)
+_THINK_ORPHAN_HEAD_RE = re.compile(r"^.*?</(?:think|thinking)>", re.IGNORECASE | re.DOTALL)
+_TOOL_CALL_TAG_RE = re.compile(r"<tool_call\b[^>]*>(.*?)</tool_call>", re.IGNORECASE | re.DOTALL)
+_CODE_FENCE_RE = re.compile(r"```(?:json|tool_call)?\s*([\s\S]*?)```", re.IGNORECASE)
+
+
+def strip_think_blocks(t: str) -> str:
+    """剥离本地推理模型（DeepSeek-R1 / QwQ / Qwen3 等）输出的 <think>...</think> 思考块。"""
+    if not t:
+        return ""
+    cleaned = _THINK_CLOSED_RE.sub("", t)
+    cleaned = _THINK_OPEN_TAIL_RE.sub("", cleaned)
+    if re.search(r"</(?:think|thinking)>", cleaned, re.IGNORECASE):
+        cleaned = _THINK_ORPHAN_HEAD_RE.sub("", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
 def strip_markdown(t: str) -> str:
-    """界面日志是纯文本：去掉模型偶尔输出的 Markdown 标记。"""
+    """界面日志是纯文本：去掉推理标签与模型偶尔输出的 Markdown 标记。"""
+    t = strip_think_blocks(t)
     t = re.sub(r"\*\*(.+?)\*\*", r"\1", t, flags=re.S)
     t = re.sub(r"`([^`]*)`", r"\1", t)
     return re.sub(r"(?m)^\s{0,3}#{1,6}\s*", "", t)
+
+
+def _coerce_tool_calls(obj: object, allowed_tools: set[str] | None, start_idx: int) -> list[dict]:
+    """将文本中解析出的 JSON 对象归一化为 OpenAI 风格 tool_calls 列表。"""
+    if isinstance(obj, list):
+        out: list[dict] = []
+        for item in obj:
+            out.extend(_coerce_tool_calls(item, allowed_tools, start_idx + len(out)))
+        return out
+    if not isinstance(obj, dict):
+        return []
+    if isinstance(obj.get("tool_calls"), list):
+        return _coerce_tool_calls(obj["tool_calls"], allowed_tools, start_idx)
+
+    if isinstance(obj.get("function"), dict):
+        fn_obj = obj["function"]
+        raw_name = fn_obj.get("name")
+        raw_args = fn_obj.get("arguments", {})
+    else:
+        raw_name = obj.get("name") or obj.get("tool") or obj.get("tool_name")
+        if raw_name is None:
+            # 兜底支持模型直接输出 draw 计划 JSON（如 {"compounds": [...]} 或 {"reaction_steps": [...]}）
+            if (allowed_tools is None or "draw" in allowed_tools) and any(
+                k in obj for k in ("compounds", "reaction", "reaction_steps", "preset")
+            ):
+                raw_name = "draw"
+                raw_args = obj
+            else:
+                return []
+        else:
+            raw_args = None
+            for ak in ("arguments", "parameters", "input", "args"):
+                if ak in obj:
+                    raw_args = obj[ak]
+                    break
+            if raw_args is None:
+                raw_args = {}
+
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        return []
+    name = raw_name.strip()
+    if allowed_tools is not None and name not in allowed_tools:
+        return []
+
+    if isinstance(raw_args, str):
+        try:
+            raw_args = json.loads(raw_args)
+        except json.JSONDecodeError:
+            return []
+    if not isinstance(raw_args, dict):
+        return []
+
+    return [{
+        "id": f"fallback_call_{start_idx}",
+        "type": "function",
+        "function": {
+            "name": name,
+            "arguments": json.dumps(raw_args, ensure_ascii=False),
+        },
+    }]
+
+
+def extract_tool_calls_from_text(
+    text: str,
+    allowed_tools: set[str] | None = None,
+) -> tuple[list[dict], str]:
+    """从非严格 tools 协议本地模型返回的文本中提取 JSON 工具调用块。
+
+    返回 (calls, remaining_text)。无法识别为合法工具调用的普通自然语言文本原样保留。
+    """
+    cleaned = strip_think_blocks(text or "")
+    if not cleaned:
+        return [], ""
+
+    calls: list[dict] = []
+    removal_spans: list[tuple[int, int]] = []
+
+    def _try_payload(raw_json: str, span: tuple[int, int]) -> bool:
+        try:
+            parsed = json.loads(raw_json.strip())
+        except Exception:
+            return False
+        matched = _coerce_tool_calls(parsed, allowed_tools, len(calls) + 1)
+        if not matched:
+            return False
+        calls.extend(matched)
+        removal_spans.append(span)
+        return True
+
+    # 1. <tool_call>...</tool_call> 标签块
+    for m in _TOOL_CALL_TAG_RE.finditer(cleaned):
+        _try_payload(m.group(1), m.span())
+
+    # 2. Markdown ```json ... ``` 代码块
+    if not calls:
+        for m in _CODE_FENCE_RE.finditer(cleaned):
+            _try_payload(m.group(1), m.span())
+
+    # 3. 裸 JSON 对象或数组扫描
+    if not calls:
+        decoder = json.JSONDecoder()
+        pos = 0
+        n = len(cleaned)
+        while pos < n:
+            ch = cleaned[pos]
+            if ch in "{[":
+                try:
+                    parsed, end = decoder.raw_decode(cleaned, pos)
+                except json.JSONDecodeError:
+                    pos += 1
+                    continue
+                matched = _coerce_tool_calls(parsed, allowed_tools, len(calls) + 1)
+                if matched:
+                    calls.extend(matched)
+                    removal_spans.append((pos, end))
+                    pos = end
+                    continue
+            pos += 1
+
+    if not removal_spans:
+        return calls, cleaned
+
+    # 按区间剔除已被解析为工具调用的 JSON 文本
+    pieces: list[str] = []
+    cursor = 0
+    for s, e in sorted(removal_spans):
+        if s > cursor:
+            pieces.append(cleaned[cursor:s])
+        cursor = max(cursor, e)
+    if cursor < len(cleaned):
+        pieces.append(cleaned[cursor:])
+    rem = re.sub(r"\n{3,}", "\n\n", "".join(pieces)).strip()
+    return calls, rem
+
+
+def _is_tools_unsupported_error(code: int, body: str) -> bool:
+    if code not in (400, 422, 500):
+        return False
+    low = (body or "").lower()
+    needles = (
+        "does not support tools",
+        "tools not supported",
+        "auto-tool-choice",
+        "tool choice",
+        "tool_choice",
+        "function calling",
+        'unknown field "tools"',
+        "not support tool",
+    )
+    return any(n in low for n in needles)
+
+
+def _build_fallback_tools_prompt(tools=None) -> str:
+    items = []
+    for t in (tools or TOOLS):
+        props = list((t.get("input_schema") or {}).get("properties", {}).keys())
+        items.append(f"- {t['name']}({', '.join(props[:8])}): {t['description'].splitlines()[0][:80]}")
+    return (
+        "\n\n[本地模型工具调用兼容协议]\n"
+        "当前端点未启用原生 tools 参数。需要调用工具时，请直接输出一个合法 JSON 代码块：\n"
+        "<tool_call>{\"name\": \"工具名\", \"arguments\": {参数字典}}</tool_call>\n"
+        "可用工具：\n" + "\n".join(items)
+    )
+
+
+def _inject_fallback_prompt(messages: list[dict], tools=None) -> list[dict]:
+    extra = _build_fallback_tools_prompt(tools)
+    copied = [dict(m) for m in messages]
+    for m in copied:
+        if m.get("role") == "system":
+            m["content"] = str(m.get("content") or "") + extra
+            return copied
+    copied.insert(0, {"role": "system", "content": extra.strip()})
+    return copied
 
 
 def _explain_http(code: int, body: str) -> str:
@@ -344,15 +544,26 @@ def _tools_openai(tools=None):
 
 
 def chat(messages, api_key: str, model: str = DEFAULT_MODEL, tools=None, timeout: float = 120.0,
-         temperature: float = 0.0, api_base: str = "") -> dict:
+         temperature: float = 0.0, api_base: str = "", *, confidential: bool | None = None,
+         include_tools: bool = True, _state: dict | None = None) -> dict:
     url = resolve_api_url(api_base)
+    assert_outbound_allowed(url, service="大模型 API", confidential=confidential)
     is_local = is_local_url(url)
     effective_key = api_key or ("sk-local" if is_local else "")
     if not effective_key and not is_local:
         raise LLMError("请先在设置里填写 API Key")
 
-    body = json.dumps({"model": model, "messages": messages, "tools": _tools_openai(tools),
-                       "temperature": temperature, "stream": False}).encode("utf-8")
+    eff_include_tools = include_tools if _state is None else bool(_state.get("include_tools", include_tools))
+    send_messages = messages if eff_include_tools else _inject_fallback_prompt(messages, tools)
+    payload: dict = {
+        "model": model,
+        "messages": send_messages,
+        "temperature": temperature,
+        "stream": False,
+    }
+    if eff_include_tools:
+        payload["tools"] = _tools_openai(tools)
+    body = json.dumps(payload).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     if effective_key:
         headers["Authorization"] = f"Bearer {effective_key}"
@@ -363,7 +574,23 @@ def chat(messages, api_key: str, model: str = DEFAULT_MODEL, tools=None, timeout
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.load(r)
         except urllib.error.HTTPError as e:
-            raise LLMError(_explain_http(e.code, e.read().decode("utf-8", "replace")))
+            err_body = e.read().decode("utf-8", "replace")
+            if eff_include_tools and _is_tools_unsupported_error(e.code, err_body):
+                if _state is not None:
+                    _state["include_tools"] = False
+                return chat(
+                    messages,
+                    api_key,
+                    model=model,
+                    tools=tools,
+                    timeout=timeout,
+                    temperature=temperature,
+                    api_base=api_base,
+                    confidential=confidential,
+                    include_tools=False,
+                    _state=_state,
+                )
+            raise LLMError(_explain_http(e.code, err_body))
         except (urllib.error.URLError, socket.timeout, ConnectionError, TimeoutError) as e:
             last = e
             time.sleep(1.5)
@@ -374,17 +601,27 @@ def _loop(request, api_key, model, system, tools, handle, log, chat_fn, max_roun
     """通用的工具调用循环。handle(name, args) -> (给模型的工具结果 dict, 终止载荷或 None)。
     任一工具返回非 None 的终止载荷时结束循环。返回 (最终文字, 终止载荷)。"""
     messages = [{"role": "system", "content": system}, {"role": "user", "content": request}]
+    allowed_tools = {t["name"] for t in tools} if tools else None
     for _ in range(max_rounds):
         log("思考中…")
         msg = chat_fn(messages, api_key, model, tools)["choices"][0]["message"]
-        calls = msg.get("tool_calls") or []
-        entry = {"role": "assistant", "content": msg.get("content") or ""}
+        raw_content = msg.get("content") or ""
+        clean_content = strip_think_blocks(raw_content)
+        native_calls = msg.get("tool_calls") or []
+        if native_calls:
+            calls = native_calls
+            used_fallback = False
+            text = strip_markdown(clean_content)
+        else:
+            calls, rem = extract_tool_calls_from_text(clean_content, allowed_tools=allowed_tools)
+            used_fallback = bool(calls)
+            text = strip_markdown(rem if used_fallback else clean_content)
+        entry = {"role": "assistant", "content": clean_content}
         if msg.get("reasoning_content"):
             entry["reasoning_content"] = msg["reasoning_content"]
-        if calls:
-            entry["tool_calls"] = calls
+        if native_calls:
+            entry["tool_calls"] = native_calls
         messages.append(entry)
-        text = strip_markdown(msg.get("content") or "")
         if not calls:
             return text, None
         payload = None
@@ -400,17 +637,26 @@ def _loop(request, api_key, model, system, tools, handle, log, chat_fn, max_roun
                 log(f"  工具返回错误：{out['error']}")
             if done is not None:
                 payload = done
-            messages.append({"role": "tool", "tool_call_id": c["id"],
-                             "content": json.dumps({k: v for k, v in out.items() if k != "preview"},
-                                                   ensure_ascii=False)})
+            result_json = json.dumps({k: v for k, v in out.items() if k != "preview"}, ensure_ascii=False)
+            if not used_fallback:
+                messages.append({"role": "tool", "tool_call_id": c["id"], "content": result_json})
+            else:
+                messages.append({
+                    "role": "user",
+                    "content": (
+                        f"[工具 {fn['name']} 返回结果]\n{result_json}\n"
+                        "请根据结果继续调用下一个工具（输出 JSON 块）或直接提交最终工具。"
+                    ),
+                })
         if payload is not None:
             return text, payload
     return "工具调用轮数过多，请把需求拆小一些再试。", None
 
+
 def run_tool(name: str, args: dict, use_pubchem: bool = True) -> dict:
     try:
         if name == "lookup_compound":
-            return lookup(args["name"])
+            return lookup(args["name"], use_pubchem=use_pubchem)
         if name == "check_smiles":
             from .chem2d import describe
             return dict(valid=True, **describe(args["smiles"]))
@@ -420,12 +666,23 @@ def run_tool(name: str, args: dict, use_pubchem: bool = True) -> dict:
 
 
 def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: None,
-         use_pubchem: bool = True, chat_fn=None, api_base: str = "") -> dict:
+         use_pubchem: bool = True, chat_fn=None, api_base: str = "",
+         confidential: bool | None = None) -> dict:
     """返回 dict(text=模型文字, plan=清单或 None)。plan = {compounds, preset, preset_language, columns, show_*, notes...}"""
     url = resolve_api_url(api_base)
+    eff_conf = is_confidential_mode() if confidential is None else bool(confidential)
+    assert_outbound_allowed(url, service="大模型 API", confidential=eff_conf)
     is_local = is_local_url(url)
     if not api_key and not is_local:
         raise LLMError("请先在设置里填写 DeepSeek API Key")
+
+    eff_pubchem = bool(use_pubchem) and not eff_conf
+    system_prompt = SYSTEM
+    if eff_conf:
+        system_prompt += (
+            "\n17. 保密离线模式已开启：PubChem 公网查询已禁用，仅可使用本地词典/缓存与 RDKit 解析；"
+            "遇到生僻结构请直接给出 SMILES 并先调用 check_smiles 校验，不要依赖公网联网查询。"
+        )
 
     def handle(name, args):
         if name == "draw":
@@ -491,10 +748,14 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
                 "history_control": dict(args),
                 "notes": args.get("notes", ""),
             }
-        return run_tool(name, args, use_pubchem), None
+        return run_tool(name, args, eff_pubchem), None
 
-    fn = chat_fn or (lambda msgs, k, m, tls: chat(msgs, k, m, tls, api_base=api_base))
-    text, p = _loop(request, api_key, model, SYSTEM, TOOLS, handle, log, fn)
+    chat_state = {"include_tools": True}
+    fn = chat_fn or (
+        lambda msgs, k, m, tls: chat(msgs, k, m, tls, api_base=api_base, confidential=eff_conf, _state=chat_state)
+    )
+    with confidential_scope(eff_conf):
+        text, p = _loop(request, api_key, model, system_prompt, TOOLS, handle, log, fn)
     if p is not None and p.get("action") not in (
         "format_style",
         "generate_scope",

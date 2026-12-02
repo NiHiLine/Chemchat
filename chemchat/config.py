@@ -1,6 +1,8 @@
-"""用户配置的读写（保存在 %APPDATA%\\ChemChat\\config.json），含本地服务地址判定与 Windows DPAPI 密钥保护。"""
+"""用户配置的读写（保存在 %APPDATA%\\ChemChat\\config.json），含多 Profile 管理、全局保密出网网关与 Windows DPAPI 密钥保护。"""
 from __future__ import annotations
 import base64
+import contextlib
+import copy
 import ctypes
 from ctypes import wintypes
 import ipaddress
@@ -8,10 +10,135 @@ import json
 import os
 import pathlib
 import sys
+import threading
 import urllib.parse
 
-CONFIG_SCHEMA_VERSION = 1
+CONFIG_SCHEMA_VERSION = 2
 PUBCHEM_CACHE_ENV = "CHEMCHAT_PUBCHEM_CACHE"
+CONFIDENTIAL_MODE_ENV = "CHEMCHAT_CONFIDENTIAL_MODE"
+
+DEFAULT_PROFILE_CLOUD = "云端主力"
+DEFAULT_PROFILE_LOCAL = "本地保密"
+PROFILE_FIELDS = (
+    "api_key",
+    "api_base",
+    "model",
+    "style",
+    "native_labels",
+    "compact_rows",
+    "confidential_mode",
+)
+DEFAULT_PROFILES: dict[str, dict] = {
+    DEFAULT_PROFILE_CLOUD: {
+        "api_base": "",
+        "model": "deepseek-chat",
+        "style": "ACS 1996",
+        "native_labels": True,
+        "compact_rows": False,
+        "confidential_mode": False,
+    },
+    DEFAULT_PROFILE_LOCAL: {
+        "api_base": "http://localhost:11434/v1",
+        "model": "qwen2.5-coder:latest",
+        "style": "ACS 1996",
+        "native_labels": True,
+        "compact_rows": False,
+        "confidential_mode": True,
+    },
+}
+
+_CONFIDENTIAL_LOCK = threading.Lock()
+_CONFIDENTIAL_OVERRIDE: bool | None = None
+
+
+class ConfidentialModeError(RuntimeError):
+    """保密离线模式下拦截公网出流时抛出的异常。"""
+
+
+def _parse_bool_env(name: str) -> bool | None:
+    raw = os.environ.get(name)
+    if raw is None:
+        return None
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
+def set_confidential_mode(enabled: bool | None) -> None:
+    """设置进程级保密模式覆盖开关（传入 None 清除覆盖）。"""
+    global _CONFIDENTIAL_OVERRIDE
+    with _CONFIDENTIAL_LOCK:
+        _CONFIDENTIAL_OVERRIDE = None if enabled is None else bool(enabled)
+
+
+@contextlib.contextmanager
+def confidential_scope(enabled: bool | None):
+    """临时切换当前进程保密模式，退出作用域后恢复原值。"""
+    global _CONFIDENTIAL_OVERRIDE
+    with _CONFIDENTIAL_LOCK:
+        prev = _CONFIDENTIAL_OVERRIDE
+        _CONFIDENTIAL_OVERRIDE = None if enabled is None else bool(enabled)
+    try:
+        yield
+    finally:
+        with _CONFIDENTIAL_LOCK:
+            _CONFIDENTIAL_OVERRIDE = prev
+
+
+def is_confidential_mode(cfg: dict | None = None) -> bool:
+    """判断当前是否处于保密离线模式（环境变量 > cfg 显式配置 > 进程级作用域）。"""
+    env_val = _parse_bool_env(CONFIDENTIAL_MODE_ENV)
+    if env_val is not None:
+        return env_val
+    if isinstance(cfg, dict):
+        if "confidential_mode" in cfg:
+            return bool(cfg["confidential_mode"])
+        profiles = cfg.get("profiles")
+        active = cfg.get("active_profile")
+        if isinstance(profiles, dict) and isinstance(active, str):
+            prof = profiles.get(active)
+            if isinstance(prof, dict) and "confidential_mode" in prof:
+                return bool(prof["confidential_mode"])
+    with _CONFIDENTIAL_LOCK:
+        if _CONFIDENTIAL_OVERRIDE is not None:
+            return bool(_CONFIDENTIAL_OVERRIDE)
+    return False
+
+
+def is_outbound_allowed(
+    url: str | None,
+    *,
+    confidential: bool | None = None,
+    cfg: dict | None = None,
+) -> bool:
+    """校验给定目标 URL 在当前保密策略下是否允许访问。"""
+    active = is_confidential_mode(cfg) if confidential is None else bool(confidential)
+    if not active:
+        return True
+    return is_local_url(url)
+
+
+def assert_outbound_allowed(
+    url: str | None,
+    *,
+    service: str = "外部网络服务",
+    confidential: bool | None = None,
+    cfg: dict | None = None,
+) -> None:
+    """保密离线模式开启时硬阻断任何非本机/局域网出网请求。"""
+    if is_outbound_allowed(url, confidential=confidential, cfg=cfg):
+        return
+    raw = (url or "").strip()
+    parsed = urllib.parse.urlparse(raw if "://" in raw else f"http://{raw}") if raw else None
+    target = (parsed.netloc or parsed.hostname or raw) if parsed else raw
+    target = target or "公网默认端点"
+    raise ConfidentialModeError(
+        f"保密离线模式已开启，已拦截对 {service}（{target}）的公网请求。"
+        "请仅使用本机/局域网模型与本地词典缓存，或在设置中关闭保密模式。"
+    )
 
 
 def config_path() -> pathlib.Path:
@@ -78,12 +205,140 @@ def _unprotect_secret(value: str) -> str:
         return ""
 
 
+def _default_profiles_copy() -> dict[str, dict]:
+    return {k: dict(v) for k, v in DEFAULT_PROFILES.items()}
+
+
+def migrate_config(data: dict) -> dict:
+    """将 v1 或部分配置无损迁移为 schema_version=2 多 Profile 结构（不修改输入字典）。"""
+    out = copy.deepcopy(data) if isinstance(data, dict) else {}
+    raw_profiles = out.get("profiles")
+    valid_profiles = (
+        {k: dict(v) for k, v in raw_profiles.items() if isinstance(k, str) and k.strip() and isinstance(v, dict)}
+        if isinstance(raw_profiles, dict)
+        else {}
+    )
+    if not valid_profiles:
+        profiles = _default_profiles_copy()
+        active_name = (
+            DEFAULT_PROFILE_LOCAL
+            if (bool(out.get("confidential_mode")) or is_local_url(out.get("api_base")))
+            else DEFAULT_PROFILE_CLOUD
+        )
+        for field in PROFILE_FIELDS:
+            if field in out:
+                profiles[active_name][field] = out[field]
+        out["profiles"] = profiles
+        out["active_profile"] = active_name
+    else:
+        out["profiles"] = valid_profiles
+        active_name = out.get("active_profile")
+        if not isinstance(active_name, str) or active_name not in valid_profiles:
+            active_name = next(iter(valid_profiles))
+            out["active_profile"] = active_name
+        active_prof = valid_profiles[active_name]
+        for field in PROFILE_FIELDS:
+            if field not in out and field in active_prof:
+                out[field] = active_prof[field]
+    out["schema_version"] = CONFIG_SCHEMA_VERSION
+    return out
+
+
+def list_profiles(cfg: dict) -> list[str]:
+    """返回配置中可用的 Profile 名称列表。"""
+    if isinstance(cfg, dict) and isinstance(cfg.get("profiles"), dict) and cfg["profiles"]:
+        return [k for k, v in cfg["profiles"].items() if isinstance(k, str) and isinstance(v, dict)]
+    return list(DEFAULT_PROFILES.keys())
+
+
+def get_active_profile_name(cfg: dict) -> str:
+    """返回当前激活的 Profile 名称。"""
+    if isinstance(cfg, dict):
+        active = cfg.get("active_profile")
+        profiles = cfg.get("profiles")
+        if isinstance(active, str) and isinstance(profiles, dict) and active in profiles:
+            return active
+        if isinstance(profiles, dict) and profiles:
+            return next(iter(profiles))
+        if bool(cfg.get("confidential_mode")) or is_local_url(cfg.get("api_base")):
+            return DEFAULT_PROFILE_LOCAL
+    return DEFAULT_PROFILE_CLOUD
+
+
+def get_profile(cfg: dict, name: str | None = None) -> dict:
+    """读取指定 Profile（缺省为当前激活 Profile）的参数字典副本。"""
+    migrated = migrate_config(cfg)
+    target = name if (isinstance(name, str) and name in migrated["profiles"]) else migrated["active_profile"]
+    return dict(migrated["profiles"][target])
+
+
+def switch_profile(cfg: dict, name: str) -> dict:
+    """切换到指定 Profile 并将该 Profile 参数同步到顶层键（不修改输入字典）。"""
+    out = migrate_config(cfg)
+    if name not in out["profiles"]:
+        raise KeyError(f"未知配置 Profile: {name!r}")
+    out["active_profile"] = name
+    prof = out["profiles"][name]
+    for field in PROFILE_FIELDS:
+        if field == "api_key":
+            val = prof.get("api_key", "")
+            if isinstance(val, str) and val:
+                out["api_key"] = val
+            else:
+                out.pop("api_key", None)
+        elif field == "api_base":
+            val = prof.get("api_base", "")
+            if isinstance(val, str) and val:
+                out["api_base"] = val
+            else:
+                out["api_base"] = ""
+        elif field in prof:
+            out[field] = prof[field]
+    return out
+
+
+def upsert_profile(cfg: dict, name: str, profile_data: dict, *, activate: bool = False) -> dict:
+    """新增或更新一个 Profile；可选立即激活。"""
+    clean_name = (name or "").strip()
+    if not clean_name:
+        raise ValueError("Profile 名称不能为空")
+    out = migrate_config(cfg)
+    base = dict(out["profiles"].get(clean_name) or {})
+    for k, v in (profile_data or {}).items():
+        if k in PROFILE_FIELDS:
+            base[k] = v
+    out["profiles"][clean_name] = base
+    if activate or clean_name == out.get("active_profile"):
+        out = switch_profile(out, clean_name)
+    return out
+
+
+def delete_profile(cfg: dict, name: str) -> dict:
+    """删除指定 Profile；禁止删除最后一个可用 Profile。"""
+    out = migrate_config(cfg)
+    if name not in out["profiles"]:
+        raise KeyError(f"未知配置 Profile: {name!r}")
+    if len(out["profiles"]) <= 1:
+        raise ValueError("至少需要保留一个配置 Profile")
+    del out["profiles"][name]
+    if out.get("active_profile") == name:
+        out = switch_profile(out, next(iter(out["profiles"])))
+    return out
+
+
 def load_config() -> dict:
     try:
         data = json.loads(config_path().read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("api_key"), str):
+        if not isinstance(data, dict):
+            return {}
+        if isinstance(data.get("api_key"), str):
             data["api_key"] = _unprotect_secret(data["api_key"])
-        return data if isinstance(data, dict) else {}
+        profiles = data.get("profiles")
+        if isinstance(profiles, dict):
+            for prof in profiles.values():
+                if isinstance(prof, dict) and isinstance(prof.get("api_key"), str):
+                    prof["api_key"] = _unprotect_secret(prof["api_key"])
+        return migrate_config(data)
     except Exception:
         return {}
 
@@ -91,10 +346,15 @@ def load_config() -> dict:
 def save_config(cfg: dict) -> None:
     p = config_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    out = dict(cfg)
-    out.setdefault("schema_version", CONFIG_SCHEMA_VERSION)
+    out = copy.deepcopy(cfg) if isinstance(cfg, dict) else {}
+    out["schema_version"] = CONFIG_SCHEMA_VERSION
     if isinstance(out.get("api_key"), str) and out["api_key"]:
         out["api_key"] = _protect_secret(out["api_key"])
+    profiles = out.get("profiles")
+    if isinstance(profiles, dict):
+        for prof in profiles.values():
+            if isinstance(prof, dict) and isinstance(prof.get("api_key"), str) and prof["api_key"]:
+                prof["api_key"] = _protect_secret(prof["api_key"])
     p.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
 
 

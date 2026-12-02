@@ -277,6 +277,7 @@ def fetch_smiles(
         hit = get_cached(key, kind="name", ttl=ttl)
         if hit and hit.get("smiles"):
             return hit["smiles"], hit.get("cid")
+    config.assert_outbound_allowed(_BASE.format("check", "SMILES"), service="PubChem")
     with _LOCK:
         _STATS["misses"] += 1
     last = None
@@ -358,9 +359,10 @@ def fetch_name_by_smiles(
         hit = get_cached(key, kind="smiles", ttl=ttl)
         if isinstance(hit, dict) and "name" in hit:
             return hit["name"] or None
+    url = "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/smiles/property/Title,IUPACName/JSON"
+    config.assert_outbound_allowed(url, service="PubChem")
     with _LOCK:
         _STATS["misses"] += 1
-    url = "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/smiles/property/Title,IUPACName/JSON"
     body = urllib.parse.urlencode({"smiles": smi}).encode("utf-8")
     req = urllib.request.Request(
         url,

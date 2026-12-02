@@ -1,0 +1,479 @@
+"""ISSUE-011 专项单元测试：保密离线模式、全局出网拦截网关、多 Profile 切换与本地大模型深度适配。
+
+覆盖：
+  1. config.py schema_version=2 迁移、多 Profile 管理（云端主力 ↔ 本地保密）、DPAPI 密钥保护与环境变量覆盖；
+  2. 保密离线模式全局出网硬拦截（PubChem 名称/反查、probe_models、agent.chat/plan 公网地址均零出网并给明确提示）；
+  3. 离线链路可用性（本地词典/缓存/内置库/RDKit 照常解析，iupac_name/annotate_cdxml 优雅降级）；
+  4. 本地大模型深度适配（Ollama/vLLM/LM Studio 一键预设、/v1/models 探测、<think>...</think> 剥离、非严格 tools 协议降级与 JSON 文本兜底）；
+  5. Runner + FakeApp + style_apply + linter + PanelController Undo/Redo 跨模块离线回归，以及 Panel/SettingsDialog UI 控制验证。
+"""
+from __future__ import annotations
+
+import importlib
+import io
+import json
+import os
+import pathlib
+import sys
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+from unittest.mock import patch
+
+import fakecom
+import faketk
+from helpers import FakeView, SyncThread
+
+
+def _fake_chat(seq):
+    def _chat(messages, key, model, tools=None):
+        return seq.pop(0)
+    return _chat
+
+from chemchat import agent, compounds, config, io_bridge, probe, pubchem
+from chemchat.driver.com_port import ComPort
+from chemchat.driver.worker import ComWorker
+from chemchat.ir import PropertiesIR
+from chemchat.linter import lint_cdxml
+from chemchat.options import RenderOptions
+from chemchat.prepare import prepare_units
+from chemchat.properties import annotate_cdxml
+from chemchat.runner import Runner
+from chemchat.style_apply import apply_style_to_cdxml
+from chemchat.ui.controller import PanelController
+
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def _forbid_urlopen(*args, **kwargs):
+    raise AssertionError(f"保密离线模式下严禁发起真实网络请求: args={args!r}")
+
+
+class TestConfigV2AndProfiles(unittest.TestCase):
+    def test_v1_cloud_and_local_configs_migrate_losslessly_to_v2(self):
+        v1_cloud = {"api_key": "sk-cloud-1", "model": "deepseek-chat", "style": "RSC"}
+        m_cloud = config.migrate_config(v1_cloud)
+        self.assertEqual(m_cloud["schema_version"], 2)
+        self.assertEqual(m_cloud["active_profile"], config.DEFAULT_PROFILE_CLOUD)
+        self.assertIn(config.DEFAULT_PROFILE_CLOUD, m_cloud["profiles"])
+        self.assertIn(config.DEFAULT_PROFILE_LOCAL, m_cloud["profiles"])
+        self.assertEqual(m_cloud["profiles"][config.DEFAULT_PROFILE_CLOUD]["style"], "RSC")
+        self.assertFalse(m_cloud["profiles"][config.DEFAULT_PROFILE_CLOUD]["confidential_mode"])
+        # 输入字典不被原地改写
+        self.assertNotIn("profiles", v1_cloud)
+
+        v1_local = {"api_base": "http://localhost:11434/v1", "model": "qwen2.5-coder:latest"}
+        m_local = config.migrate_config(v1_local)
+        self.assertEqual(m_local["active_profile"], config.DEFAULT_PROFILE_LOCAL)
+        self.assertEqual(m_local["profiles"][config.DEFAULT_PROFILE_LOCAL]["api_base"], "http://localhost:11434/v1")
+
+    def test_profile_switching_upsert_delete_and_dpapi_protection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_file = pathlib.Path(tmp) / "ChemChat" / "config.json"
+            with patch.object(config, "config_path", return_value=cfg_file):
+                cfg = config.migrate_config({"api_key": "sk-main", "model": "deepseek-chat"})
+                # 切到本地保密
+                local_cfg = config.switch_profile(cfg, config.DEFAULT_PROFILE_LOCAL)
+                self.assertEqual(local_cfg["active_profile"], config.DEFAULT_PROFILE_LOCAL)
+                self.assertTrue(local_cfg["confidential_mode"])
+                self.assertEqual(local_cfg["api_base"], "http://localhost:11434/v1")
+                self.assertNotIn("api_key", local_cfg)  # 不泄露云端 Key 到顶层
+
+                # 自定义局域网 vLLM Profile 并落盘加密
+                custom_cfg = config.upsert_profile(
+                    local_cfg,
+                    "内网 vLLM",
+                    {
+                        "api_base": "http://192.168.10.20:8000/v1",
+                        "model": "Qwen/Qwen2.5-Coder-32B-Instruct",
+                        "api_key": "sk-lan-secret",
+                        "confidential_mode": True,
+                    },
+                    activate=True,
+                )
+                config.save_config(custom_cfg)
+                self.assertEqual(custom_cfg["profiles"]["内网 vLLM"]["api_key"], "sk-lan-secret")
+
+                raw = json.loads(cfg_file.read_text(encoding="utf-8"))
+                self.assertEqual(raw["schema_version"], 2)
+                if sys.platform == "win32":
+                    self.assertTrue(raw["api_key"].startswith("dpapi:"))
+                    self.assertTrue(raw["profiles"]["内网 vLLM"]["api_key"].startswith("dpapi:"))
+                    self.assertTrue(raw["profiles"][config.DEFAULT_PROFILE_CLOUD]["api_key"].startswith("dpapi:"))
+
+                loaded = config.load_config()
+                self.assertEqual(loaded["api_key"], "sk-lan-secret")
+                self.assertEqual(loaded["active_profile"], "内网 vLLM")
+                self.assertTrue(config.is_confidential_mode(loaded))
+
+                # 切回云端主力
+                back = config.switch_profile(loaded, config.DEFAULT_PROFILE_CLOUD)
+                self.assertEqual(back["api_key"], "sk-main")
+                self.assertEqual(back["api_base"], "")
+                self.assertFalse(config.is_confidential_mode(back))
+
+                # 删除自定义 Profile 与边界保护
+                trimmed = config.delete_profile(back, "内网 vLLM")
+                self.assertNotIn("内网 vLLM", trimmed["profiles"])
+                trimmed2 = config.delete_profile(trimmed, config.DEFAULT_PROFILE_LOCAL)
+                with self.assertRaises(ValueError):
+                    config.delete_profile(trimmed2, config.DEFAULT_PROFILE_CLOUD)
+
+    def test_confidential_env_override_and_gateway(self):
+        old = os.environ.get(config.CONFIDENTIAL_MODE_ENV)
+        try:
+            os.environ[config.CONFIDENTIAL_MODE_ENV] = "1"
+            self.assertTrue(config.is_confidential_mode({"confidential_mode": False}))
+            self.assertTrue(config.is_outbound_allowed("http://localhost:11434/v1"))
+            self.assertTrue(config.is_outbound_allowed("http://192.168.1.50:8000/v1"))
+            self.assertFalse(config.is_outbound_allowed("https://pubchem.ncbi.nlm.nih.gov"))
+            with self.assertRaises(config.ConfidentialModeError) as ctx:
+                config.assert_outbound_allowed("https://api.deepseek.com/chat/completions", service="大模型 API")
+            self.assertIn("保密离线模式", str(ctx.exception))
+            self.assertIn("api.deepseek.com", str(ctx.exception))
+        finally:
+            if old is None:
+                os.environ.pop(config.CONFIDENTIAL_MODE_ENV, None)
+            else:
+                os.environ[config.CONFIDENTIAL_MODE_ENV] = old
+
+
+class TestConfidentialGatewayBlocking(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._cache_file = pathlib.Path(self._tmp.name) / "pubchem_cache.json"
+        self._old_cache = pubchem.CACHE_FILE
+        pubchem.CACHE_FILE = self._cache_file
+        pubchem.reload_cache()
+
+    def tearDown(self):
+        pubchem.CACHE_FILE = self._old_cache
+        pubchem.reload_cache()
+        self._tmp.cleanup()
+
+    def test_pubchem_blocks_network_on_miss_but_allows_cache_hit_offline(self):
+        # 预置一条本地缓存
+        self._cache_file.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "entries": {
+                        "aspirin": {"smiles": "CC(=O)Oc1ccccc1C(=O)O", "cid": 2244, "ts": 9999999999.0},
+                        "smi_name:CCO": {"name": "Ethanol", "ts": 9999999999.0},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        pubchem.reload_cache()
+
+        with config.confidential_scope(True), patch("urllib.request.urlopen", side_effect=_forbid_urlopen):
+            # 缓存命中 -> 零出网直接返回
+            self.assertEqual(pubchem.fetch_smiles("Aspirin"), ("CC(=O)Oc1ccccc1C(=O)O", 2244))
+            self.assertEqual(pubchem.fetch_name_by_smiles("CCO"), "Ethanol")
+
+            # 缓存未命中 -> 硬拦截并抛出 ConfidentialModeError
+            with self.assertRaises(config.ConfidentialModeError) as e1:
+                pubchem.fetch_smiles("Caffeine")
+            self.assertIn("PubChem", str(e1.exception))
+
+            with self.assertRaises(config.ConfidentialModeError) as e2:
+                pubchem.fetch_name_by_smiles("c1ccccc1")
+            self.assertIn("PubChem", str(e2.exception))
+
+            # 本地词典（PPh3）与内置氨基酸（glycine）无需出网正常解析
+            pph3 = compounds.lookup("PPh3")
+            self.assertIn("local-dict", pph3["source"])
+            gly = compounds.lookup("glycine")
+            self.assertEqual(gly["source"], "built-in")
+
+            # 未收录未知名称直接报拦截提示
+            with self.assertRaises(config.ConfidentialModeError):
+                compounds.lookup("TotallyUnknownConfidentialMolecule123")
+
+            # prepare_units 混排：本地词典 + 缓存 + 显式 SMILES 全部成功；未知分子精确报错
+            units, errs = prepare_units(
+                [
+                    compounds.Compound(query="PPh3"),
+                    compounds.Compound(query="Aspirin"),
+                    compounds.Compound(query="MyLead", smiles="CC(=O)NC1=CC=C(O)C=C1"),
+                    compounds.Compound(query="UnknownMoleculeXYZ"),
+                ],
+                RenderOptions(use_pubchem=True),
+            )
+            self.assertEqual(len(units), 3)
+            self.assertEqual(len(errs), 1)
+            self.assertIn("保密离线模式", errs[0]["error"])
+
+            # io_bridge.iupac_name 与 properties.annotate_cdxml 优雅降级，不阻断离线导出/标注
+            self.assertIn("保密离线模式", io_bridge.iupac_name("c1ccccc1"))
+            cdxml_in = (
+                '<?xml version="1.0" encoding="UTF-8" ?>'
+                '<CDXML BondLength="14.4"><page id="1">'
+                '<fragment id="2"><n id="3" p="100 100" Element="6"/>'
+                '<n id="4" p="114.4 100" Element="8"/><b id="5" B="3" E="4"/></fragment>'
+                '</page></CDXML>'
+            )
+            rep = annotate_cdxml(cdxml_in, PropertiesIR(fields=["formula", "mw", "iupac"], annotate=False))
+            self.assertEqual(len(rep.results), 1)
+            self.assertEqual(rep.results[0].formula_plain, "CH4O")
+            self.assertTrue(any("保密离线模式" in w for w in rep.warnings))
+
+    def test_probe_and_agent_block_public_endpoints_in_confidential_mode(self):
+        with config.confidential_scope(True), patch("urllib.request.urlopen", side_effect=_forbid_urlopen):
+            with self.assertRaises(config.ConfidentialModeError):
+                probe.probe_models("https://api.deepseek.com", "sk-123")
+            with self.assertRaises(config.ConfidentialModeError):
+                probe.probe_models("", "sk-123")
+
+            diag = probe.probe_connection("https://api.openai.com", "sk-123")
+            self.assertFalse(diag["ok"])
+            self.assertTrue(diag["blocked"])
+            self.assertIn("保密离线模式", diag["error"])
+
+            with self.assertRaises(config.ConfidentialModeError):
+                agent.chat([{"role": "user", "content": "hi"}], "sk-123")
+            with self.assertRaises(config.ConfidentialModeError):
+                agent.plan("画苯", "sk-123")
+
+
+class TestLocalLLMDeepAdaptation(unittest.TestCase):
+    def test_presets_and_v1_models_probe_for_ollama_vllm_lmstudio(self):
+        self.assertIn("ollama", probe.LOCAL_LLM_PRESETS)
+        self.assertIn("vllm", probe.LOCAL_LLM_PRESETS)
+        self.assertIn("lmstudio", probe.LOCAL_LLM_PRESETS)
+        self.assertEqual(probe.detect_provider("http://localhost:1234/v1"), "lmstudio")
+        self.assertEqual(probe.detect_provider("http://localhost:11434/v1"), "ollama")
+        self.assertEqual(probe.detect_provider("http://localhost:8000/v1"), "vllm")
+        self.assertTrue(probe.get_recommended_models("http://localhost:1234/v1"))
+
+        seen_urls: list[str] = []
+
+        def fake_urlopen(req, timeout=None):
+            seen_urls.append(req.full_url)
+            if req.full_url == "http://localhost:1234/v1/models":
+                return io.BytesIO(json.dumps({"data": [{"id": "qwen2.5-coder-7b-instruct"}]}).encode("utf-8"))
+            if req.full_url == "http://localhost:8000/v1/models":
+                return io.BytesIO(json.dumps({"data": [{"id": "Qwen/Qwen2.5-Coder-32B-Instruct"}]}).encode("utf-8"))
+            if req.full_url == "http://localhost:11434/v1/models":
+                raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+            if req.full_url == "http://localhost:11434/api/tags":
+                return io.BytesIO(json.dumps({"models": [{"name": "qwen2.5-coder:latest"}]}).encode("utf-8"))
+            raise AssertionError(f"Unexpected URL: {req.full_url}")
+
+        with config.confidential_scope(True), patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            res_lms = probe.probe_connection("http://localhost:1234/v1")
+            self.assertTrue(res_lms["ok"])
+            self.assertEqual(res_lms["provider"], "lmstudio")
+            self.assertEqual(res_lms["models"], ["qwen2.5-coder-7b-instruct"])
+
+            res_vllm = probe.probe_models("http://localhost:8000/v1")
+            self.assertEqual(res_vllm, ["Qwen/Qwen2.5-Coder-32B-Instruct"])
+
+            # Ollama /v1/models 404 时回退 /api/tags
+            res_ol = probe.probe_models("http://localhost:11434/v1")
+            self.assertEqual(res_ol, ["qwen2.5-coder:latest"])
+            self.assertIn("http://localhost:11434/api/tags", seen_urls)
+
+    def test_strip_think_blocks_handles_closed_multiline_unclosed_and_orphan(self):
+        self.assertEqual(agent.strip_think_blocks("<think>分析步骤\n1. 先想</think>正式回复"), "正式回复")
+        self.assertEqual(agent.strip_think_blocks("前文<thinking>abc</thinking>后文"), "前文后文")
+        self.assertEqual(agent.strip_think_blocks("你好<think>未闭合推理内容"), "你好")
+        self.assertEqual(agent.strip_think_blocks("前置推理</think>\n最终结果"), "最终结果")
+
+    def test_extract_tool_calls_fallback_variants_and_plain_text_guard(self):
+        allowed = {t["name"] for t in agent.TOOLS}
+
+        # 1. <think> + <tool_call>
+        raw1 = '<think>thinking</think>\n<tool_call>{"name": "draw", "arguments": {"compounds": [{"name": "water"}]}}</tool_call>'
+        calls1, rem1 = agent.extract_tool_calls_from_text(raw1, allowed)
+        self.assertEqual(len(calls1), 1)
+        self.assertEqual(calls1[0]["function"]["name"], "draw")
+        self.assertEqual(json.loads(calls1[0]["function"]["arguments"])["compounds"][0]["name"], "water")
+        self.assertEqual(rem1, "")
+
+        # 2. Markdown ```json``` + tool/parameters 别名
+        raw2 = '好的，先检查结构：\n```json\n{"tool": "check_smiles", "parameters": {"smiles": "CCO"}}\n```'
+        calls2, rem2 = agent.extract_tool_calls_from_text(raw2, allowed)
+        self.assertEqual(calls2[0]["function"]["name"], "check_smiles")
+        self.assertEqual(json.loads(calls2[0]["function"]["arguments"]), {"smiles": "CCO"})
+        self.assertEqual(rem2, "好的，先检查结构：")
+
+        # 3. 裸 JSON 隐式 draw 载荷兜底
+        raw3 = '{"compounds": [{"name": "benzene", "smiles": "c1ccccc1"}]}'
+        calls3, _ = agent.extract_tool_calls_from_text(raw3, allowed)
+        self.assertEqual(calls3[0]["function"]["name"], "draw")
+
+        # 4. 普通自然语言绝不误解析
+        calls4, rem4 = agent.extract_tool_calls_from_text("<think>略</think>请提供更具体的化合物名称。", allowed)
+        self.assertEqual(calls4, [])
+        self.assertEqual(rem4, "请提供更具体的化合物名称。")
+
+    def test_plan_multi_step_json_fallback_and_tools_400_retry(self):
+        # 12 个 TOOLS 护栏校验（0 新增 Tool）
+        self.assertEqual(len(agent.TOOLS), 12)
+
+        # 模拟不支持 tools 参数的本地 vLLM/LM Studio：第一次 HTTP 400 -> 自动去掉 tools 重试，随后用 JSON 块完成两轮工具循环
+        sent_bodies: list[dict] = []
+        responses = [
+            {"choices": [{"message": {"content": '<think>先查 SMILES</think>```json\n{"name": "check_smiles", "arguments": {"smiles": "c1ccccc1"}}\n```'}}]},
+            {"choices": [{"message": {"content": '<think>校验通过，提交绘制</think><tool_call>{"name": "draw", "arguments": {"compounds": [{"name": "benzene", "smiles": "c1ccccc1"}]}}</tool_call>'}}]},
+        ]
+
+        def fake_urlopen(req, timeout=None):
+            body = json.loads(req.data.decode("utf-8"))
+            sent_bodies.append(body)
+            if "tools" in body:
+                err_bytes = json.dumps({"error": {"message": "auto-tool-choice is not enabled; does not support tools"}}).encode("utf-8")
+                raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, io.BytesIO(err_bytes))
+            return io.BytesIO(json.dumps(responses.pop(0)).encode("utf-8"))
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            out = agent.plan(
+                "画苯",
+                api_key="",
+                api_base="http://localhost:8000/v1",
+                model="qwen2.5-coder",
+                confidential=True,
+            )
+        self.assertEqual(len(sent_bodies), 3)
+        self.assertIn("tools", sent_bodies[0])
+        self.assertNotIn("tools", sent_bodies[1])
+        self.assertIn("本地模型工具调用兼容协议", sent_bodies[1]["messages"][0]["content"])
+        self.assertIn("check_smiles", sent_bodies[2]["messages"][-1]["content"])
+        self.assertEqual(out["plan"]["compounds"][0]["name"], "benzene")
+        self.assertNotIn("<think>", out["text"])
+
+
+class TestOfflineEndToEndAndUIIntegration(unittest.TestCase):
+    def tearDown(self):
+        config.set_confidential_mode(None)
+
+    def test_offline_confidential_runner_with_style_linter_and_undo_redo(self):
+        app = fakecom.FakeApp()
+        seq = [
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": (
+                                '<think>本地推理中</think>\n'
+                                '<tool_call>{"name": "draw", "arguments": {'
+                                '"compounds": [{"name": "PPh3", "smiles": "c1ccc(P(c2ccccc2)c2ccccc2)cc1"}], '
+                                '"notes": "已使用本地词典"}}</tool_call>'
+                            )
+                        }
+                    }
+                ]
+            }
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = {
+                "api_base": "http://localhost:11434/v1",
+                "model": "qwen2.5-coder:latest",
+                "confidential_mode": True,
+                "out_dir": tmp,
+            }
+            view = FakeView()
+
+            def make_port():
+                return ComPort(worker=ComWorker(timeout=2, grace=0.2), app_factory=lambda: app, settle=0.0)
+
+            ctrl = PanelController(
+                view,
+                cfg,
+                runner_factory=lambda c, emit: Runner(
+                    c,
+                    port_factory=make_port,
+                    chat_fn=_fake_chat(seq),
+                    emit=emit,
+                    open_file_fn=lambda p: None,
+                ),
+                thread_factory=SyncThread,
+            )
+
+            with patch("urllib.request.urlopen", side_effect=_forbid_urlopen):
+                self.assertTrue(ctrl.submit("画三苯基膦"))
+                ctrl.pump()
+
+            self.assertIsNotNone(ctrl.last_result)
+            self.assertTrue(ctrl.last_result.ok, ctrl.last_result.summary)
+            self.assertEqual(len(ctrl.undo_stack), 1)
+
+            # 跨模块兼容矩阵断言：导出 CDXML 可被 style_apply 处理且 linter 无假阳性误报
+            exported = app.docs[0]._export()
+            styled = apply_style_to_cdxml(exported, "ACS 1996")
+            lint_rep = lint_cdxml(styled.cdxml)
+            self.assertEqual([i for i in lint_rep.issues if i.severity == "error"], [])
+
+            # Undo / Redo 原子回滚断言
+            self.assertTrue(ctrl.undo())
+            ctrl.pump()
+            self.assertEqual(len(app.docs[0].groups), 0)
+            self.assertTrue(ctrl.redo())
+            ctrl.pump()
+            self.assertEqual(len(app.docs[0].groups), 1)
+
+    def test_controller_profile_switch_and_panel_ui_controls(self):
+        tk, saved = faketk.install()
+        try:
+            sys.modules.pop("chemchat.ui.panel", None)
+            panel_mod = importlib.import_module("chemchat.ui.panel")
+            p = panel_mod.Panel()
+            persisted: list[dict] = []
+            cfg = config.migrate_config({"api_key": "sk-cloud", "model": "deepseek-chat"})
+            ctrl = PanelController(
+                p,
+                cfg,
+                save_cfg=lambda c: persisted.append(json.loads(json.dumps(c))),
+                runner_factory=lambda c, emit: None,
+                thread_factory=SyncThread,
+            )
+            p.bind_controller(ctrl)
+            self.assertFalse(p.conf_badge.packed)
+
+            # 切至本地保密 Profile -> 顶部保密徽标亮起
+            self.assertTrue(ctrl.switch_profile(config.DEFAULT_PROFILE_LOCAL))
+            self.assertTrue(ctrl.confidential_mode)
+            self.assertTrue(p.conf_badge.packed)
+            self.assertIn("本地保密", p.conf_badge.text)
+
+            # 在保密模式下若把地址改成公网并尝试提交 -> 前端直接硬拦截并阻止启动 Runner
+            ctrl.api_base = "https://api.deepseek.com"
+            p.set_input("画阿司匹林")
+            self.assertFalse(ctrl.submit())
+            self.assertIn("保密离线模式已开启", p.msg.text)
+
+            # 菜单包含 Profile 切换与保密开关
+            p.open_menu()
+            menus = [w for w in faketk.Widget.registry if isinstance(w, faketk.Menu)]
+            labels = [lbl for lbl, _ in menus[-1].items]
+            self.assertTrue(any("配置：本地保密 ✓" == l for l in labels))
+            self.assertIn("关闭保密离线模式", labels)
+
+            # 设置弹窗一键预设按钮（LM Studio）与保存联动
+            dlg = panel_mod.SettingsDialog(p)
+            dlg.apply_local_preset("lmstudio")
+            self.assertEqual(dlg.var_base.get(), "http://localhost:1234/v1")
+            self.assertTrue(dlg.var_confidential.get())
+            dlg.save()
+            self.assertEqual(ctrl.api_base, "http://localhost:1234/v1")
+            self.assertTrue(ctrl.confidential_mode)
+            self.assertTrue(persisted[-1]["confidential_mode"])
+        finally:
+            config.set_confidential_mode(None)
+            sys.modules.pop("chemchat.ui.panel", None)
+            faketk.uninstall(saved)
+
+    def test_readme_documents_confidential_offline_deployment(self):
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("保密科研与离线私有化部署", readme)
+        self.assertIn("confidential_mode", readme)
+        self.assertIn("LM Studio", readme)
+        self.assertIn("schema_version: 2", readme)
+
+
+if __name__ == "__main__":
+    unittest.main()
