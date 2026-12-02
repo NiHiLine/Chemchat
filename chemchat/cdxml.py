@@ -15,6 +15,7 @@ from xml.sax.saxutils import escape
 from .labels import compute_labels, needs_label
 from .layout import Layout, arrange
 from .model import BOND_LEN, Atom2D, Bond2D, Mol2D          # noqa: F401  （Atom2D 等供外部便利导入）
+from .richtext import Run, rich_runs, runs_to_cdxml
 from .styles import DEFAULT_STYLE, StylePreset, get_style
 from .tidy import text_width
 
@@ -40,6 +41,38 @@ def _text_el(tid, x, y, s, size, face=0, just="Center", extra="") -> str:
     return (f'<t id="{tid}" p="{_fmt(x)} {_fmt(y)}" Justification="{just}" '
             f'WordWrapWidth="{_wrap_width(s, size)}" InterpretChemically="no"{extra}>'
             f'<s font="{FONT_ID}" size="{size}" face="{face}">{escape(s)}</s></t>')
+
+
+def _rich_text_el(
+    tid,
+    x,
+    y,
+    s,
+    size,
+    *,
+    base_face: int = 0,
+    just: str = "Center",
+    extra: str = "",
+    formulas: bool = True,
+    italics: bool = True,
+    formula_mode: str = "explicit",
+    runs: list[Run] | None = None,
+) -> str:
+    resolved = runs if runs is not None else rich_runs(
+        s,
+        base_face=base_face,
+        formulas=formulas,
+        italics=italics,
+        formula_mode=formula_mode,
+    )
+    if not resolved:
+        return _text_el(tid, x, y, s, size, face=base_face, just=just, extra=extra)
+    inner = runs_to_cdxml(resolved, FONT_ID, size)
+    return (
+        f'<t id="{tid}" p="{_fmt(x)} {_fmt(y)}" Justification="{just}" '
+        f'WordWrapWidth="{_wrap_width(s, size)}" InterpretChemically="no"{extra}>'
+        f'{inner}</t>'
+    )
 
 
 def _fragment(mol: Mol2D, dx: float, dy: float, ids, size: float, native_labels: bool) -> str:

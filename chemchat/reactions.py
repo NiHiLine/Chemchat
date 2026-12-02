@@ -14,12 +14,14 @@ import itertools
 import math
 import re
 
-from .cdxml import FONT_ID, _fmt, _fragment, _text_el
+from .cdxml import FONT_ID, _fmt, _fragment, _rich_text_el, _text_el
 from .ir import normalize_arrow_type, normalize_yield, split_condition_items
 from .model import Rect
 from .prepare import Unit
 from .styles import StylePreset, get_style
 from .tidy import text_width
+
+_PAGE_MARGIN = 36.0
 
 _CATALYST_SLASH_RE = re.compile(
     r"(?i)\b(?:Pd|Pt|Rh|Ru|Ni|Cu|Au|Ag|Fe|Co|Ir)/(?:C|SiO2|Al2O3|BaSO4|CaCO3|TiO2)\b"
@@ -174,10 +176,18 @@ def _format_chem_label(name: str) -> str:
 
 
 def _condition_text_el(tid: int, x: float, y: float, text: str, fs: float) -> str:
-    """生成带化学式下标的条件文本 XML。包含数字下标（如 H2SO4, Et2O）时启用 Formula Face 96。"""
-    has_formula = bool(re.search(r"[A-Z][a-z]?\d", text))
-    face = 96 if has_formula else 0
-    return _text_el(tid, x, y, text, fs, face=face)
+    """生成带化学式下标与 ACS 斜体构型的条件文本 XML（条件文本化学式沿用 face=96）。"""
+    return _rich_text_el(
+        tid,
+        x,
+        y,
+        text,
+        fs,
+        base_face=0,
+        formulas=True,
+        italics=True,
+        formula_mode="formula",
+    )
 
 
 def _wrap_cdxml(
@@ -189,9 +199,10 @@ def _wrap_cdxml(
     *,
     page_w: float = 540.0,
     page_h: float = 720.0,
+    pad: float = 50.0,
 ) -> str:
-    pw_val = max(total_w + 50.0, page_w)
-    ph_val = max(total_h + 50.0, page_h)
+    pw_val = max(total_w + pad, page_w)
+    ph_val = max(total_h + pad, page_h)
     wp = max(1, math.ceil(pw_val / max(1.0, page_w)))
     hp = max(1, math.ceil(ph_val / max(1.0, page_h)))
     pw, ph = _fmt(wp * page_w), _fmt(hp * page_h)
@@ -468,6 +479,9 @@ def _prepare_arrow_conditions(
     fs: float,
     base_arrow_len: float,
     max_cond_width: float = 110.0,
+    *,
+    arrow_margin: float = 24.0,
+    min_arrow_len: float = 56.0,
 ) -> _ArrowSpec:
     above_tokens: list[str] = []
     for item in reagents_above:
@@ -502,7 +516,7 @@ def _prepare_arrow_conditions(
         [text_width(ln, cfs) for ln in above_lines + below_lines],
         default=0.0,
     )
-    eff_arrow_len = max(base_arrow_len, max_line_w + 24.0, 56.0)
+    eff_arrow_len = max(base_arrow_len, max_line_w + arrow_margin, min_arrow_len)
     shaft_pad = 4.5 if arrow_type in ("equilibrium", "retrosynthesis") else 2.5
     line_h = cfs + 3.0
     top_req = (len(above_lines) * line_h + shaft_pad + 8.0) if above_lines else (shaft_pad + 6.0)
@@ -623,6 +637,7 @@ def _layout_side(
     native_labels: bool,
     *,
     leading_plus: bool = False,
+    row_start_plus: bool = False,
 ) -> tuple[float, list[ReactionStep], list[str]]:
     """排布反应物或产物一侧的所有分子、名称与加号，返回 (结束横坐标, 步骤列表, XML 片段列表)。"""
     cur_x = start_x
@@ -630,9 +645,16 @@ def _layout_side(
     side_parts: list[str] = []
 
     if leading_plus and units:
-        plus_cx = cur_x + plus_gap / 2.0
-        side_parts.append(_text_el(next(ids), plus_cx, yc + 3.0, "+", fs + 2, face=1))
-        cur_x += plus_gap + gap
+        if row_start_plus:
+            plus_w = max(7.0, text_width("+", fs + 2))
+            lead_gap = max(6.0, min(gap, 8.0))
+            plus_cx = cur_x + plus_w / 2.0
+            side_parts.append(_text_el(next(ids), plus_cx, yc + 3.0, "+", fs + 2, face=1))
+            cur_x += plus_w + lead_gap
+        else:
+            plus_cx = cur_x + plus_gap / 2.0
+            side_parts.append(_text_el(next(ids), plus_cx, yc + 3.0, "+", fs + 2, face=1))
+            cur_x += plus_gap + gap
 
     for idx, u in enumerate(units):
         uname = _format_chem_label(u.name)
@@ -663,7 +685,16 @@ def _layout_side(
             side_parts.append(frag_el)
 
             if uname:
-                t_el = _text_el(next(ids), u_cx, name_y, uname, fs, face=1)
+                t_el = _rich_text_el(
+                    next(ids),
+                    u_cx,
+                    name_y,
+                    uname,
+                    fs,
+                    base_face=1,
+                    formulas=False,
+                    italics=True,
+                )
                 step_parts.append(t_el)
                 side_parts.append(t_el)
 
@@ -683,6 +714,14 @@ def _layout_side(
     return cur_x, side_steps, side_parts
 
 
+@dataclass
+class _VisualRow:
+    items: list[tuple[int, str]]  # (step_idx, mode: "full" | "reactants_only" | "arrow_products")
+    gap: float
+    plus_gap: float
+    arrow_pad: float = 8.0
+
+
 def _step_segment_width(
     st: _DeduplicatedStep,
     arrow_spec: _ArrowSpec,
@@ -691,15 +730,44 @@ def _step_segment_width(
     plus_gap: float,
     *,
     is_row_start: bool,
+    arrow_pad: float = 8.0,
+    part_mode: str = "full",
 ) -> float:
     w = 0.0
-    if st.drawn_reactants:
+    if part_mode in ("full", "reactants_only") and st.drawn_reactants:
         if not is_row_start or st.chained:
-            w += plus_gap + gap
+            if is_row_start and st.chained:
+                plus_w = max(7.0, text_width("+", fs + 2))
+                lead_gap = max(6.0, min(gap, 8.0))
+                w += plus_w + lead_gap
+            else:
+                w += plus_gap + gap
         w += _measure_side(st.drawn_reactants, fs, gap, plus_gap)
-    w += 8.0 + arrow_spec.eff_arrow_len + gap + 8.0
-    w += _measure_side(st.products, fs, gap, plus_gap)
+    if part_mode in ("full", "arrow_products"):
+        w += arrow_pad + arrow_spec.eff_arrow_len + gap + arrow_pad
+        w += _measure_side(st.products, fs, gap, plus_gap)
     return w
+
+
+def _visual_row_width(
+    vrow: _VisualRow,
+    dedup_steps: list[_DeduplicatedStep],
+    arrow_specs: list[_ArrowSpec],
+    fs: float,
+) -> float:
+    total = 0.0
+    for pos, (s_idx, mode) in enumerate(vrow.items):
+        total += _step_segment_width(
+            dedup_steps[s_idx],
+            arrow_specs[s_idx],
+            fs,
+            vrow.gap,
+            vrow.plus_gap,
+            is_row_start=(pos == 0),
+            arrow_pad=vrow.arrow_pad,
+            part_mode=mode,
+        )
+    return max(0.0, total - vrow.gap)
 
 
 def plan_reaction_layout(
@@ -711,6 +779,7 @@ def plan_reaction_layout(
     style: str | StylePreset | None = None,
     font_size: float = 10.0,
     native_labels: bool = True,
+    compact_rows: bool = True,
 ) -> tuple[list[ReactionStep], str, Rect]:
     """规划单步或多步反应方程式在画板上的排版与完整 CDXML 生成。
 
@@ -719,7 +788,7 @@ def plan_reaction_layout(
       - 基线对齐：同行所有化合物下方名称统一在同一水平线基线对齐
       - 留白保护：箭头两端留有 >= 8pt 安全间距，严禁切断穿透结构式
       - 条件规范：试剂居上方，物理条件与收率居下方；超宽自动换行并重算箭头间距
-      - 自动折行：多步超画布宽度时自动折行，保持行间距一致
+      - 自动折行：多步超画布宽度时自动折行，默认紧凑行距与按行自适应行高
     """
     pathway = _as_pathway(scheme)
     if not pathway.steps:
@@ -748,8 +817,8 @@ def plan_reaction_layout(
         for st in dedup_steps
     ]
 
-    # 按可用画布宽度自动折行
-    usable_w = max(220.0, page_w - 48.0)
+    # 按可用画布宽度自动折行（与页面边距 _PAGE_MARGIN 对齐）
+    usable_w = max(220.0, page_w - 2.0 * _PAGE_MARGIN) if page_w >= 300.0 else max(200.0, page_w - 48.0)
     rows: list[list[int]] = []
     cur_row: list[int] = []
     cur_row_w = 0.0
@@ -759,7 +828,7 @@ def plan_reaction_layout(
         seg_w = _step_segment_width(
             st, aspec, fs, pathway.gap, pathway.plus_gap, is_row_start=is_row_start
         )
-        if cur_row and (not st.chained or cur_row_w + seg_w > usable_w):
+        if cur_row and (not st.chained or (cur_row_w + seg_w - pathway.gap) > usable_w):
             rows.append(cur_row)
             cur_row = [idx]
             cur_row_w = _step_segment_width(
@@ -771,62 +840,147 @@ def plan_reaction_layout(
     if cur_row:
         rows.append(cur_row)
 
+    # 宽单步防超宽三级压缩（Tier 1 收窄间距 → Tier 2 收紧条件折行与箭头 → Tier 3 断行）
+    visual_rows: list[_VisualRow] = []
+    for r_indices in rows:
+        vrow = _VisualRow(
+            items=[(s_idx, "full") for s_idx in r_indices],
+            gap=pathway.gap,
+            plus_gap=pathway.plus_gap,
+            arrow_pad=8.0,
+        )
+        if len(vrow.items) == 1 and _visual_row_width(vrow, dedup_steps, arrow_specs, fs) > usable_w:
+            # Tier 1: 收窄水平间距（保持箭头左右 >= 8pt）
+            vrow.gap = min(pathway.gap, 8.0)
+            vrow.plus_gap = min(pathway.plus_gap, 10.0)
+            vrow.arrow_pad = max(0.0, 8.0 - vrow.gap) + 2.0
+
+            if _visual_row_width(vrow, dedup_steps, arrow_specs, fs) > usable_w:
+                # Tier 2: 收紧条件换行宽度与箭头长度
+                s_idx = vrow.items[0][0]
+                st = dedup_steps[s_idx]
+                for cond_w, base_len, min_len, a_margin in (
+                    (76.0, min(pathway.arrow_len, 52.0), 48.0, 16.0),
+                    (60.0, min(pathway.arrow_len, 48.0), 44.0, 14.0),
+                ):
+                    arrow_specs[s_idx] = _prepare_arrow_conditions(
+                        st.reagents_above,
+                        st.conditions_below,
+                        st.yield_text,
+                        st.arrow_type,
+                        fs,
+                        base_len,
+                        max_cond_width=cond_w,
+                        arrow_margin=a_margin,
+                        min_arrow_len=min_len,
+                    )
+                    if _visual_row_width(vrow, dedup_steps, arrow_specs, fs) <= usable_w:
+                        break
+
+            if (
+                _visual_row_width(vrow, dedup_steps, arrow_specs, fs) > usable_w
+                and dedup_steps[vrow.items[0][0]].drawn_reactants
+            ):
+                # Tier 3: 极端宽单步在「反应物 | 箭头」处拆分为两行
+                s_idx = vrow.items[0][0]
+                visual_rows.append(
+                    _VisualRow(
+                        items=[(s_idx, "reactants_only")],
+                        gap=vrow.gap,
+                        plus_gap=vrow.plus_gap,
+                        arrow_pad=vrow.arrow_pad,
+                    )
+                )
+                visual_rows.append(
+                    _VisualRow(
+                        items=[(s_idx, "arrow_products")],
+                        gap=vrow.gap,
+                        plus_gap=vrow.plus_gap,
+                        arrow_pad=vrow.arrow_pad,
+                    )
+                )
+                continue
+
+        visual_rows.append(vrow)
+
     # 计算每行尺寸与纵轴 span
     row_widths: list[float] = []
     row_max_sh: list[float] = []
     row_top_spans: list[float] = []
     row_bot_spans: list[float] = []
 
-    for r_indices in rows:
-        rw = 0.0
+    for vrow in visual_rows:
+        rw = _visual_row_width(vrow, dedup_steps, arrow_specs, fs)
         r_units: list[Unit] = []
         r_top = 0.0
         r_bot = 0.0
-        for pos, s_idx in enumerate(r_indices):
+        for s_idx, mode in vrow.items:
             st = dedup_steps[s_idx]
             aspec = arrow_specs[s_idx]
-            rw += _step_segment_width(
-                st, aspec, fs, pathway.gap, pathway.plus_gap, is_row_start=(pos == 0)
-            )
-            r_units.extend(st.drawn_reactants)
-            r_units.extend(st.products)
-            r_top = max(r_top, aspec.top_req)
-            r_bot = max(r_bot, aspec.bottom_req)
+            if mode in ("full", "reactants_only"):
+                r_units.extend(st.drawn_reactants)
+            if mode in ("full", "arrow_products"):
+                r_units.extend(st.products)
+                r_top = max(r_top, aspec.top_req)
+                r_bot = max(r_bot, aspec.bottom_req)
         max_sh = max((_unit_box(u, fs)[1] for u in r_units), default=40.0)
         row_widths.append(rw)
         row_max_sh.append(max_sh)
         row_top_spans.append(max(max_sh / 2.0 + 8.0, r_top))
         row_bot_spans.append(max(max_sh / 2.0 + 18.0 + fs, r_bot))
 
-    single_row = len(rows) == 1
+    single_row = len(visual_rows) == 1
     max_row_w = max(row_widths)
-    block_origin_x = max(36.0, (page_w - max_row_w) / 2.0)
+    block_origin_x = max(_PAGE_MARGIN, (page_w - max_row_w) / 2.0)
 
     if single_row:
         ycs = [origin_y + row_top_spans[0]]
-    else:
+    elif not compact_rows:
         uniform_top = max(row_top_spans)
         uniform_bot = max(row_bot_spans)
         row_pitch = uniform_top + uniform_bot + 28.0
-        ycs = [origin_y + uniform_top + r_idx * row_pitch for r_idx in range(len(rows))]
+        ycs = [origin_y + uniform_top + r_idx * row_pitch for r_idx in range(len(visual_rows))]
+    else:
+        row_hs = [t + b for t, b in zip(row_top_spans, row_bot_spans)]
+        row_gap = 16.0
+        uniform_top = max(row_top_spans)
+        uniform_bot = max(row_bot_spans)
+        uniform_pitch = uniform_top + uniform_bot + row_gap
+        uniform_bottom = origin_y + uniform_top + (len(visual_rows) - 1) * uniform_pitch + uniform_bot
+        if (max(row_hs) - min(row_hs) <= 12.0) and (uniform_bottom <= page_h - _PAGE_MARGIN):
+            ycs = [origin_y + uniform_top + r_idx * uniform_pitch for r_idx in range(len(visual_rows))]
+        else:
+            def _adaptive_ycs(gap_y: float) -> list[float]:
+                ys = [origin_y + row_top_spans[0]]
+                for i in range(1, len(visual_rows)):
+                    ys.append(ys[-1] + row_bot_spans[i - 1] + gap_y + row_top_spans[i])
+                return ys
+
+            ycs = _adaptive_ycs(row_gap)
+            total_span_bottom = ycs[-1] + row_bot_spans[-1]
+            avail_bottom = page_h - _PAGE_MARGIN
+            if total_span_bottom > avail_bottom:
+                excess = total_span_bottom - avail_bottom
+                shrink = min(6.0, excess / (len(visual_rows) - 1))
+                ycs = _adaptive_ycs(max(10.0, row_gap - shrink))
 
     steps_out: list[ReactionStep] = []
     full_body_parts = [f'<group id="{next(ids)}">']
     max_right = block_origin_x
     max_bottom = origin_y + 40.0
 
-    for r_idx, r_indices in enumerate(rows):
+    for r_idx, vrow in enumerate(visual_rows):
         yc = ycs[r_idx]
         max_sh = row_max_sh[r_idx]
         name_y = yc + max_sh / 2.0 + 14.0 + fs
         cur_x = block_origin_x
 
-        for pos, s_idx in enumerate(r_indices):
+        for pos, (s_idx, mode) in enumerate(vrow.items):
             st = dedup_steps[s_idx]
             aspec = arrow_specs[s_idx]
 
-            # 1. 排布本步反应物（多步未折行且有共反应物时前加 '+'）
-            if st.drawn_reactants:
+            # 1. 排布本步反应物（折行到行首且有共反应物时紧贴左边距排布 '+'）
+            if mode in ("full", "reactants_only") and st.drawn_reactants:
                 cur_x, r_steps, r_parts = _layout_side(
                     st.drawn_reactants,
                     "反应物",
@@ -834,18 +988,24 @@ def plan_reaction_layout(
                     yc,
                     name_y,
                     fs,
-                    pathway.gap,
-                    pathway.plus_gap,
+                    vrow.gap,
+                    vrow.plus_gap,
                     preset,
                     ids,
                     native_labels,
                     leading_plus=st.chained,
+                    row_start_plus=(pos == 0 and st.chained),
                 )
                 steps_out.extend(r_steps)
                 full_body_parts.extend(r_parts)
 
+            if mode == "reactants_only":
+                max_right = max(max_right, cur_x - vrow.gap)
+                max_bottom = max(max_bottom, name_y + (8.0 if compact_rows else 20.0))
+                continue
+
             # 2. 排布反应箭头与条件（箭头两端保留 >= 8pt 安全留白）
-            cur_x += 8.0
+            cur_x += vrow.arrow_pad
             arrow_x0 = cur_x
             arrow_x1 = arrow_x0 + aspec.eff_arrow_len
             arrow_cx = (arrow_x0 + arrow_x1) / 2.0
@@ -882,7 +1042,7 @@ def plan_reaction_layout(
             )
             steps_out.append(ReactionStep("反应箭头与条件", arrow_xml, arrow_rect))
 
-            cur_x = arrow_x1 + pathway.gap + 8.0
+            cur_x = arrow_x1 + vrow.gap + vrow.arrow_pad
 
             # 3. 排布本步产物
             cur_x, p_steps, p_parts = _layout_side(
@@ -892,8 +1052,8 @@ def plan_reaction_layout(
                 yc,
                 name_y,
                 fs,
-                pathway.gap,
-                pathway.plus_gap,
+                vrow.gap,
+                vrow.plus_gap,
                 preset,
                 ids,
                 native_labels,
@@ -901,8 +1061,11 @@ def plan_reaction_layout(
             steps_out.extend(p_steps)
             full_body_parts.extend(p_parts)
 
-            max_right = max(max_right, cur_x)
-            max_bottom = max(max_bottom, name_y + 20.0, arrow_bottom + 8.0)
+            max_right = max(max_right, cur_x - vrow.gap)
+            if compact_rows:
+                max_bottom = max(max_bottom, name_y + 8.0, arrow_bottom + 4.0)
+            else:
+                max_bottom = max(max_bottom, name_y + 20.0, arrow_bottom + 8.0)
 
     full_body_parts.append("</group>")
     total_w = max(120.0, max_right - block_origin_x)
@@ -911,11 +1074,12 @@ def plan_reaction_layout(
     full_cdxml = _wrap_cdxml(
         "".join(full_body_parts),
         preset,
-        full_rect.right + 20.0,
-        full_rect.bottom + 20.0,
+        full_rect.right + _PAGE_MARGIN,
+        full_rect.bottom + _PAGE_MARGIN,
         ids,
         page_w=page_w,
         page_h=page_h,
+        pad=0.0,
     )
     return steps_out, full_cdxml, full_rect
 
@@ -926,9 +1090,14 @@ def build_reaction_cdxml(
     style: str | StylePreset | None = None,
     font_size: float = 10.0,
     native_labels: bool = True,
+    compact_rows: bool = True,
 ) -> tuple[str, Rect]:
     """向下兼容的反应式单块 CDXML 生成器。"""
     _, full_cdxml, rect = plan_reaction_layout(
-        scheme, style=style, font_size=font_size, native_labels=native_labels
+        scheme,
+        style=style,
+        font_size=font_size,
+        native_labels=native_labels,
+        compact_rows=compact_rows,
     )
     return full_cdxml, rect
