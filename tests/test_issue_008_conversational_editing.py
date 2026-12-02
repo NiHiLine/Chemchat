@@ -273,6 +273,98 @@ class TestPatcherEngine(unittest.TestCase):
         self.assertFalse(rep2.needs_confirmation)
         self.assertEqual(rep2.applied, 1)
 
+    def test_replace_fragment_with_real_depict_resolver(self):
+        before_coords = _snapshot_coords(_SAMPLE_CDXML)
+        app = fakecom.FakeApp(preload_cdxml=_SAMPLE_CDXML)
+        sel_xml = app.ActiveDocument.select_ids(["12"])
+
+        edit_ir = EditCanvasIR(
+            operations=[
+                PatchOperationIR(
+                    op="replace_fragment",
+                    new_smiles="Cc1ccccc1",
+                    new_name="Toluene",
+                    new_label="Toluene",
+                )
+            ]
+        )
+        # 不传入 mock resolver，直接走真实 chem2d.depict -> Depiction.mol2d
+        rep = apply_patch_to_cdxml(_SAMPLE_CDXML, edit_ir, selection_cdxml=sel_xml)
+        self.assertEqual(rep.applied, 1)
+        self.assertFalse(rep.needs_confirmation)
+
+        _, body = extract_xml_header(rep.cdxml)
+        root = ET.fromstring(body)
+        t19 = next(t for t in root.iter("t") if t.get("id") == "19")
+        self.assertEqual("".join(t19.itertext()), "Toluene")
+
+        after_coords = _snapshot_coords(rep.cdxml)
+        for untouched_id in ("20", "21", "22", "30", "31", "37"):
+            self.assertEqual(after_coords[untouched_id], before_coords[untouched_id])
+
+    def test_reaction_group_caption_discovery_and_update(self):
+        rxn_cdxml = """<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE CDXML SYSTEM "http://www.cambridgesoft.com/xml/cdxml.dtd" >
+<CDXML CreationProgram="ChemDraw" BoundingBox="0 0 540 720" BondLength="14.4">
+<fonttable><font id="3" charset="iso-8859-1" name="Arial"/></fonttable>
+<page id="10" BoundingBox="0 0 540 720" WidthPages="1" HeightPages="1">
+  <group id="100" BoundingBox="50.00 70.00 350.00 150.00">
+    <fragment id="101" BoundingBox="60.00 80.00 110.00 120.00">
+      <n id="102" p="70.00 90.00"/><n id="103" p="100.00 90.00"/><n id="104" p="85.00 115.00"/>
+      <b id="105" B="102" E="103" Order="1"/><b id="106" B="103" E="104" Order="1"/><b id="107" B="104" E="102" Order="1"/>
+    </fragment>
+    <t id="108" p="85.00 135.00" Justification="Center" WordWrapWidth="80"><s font="3" size="10" face="1">Benzene</s></t>
+    <arrow id="109" BoundingBox="140.00 96.00 220.00 104.00" Head3D="220.00 100.00 0" Tail3D="140.00 100.00 0"/>
+    <t id="110" p="180.00 86.00" Justification="Center" WordWrapWidth="80"><s font="3" size="9" face="0">AlCl3</s></t>
+    <fragment id="111" BoundingBox="250.00 80.00 310.00 120.00">
+      <n id="112" p="260.00 90.00"/><n id="113" p="290.00 90.00"/><n id="114" p="275.00 115.00"/>
+      <b id="115" B="112" E="113" Order="1"/><b id="116" B="113" E="114" Order="1"/><b id="117" B="114" E="112" Order="1"/>
+    </fragment>
+    <t id="118" p="280.00 135.00" Justification="Center" WordWrapWidth="90"><s font="3" size="10" face="1">Acetophenone</s></t>
+  </group>
+</page>
+</CDXML>
+"""
+        objs = inspect_canvas_objects(rxn_cdxml)
+        frags = [o for o in objs if o.kind == "fragment"]
+        self.assertEqual([f.label for f in frags], ["Benzene", "Acetophenone"])
+
+        # 无选区且不指定目标时，应反问确认并列出 Benzene 与 Acetophenone
+        rep_confirm = apply_patch_to_cdxml(
+            rxn_cdxml,
+            EditCanvasIR(operations=[PatchOperationIR(op="replace_fragment", new_smiles="c1ccc2ccccc2c1", new_name="Naphthalene")]),
+            selection_cdxml=None,
+        )
+        self.assertTrue(rep_confirm.needs_confirmation)
+        self.assertEqual(len(rep_confirm.candidates), 2)
+        self.assertIn("Benzene", rep_confirm.confirmation_prompt)
+        self.assertIn("Acetophenone", rep_confirm.confirmation_prompt)
+
+        # 指定 target_id="101" 并传 new_label="Toluene"，只替换第一个片段及对应标题，其余零位移
+        before_coords = _snapshot_coords(rxn_cdxml)
+        rep_ok = apply_patch_to_cdxml(
+            rxn_cdxml,
+            EditCanvasIR(
+                operations=[
+                    PatchOperationIR(
+                        op="replace_fragment",
+                        target_id="101",
+                        new_smiles="Cc1ccccc1",
+                        new_name="Toluene",
+                        new_label="Toluene",
+                    )
+                ]
+            ),
+        )
+        self.assertEqual(rep_ok.applied, 1)
+        _, body = extract_xml_header(rep_ok.cdxml)
+        root = ET.fromstring(body)
+        t108 = next(t for t in root.iter("t") if t.get("id") == "108")
+        self.assertEqual("".join(t108.itertext()), "Toluene")
+        after_coords = _snapshot_coords(rep_ok.cdxml)
+        for untouched_id in ("109", "110", "111", "112", "113", "114", "118"):
+            self.assertEqual(after_coords[untouched_id], before_coords[untouched_id])
+
 
 class TestIRAgentSessionRunner(unittest.TestCase):
     def test_ir_validation_and_plan_extractors(self):

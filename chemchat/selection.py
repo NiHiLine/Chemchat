@@ -159,6 +159,42 @@ def _extract_fragment_semantics(frag: ET.Element) -> tuple[str, list[str]]:
     return smiles, site_order
 
 
+def find_fragment_caption(frag: ET.Element, parent: ET.Element | None) -> ET.Element | None:
+    """定位属于该 <fragment> 的标题 <t> 节点（兼容单分子组及反应式多分子共享组）。"""
+    if parent is None:
+        return None
+    if parent.tag == "group" and len(parent.findall("fragment")) == 1 and not parent.findall("arrow"):
+        for child in parent:
+            if child.tag == "t" and "".join(child.itertext()).strip():
+                return child
+        return None
+    fb = element_bbox(frag)
+    if fb is None:
+        return None
+    best: ET.Element | None = None
+    best_dist = float("inf")
+    for child in parent:
+        if child.tag != "t":
+            continue
+        if not "".join(child.itertext()).strip():
+            continue
+        tp = parse_floats(child.get("p"), 2)
+        if not tp:
+            continue
+        tx, ty = tp[0], tp[1]
+        if (fb.left - 24.0) <= tx <= (fb.right + 24.0) and (fb.bottom - 2.0) <= ty <= (fb.bottom + 48.0):
+            dist = math.hypot(tx - fb.cx, ty - fb.bottom)
+            if dist < best_dist:
+                best_dist = dist
+                best = child
+    return best
+
+
+def _fragment_caption_text(frag: ET.Element, parent: ET.Element | None) -> str:
+    cap = find_fragment_caption(frag, parent)
+    return "".join(cap.itertext()).strip() if cap is not None else ""
+
+
 def _single_mol_group_caption(parent: ET.Element | None) -> str:
     """若 <fragment> 位于仅含单分子的 <group> 内，提取其主标题文本。"""
     if parent is None or parent.tag != "group":
@@ -187,7 +223,7 @@ def _build_selected_object(el: ET.Element, parent_map: dict[ET.Element, ET.Eleme
         if cent is None and bbox is not None:
             cent = (bbox.cx, bbox.cy)
         smiles, site_order = _extract_fragment_semantics(el)
-        label = _single_mol_group_caption(parent)
+        label = _fragment_caption_text(el, parent)
         return SelectedObject(
             id=eid,
             kind="fragment",

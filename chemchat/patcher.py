@@ -16,7 +16,7 @@ import xml.etree.ElementTree as ET
 
 from .cdxml import FONT_ID, _fragment as _render_fragment_xml, _wrap_width
 from .model import BOND_LEN, Mol2D, Rect
-from .selection import _extract_fragment_semantics, _single_mol_group_caption
+from .selection import _extract_fragment_semantics, _fragment_caption_text, find_fragment_caption
 from .style_apply import (
     _fmt,
     _fmt_num,
@@ -97,17 +97,15 @@ def _default_resolve_mol(smiles: str, name: str) -> Mol2D:
     smi = (smiles or "").strip()
     nm = (name or "").strip()
     if smi:
-        mol = depict(smi)
-        if nm:
-            mol.name = nm
-        return mol
+        dep = depict(smi, nm)
+        return dep.mol2d
     if nm:
-        comp = resolve(Compound(query=nm))
+        comp = Compound(query=nm)
+        resolve(comp)
         if not comp.smiles:
             raise ValueError(f"无法解析化合物：{nm}")
-        mol = depict(comp.smiles)
-        mol.name = comp.display or nm
-        return mol
+        dep = depict(comp.smiles, comp.display or nm)
+        return dep.mol2d
     raise ValueError("replace_fragment 缺少 new_smiles 或 new_name")
 
 
@@ -180,7 +178,7 @@ def _describe_element(el: ET.Element, parent_map: dict[ET.Element, ET.Element]) 
     if el.tag == "fragment":
         cent = _fragment_centroid(el) or (bb.cx, bb.cy if bb is not None else 0.0)
         smi, _ = _extract_fragment_semantics(el)
-        cap = _single_mol_group_caption(parent_map.get(el))
+        cap = _fragment_caption_text(el, parent_map.get(el))
         parts = []
         if cap:
             parts.append(cap)
@@ -254,18 +252,18 @@ def _filter_candidates(
         nl = target_name.lower()
         by_cap = [
             el for el in filtered
-            if nl in _single_mol_group_caption(parent_map.get(el)).lower()
+            if nl in _fragment_caption_text(el, parent_map.get(el)).lower()
         ]
         if by_cap:
             filtered = by_cap
         else:
             # 尝试按名称解析 SMILES 匹配
             try:
-                ref_mol = _default_resolve_mol("", target_name)
-                from rdkit import Chem
+                from .compounds import Compound, resolve
 
-                rd_mol = Chem.MolFromSmiles(getattr(ref_mol, "smiles", "") or "")
-                want_smi = Chem.MolToSmiles(rd_mol, isomericSmiles=True) if rd_mol is not None else ""
+                comp = Compound(query=target_name)
+                resolve(comp)
+                want_smi = _canonical_smiles(comp.smiles)
                 if want_smi:
                     filtered = [
                         el for el in filtered
@@ -449,22 +447,21 @@ def _patch_replace_fragment(
     parent = parent_map.get(old_frag)
     if parent is None:
         raise ValueError("无法定位待替换片段的父节点")
+    cap_t = find_fragment_caption(old_frag, parent)
     siblings = list(parent)
     idx = siblings.index(old_frag)
     parent.remove(old_frag)
     parent.insert(idx, new_frag)
 
-    # 若指定了新标签且处于单分子组内，原地更新标题文本
+    # 若指定了新标签且定位到所属标题文本，原地更新标题
     new_lbl = (getattr(op, "new_label", "") or "").strip()
-    if new_lbl and parent.tag == "group" and len(parent.findall("fragment")) == 1 and not parent.findall("arrow"):
-        cap_t = parent.find("t")
-        if cap_t is not None:
-            _update_text_element_in_place(
-                cap_t,
-                new_lbl,
-                format_formulas=False,
-                default_font_size=font_size,
-            )
+    if new_lbl and cap_t is not None:
+        _update_text_element_in_place(
+            cap_t,
+            new_lbl,
+            format_formulas=False,
+            default_font_size=font_size,
+        )
 
     _refresh_parent_group_bbox(parent)
     return str(new_frag.get("id") or "")
