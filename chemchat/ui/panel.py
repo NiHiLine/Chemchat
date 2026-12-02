@@ -204,6 +204,8 @@ class Panel:
         r.bind("<Control-Y>", self._on_ctrl_redo)
         r.bind("<Control-Shift-z>", self._on_ctrl_redo)
         r.bind("<Control-Shift-Z>", self._on_ctrl_redo)
+        r.bind("<Control-h>", self._on_ctrl_history)
+        r.bind("<Control-H>", self._on_ctrl_history)
         r.bind("<Control-l>", lambda e: (self.clear_input(), self.show_message("", "none")))
         r.bind("<Control-L>", lambda e: (self.clear_input(), self.show_message("", "none")))
         self.send_btn = tk.Button(self.body, text="发送 ↗", command=self._on_send, bg=DARK, fg="white",
@@ -321,6 +323,10 @@ class Panel:
         m.add_command(label="复制 SI 汇总表 / 最近消息", command=self._on_copy_last_report)
         m.add_command(label="撤销上一步 (Ctrl+Z)", command=self._on_undo)
         m.add_command(label="重做下一步 (Ctrl+Y)", command=self._on_redo)
+        if self.controller and (self.controller.undo_stack or self.controller.redo_stack):
+            u_cnt = len(self.controller.undo_stack)
+            r_cnt = len(self.controller.redo_stack)
+            m.add_command(label=f"查看操作历史 (撤销 {u_cnt} / 重做 {r_cnt})", command=self._on_show_history)
         m.add_command(label="设置…", command=self.open_settings)
         m.add_command(label="打开输出文件夹", command=self._open_output)
         m.add_command(label="退出", command=self.quit)
@@ -344,6 +350,16 @@ class Panel:
     def _on_ctrl_redo(self, _=None):
         if not self.get_input().strip():
             self._on_redo()
+            return "break"
+        return None
+
+    def _on_show_history(self):
+        if self.controller:
+            self.controller.show_history()
+
+    def _on_ctrl_history(self, _=None):
+        if not self.get_input().strip():
+            self._on_show_history()
             return "break"
         return None
 

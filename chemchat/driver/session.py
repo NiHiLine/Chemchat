@@ -774,6 +774,75 @@ class DrawSession:
         rep.elapsed = time.monotonic() - t0
         return rep
 
+    # ------------------------------------------------------------ 对话式原地差量局部微调
+    def patch_canvas(self, edit_ir, *, resolver=None) -> DrawReport:
+        """导出当前文档，按选区或条件执行差量 DOM Patch；多候选时中止写回并请求确认。"""
+        from ..patcher import apply_patch_to_cdxml
+        from ..style_apply import has_drawable_content
+
+        t0 = time.monotonic()
+        rep = DrawReport(mode="live", kind="edit", expected=0)
+        self._emit("attach")
+        self.port.attach()
+        rep.document = self.port.ensure_document()
+        before = self.port.export_cdxml()
+        if not has_drawable_content(before):
+            rep.warnings.append("当前画布为空，没有可局部修改的对象。")
+            rep.elapsed = time.monotonic() - t0
+            return rep
+
+        sel_xml = None
+        if getattr(edit_ir, "use_selection", True):
+            sel_xml = self.port.get_selection_cdxml()
+
+        patch_rep = apply_patch_to_cdxml(
+            before,
+            edit_ir,
+            selection_cdxml=sel_xml,
+            native_labels=self.native,
+            font_size=self.fs,
+            resolver=resolver,
+        )
+        if patch_rep.needs_confirmation:
+            rep.warnings.extend(patch_rep.warnings)
+            rep.meta = {
+                "needs_confirmation": True,
+                "confirmation_prompt": patch_rep.confirmation_prompt,
+                "candidates": [c.to_dict() for c in patch_rep.candidates],
+                "applied": 0,
+            }
+            rep.elapsed = time.monotonic() - t0
+            return rep
+
+        if patch_rep.applied == 0:
+            rep.warnings.extend(patch_rep.warnings or ["未执行任何局部修改。"])
+            rep.meta = {"applied": 0}
+            rep.elapsed = time.monotonic() - t0
+            return rep
+
+        self.last_snapshot = before
+        rep.snapshot = before
+        rep.backup = self._backup(before)
+        new_bounds = content_bounds(patch_rep.cdxml)
+        if new_bounds is not None:
+            self.port.ensure_page_size(new_bounds.right + MARGIN, new_bounds.bottom + MARGIN)
+        self._emit("fixing")
+        self.port.restore_snapshot(patch_rep.cdxml)
+        self.port.bring_to_front()
+
+        rep.drawn = patch_rep.applied
+        rep.expected = patch_rep.applied
+        rep.warnings.extend(patch_rep.warnings)
+        rep.meta = {
+            "applied": patch_rep.applied,
+            "operations_applied": list(patch_rep.operations_applied),
+            "changed_ids": list(patch_rep.changed_ids),
+            "patched_cdxml": patch_rep.cdxml,
+            "needs_confirmation": False,
+        }
+        rep.elapsed = time.monotonic() - t0
+        return rep
+
     # ------------------------------------------------------------ 备份
     def _backup(self, cdxml: str) -> str | None:
         """操作前备份（ChemDraw 的撤销对 COM 发起的编辑无效）。只在文档里已有内容时才备份。"""
