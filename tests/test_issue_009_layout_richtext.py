@@ -153,6 +153,18 @@ class TestRichTextEngine(unittest.TestCase):
             ("N-methylaniline", [("N", 2), ("-methylaniline", 0)]),
             ("N,N-dimethylformamide", [("N", 2), (",", 0), ("N", 2), ("-dimethylformamide", 0)]),
             ("O-acetylsalicylic acid", [("O", 2), ("-acetylsalicylic acid", 0)]),
+            (
+                "(R)-2-Chloro-N-methyl-N-phenylpropanamide",
+                [
+                    ("(", 0),
+                    ("R", 2),
+                    (")-2-Chloro-", 0),
+                    ("N", 2),
+                    ("-methyl-", 0),
+                    ("N", 2),
+                    ("-phenylpropanamide", 0),
+                ],
+            ),
         ]
         for text, expected in positives:
             self.assertEqual(italicize_descriptors(text), expected, text)
@@ -187,6 +199,7 @@ class TestRichTextEngine(unittest.TestCase):
             "N-H",
             "2-bromo-propene",
             "(s)",
+            "Ph-O-Me",
         ]
         for text in negatives:
             res = rich_runs_detailed(text)
@@ -259,6 +272,36 @@ class TestPublicationLayoutRefinements(unittest.TestCase):
         plus5_x = float(plus_nodes[1].get("p").split()[0])
         self.assertGreater(cf3_left, plus5_x)
         self.assertLessEqual(cf3_left - plus5_x, 14.0)
+
+    def test_amide_two_step_with_long_name_stays_two_rows_and_italicizes_mid_N(self):
+        u_an = _unit("Nc1ccccc1", "Aniline")
+        u_nman = _unit("CNc1ccccc1", "N-Methylaniline")
+        u_acid = _unit("C[C@H](Cl)C(=O)O", "(R)-2-Chloropropanoic acid")
+        u_amide = _unit("C[C@H](Cl)C(=O)N(C)c1ccccc1", "(R)-2-Chloro-N-methyl-N-phenylpropanamide")
+        pw = ReactionPathwayScheme(
+            steps=[
+                ReactionStepSpec([u_an], [u_nman], ["CH3I, K2CO3"], ["DMF, rt"], ""),
+                ReactionStepSpec(
+                    [u_nman, u_acid],
+                    [u_amide],
+                    ["p-TsOH·H2O", "cis-2-butene"],
+                    [],
+                    "",
+                ),
+            ]
+        )
+        steps, xml, rect = plan_reaction_layout(pw, style="ACS 1996")
+        root = ET.fromstring(xml)
+        pg = root.find("page")
+        self.assertEqual(pg.get("WidthPages"), "1")
+        self.assertLessEqual(rect.right, 504.0)
+        arrow_ys = {round(float(a.get("Head3D").split()[1]), 1) for a in root.findall(".//arrow")}
+        self.assertEqual(len(arrow_ys), 2)
+        n_italic_bold = [s for s in root.findall(".//t/s") if s.text == "N" and s.get("face") == "3"]
+        self.assertGreaterEqual(len(n_italic_bold), 3)
+        for i in range(len(steps)):
+            for j in range(i + 1, len(steps)):
+                self.assertEqual(steps[i].target_rect.overlap_area(steps[j].target_rect), 0.0)
 
     def test_wide_single_step_fits_page_width_and_extreme_step_splits(self):
         pw, _ = _fluoxetine_pathway()

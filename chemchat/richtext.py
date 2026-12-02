@@ -113,6 +113,7 @@ _OMP_PREFIX_RE = re.compile(
 )
 _HETERO_LOCANT_RE = re.compile(
     r"(?<![A-Za-z0-9-])(?P<loc>[NO](?:['\u2019])?(?:,[NO](?:['\u2019])?)*)(?=-(?:[A-Za-z]{2,}|\d|[(\[]))"
+    r"|(?<=-)(?P<loc2>[NO](?:['\u2019])?(?:,[NO](?:['\u2019])?)*)(?=-(?:[a-z]{2,}|\d|[(\[]))"
 )
 
 
@@ -395,8 +396,9 @@ def _collect_italic_spans(text: str) -> list[tuple[int, int]]:
     for m in _HETERO_LOCANT_RE.finditer(text):
         if _is_protected(*m.span()):
             continue
-        loc_s = m.start("loc")
-        loc = m.group("loc")
+        grp = "loc" if m.group("loc") is not None else "loc2"
+        loc_s = m.start(grp)
+        loc = m.group(grp)
         for lm in re.finditer(r"[NO]", loc):
             raw_spans.append((loc_s + lm.start(), loc_s + lm.end()))
 

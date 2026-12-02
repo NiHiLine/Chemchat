@@ -599,8 +599,50 @@ def _build_arrow_xml(
     ]
 
 
+def _wrap_compound_name(name: str, fs: float, struct_w: float) -> list[str]:
+    """将超长化合物名称智能折为最多 2 行，缩短单行占据宽度并防止单步超宽错位。"""
+    if not name:
+        return []
+    full_w = text_width(name, fs)
+    if full_w <= max(112.0, struct_w + 18.0):
+        return [name]
+
+    candidates: list[tuple[float, str, str]] = []
+    for idx, ch in enumerate(name):
+        if ch == " ":
+            left = name[:idx].rstrip()
+            right = name[idx + 1 :].lstrip()
+            if len(left) >= 4 and len(right) >= 4:
+                candidates.append((max(text_width(left, fs), text_width(right, fs)), left, right))
+        elif ch == "-":
+            left = name[: idx + 1]
+            right = name[idx + 1 :]
+            if (
+                len(left) >= 6
+                and len(right) >= 6
+                and re.search(r"[A-Za-z]{3,}\)?-$", left)
+            ):
+                candidates.append((max(text_width(left, fs), text_width(right, fs)), left, right))
+
+    if not candidates:
+        return [name]
+    best_w, best_left, best_right = min(candidates, key=lambda c: c[0])
+    if best_w <= full_w - 12.0:
+        return [best_left, best_right]
+    return [name]
+
+
+def _unit_name_lines(u: Unit, fs: float) -> list[str]:
+    uname = _format_chem_label(u.name)
+    if not uname or u.is_placeholder:
+        return []
+    bx0, _, bx1, _ = u.mol.bbox()
+    struct_w = max(1.0, bx1 - bx0)
+    return _wrap_compound_name(uname, fs, struct_w)
+
+
 def _unit_box(u: Unit, fs: float) -> tuple[float, float]:
-    """返回 (comp_w, struct_h)。占位符仅以文本宽度估算。"""
+    """返回 (comp_w, struct_h)。占位符仅以文本宽度估算，长化合物名按折行后最大行宽计算。"""
     uname = _format_chem_label(u.name)
     if u.is_placeholder:
         disp = f"[{uname or 'Placeholder'}]"
@@ -608,7 +650,8 @@ def _unit_box(u: Unit, fs: float) -> tuple[float, float]:
     bx0, by0, bx1, by1 = u.mol.bbox()
     w = max(1.0, bx1 - bx0)
     h = max(1.0, by1 - by0)
-    nw = text_width(uname, fs) if uname else 0.0
+    lines = _wrap_compound_name(uname, fs, w) if uname else []
+    nw = max((text_width(ln, fs) for ln in lines), default=0.0)
     return max(w, nw), h
 
 
@@ -716,12 +759,13 @@ def _layout_side(
             step_parts.append(frag_el)
             side_parts.append(frag_el)
 
-            if uname:
+            name_lines = _wrap_compound_name(uname, fs, struct_w) if uname else []
+            for li, line_txt in enumerate(name_lines):
                 t_el = _rich_text_el(
                     next(ids),
                     u_cx,
-                    name_y,
-                    uname,
+                    name_y + li * (fs + 2.5),
+                    line_txt,
                     fs,
                     base_face=1,
                     formulas=False,
@@ -731,7 +775,8 @@ def _layout_side(
                 side_parts.append(t_el)
 
             step_parts.append("</group>")
-            step_rect = Rect(cur_x, yc - h / 2.0, cur_x + comp_w, name_y + 4.0)
+            last_name_y = name_y + max(0, len(name_lines) - 1) * (fs + 2.5)
+            step_rect = Rect(cur_x, yc - h / 2.0, cur_x + comp_w, last_name_y + 4.0)
             step_xml = _wrap_cdxml(
                 "".join(step_parts), preset, step_rect.width + 20, step_rect.height + 20, ids
             )
@@ -984,8 +1029,10 @@ def plan_reaction_layout(
                 visual_rows[i].prod_min_comp_w = unified_prod_w
 
     # 计算每行尺寸与纵轴 span
+    name_gap = 8.0 if compact_rows else 14.0
     row_widths: list[float] = []
     row_max_sh: list[float] = []
+    row_max_nlines: list[int] = []
     row_top_spans: list[float] = []
     row_bot_spans: list[float] = []
 
@@ -1004,10 +1051,21 @@ def plan_reaction_layout(
                 r_top = max(r_top, aspec.top_req)
                 r_bot = max(r_bot, aspec.bottom_req)
         max_sh = max((_unit_box(u, fs)[1] for u in r_units), default=40.0)
+        max_nlines = max((len(_unit_name_lines(u, fs)) for u in r_units), default=1)
+        max_nlines = max(1, max_nlines)
         row_widths.append(rw)
         row_max_sh.append(max_sh)
-        row_top_spans.append(max(max_sh / 2.0 + 8.0, r_top))
-        row_bot_spans.append(max(max_sh / 2.0 + 18.0 + fs, r_bot))
+        row_max_nlines.append(max_nlines)
+        if compact_rows:
+            row_top_spans.append(max(max_sh / 2.0 + 5.0, r_top))
+            row_bot_spans.append(
+                max(max_sh / 2.0 + name_gap + fs + (max_nlines - 1) * (fs + 2.5) + 4.0, r_bot)
+            )
+        else:
+            row_top_spans.append(max(max_sh / 2.0 + 8.0, r_top))
+            row_bot_spans.append(
+                max(max_sh / 2.0 + 18.0 + fs + (max_nlines - 1) * (fs + 2.5), r_bot)
+            )
 
     single_row = len(visual_rows) == 1
     max_row_w = max(row_widths)
@@ -1022,7 +1080,7 @@ def plan_reaction_layout(
         ycs = [origin_y + uniform_top + r_idx * row_pitch for r_idx in range(len(visual_rows))]
     else:
         row_hs = [t + b for t, b in zip(row_top_spans, row_bot_spans)]
-        row_gap = 16.0
+        row_gap = 12.0
         uniform_top = max(row_top_spans)
         uniform_bot = max(row_bot_spans)
         uniform_pitch = uniform_top + uniform_bot + row_gap
@@ -1041,8 +1099,8 @@ def plan_reaction_layout(
             avail_bottom = page_h - _PAGE_MARGIN
             if total_span_bottom > avail_bottom:
                 excess = total_span_bottom - avail_bottom
-                shrink = min(6.0, excess / (len(visual_rows) - 1))
-                ycs = _adaptive_ycs(max(10.0, row_gap - shrink))
+                shrink = min(4.0, excess / (len(visual_rows) - 1))
+                ycs = _adaptive_ycs(max(8.0, row_gap - shrink))
 
     steps_out: list[ReactionStep] = []
     full_body_parts = [f'<group id="{next(ids)}">']
@@ -1052,7 +1110,9 @@ def plan_reaction_layout(
     for r_idx, vrow in enumerate(visual_rows):
         yc = ycs[r_idx]
         max_sh = row_max_sh[r_idx]
-        name_y = yc + max_sh / 2.0 + 14.0 + fs
+        max_nlines = row_max_nlines[r_idx]
+        name_y = yc + max_sh / 2.0 + name_gap + fs
+        name_tail_y = name_y + (max_nlines - 1) * (fs + 2.5)
         cur_x = block_origin_x
 
         for pos, (s_idx, mode) in enumerate(vrow.items):
@@ -1082,7 +1142,7 @@ def plan_reaction_layout(
 
             if mode == "reactants_only":
                 max_right = max(max_right, cur_x - vrow.gap)
-                max_bottom = max(max_bottom, name_y + (8.0 if compact_rows else 20.0))
+                max_bottom = max(max_bottom, name_tail_y + (6.0 if compact_rows else 20.0))
                 continue
 
             # 2. 排布反应箭头与条件（箭头两端保留 >= 8pt 安全留白；行首无左侧反应物时左缘贴齐 block_origin_x）
@@ -1145,9 +1205,9 @@ def plan_reaction_layout(
 
             max_right = max(max_right, cur_x - vrow.gap)
             if compact_rows:
-                max_bottom = max(max_bottom, name_y + 8.0, arrow_bottom + 4.0)
+                max_bottom = max(max_bottom, name_tail_y + 6.0, arrow_bottom + 4.0)
             else:
-                max_bottom = max(max_bottom, name_y + 20.0, arrow_bottom + 8.0)
+                max_bottom = max(max_bottom, name_tail_y + 20.0, arrow_bottom + 8.0)
 
     full_body_parts.append("</group>")
     total_w = max(120.0, max_right - block_origin_x)
