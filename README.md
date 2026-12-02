@@ -7,7 +7,7 @@
 
 | 部分 | 状态 |
 |---|---|
-| 规划（DeepSeek / 本地模型）、化学解析（PubChem + RDKit）、排版、版面检查、位置修正、读回核对、面板逻辑 | 有 340 项自动测试 |
+| 规划（DeepSeek / 本地模型）、化学解析（本地词典 + PubChem 缓存 + RDKit）、排版、版面检查、位置修正、读回核对、面板逻辑 | 有 351 项自动测试 |
 | 与 ChemDraw 的对话（`driver/com_port.py`） | 已在 **ChemDraw 23.1.1 64-bit** 真实环境验证通过，带仿真假 COM 回归测试 |
 
 **已知教训**：第一份真实诊断报告显示，导出和所有插入都因为一行 `GetIDsOfNames(name)[0]` 失败——真实 pywin32 对单个名字返回
@@ -67,6 +67,9 @@
   - **多格式与 3D 构象导出**：支持将当前选区或全画布导出为 Canonical Isomeric SMILES、InChI、InChIKey、IUPAC 名称、SVG / PNG 图像及 3D 初始构象（MOL / SDF / XYZ，`ETKDGv3` + `MMFF94`/`UFF` 力场优化并严格回检保留 R/S 与 E/Z 立体化学），默认保存至 `%USERPROFILE%\Documents\ChemChat\exports\<时间戳>\`。
 - **催化循环与反应机理模板（Catalytic Cycle Builder）**：
   - 支持 3–8 节点顺/逆时针环形布局（超过 8 节点自动放大半径并提示）、基于最大包围盒与标签的最小安全半径求解、节点级自适应 Trim Angle 防弧形箭头刺入结构、外切支路箭头（进入/离去/双切）与径向外偏移物种标签，支持有机金属配合物化学式文本与 2D 分子结构混排；整套循环单事务原子写入支持单步 `Undo`，离线时自动降级为 `.cdxml` 文件。
+- **化学缩写本地词典与持久化解析缓存**：
+  - 内置常见有机配体（`PPh3`、`dppf`、`XPhos`、`SPhos`、`BINAP` 等）、保护基（`OTf`、`Bpin`、`Boc`、`Fmoc`、`Cbz`、`TBS`、`PMB` 等）、催化剂、碱/缩合/氧化还原试剂（`DIPEA`、`HATU`、`DBU` 等）与溶剂词典，支持大小写与 Unicode 别名归一化，**无需联网即可即时解析**。
+  - PubChem 查询结果自动持久化至 `%APPDATA%\ChemChat\pubchem_cache.json`（支持命中统计、30 天 TTL 过期控制、按条目失效与清空），弱网或二次查询时大幅降低延迟并兼容旧版缓存文件。
 - **实时走不通会降级**：没有 pywin32、没装 ChemDraw、或 ChemDraw 不接受任何插入格式时，
   退回"生成整页 .cdxml 再用 ChemDraw 打开"，并在面板里明确告诉你实际用了哪种方式。
 - **ChemDraw 卡住**（比如停在文字编辑状态或对话框）：超时后会先替你按一下 Esc，
@@ -125,7 +128,7 @@ chemchat/
     styles.json   内置期刊样式预设（ACS 1996、RSC、Wiley、Nature）
   agent.py        DeepSeek 规划（一次提交完整清单或样式规范化指令）
   ir.py           纯 Python 中间表示与参数校验
-  compounds.py    名称 → SMILES 解析（PubChem 并行/反查 + 内置兜底 + 手性校验）
+  compounds.py    名称 → SMILES 解析（本地词典优先 + PubChem 缓存并行/反查 + 内置兜底 + 手性校验）
   prepare.py      清单 → 待画单元（含 2D 立体构型回检）
   placement.py    页面感知的网格排版、版面检查、位置修正量（纯几何）
   driver/
@@ -151,7 +154,7 @@ chemchat/
   selfcheck.py    把 CDXML 读回成分子，与 SMILES 比对
   ui/controller.py  面板逻辑（纯 Python，含 UndoEntry 多步 Undo/Redo、自然语言历史控制与输入历史）；ui/panel.py  Tk 视图
   diagnose.py     真实 ChemDraw 行为诊断
-tests/            340 项测试；fakecom.py 是假 ChemDraw
+tests/            351 项测试；fakecom.py 是假 ChemDraw
 ```
 
 ## 测试
