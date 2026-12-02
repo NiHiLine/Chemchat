@@ -7,7 +7,7 @@
 
 | 部分 | 状态 |
 |---|---|
-| 规划（DeepSeek / 本地模型）、化学解析（PubChem + RDKit）、排版、版面检查、位置修正、读回核对、面板逻辑 | 有 328 项自动测试 |
+| 规划（DeepSeek / 本地模型）、化学解析（PubChem + RDKit）、排版、版面检查、位置修正、读回核对、面板逻辑 | 有 340 项自动测试 |
 | 与 ChemDraw 的对话（`driver/com_port.py`） | 已在 **ChemDraw 23.1.1 64-bit** 真实环境验证通过，带仿真假 COM 回归测试 |
 
 **已知教训**：第一份真实诊断报告显示，导出和所有插入都因为一行 `GetIDsOfNames(name)[0]` 失败——真实 pywin32 对单个名字返回
@@ -51,9 +51,9 @@
 - **本地与保密大模型**：设置中支持配置自定义 API Base URL（如本地 Ollama、vLLM 或第三方中转），也支持通过环境变量 `CHEMCHAT_API_BASE` / `OPENAI_BASE_URL` 注入，本地服务无需 Key。
 - **期刊排版风格预设与一键样式规范化**：
   - 内置 `ACS 1996`（默认）、`RSC`、`Wiley`、`Nature` 四套期刊预设（由 `chemchat/presets/styles.json` 配置驱动，并支持通过 `%APPDATA%\ChemChat\styles.json` 自定义扩展期刊参数）。
-  - 支持一句话对当前选区或全画布执行**原地期刊样式规范化**：统一键长、线宽、粗键宽、字体与字号，自动对化学式下标（如 `CH2Cl2`、`AlCl3`、`BH3·THF`、`(ClCH2CH2COCl)`）及离子电荷上标排版（同时保护 `20 °C`、`2 h`、`88%`、`96% ee`、`2.0 equiv` 与大字号标题），并规整同行垂直居中与箭头安全间距，整次格式化支持单步 `Undo` 完全还原。
+  - 支持一句话对当前选区或全画布执行**原地期刊样式规范化**：统一键长、线宽、粗键宽、字体与字号，自动对化学式下标（如 `CH2Cl2`、`AlCl3`、`BH3·THF`、`(ClCH2CH2COCl)`）、离子电荷上标及 ACS 1996 构型/位次前缀（`(R)`/`(S)`/`(E)`/`(Z)`/`cis-`/`trans-`/`o-`/`m-`/`p-`/`N-`/`O-`）排版与斜体化（同时保护 `20 °C`、`2 h`、`88%`、`96% ee`、`2.0 equiv` 与大字号标题），并规整同行垂直居中与箭头安全间距，整次格式化支持单步 `Undo` 完全还原。
 - **规范化单步与多步化学反应式**：
-  - 支持自然语言生成单步或连续多步反应路线：自动识别中英文化学名/俗名/SMILES、串联去重相邻步骤中间体、分层排布试剂（箭头上方）与溶剂/温度/时间/收率（箭头下方）、支持 5 种反应箭头（单向 `single`、可逆 `equilibrium`、共振 `resonance`、虚线 `dashed`、逆合成 `retrosynthesis`）及超宽自动折行；实时不可用时自动降级为反应式 `.cdxml` 文件。
+  - 支持自然语言生成单步或连续多步反应路线：自动识别中英文化学名/俗名/SMILES、串联去重相邻步骤中间体、分层排布试剂（箭头上方）与溶剂/温度/时间/收率（箭头下方）、支持 5 种反应箭头（单向 `single`、可逆 `equilibrium`、共振 `resonance`、虚线 `dashed`、逆合成 `retrosynthesis`）；默认紧凑行距与按行自适应行高、宽单步自适应压缩、长化合物名称智能双行折行、连续纯箭头列对齐与 `+` 视觉居中对齐，超宽自动折行，实时不可用时自动降级为反应式 `.cdxml` 文件。
 - **选区感知与对话式原地局部微调（Conversational Iterative Editing）**：
   - 可通过 `···` 菜单「读取当前选区」或在提示词中提及选区，自动采集选中对象的 ID、类型、边界框、SMILES（含 `R`/`R1`/`X` 位点）、文本与箭头长度。
   - 支持基于选区或条件定位执行**原地差量局部微调**（非目标对象坐标零位移）：**替换分子片段**（质心锚定对齐、自动匹配原键长并同步更新对应标题）、**原地修改文本**（支持局部子串或整段替换，自动对化学式与电荷应用上下标）以及**缩放反应箭头**（支持倍率/目标长度/增量与居中/固定箭尾/固定箭头三种锚点）；无选区且画布命中多个候选对象时，自动列出编号反问确认，确认前绝不改动画布。
@@ -136,7 +136,8 @@ chemchat/
     payload.py    把单元写成可插入的数据
     winutil.py    找 ChemDraw 窗口、发 Esc、前置（ctypes）
   styles.py       JSON 驱动期刊样式加载器（支持 %APPDATA%\ChemChat\styles.json 扩展）
-  style_apply.py  CDXML DOM 样式规范化引擎（选区/全画布、键长缩放、上下标、行对齐）
+  richtext.py     统一富文本引擎（化学式下标/上标、ACS 1996 构型与位次斜体、预留机理符号）
+  style_apply.py  CDXML DOM 样式规范化引擎（选区/全画布、键长缩放、上下标、斜体、行对齐）
   linter.py       化学合理性自检与确定性安全修复（价键/拓扑/标签/重叠 + 白名单）
   properties.py   SI 理化性质一键标注（Hill 分子式、MW/Exact Mass/HRMS、防重标注与 Markdown 汇总表）
   io_bridge.py    多源化学格式双向打通（SMILES/InChI/CSV/TSV 批量导入、实验段落条件补全、多格式与 3D 导出）
@@ -150,7 +151,7 @@ chemchat/
   selfcheck.py    把 CDXML 读回成分子，与 SMILES 比对
   ui/controller.py  面板逻辑（纯 Python，含 UndoEntry 多步 Undo/Redo、自然语言历史控制与输入历史）；ui/panel.py  Tk 视图
   diagnose.py     真实 ChemDraw 行为诊断
-tests/            328 项测试；fakecom.py 是假 ChemDraw
+tests/            340 项测试；fakecom.py 是假 ChemDraw
 ```
 
 ## 测试
