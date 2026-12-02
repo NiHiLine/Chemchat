@@ -612,6 +612,26 @@ def _unit_box(u: Unit, fs: float) -> tuple[float, float]:
     return max(w, nw), h
 
 
+def _unit_struct_w(u: Unit, fs: float) -> float:
+    """返回分子结构本身宽度（不含名称文字宽度）。"""
+    if u.is_placeholder:
+        return _unit_box(u, fs)[0]
+    bx0, _, bx1, _ = u.mol.bbox()
+    return max(1.0, bx1 - bx0)
+
+
+def _row_start_plus_metrics(u0: Unit, fs: float, gap: float) -> tuple[float, float, float]:
+    """计算折行行首 '+' 的推进宽度、中心偏移与 '+' 字符宽度，使 '+' 紧贴分子结构左缘。"""
+    plus_w = max(7.0, text_width("+", fs + 2))
+    lead_gap = max(6.0, min(gap, 8.0))
+    u0_comp_w, _ = _unit_box(u0, fs)
+    u0_struct_w = _unit_struct_w(u0, fs)
+    u0_left_inset = max(0.0, (u0_comp_w - u0_struct_w) / 2.0)
+    lead_advance = max(0.0, (plus_w + lead_gap) - u0_left_inset)
+    plus_offset_x = lead_advance + u0_left_inset - lead_gap - plus_w / 2.0
+    return lead_advance, plus_offset_x, plus_w
+
+
 def _measure_side(units: list[Unit], fs: float, gap: float, plus_gap: float) -> float:
     """测量反应物或产物一侧的总水平宽度。"""
     total = 0.0
@@ -638,6 +658,7 @@ def _layout_side(
     *,
     leading_plus: bool = False,
     row_start_plus: bool = False,
+    min_comp_w: float | None = None,
 ) -> tuple[float, list[ReactionStep], list[str]]:
     """排布反应物或产物一侧的所有分子、名称与加号，返回 (结束横坐标, 步骤列表, XML 片段列表)。"""
     cur_x = start_x
@@ -646,20 +667,31 @@ def _layout_side(
 
     if leading_plus and units:
         if row_start_plus:
-            plus_w = max(7.0, text_width("+", fs + 2))
-            lead_gap = max(6.0, min(gap, 8.0))
-            plus_cx = cur_x + plus_w / 2.0
+            lead_advance, plus_offset_x, _ = _row_start_plus_metrics(units[0], fs, gap)
+            plus_cx = cur_x + plus_offset_x
             side_parts.append(_text_el(next(ids), plus_cx, yc + 3.0, "+", fs + 2, face=1))
-            cur_x += plus_w + lead_gap
+            cur_x += lead_advance
         else:
             plus_cx = cur_x + plus_gap / 2.0
             side_parts.append(_text_el(next(ids), plus_cx, yc + 3.0, "+", fs + 2, face=1))
             cur_x += plus_gap + gap
 
+    placements: list[tuple[float, float, float, float, float]] = []
+    tmp_x = cur_x
+    for idx, u in enumerate(units):
+        comp_w, h = _unit_box(u, fs)
+        if min_comp_w is not None and len(units) == 1:
+            comp_w = max(comp_w, min_comp_w)
+        struct_w = _unit_struct_w(u, fs)
+        u_cx = tmp_x + comp_w / 2.0
+        placements.append((tmp_x, u_cx, comp_w, struct_w, h))
+        tmp_x += comp_w + gap
+        if idx < len(units) - 1:
+            tmp_x += plus_gap + gap
+
     for idx, u in enumerate(units):
         uname = _format_chem_label(u.name)
-        comp_w, h = _unit_box(u, fs)
-        u_cx = cur_x + comp_w / 2.0
+        cur_x, u_cx, comp_w, struct_w, h = placements[idx]
 
         if u.is_placeholder:
             disp = f"[{uname or 'Placeholder'}]"
@@ -707,7 +739,10 @@ def _layout_side(
 
         cur_x += comp_w + gap
         if idx < len(units) - 1:
-            plus_cx = cur_x + plus_gap / 2.0
+            _, next_u_cx, _, next_struct_w, _ = placements[idx + 1]
+            left_struct_right = u_cx + struct_w / 2.0
+            right_struct_left = next_u_cx - next_struct_w / 2.0
+            plus_cx = (left_struct_right + right_struct_left) / 2.0
             plus_el = _text_el(next(ids), plus_cx, yc + 3.0, "+", fs + 2, face=1)
             side_parts.append(plus_el)
             cur_x += plus_gap + gap
@@ -720,6 +755,7 @@ class _VisualRow:
     gap: float
     plus_gap: float
     arrow_pad: float = 8.0
+    prod_min_comp_w: float | None = None
 
 
 def _step_segment_width(
@@ -732,20 +768,27 @@ def _step_segment_width(
     is_row_start: bool,
     arrow_pad: float = 8.0,
     part_mode: str = "full",
+    prod_min_comp_w: float | None = None,
 ) -> float:
     w = 0.0
-    if part_mode in ("full", "reactants_only") and st.drawn_reactants:
+    has_left_reactants = part_mode in ("full", "reactants_only") and bool(st.drawn_reactants)
+    if has_left_reactants:
         if not is_row_start or st.chained:
             if is_row_start and st.chained:
-                plus_w = max(7.0, text_width("+", fs + 2))
-                lead_gap = max(6.0, min(gap, 8.0))
-                w += plus_w + lead_gap
+                lead_advance, _, _ = _row_start_plus_metrics(st.drawn_reactants[0], fs, gap)
+                w += lead_advance
             else:
                 w += plus_gap + gap
         w += _measure_side(st.drawn_reactants, fs, gap, plus_gap)
     if part_mode in ("full", "arrow_products"):
-        w += arrow_pad + arrow_spec.eff_arrow_len + gap + arrow_pad
-        w += _measure_side(st.products, fs, gap, plus_gap)
+        l_pad = 0.0 if (is_row_start and not has_left_reactants) else arrow_pad
+        w += l_pad + arrow_spec.eff_arrow_len + gap + arrow_pad
+        prod_w = _measure_side(st.products, fs, gap, plus_gap)
+        if prod_min_comp_w is not None and len(st.products) == 1:
+            orig_w, _ = _unit_box(st.products[0], fs)
+            if prod_min_comp_w > orig_w:
+                prod_w += prod_min_comp_w - orig_w
+        w += prod_w
     return w
 
 
@@ -766,6 +809,7 @@ def _visual_row_width(
             is_row_start=(pos == 0),
             arrow_pad=vrow.arrow_pad,
             part_mode=mode,
+            prod_min_comp_w=(vrow.prod_min_comp_w if len(vrow.items) == 1 else None),
         )
     return max(0.0, total - vrow.gap)
 
@@ -903,6 +947,42 @@ def plan_reaction_layout(
 
         visual_rows.append(vrow)
 
+    # 连续纯箭头串联行（如多步无左侧反应物行）统一箭头长度与产物列中心对齐
+    arrow_col_rows = [
+        i
+        for i, vr in enumerate(visual_rows)
+        if len(vr.items) == 1
+        and vr.items[0][1] == "full"
+        and not dedup_steps[vr.items[0][0]].drawn_reactants
+        and len(dedup_steps[vr.items[0][0]].products) == 1
+    ]
+    if len(arrow_col_rows) >= 2:
+        unified_len = max(
+            arrow_specs[visual_rows[i].items[0][0]].eff_arrow_len for i in arrow_col_rows
+        )
+        unified_prod_w = max(
+            _unit_box(dedup_steps[visual_rows[i].items[0][0]].products[0], fs)[0]
+            for i in arrow_col_rows
+        )
+        max_gap_pad = max(
+            visual_rows[i].gap + visual_rows[i].arrow_pad for i in arrow_col_rows
+        )
+        if unified_len + max_gap_pad + unified_prod_w <= usable_w:
+            for i in arrow_col_rows:
+                s_idx = visual_rows[i].items[0][0]
+                old_spec = arrow_specs[s_idx]
+                arrow_specs[s_idx] = _ArrowSpec(
+                    above_lines=old_spec.above_lines,
+                    below_lines=old_spec.below_lines,
+                    eff_arrow_len=unified_len,
+                    arrow_type=old_spec.arrow_type,
+                    shaft_pad=old_spec.shaft_pad,
+                    line_h=old_spec.line_h,
+                    top_req=old_spec.top_req,
+                    bottom_req=old_spec.bottom_req,
+                )
+                visual_rows[i].prod_min_comp_w = unified_prod_w
+
     # 计算每行尺寸与纵轴 span
     row_widths: list[float] = []
     row_max_sh: list[float] = []
@@ -980,7 +1060,8 @@ def plan_reaction_layout(
             aspec = arrow_specs[s_idx]
 
             # 1. 排布本步反应物（折行到行首且有共反应物时紧贴左边距排布 '+'）
-            if mode in ("full", "reactants_only") and st.drawn_reactants:
+            has_left_reactants = mode in ("full", "reactants_only") and bool(st.drawn_reactants)
+            if has_left_reactants:
                 cur_x, r_steps, r_parts = _layout_side(
                     st.drawn_reactants,
                     "反应物",
@@ -1004,8 +1085,8 @@ def plan_reaction_layout(
                 max_bottom = max(max_bottom, name_y + (8.0 if compact_rows else 20.0))
                 continue
 
-            # 2. 排布反应箭头与条件（箭头两端保留 >= 8pt 安全留白）
-            cur_x += vrow.arrow_pad
+            # 2. 排布反应箭头与条件（箭头两端保留 >= 8pt 安全留白；行首无左侧反应物时左缘贴齐 block_origin_x）
+            cur_x += 0.0 if (pos == 0 and not has_left_reactants) else vrow.arrow_pad
             arrow_x0 = cur_x
             arrow_x1 = arrow_x0 + aspec.eff_arrow_len
             arrow_cx = (arrow_x0 + arrow_x1) / 2.0
@@ -1057,6 +1138,7 @@ def plan_reaction_layout(
                 preset,
                 ids,
                 native_labels,
+                min_comp_w=(vrow.prod_min_comp_w if len(vrow.items) == 1 else None),
             )
             steps_out.extend(p_steps)
             full_body_parts.extend(p_parts)

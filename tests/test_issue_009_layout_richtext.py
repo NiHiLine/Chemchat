@@ -218,6 +218,48 @@ class TestPublicationLayoutRefinements(unittest.TestCase):
         s_runs = [s for s in root.findall(".//t/s") if s.text == "S" and s.get("face") == "3"]
         self.assertGreaterEqual(len(s_runs), 4)
 
+    def test_fluoxetine_stacked_arrows_product_columns_and_plus_centering(self):
+        pw, _ = _fluoxetine_pathway()
+        _, xml, _ = plan_reaction_layout(pw, style="ACS 1996")
+        root = ET.fromstring(xml)
+        arrows = root.findall(".//arrow")
+        self.assertEqual(len(arrows), 5)
+
+        # 第 2、3、4 步纯箭头串联行：箭头 Tail3D.x / Head3D.x 完全一致
+        tails_x = [float(arrows[i].get("Tail3D").split()[0]) for i in (1, 2, 3)]
+        heads_x = [float(arrows[i].get("Head3D").split()[0]) for i in (1, 2, 3)]
+        self.assertAlmostEqual(tails_x[0], tails_x[1], places=2)
+        self.assertAlmostEqual(tails_x[1], tails_x[2], places=2)
+        self.assertAlmostEqual(heads_x[0], heads_x[1], places=2)
+        self.assertAlmostEqual(heads_x[1], heads_x[2], places=2)
+
+        # 第 2、3、4 步产物片段中心 X 坐标严格垂直对齐（误差 <= 0.5 pt）
+        frags = root.findall(".//fragment")
+        self.assertEqual(len(frags), 8)
+
+        def _frag_x_bounds(frag_el: ET.Element) -> tuple[float, float, float]:
+            bb = [float(v) for v in frag_el.get("BoundingBox").split()]
+            return bb[0], bb[2], (bb[0] + bb[2]) / 2.0
+
+        mid_cxs = [_frag_x_bounds(frags[i])[2] for i in (3, 4, 5)]
+        self.assertLessEqual(max(mid_cxs) - min(mid_cxs), 0.5)
+
+        # 第 1 行 '+' 居中于 Benzene 与 3-chloropropionyl chloride 实际结构边缘中点（误差 <= 1.0 pt）
+        plus_nodes = [
+            t for t in root.findall(".//t") if t.find("s") is not None and t.find("s").text == "+"
+        ]
+        self.assertEqual(len(plus_nodes), 2)
+        _, bnz_right, _ = _frag_x_bounds(frags[0])
+        chlor_left, _, _ = _frag_x_bounds(frags[1])
+        plus1_x = float(plus_nodes[0].get("p").split()[0])
+        self.assertLessEqual(abs(plus1_x - (bnz_right + chlor_left) / 2.0), 1.0)
+
+        # 第 5 行折行行首 '+' 紧贴 4-chlorobenzotrifluoride 分子结构左缘（间距 <= 14.0 pt 且无重叠）
+        cf3_left, _, _ = _frag_x_bounds(frags[6])
+        plus5_x = float(plus_nodes[1].get("p").split()[0])
+        self.assertGreater(cf3_left, plus5_x)
+        self.assertLessEqual(cf3_left - plus5_x, 14.0)
+
     def test_wide_single_step_fits_page_width_and_extreme_step_splits(self):
         pw, _ = _fluoxetine_pathway()
         single_pw = ReactionPathwayScheme(steps=[pw.steps[0]])
