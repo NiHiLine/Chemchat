@@ -205,9 +205,24 @@ def resolve(c: Compound, use_pubchem: bool = True, prefetched: dict | None = Non
     return c
 
 
+_LOWER_IUPAC_PREFIX_RE = re.compile(
+    r"^(o-|m-|p-|cis-|trans-|tert-|sec-|n-|i-)(.*)$",
+    re.IGNORECASE,
+)
+
+
 def _pretty(name: str) -> str:
-    """英文名首字母大写（water → Water；L-alanine 保持不变）。"""
+    """英文名首字母大写；保留 o-/m-/p-/cis-/trans-/tert-/sec-/n-/i- 小写前缀并大写其后主干首字母。"""
     name = name.strip()
+    m = _LOWER_IUPAC_PREFIX_RE.match(name)
+    if m:
+        prefix = m.group(1).lower()
+        rest = m.group(2)
+        for i, ch in enumerate(rest):
+            if ch.isalpha():
+                rest = rest[:i] + ch.upper() + rest[i + 1 :]
+                break
+        return prefix + rest
     return name[:1].upper() + name[1:]
 
 

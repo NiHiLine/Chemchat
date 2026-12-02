@@ -768,8 +768,9 @@ def _layout_side(
                     line_txt,
                     fs,
                     base_face=1,
-                    formulas=False,
+                    formulas=True,
                     italics=True,
+                    formula_mode="explicit",
                 )
                 step_parts.append(t_el)
                 side_parts.append(t_el)

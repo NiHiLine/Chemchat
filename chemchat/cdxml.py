@@ -124,14 +124,50 @@ def write_cdxml(layout: Layout, native_labels: bool = True, style: str | StylePr
     ids = itertools.count(100)
     body = []
     if layout.title:
-        body.append(_text_el(next(ids), layout.title_cx, layout.title_y, layout.title, fs + 4, face=1))
+        body.append(
+            _rich_text_el(
+                next(ids),
+                layout.title_cx,
+                layout.title_y,
+                layout.title,
+                fs + 4,
+                base_face=1,
+                formulas=True,
+                italics=True,
+                formula_mode="explicit",
+            )
+        )
     for c in layout.cells:
         m = c.mol
         grp = [f'<group id="{next(ids)}">', _fragment(m, c.dx, c.dy, ids, fs, native_labels)]
         if m.name and m.name.strip():
-            grp.append(_text_el(next(ids), c.cx, c.name_y, m.name, fs, face=1))
+            grp.append(
+                _rich_text_el(
+                    next(ids),
+                    c.cx,
+                    c.name_y,
+                    m.name,
+                    fs,
+                    base_face=1,
+                    formulas=True,
+                    italics=True,
+                    formula_mode="explicit",
+                )
+            )
         if m.sub and m.sub.strip() not in ("·", ".", "-", "_"):
-            grp.append(_text_el(next(ids), c.cx, c.sub_y, m.sub.strip(), fs - 1))
+            grp.append(
+                _rich_text_el(
+                    next(ids),
+                    c.cx,
+                    c.sub_y,
+                    m.sub.strip(),
+                    fs - 1,
+                    base_face=0,
+                    formulas=True,
+                    italics=True,
+                    formula_mode="explicit",
+                )
+            )
         if m.formula:
             grp.append(_text_el(next(ids), c.cx, c.formula_y, m.formula, fs - 1, face=96))
         grp.append("</group>")

@@ -165,9 +165,23 @@ class TestRichTextEngine(unittest.TestCase):
                     ("-phenylpropanamide", 0),
                 ],
             ),
+            (
+                'only one stereocenter (C1); "(1R,2S)" not defined',
+                [
+                    ('only one stereocenter (C1); "(1', 0),
+                    ("R", 2),
+                    (",2", 0),
+                    ("S", 2),
+                    (')" not defined', 0),
+                ],
+            ),
         ]
         for text, expected in positives:
             self.assertEqual(italicize_descriptors(text), expected, text)
+
+        from chemchat.compounds import _pretty
+        self.assertEqual(_pretty("p-toluenesulfonic acid monohydrate"), "p-Toluenesulfonic acid monohydrate")
+        self.assertEqual(_pretty("cis-2-butene"), "cis-2-Butene")
 
         # 粗体标题应保留 FACE_BOLD -> face=3 (1 | 2)
         bold_runs = rich_runs("(S)-fluoxetine", base_face=FACE_BOLD, formulas=False, italics=True)
@@ -375,6 +389,34 @@ class TestPublicationLayoutRefinements(unittest.TestCase):
             self.assertTrue(
                 any(s.text == "S" and s.get("face") == "3" for s in root.findall(".//t/s"))
             )
+
+    def test_grid_write_cdxml_renders_richtext_italics_and_subscripts(self):
+        from chemchat.cdxml import build_cdxml
+        from chemchat.compounds import Compound, name_lines
+
+        specs = [
+            ("Cc1ccc(S(=O)(=O)O)cc1.O", "p-TsOH·H2O", "p-toluenesulfonic acid monohydrate"),
+            ("C/C=C\\C", "cis-2-Butene", ""),
+            ("CN(C)C=O", "N,N-Dimethylformamide", "solvent"),
+            ("OC1CCc2ccccc21", "1-Indanol", 'only one stereocenter (C1); "(1R,2S)" not defined'),
+        ]
+        mols = []
+        for smi, disp, sub_q in specs:
+            c = Compound(query=disp, display=disp, sub=sub_q, smiles=smi)
+            n1, n2 = name_lines(c, show_english=False)
+            m = depict(smi, name=n1, sub=n2).mol2d
+            mols.append(m)
+
+        xml, _ = build_cdxml(mols, cols=2, style="ACS 1996")
+        root = ET.fromstring(extract_xml_header(xml)[1])
+        runs = [(s.text, s.get("face")) for s in root.findall(".//t/s")]
+        self.assertIn(("p", "3"), runs)
+        self.assertIn(("2", "33"), runs)
+        self.assertIn(("cis", "3"), runs)
+        self.assertIn(("N", "3"), runs)
+        self.assertIn(("R", "2"), runs)
+        self.assertIn(("S", "2"), runs)
+        self.assertTrue(any(txt == "p" and fc == "2" for txt, fc in runs))
 
 
 class TestCrossModuleCompatibilityMatrix(unittest.TestCase):

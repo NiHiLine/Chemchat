@@ -102,7 +102,7 @@ _CATALYST_SLASH_RE = re.compile(
 
 # ACS 1996 斜体构型与位次正则
 _CIP_PAREN_RE = re.compile(
-    r"(?<![A-Za-z0-9])\((?P<inner>(?:\d*[RSEZ])(?:,\s*\d*[RSEZ])*)\)(?=(?:-|\s|$|[,;.)\]]))"
+    r"(?<![A-Za-z0-9])\((?P<inner>(?:\d*[RSEZ])(?:,\s*\d*[RSEZ])*)\)(?=(?:-|\s|$|[,;.)\]\"'\u201d\u2019]))"
 )
 _CIS_TRANS_RE = re.compile(
     r"(?<![A-Za-z])(?P<prefix>cis|trans)(?=-(?:[A-Za-z0-9(]))",
@@ -465,9 +465,26 @@ def rich_runs_detailed(
     has_italic = False
 
     if formulas:
-        tagged, has_formula = _tokenize_formula_tagged(
+        raw_tagged, has_formula = _tokenize_formula_tagged(
             text, base_face=base_face, formula_mode=formula_mode
         )
+        if not has_formula:
+            tagged = [(text, base_face, False)]
+        else:
+            tagged: list[tuple[str, int, bool]] = []
+            for seg_txt, seg_face, is_f in raw_tagged:
+                if not seg_txt:
+                    continue
+                if (
+                    tagged
+                    and not is_f
+                    and not tagged[-1][2]
+                    and seg_face == base_face
+                    and tagged[-1][1] == base_face
+                ):
+                    tagged[-1] = (tagged[-1][0] + seg_txt, base_face, False)
+                else:
+                    tagged.append((seg_txt, seg_face, is_f))
     else:
         tagged = [(text, base_face, False)]
 
