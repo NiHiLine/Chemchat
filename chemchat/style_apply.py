@@ -17,6 +17,15 @@ import statistics
 import xml.etree.ElementTree as ET
 
 from .model import Rect
+from .richtext import (
+    FACE_BOLD,
+    FACE_PLAIN,
+    formula_body_to_runs,
+    rich_runs_detailed,
+    runs_to_elements,
+    split_formula_token,
+    tokenize_formula,
+)
 from .styles import StylePreset, get_style
 
 STANDARD_CDXML_HEADER = (
@@ -31,40 +40,10 @@ _XML_HEADER_RE = re.compile(
 
 _DRAWABLE_TAGS = frozenset({"group", "fragment", "n", "b", "t", "arrow", "graphic", "curve"})
 
-# 常见非化学式标签前缀（如 Step 1, Scheme 2, Entry 3, Fig. 1）
-_LABEL_PHRASE_RE = re.compile(
-    r"\b(?:Step|Scheme|Entry|Table|Fig\.?|Figure|Compound|Eq\.?|Reaction)\s+\d+[A-Za-z]?\b",
-    re.IGNORECASE,
-)
-
-# 数量/单位/编号类反例（严禁被误判为化学式）
-_NON_FORMULA_TOKEN_RE = re.compile(
-    r"^(?:"
-    r"-?\d+(?:\.\d+)?\s*(?:°C|℃|K|h|hr|hrs|min|s|ms|d|days?|weeks?|%|mol%|wt%|v/v|w/w|equiv|eq|atm|bar|psi|M|mM|µM|uM|nM|mg|g|kg|µg|ug|mL|L|µL|uL|mmol|mol|nm|ppm|ppb|Hz|MHz)\b"
-    r"|\d+(?:\.\d+)?%"
-    r"|\d+[A-Za-z]{1,2}"
-    r"|\d+(?:[,–-]\d+)*-[A-Za-z].*"
-    r"|(?:rt|r\.t\.|reflux|heat|hv|hν|Δ|delta|cat\.|conc\.|dil\.|aq\.|sat\.|anhyd\.|brsm|ee|dr|de)"
-    r")$",
-    re.IGNORECASE,
-)
-
-# 化学式 Token：支持中性分子（含元素/常见有机缩写 + 数字下标，如 CH2Cl2, H2SO4, Et2O, Pd(PPh3)4）
-# 以及带电荷离子（如 Fe3+, Cu2+, SO4^2-, NH4+, OH-, BF4-）
-_CHEM_ELEMENTS_OR_ABBR = (
-    r"(?:He|Li|Be|Ne|Na|Mg|Al|Si|Cl|Ar|Ca|Sc|Ti|Cr|Mn|Fe|Co|Ni|Cu|Zn|Ga|Ge|As|Se|Br|Kr|"
-    r"Rb|Sr|Zr|Nb|Mo|Tc|Ru|Rh|Pd|Ag|Cd|In|Sn|Sb|Te|Xe|Cs|Ba|La|Ce|Pr|Nd|Pm|Sm|Eu|Gd|Tb|Dy|"
-    r"Ho|Er|Tm|Yb|Lu|Hf|Ta|Re|Os|Ir|Pt|Au|Hg|Tl|Pb|Bi|Po|At|Rn|Fr|Ra|Ac|Th|Pa|Np|Pu|"
-    r"i-Pr|n-Pr|n-Bu|s-Bu|t-Bu|iPr|nPr|nBu|sBu|tBu|Me|Et|Pr|Bu|Ph|Ac|Bn|Ts|Tf|Ms|Piv|Ns|Tr|"
-    r"Boc|Fmoc|Cbz|Alloc|TMS|TBS|TBDMS|TIPS|MOM|THP|PMB|Cp|Cy|Mes|acac|cod|dba|dppf|bpy|phen|Ar|"
-    r"[BCNOFPSIWKUVYH])"
-)
-_FORMULA_BODY_RE = re.compile(
-    rf"^(?:{_CHEM_ELEMENTS_OR_ABBR}|\(|\)|\[|\])(?:{_CHEM_ELEMENTS_OR_ABBR}|\d|\(|\)|\[|\]|=)*$"
-)
-_ION_CHARGE_RE = re.compile(
-    r"^(?P<body>.+?)(?:\^(?P<c1>[+-]?\d*[+-])|(?P<c2>\d*[+-]))$"
-)
+# 向后兼容别名（供 patcher.py 等外部调用方复用统一富文本引擎）
+_formula_body_to_runs = formula_body_to_runs
+_split_formula_token = split_formula_token
+_tokenize_with_formulas = tokenize_formula
 
 
 @dataclass
@@ -79,6 +58,7 @@ class StyleApplyReport:
     arrows_adjusted: int = 0
     rows_aligned: int = 0
     warnings: list[str] = field(default_factory=list)
+    descriptors_italicized: int = 0
 
 
 def extract_xml_header(cdxml: str) -> tuple[str, str]:
@@ -420,165 +400,6 @@ def _style_fragment(
     return bool(nodes), old_bbox, new_bbox
 
 
-_SUBSCRIPT_DIGIT_RE = re.compile(r"(?<=[A-Za-z)\]])(\d+)")
-
-
-def _is_wrapped_in_matching_parens(s: str) -> bool:
-    """仅当首尾括号成对包裹整个字符串时返回 True（如 '(ClCH2CH2COCl)' 返回 True，'(CH3)3COK' 返回 False）。"""
-    if len(s) < 2 or s[0] != "(" or s[-1] != ")":
-        return False
-    depth = 0
-    for idx, ch in enumerate(s):
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth == 0 and idx < len(s) - 1:
-                return False
-            if depth < 0:
-                return False
-    return depth == 0
-
-
-def _formula_body_to_runs(body: str) -> list[tuple[str, int]]:
-    """将合法化学式拆分为显式下标 run（下标数字使用 face=32，确保括号内示性式在 ChemDraw 中稳定渲染下标）。"""
-    runs: list[tuple[str, int]] = []
-    pos = 0
-    for m in _SUBSCRIPT_DIGIT_RE.finditer(body):
-        s, e = m.span()
-        if s > pos:
-            runs.append((body[pos:s], 0))
-        runs.append((m.group(1), 32))
-        pos = e
-    if pos < len(body):
-        runs.append((body[pos:], 0))
-    return runs or [(body, 0)]
-
-
-def _split_formula_token(token: str) -> list[tuple[str, int]] | None:
-    """若 token 为合法化学式或离子，返回 [(text, face), ...]；否则返回 None。
-
-    细节防坑 #2：严格排除温度、时间、收率、当量、编号等非化学式文本。
-    """
-    if not token or _NON_FORMULA_TOKEN_RE.match(token):
-        return None
-    if not any(ch.isalpha() for ch in token):
-        return None
-    if token.count("(") != token.count(")") or token.count("[") != token.count("]"):
-        return None
-    # 纯字母或纯数字不按化学式上下标处理
-    if not any(ch.isdigit() for ch in token) and not (token.endswith("+") or token.endswith("-")):
-        return None
-    if re.fullmatch(r"\d+(?:\.\d+)?", token):
-        return None
-
-    m_ion = _ION_CHARGE_RE.match(token)
-    if m_ion:
-        body = m_ion.group("body")
-        charge = m_ion.group("c1") or m_ion.group("c2") or ""
-        if body and charge and _FORMULA_BODY_RE.match(body):
-            # 排除类似 "1+" / "2-" 这类纯数字+符号
-            if any(ch.isalpha() for ch in body):
-                return _formula_body_to_runs(body) + [(charge, 64)]
-        return None
-
-    if any(ch.isdigit() for ch in token) and _FORMULA_BODY_RE.match(token):
-        return _formula_body_to_runs(token)
-    return None
-
-
-def _tokenize_with_formulas(text: str) -> list[tuple[str, int]] | None:
-    """将文本按化学式/普通文本切分为 [(segment, face), ...]。无化学式命中返回 None。"""
-    if not text:
-        return None
-
-    # 先保护 "Step 1" / "Scheme 1" / "Entry 2" 等短语不被拆分误伤
-    protected_spans: list[tuple[int, int]] = [m.span() for m in _LABEL_PHRASE_RE.finditer(text)]
-
-    def _in_protected(start: int, end: int) -> bool:
-        return any(start < pe and end > ps for ps, pe in protected_spans)
-
-    # 匹配带单位组合如 "20 °C"、"2 h"、"1.5 equiv"、"5 mol%" 先整段跳过
-    unit_phrase_re = re.compile(
-        r"-?\d+(?:\.\d+)?\s*(?:(?:°C|℃|mol%|wt%|%)(?![A-Za-z0-9])|(?:h|hr|hrs|min|s|equiv|eq|atm|bar|M|mM|mg|g|mL|L|mmol|mol)\b)",
-        re.IGNORECASE,
-    )
-    unit_spans = [m.span() for m in unit_phrase_re.finditer(text)]
-
-    def _in_unit(start: int, end: int) -> bool:
-        return any(start < ue and end > us for us, ue in unit_spans)
-
-    token_re = re.compile(r"[^\s,;，；/·]+")
-    segments: list[tuple[str, int]] = []
-    pos = 0
-    has_formula = False
-
-    for m in token_re.finditer(text):
-        s, e = m.span()
-        if s > pos:
-            segments.append((text[pos:s], 0))
-        tok = m.group(0)
-        lead_punct = ""
-        trail_punct = ""
-        core = tok
-        core_s, core_e = s, e
-        while core and core[0] in "\"'“‘":
-            lead_punct += core[0]
-            core = core[1:]
-            core_s += 1
-        while core and core[-1] in ".,;:!?\"'”’":
-            trail_punct = core[-1] + trail_punct
-            core = core[:-1]
-            core_e -= 1
-        # 剥离不成对的前后括号，或成对外层括号（如 "(ClCH2CH2COCl)"）
-        while core and core[0] in "([" and core.count(core[0]) > core.count(")" if core[0] == "(" else "]"):
-            lead_punct += core[0]
-            core = core[1:]
-            core_s += 1
-        while core and core[-1] in ")]" and core.count(core[-1]) > core.count("(" if core[-1] == ")" else "["):
-            trail_punct = core[-1] + trail_punct
-            core = core[:-1]
-            core_e -= 1
-        if _is_wrapped_in_matching_parens(core):
-            lead_punct += "("
-            trail_punct = ")" + trail_punct
-            core = core[1:-1]
-            core_s += 1
-            core_e -= 1
-
-        parsed = None
-        if core and not _in_protected(core_s, core_e) and not _in_unit(core_s, core_e):
-            parsed = _split_formula_token(core)
-
-        if parsed is not None:
-            has_formula = True
-            if lead_punct:
-                segments.append((lead_punct, 0))
-            segments.extend(parsed)
-            if trail_punct:
-                segments.append((trail_punct, 0))
-        else:
-            segments.append((tok, 0))
-        pos = e
-
-    if pos < len(text):
-        segments.append((text[pos:], 0))
-
-    if not has_formula:
-        return None
-
-    # 合并相邻同 face 的普通片段
-    merged: list[tuple[str, int]] = []
-    for seg_txt, face in segments:
-        if not seg_txt:
-            continue
-        if merged and merged[-1][1] == face and face == 0:
-            merged[-1] = (merged[-1][0] + seg_txt, 0)
-        else:
-            merged.append((seg_txt, face))
-    return merged
-
-
 def _style_text_element(
     t: ET.Element,
     font_id: str,
@@ -587,15 +408,16 @@ def _style_text_element(
     *,
     is_atom_label: bool,
     format_formulas: bool,
+    format_italics: bool,
     reset_all_text: bool,
-) -> tuple[bool, bool]:
-    """格式化单个 <t> 元素，返回 (是否保留大字号标题, 是否格式化了化学式)。"""
+) -> tuple[bool, bool, bool]:
+    """格式化单个 <t> 元素，返回 (是否保留大字号标题, 是否格式化了化学式, 是否斜体化了构型前缀)。"""
     runs = t.findall("s")
     if is_atom_label:
         for s in runs:
             s.set("font", font_id)
             s.set("size", _fmt_num(target_size))
-        return False, False
+        return False, False, False
 
     max_run_size = 0.0
     for s in runs:
@@ -608,27 +430,40 @@ def _style_text_element(
         # 保护自定义大字号标题（保留字号与内容，仅同步字体名称）
         for s in runs:
             s.set("font", font_id)
-        return True, False
+        return True, False, False
 
     raw_text = "".join(s.text or "" for s in runs) if runs else (t.text or "")
     orig_color = next((s.get("color") for s in runs if s.get("color") is not None), None)
-    if format_formulas and raw_text:
-        tokenized = _tokenize_with_formulas(raw_text)
-        if tokenized is not None:
+    run_faces: list[int] = []
+    for s in runs:
+        try:
+            run_faces.append(int(s.get("face") or "0"))
+        except ValueError:
+            run_faces.append(0)
+    orig_base_face = (
+        FACE_BOLD if run_faces and all(f & FACE_BOLD for f in run_faces) else FACE_PLAIN
+    )
+
+    if (format_formulas or format_italics) and raw_text:
+        res = rich_runs_detailed(
+            raw_text,
+            base_face=orig_base_face,
+            formulas=format_formulas,
+            italics=format_italics,
+            formula_mode="explicit",
+        )
+        if res.has_formula or res.has_italic:
             for s in list(runs):
                 t.remove(s)
             t.text = None
-            for seg_txt, face in tokenized:
-                attrs = {
-                    "font": font_id,
-                    "size": _fmt_num(target_size),
-                    "face": str(face),
-                }
-                if orig_color is not None:
-                    attrs["color"] = orig_color
-                el = ET.SubElement(t, "s", attrs)
-                el.text = seg_txt
-            return False, True
+            runs_to_elements(
+                t,
+                res.runs,
+                font_id,
+                _fmt_num(target_size),
+                color=orig_color,
+            )
+            return False, res.has_formula, res.has_italic
 
     if runs:
         for s in runs:
@@ -642,7 +477,7 @@ def _style_text_element(
             "face": "0",
         })
         el.text = raw_text
-    return False, False
+    return False, False, False
 
 
 def _shift_element(el: ET.Element, dx: float, dy: float) -> None:
@@ -863,6 +698,7 @@ def apply_style_to_cdxml(
     scope: str = "auto",
     align: bool = True,
     format_formulas: bool = True,
+    format_italics: bool = True,
     reset_all_text: bool = False,
     ensure_header: bool = True,
 ) -> StyleApplyReport:
@@ -936,10 +772,11 @@ def apply_style_to_cdxml(
                 for ct in _arrow_attached_texts(container, arrow, targets):
                     cond_texts.add(ct)
 
-    # 4. 格式化文本（原子标签 / 条件文本 / 标题保护 / 化学式上下标）
+    # 4. 格式化文本（原子标签 / 条件文本 / 标题保护 / 化学式上下标 / ACS 斜体构型）
     texts_styled = 0
     formulas_formatted = 0
     titles_preserved = 0
+    descriptors_italicized = 0
     for t in root.iter("t"):
         if t not in targets:
             continue
@@ -951,13 +788,14 @@ def apply_style_to_cdxml(
             target_sz = preset.condition_size
         else:
             target_sz = preset.caption_size
-        kept_title, did_formula = _style_text_element(
+        kept_title, did_formula, did_italic = _style_text_element(
             t,
             font_id,
             target_sz,
             base_caption_size,
             is_atom_label=is_atom_label,
             format_formulas=format_formulas,
+            format_italics=format_italics,
             reset_all_text=reset_all_text,
         )
         texts_styled += 1
@@ -965,6 +803,8 @@ def apply_style_to_cdxml(
             titles_preserved += 1
         if did_formula:
             formulas_formatted += 1
+        if did_italic:
+            descriptors_italicized += 1
 
     # 5. 同行基线对齐与箭头安全留白（覆盖 <page> 与反应式 <group> 容器）
     rows_aligned = 0
@@ -991,4 +831,5 @@ def apply_style_to_cdxml(
         titles_preserved=titles_preserved,
         arrows_adjusted=arrows_adjusted,
         rows_aligned=rows_aligned,
+        descriptors_italicized=descriptors_italicized,
     )
