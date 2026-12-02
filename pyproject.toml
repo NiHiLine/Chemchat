@@ -5,17 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "chemchat"
 version = "1.0.0"
-description = "Natural language AI assistant for desktop ChemDraw"
+description = "Natural-language chemical structure, reaction, scope, and editing assistant for ChemDraw"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "rdkit",
-    'pywin32; sys_platform == "win32"',
-]
-
-[project.optional-dependencies]
-dev = [
-    "ruff",
+    "rdkit>=2024.3.1",
+    "pywin32>=306; sys_platform == 'win32'",
 ]
 
 [project.scripts]
@@ -26,7 +21,3 @@ include = ["chemchat*"]
 
 [tool.setuptools.package-data]
 chemchat = ["presets/*.json"]
-
-[tool.ruff]
-line-length = 120
-target-version = "py310"

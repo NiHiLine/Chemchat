@@ -3,6 +3,12 @@ setlocal EnableExtensions
 cd /d "%~dp0"
 set "PY="
 
+rem 0) Prefer isolated .venv if already created
+if exist ".venv\Scripts\python.exe" (
+  set "PY=.venv\Scripts\python.exe"
+  goto :check_deps
+)
+
 rem 1) py launcher / python / python3 on PATH
 for %%C in (py python python3) do (
   if not defined PY (
@@ -23,6 +29,8 @@ if not defined PY (
   pause
   exit /b 1
 )
+
+:check_deps
 echo Using Python: %PY%
 
 "%PY%" -c "import tkinter" 2>nul
@@ -33,7 +41,12 @@ if errorlevel 1 (
 )
 "%PY%" -c "import rdkit, win32com.client" 2>nul
 if errorlevel 1 (
-  echo Installing dependencies, please wait...
+  if /i not "%PY%"==".venv\Scripts\python.exe" (
+    echo Creating isolated virtual environment .venv...
+    "%PY%" -m venv .venv 2>nul
+    if exist ".venv\Scripts\python.exe" set "PY=.venv\Scripts\python.exe"
+  )
+  echo Installing dependencies into %PY%, please wait...
   "%PY%" -m pip install -r requirements.txt
   if errorlevel 1 (
     echo [ERROR] pip install failed. Check your network and try again.

@@ -10,6 +10,8 @@ import pathlib
 import sys
 import urllib.parse
 
+CONFIG_SCHEMA_VERSION = 1
+
 
 def config_path() -> pathlib.Path:
     base = os.environ.get("APPDATA") or str(pathlib.Path.home())
@@ -80,6 +82,7 @@ def save_config(cfg: dict) -> None:
     p = config_path()
     p.parent.mkdir(parents=True, exist_ok=True)
     out = dict(cfg)
+    out.setdefault("schema_version", CONFIG_SCHEMA_VERSION)
     if isinstance(out.get("api_key"), str) and out["api_key"]:
         out["api_key"] = _protect_secret(out["api_key"])
     p.write_text(json.dumps(out, ensure_ascii=False, indent=1), encoding="utf-8")
