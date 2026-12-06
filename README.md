@@ -7,7 +7,7 @@
 
 | 部分 | 状态 |
 |---|---|
-| 规划（DeepSeek / 本地模型）、化学解析（本地词典 + PubChem 缓存 + RDKit）、排版、版面检查、位置修正、读回核对、面板逻辑 | 有 351 项自动测试 |
+| 规划（DeepSeek / 本地模型）、化学解析（本地词典 + PubChem 缓存 + RDKit）、排版、版面检查、位置修正、读回核对、面板逻辑 | 有 370 项自动测试 |
 | 与 ChemDraw 的对话（`driver/com_port.py`） | 已在 **ChemDraw 23.1.1 64-bit** 真实环境验证通过，带仿真假 COM 回归测试 |
 
 **已知教训**：第一份真实诊断报告显示，导出和所有插入都因为一行 `GetIDsOfNames(name)[0]` 失败——真实 pywin32 对单个名字返回
@@ -145,7 +145,9 @@ app.py / run.bat / diagnose.bat
 chemchat/
   presets/
     styles.json   内置期刊样式预设（ACS 1996、RSC、Wiley、Nature）
-  agent.py        DeepSeek 规划（一次提交完整清单或样式规范化指令）
+  agent.py        云端/本地 LLM 规划（工具调用、<think> 剥离、本地紧凑协议与 JSON 兜底）
+  config.py       多 Profile 配置（schema_version: 2、DPAPI 加密）与 confidential_mode 出网网关
+  probe.py        Ollama / vLLM / LM Studio 本地预设与 /v1/models 模型探测
   ir.py           纯 Python 中间表示与参数校验
   compounds.py    名称 → SMILES 解析（本地词典优先 + PubChem 缓存并行/反查 + 内置兜底 + 手性校验）
   prepare.py      清单 → 待画单元（含 2D 立体构型回检）
@@ -173,7 +175,7 @@ chemchat/
   selfcheck.py    把 CDXML 读回成分子，与 SMILES 比对
   ui/controller.py  面板逻辑（纯 Python，含 UndoEntry 多步 Undo/Redo、自然语言历史控制与输入历史）；ui/panel.py  Tk 视图
   diagnose.py     真实 ChemDraw 行为诊断
-tests/            351 项测试；fakecom.py 是假 ChemDraw
+tests/            370 项测试；fakecom.py 是假 ChemDraw
 ```
 
 ## 测试

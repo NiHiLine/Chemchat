@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### 保密离线模式与本地大模型深度适配
+- **全局保密离线模式（`confidential_mode`）**：支持在设置窗口、多 Profile 或环境变量 `CHEMCHAT_CONFIDENTIAL_MODE=1` 启用全局出网拦截网关，硬阻断 PubChem 等一切公网请求并给出明确中文拦截提示，仅放行本机与局域网私有模型服务；开启后全链路仅使用本地化学词典、持久化缓存与 RDKit 本地计算。
+- **本地大模型深度适配（Ollama / vLLM / LM Studio）**：内置三大本地后端一键预设与 `/v1/models`（兼容 Ollama `/api/tags`）模型列表探测，本地请求自动绕过系统代理并优先 IPv4 回环；支持 `<think>...</think>` 推理块自动剥离、本地紧凑工具协议及非严格 `tools` 模式下的 JSON 文本块兜底解析。
+- **多 Profile 方案切换与私有化指南**：配置文件升级至 `schema_version: 2`（向下兼容 v1），内置「云端模型」与「本地模型（保密）」一键切换、标题栏 `🔒` 保密徽标与分方案 DPAPI 密钥加密；`README.md` 新增「保密科研与离线私有化部署」专节。
+
 ### 化学缩写本地词典与持久化解析缓存
 - **常见有机化学缩写本地词典**：内置覆盖配体（`PPh3`、`dppf`、`XPhos`、`SPhos`、`BINAP` 等）、保护基（`OTf`、`Bpin`、`Boc`、`Fmoc`、`Cbz`、`TBS`、`PMB` 等）、催化剂、碱/缩合/氧化还原试剂（`DIPEA`、`HATU`、`DBU` 等）与常见溶剂的本地词典，支持大小写与 Unicode 别名归一化，命中时零出网即时解析。
 - **PubChem 本地持久化缓存**：解析缓存统一落盘至 `%APPDATA%\ChemChat\pubchem_cache.json`（兼容读取旧版缓存文件），支持命中统计、TTL 过期淘汰、按名称/SMILES 失效与清空控制，降低弱网依赖并加速连续绘制。
