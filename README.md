@@ -83,7 +83,9 @@
    - 在设置窗口勾选「**保密离线模式**」、切换至「**本地保密**」Profile，或设置环境变量 `CHEMCHAT_CONFIDENTIAL_MODE=1` 后，全局出网网关将硬阻断 **PubChem** 名称/反查请求以及一切公网 LLM 端点（含模型列表探测），仅放行本机或局域网私有服务（`localhost`、`127.0.0.1`、`::1`、`*.local` 与内网私有 IP）。
    - 任何模块尝试触发公网请求时都会立即中止并给出明确中文拦截提示；开启期间所有结构解析仅使用**本地化学缩写/配体词典**、**本地持久化缓存（`pubchem_cache.json`）**、**内置氨基酸/常用库**及 **RDKit** 本地计算。
 2. **本地大模型深度适配（Ollama / vLLM / LM Studio）**：
-   - 设置弹窗内置 **Ollama**（`http://localhost:11434/v1`）、**vLLM**（`http://localhost:8000/v1`）、**LM Studio**（`http://localhost:1234/v1`）一键预设按钮，本地部署无需填写 API Key，点击「刷新模型 ⟳」即可自动探测 `/v1/models`（Ollama 同时兼容 `/api/tags`）。
+   - 设置弹窗内置 **Ollama**（`http://127.0.0.1:11434/v1`）、**vLLM**（`http://127.0.0.1:8000/v1`）、**LM Studio**（`http://127.0.0.1:1234/v1`）一键预设按钮，本地/局域网请求自动绕过系统代理并优先 IPv4 回环（避免开启代理或禁用 IPv6 时的 `localhost` 冲突）；本地部署无需填写 API Key，点击「刷新模型 ⟳」即可自动探测 `/v1/models`（Ollama 同时兼容 `/api/tags`）。
+   - 使用前请先启动本地推理后台服务（例如运行 Ollama 桌面版或 `ollama serve`），无需预先手动进入 `ollama run` 交互对话——ChemChat 发送请求时会自动按需拉起对应模型。
+   - **本地模型规格建议**：ChemChat 需要模型理解化学名称/SMILES 并输出结构化工具调用 JSON，最低建议使用 **7B–8B（Q4 量化，约 5–6 GB 显存）** 的现代工具调用/指令微调模型（如 `qwen2.5:7b`、`qwen2.5-coder:7b`、`qwen3:8b`）；8 GB 显存或 16 GB+ 内存推荐 7B–14B，16 GB+ 显存推荐 14B–32B 以获得更稳定的化学反应与复杂命名准确率（过小的 1B–3B 模型容易出现 JSON 格式或化学结构幻觉）。
    - 自动剥离 DeepSeek-R1、QwQ、Qwen3 等本地推理模型输出的 `<think>...</think>` / `<thinking>...</thinking>` 思考块，避免干扰画布输出或面板提示。
    - 对未开启原生 Function Calling 或不支持 `tools` 请求参数的本地模型/服务，自动降级为提示词 JSON 协议，并从 `<tool_call>...</tool_call>`、Markdown 代码块或正文中兜底解析工具调用，完整驱动 12 项核心绘图与编辑能力。
 3. **多 Profile 快速切换与配置兼容（`schema_version: 2`）**：

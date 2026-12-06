@@ -5,15 +5,21 @@ import time
 import urllib.error
 import urllib.request
 
-from .config import ConfidentialModeError, assert_outbound_allowed, is_local_url
+from .config import (
+    ConfidentialModeError,
+    assert_outbound_allowed,
+    is_connection_refused_error,
+    is_local_url,
+    open_url,
+)
 
 # 常用兼容 API 地址预设
 API_BASE_PRESETS: list[tuple[str, str]] = [
     ("https://api.deepseek.com", "DeepSeek 官方"),
     ("https://api.siliconflow.cn", "SiliconFlow (硅基流动)"),
-    ("http://localhost:11434/v1", "Ollama (本地)"),
-    ("http://localhost:8000/v1", "vLLM (本地)"),
-    ("http://localhost:1234/v1", "LM Studio (本地)"),
+    ("http://127.0.0.1:11434/v1", "Ollama (本地)"),
+    ("http://127.0.0.1:8000/v1", "vLLM (本地)"),
+    ("http://127.0.0.1:1234/v1", "LM Studio (本地)"),
     ("https://api.openai.com", "OpenAI 官方"),
 ]
 
@@ -21,19 +27,19 @@ API_BASE_PRESETS: list[tuple[str, str]] = [
 LOCAL_LLM_PRESETS: dict[str, dict] = {
     "ollama": {
         "label": "Ollama (本机 :11434)",
-        "api_base": "http://localhost:11434/v1",
+        "api_base": "http://127.0.0.1:11434/v1",
         "default_model": "qwen2.5-coder:latest",
         "confidential_mode": True,
     },
     "vllm": {
         "label": "vLLM (本机 :8000)",
-        "api_base": "http://localhost:8000/v1",
+        "api_base": "http://127.0.0.1:8000/v1",
         "default_model": "Qwen/Qwen2.5-Coder-32B-Instruct",
         "confidential_mode": True,
     },
     "lmstudio": {
         "label": "LM Studio (本机 :1234)",
-        "api_base": "http://localhost:1234/v1",
+        "api_base": "http://127.0.0.1:1234/v1",
         "default_model": "qwen2.5-coder-7b-instruct",
         "confidential_mode": True,
     },
@@ -154,7 +160,7 @@ def probe_models(
     for url in candidates:
         try:
             req = urllib.request.Request(url, headers=headers, method="GET")
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with open_url(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             models = _extract_model_ids(data)
             if models:
@@ -172,6 +178,10 @@ def probe_models(
             continue
 
     if last_err:
+        if is_local_url(base) and is_connection_refused_error(last_err):
+            if provider == "ollama":
+                raise RuntimeError("未检测到运行中的 Ollama 服务：请先启动 Ollama（或执行 ollama serve）后再试。")
+            raise RuntimeError(f"本地模型服务未启动（{base} 拒绝连接），请先启动对应本地推理服务后再试。")
         raise RuntimeError(f"无法获取模型列表：{last_err}")
     raise RuntimeError("服务未返回任何可用模型")
 

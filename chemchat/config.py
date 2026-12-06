@@ -11,7 +11,11 @@ import os
 import pathlib
 import sys
 import threading
+import urllib.error
 import urllib.parse
+import urllib.request
+
+_STDLIB_URLOPEN = urllib.request.urlopen
 
 CONFIG_SCHEMA_VERSION = 2
 PUBCHEM_CACHE_ENV = "CHEMCHAT_PUBCHEM_CACHE"
@@ -38,7 +42,7 @@ DEFAULT_PROFILES: dict[str, dict] = {
         "confidential_mode": False,
     },
     DEFAULT_PROFILE_LOCAL: {
-        "api_base": "http://localhost:11434/v1",
+        "api_base": "http://127.0.0.1:11434/v1",
         "model": "qwen2.5-coder:latest",
         "style": "ACS 1996",
         "native_labels": True,
@@ -384,4 +388,75 @@ def is_local_url(url: str | None) -> bool:
         return bool(ip.is_loopback or ip.is_private or ip.is_link_local)
     except ValueError:
         return False
+
+
+def _localhost_to_ipv4(url: str) -> str | None:
+    """将 localhost URL 转为 IPv4 127.0.0.1（规避禁用 IPv6 时 ::1 连接拒绝或超时）。"""
+    parsed = urllib.parse.urlparse(url)
+    if (parsed.hostname or "").strip().lower() != "localhost":
+        return None
+    port = f":{parsed.port}" if parsed.port else ""
+    userinfo = ""
+    if parsed.username:
+        userinfo = parsed.username
+        if parsed.password:
+            userinfo += f":{parsed.password}"
+        userinfo += "@"
+    return urllib.parse.urlunparse(parsed._replace(netloc=f"{userinfo}127.0.0.1{port}"))
+
+
+def _clone_request_with_url(req_or_url, new_url: str):
+    if isinstance(req_or_url, urllib.request.Request):
+        return urllib.request.Request(
+            new_url,
+            data=req_or_url.data,
+            headers=dict(req_or_url.header_items()),
+            method=req_or_url.get_method(),
+        )
+    return new_url
+
+
+def open_url(req_or_url, *, timeout: float, bypass_proxy: bool | None = None):
+    """统一 HTTP 打开器：本机/局域网地址默认绕过系统代理，并在 localhost 失败时回退 127.0.0.1。"""
+    url_str = req_or_url.full_url if isinstance(req_or_url, urllib.request.Request) else str(req_or_url)
+    should_bypass = is_local_url(url_str) if bypass_proxy is None else bool(bypass_proxy)
+
+    if urllib.request.urlopen is not _STDLIB_URLOPEN:
+        return urllib.request.urlopen(req_or_url, timeout=timeout)
+
+    if not should_bypass:
+        return urllib.request.urlopen(req_or_url, timeout=timeout)
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        return opener.open(req_or_url, timeout=timeout)
+    except urllib.error.HTTPError:
+        raise
+    except (urllib.error.URLError, ConnectionError, TimeoutError, OSError):
+        ipv4_url = _localhost_to_ipv4(url_str)
+        if not ipv4_url:
+            raise
+        return opener.open(_clone_request_with_url(req_or_url, ipv4_url), timeout=timeout)
+
+
+def is_connection_refused_error(err: BaseException) -> bool:
+    """判断异常是否为目标端口未监听导致的连接被拒绝（WinError 10061 / ECONNREFUSED）。"""
+    cur: BaseException | None = err
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, ConnectionRefusedError):
+            return True
+        if getattr(cur, "errno", None) in (10061, 111, 61):
+            return True
+        msg = str(cur).lower()
+        if "10061" in msg or "积极拒绝" in msg or "connection refused" in msg:
+            return True
+        reason = getattr(cur, "reason", None)
+        if isinstance(reason, BaseException):
+            cur = reason
+            continue
+        cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+    return False
+
 

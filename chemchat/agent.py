@@ -16,7 +16,9 @@ from .config import (
     assert_outbound_allowed,
     confidential_scope,
     is_confidential_mode,
+    is_connection_refused_error,
     is_local_url,
+    open_url,
 )
 from .data import PRESETS
 from .options import RenderOptions
@@ -571,7 +573,7 @@ def chat(messages, api_key: str, model: str = DEFAULT_MODEL, tools=None, timeout
     last = None
     for attempt in range(2):                                   # 网络抖动重试一次
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with open_url(req, timeout=timeout) as r:
                 return json.load(r)
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8", "replace")
@@ -594,6 +596,12 @@ def chat(messages, api_key: str, model: str = DEFAULT_MODEL, tools=None, timeout
         except (urllib.error.URLError, socket.timeout, ConnectionError, TimeoutError) as e:
             last = e
             time.sleep(1.5)
+    if is_local and last is not None and is_connection_refused_error(last):
+        if "11434" in url or "ollama" in url.lower():
+            raise LLMError(
+                f"本地 Ollama 服务未启动（无法连接 {url}）。请先运行 Ollama 桌面程序或执行 `ollama serve`，再在 ChemChat 发送请求。"
+            )
+        raise LLMError(f"本地大模型服务未启动（无法连接 {url}）。请先启动 Ollama / vLLM / LM Studio 后重试。")
     raise LLMError(f"无法连接大模型服务 {url}（{last}）。请检查网络/本地模型设置后重试。")
 
 

@@ -78,7 +78,7 @@ class TestConfigV2AndProfiles(unittest.TestCase):
                 local_cfg = config.switch_profile(cfg, config.DEFAULT_PROFILE_LOCAL)
                 self.assertEqual(local_cfg["active_profile"], config.DEFAULT_PROFILE_LOCAL)
                 self.assertTrue(local_cfg["confidential_mode"])
-                self.assertEqual(local_cfg["api_base"], "http://localhost:11434/v1")
+                self.assertEqual(local_cfg["api_base"], "http://127.0.0.1:11434/v1")
                 self.assertNotIn("api_key", local_cfg)  # 不泄露云端 Key 到顶层
 
                 # 自定义局域网 vLLM Profile 并落盘加密
@@ -346,6 +346,49 @@ class TestLocalLLMDeepAdaptation(unittest.TestCase):
         self.assertEqual(out["plan"]["compounds"][0]["name"], "benzene")
         self.assertNotIn("<think>", out["text"])
 
+    def test_open_url_bypasses_proxy_and_falls_back_from_localhost_to_ipv4(self):
+        opened_urls: list[str] = []
+        built_handlers: list[object] = []
+
+        class FakeOpener:
+            def open(self, req_or_url, timeout=None):
+                u = req_or_url.full_url if isinstance(req_or_url, urllib.request.Request) else str(req_or_url)
+                opened_urls.append(u)
+                if "localhost" in u:
+                    raise urllib.error.URLError(ConnectionRefusedError(10061, "Connection refused"))
+                return io.BytesIO(b'{"ok": true}')
+
+        def fake_build_opener(*handlers):
+            built_handlers.extend(handlers)
+            return FakeOpener()
+
+        with patch("urllib.request.build_opener", side_effect=fake_build_opener):
+            req = urllib.request.Request("http://localhost:11434/v1/models", method="GET")
+            with config.open_url(req, timeout=3.0) as resp:
+                self.assertEqual(json.loads(resp.read().decode("utf-8")), {"ok": True})
+
+        self.assertTrue(any(isinstance(h, urllib.request.ProxyHandler) and h.proxies == {} for h in built_handlers))
+        self.assertEqual(opened_urls, ["http://localhost:11434/v1/models", "http://127.0.0.1:11434/v1/models"])
+
+    def test_connection_refused_gives_clear_ollama_startup_guidance(self):
+        refused = urllib.error.URLError(ConnectionRefusedError(10061, "由于目标计算机积极拒绝，无法连接。"))
+        with patch("urllib.request.urlopen", side_effect=refused):
+            with self.assertRaises(RuntimeError) as e_probe:
+                probe.probe_models("http://127.0.0.1:11434/v1", confidential=True)
+            self.assertIn("Ollama", str(e_probe.exception))
+            self.assertIn("未检测到运行中", str(e_probe.exception))
+
+        with patch("urllib.request.urlopen", side_effect=refused), patch("time.sleep", return_value=None):
+            with self.assertRaises(agent.LLMError) as e_chat:
+                agent.chat(
+                    [{"role": "user", "content": "hi"}],
+                    api_key="",
+                    api_base="http://127.0.0.1:11434/v1",
+                    confidential=True,
+                )
+            self.assertIn("本地 Ollama 服务未启动", str(e_chat.exception))
+            self.assertIn("ollama serve", str(e_chat.exception))
+
 
 class TestOfflineEndToEndAndUIIntegration(unittest.TestCase):
     def tearDown(self):
@@ -456,10 +499,10 @@ class TestOfflineEndToEndAndUIIntegration(unittest.TestCase):
             # 设置弹窗一键预设按钮（LM Studio）与保存联动
             dlg = panel_mod.SettingsDialog(p)
             dlg.apply_local_preset("lmstudio")
-            self.assertEqual(dlg.var_base.get(), "http://localhost:1234/v1")
+            self.assertEqual(dlg.var_base.get(), "http://127.0.0.1:1234/v1")
             self.assertTrue(dlg.var_confidential.get())
             dlg.save()
-            self.assertEqual(ctrl.api_base, "http://localhost:1234/v1")
+            self.assertEqual(ctrl.api_base, "http://127.0.0.1:1234/v1")
             self.assertTrue(ctrl.confidential_mode)
             self.assertTrue(persisted[-1]["confidential_mode"])
         finally:
