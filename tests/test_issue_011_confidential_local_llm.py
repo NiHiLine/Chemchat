@@ -543,8 +543,19 @@ class TestLocalLLMDeepAdaptation(unittest.TestCase):
         # 3. compounds / operations 单对象与字符串化 JSON 归一化
         norm_cmp = agent.normalize_tool_args("draw", {"compounds": '{"name": "benzene"}'})
         self.assertEqual(norm_cmp["compounds"], [{"name": "benzene"}])
-        norm_edit = agent.normalize_tool_args("edit_canvas", {"operations": {"op": "resize_arrow", "scale": 1.3}})
-        self.assertEqual(norm_edit["operations"], [{"op": "resize_arrow", "scale": 1.3}])
+        norm_edit = agent.normalize_tool_args(
+            "edit_canvas",
+            {
+                "operations": [
+                    {"op": "replace_fragment", "target_id": "fragment#302", "new_name": "toluene"},
+                    {"op": "update_text", "target_id": "text#45", "new_text": "80 °C"},
+                    {"op": "resize_arrow", "target_id": "#12", "scale": 1.3},
+                ]
+            },
+        )
+        self.assertEqual([op["target_id"] for op in norm_edit["operations"]], ["302", "45", "12"])
+        norm_single_edit = agent.normalize_tool_args("edit_canvas", {"operations": {"op": "resize_arrow", "scale": 1.3}})
+        self.assertEqual(norm_single_edit["operations"], [{"op": "resize_arrow", "scale": 1.3}])
 
     def test_plan_draw_self_heals_unrescuable_invalid_smiles(self):
         # 未知自定义分子第一次提交非法 SMILES -> 返回工具错误给模型自愈 -> 第二轮修正后成功提交

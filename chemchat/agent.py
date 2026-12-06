@@ -647,6 +647,9 @@ def _as_str_list(val):
     return val
 
 
+_TARGET_ID_PREFIX_RE = re.compile(r"^(?:fragment|text|arrow|group|object)?\s*#", re.IGNORECASE)
+
+
 def normalize_tool_args(name: str, args: dict, request: str = "") -> dict:
     """对本地小模型常见的工具参数畸变（单对象替代数组、JSON 字符串化、误填 preset 等）做安全归一化。"""
     if not isinstance(args, dict):
@@ -700,6 +703,16 @@ def normalize_tool_args(name: str, args: dict, request: str = "") -> dict:
     elif name == "edit_canvas":
         if isinstance(out.get("operations"), dict):
             out["operations"] = [out["operations"]]
+        if isinstance(out.get("operations"), list):
+            norm_ops = []
+            for op in out["operations"]:
+                if isinstance(op, dict) and op.get("target_id") is not None:
+                    op_copy = dict(op)
+                    op_copy["target_id"] = _TARGET_ID_PREFIX_RE.sub("", str(op_copy["target_id"]).strip()).strip()
+                    norm_ops.append(op_copy)
+                else:
+                    norm_ops.append(op)
+            out["operations"] = norm_ops
     return out
 
 
