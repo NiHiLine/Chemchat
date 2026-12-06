@@ -14,6 +14,7 @@ import io
 import json
 import os
 import pathlib
+import socket
 import sys
 import tempfile
 import unittest
@@ -388,6 +389,64 @@ class TestLocalLLMDeepAdaptation(unittest.TestCase):
                 )
             self.assertIn("本地 Ollama 服务未启动", str(e_chat.exception))
             self.assertIn("ollama serve", str(e_chat.exception))
+
+    def test_local_compact_prompt_and_tools_fit_4k_context(self):
+        full_tools = agent._tools_openai()
+        compact_tools = agent._tools_openai(compact=True)
+        full_chars = len(agent.SYSTEM) + len(json.dumps(full_tools, ensure_ascii=False))
+        compact_chars = len(agent.LOCAL_SYSTEM) + len(json.dumps(compact_tools, ensure_ascii=False))
+        self.assertLess(compact_chars, 9500)
+        self.assertLess(compact_chars * 2, full_chars)
+
+        # 全部 12 个工具名及顶层参数键完整保留
+        self.assertEqual([t["function"]["name"] for t in compact_tools], [t["function"]["name"] for t in full_tools])
+        for full_t, comp_t in zip(full_tools, compact_tools):
+            self.assertEqual(
+                set(comp_t["function"]["parameters"].get("properties", {})),
+                set(full_t["function"]["parameters"].get("properties", {})),
+            )
+
+        # 本地端点使用 LOCAL_SYSTEM，云端端点仍用完整 SYSTEM
+        seen_local: list[list[dict]] = []
+        seen_cloud: list[list[dict]] = []
+        draw_resp = {
+            "choices": [{"message": {"content": "", "tool_calls": [{"id": "1", "type": "function", "function": {"name": "draw", "arguments": '{"compounds": [{"name": "water"}]}'}}]}}]
+        }
+        agent.plan(
+            "画水",
+            api_key="",
+            api_base="http://127.0.0.1:11434/v1",
+            chat_fn=lambda msgs, k, m, tls: (seen_local.append(list(msgs)), draw_resp)[1],
+        )
+        agent.plan(
+            "画水",
+            api_key="sk-cloud",
+            api_base="",
+            chat_fn=lambda msgs, k, m, tls: (seen_cloud.append(list(msgs)), draw_resp)[1],
+        )
+        self.assertTrue(seen_local[0][0]["content"].startswith(agent.LOCAL_SYSTEM))
+        self.assertTrue(seen_cloud[0][0]["content"].startswith(agent.SYSTEM))
+
+    def test_local_timeout_fails_fast_without_double_retry(self):
+        calls = 0
+
+        def fake_urlopen(req, timeout=None):
+            nonlocal calls
+            calls += 1
+            raise socket.timeout("timed out")
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            with self.assertRaises(agent.LLMError) as ctx:
+                agent.chat(
+                    [{"role": "user", "content": "画苯"}],
+                    api_key="",
+                    api_base="http://127.0.0.1:11434/v1",
+                    timeout=30.0,
+                    confidential=True,
+                )
+        self.assertEqual(calls, 1)
+        self.assertIn("响应超时", str(ctx.exception))
+        self.assertIn("7B/8B", str(ctx.exception))
 
 
 class TestOfflineEndToEndAndUIIntegration(unittest.TestCase):

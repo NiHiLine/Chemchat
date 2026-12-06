@@ -318,6 +318,12 @@ SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用�
    - 当用户用自然语言要求撤销/撤回/回退 N 步、重做 N 步或查看操作历史时，调用 history_control 工具。
 16. 需要时先 lookup_compound 确认，然后调用一次 draw、format_style、generate_scope、lint_chemistry、annotate_properties、import_structures、export_structures、draw_catalytic_cycle、edit_canvas 或 history_control 提交，不要做别的。回复用纯文本。"""
 
+LOCAL_SYSTEM = """你是 ChemChat，直接把用户需求转换成 ChemDraw 工具调用，一次做对：
+1. 绘图优先调用 draw（compounds/reaction_steps/preset）；常见反应选小巧经典示范，无机酸碱/气体/小分子试剂写入 reaction_steps.reagents_above，勿重复放入 reactants。
+2. 化合物必须提供可读英文名 name 或中文 label，严禁把原始 SMILES 当作 name/label；新写 SMILES 先用 check_smiles 校验。未要求分子式时 show_formula=false，未要求列数时不填 columns。
+3. 专项工具按需直调：format_style（期刊样式）、generate_scope（底物拓展表）、lint_chemistry（自检/修复）、annotate_properties（SI 性质）、import_structures（批量导入/实验段）、export_structures（多格式/3D 导出）、draw_catalytic_cycle（催化循环）、edit_canvas（选中或局部微调）、history_control（撤销/重做/历史）。
+4. 仅调用一次终端工具提交，纯文本简短回复。"""
+
 
 class LLMError(Exception):
     """面向用户的错误信息（中文）。"""
@@ -540,9 +546,52 @@ def _explain_http(code: int, body: str) -> str:
     return f"{hint}（HTTP {code}{'：' + detail if detail else ''}）"
 
 
-def _tools_openai(tools=None):
-    return [{"type": "function", "function": {"name": t["name"], "description": t["description"],
-                                              "parameters": t["input_schema"]}} for t in (tools or TOOLS)]
+def _short_desc(text: str, max_len: int = 18) -> str:
+    s = (text or "").strip().splitlines()[0].strip()
+    for sep in ("。", "；", "（"):
+        if sep in s:
+            head = s.split(sep, 1)[0].strip()
+            if head:
+                s = head
+    return s[:max_len].rstrip("，,、:：")
+
+
+def _compact_schema(node: object, _depth: int = 0) -> object:
+    if isinstance(node, list):
+        return [_compact_schema(item, _depth + 1) for item in node]
+    if not isinstance(node, dict):
+        return node
+    if _depth >= 4 and node.get("type") == "object" and "properties" in node:
+        return {"type": "object"}
+    out: dict = {}
+    for k, v in node.items():
+        if k == "description":
+            continue
+        if k == "properties" and isinstance(v, dict):
+            out[k] = {pk: _compact_schema(pv, _depth + 1) for pk, pv in v.items()}
+        elif k == "items":
+            out[k] = _compact_schema(v, _depth + 1)
+        else:
+            out[k] = v
+    return out
+
+
+def _tools_openai(tools=None, *, compact: bool = False):
+    out = []
+    for t in (tools or TOOLS):
+        desc = _short_desc(t["description"], 24) if compact else t["description"]
+        params = _compact_schema(t["input_schema"]) if compact else t["input_schema"]
+        out.append({"type": "function", "function": {"name": t["name"], "description": desc, "parameters": params}})
+    return out
+
+
+def _is_timeout_error(err: BaseException) -> bool:
+    if isinstance(err, (TimeoutError, socket.timeout)):
+        return True
+    reason = getattr(err, "reason", None)
+    if isinstance(reason, BaseException) and _is_timeout_error(reason):
+        return True
+    return "timed out" in str(err).lower()
 
 
 def chat(messages, api_key: str, model: str = DEFAULT_MODEL, tools=None, timeout: float = 120.0,
@@ -564,7 +613,7 @@ def chat(messages, api_key: str, model: str = DEFAULT_MODEL, tools=None, timeout
         "stream": False,
     }
     if eff_include_tools:
-        payload["tools"] = _tools_openai(tools)
+        payload["tools"] = _tools_openai(tools, compact=is_local)
     body = json.dumps(payload).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     if effective_key:
@@ -595,6 +644,11 @@ def chat(messages, api_key: str, model: str = DEFAULT_MODEL, tools=None, timeout
             raise LLMError(_explain_http(e.code, err_body))
         except (urllib.error.URLError, socket.timeout, ConnectionError, TimeoutError) as e:
             last = e
+            if is_local and _is_timeout_error(e):
+                raise LLMError(
+                    f"本地大模型响应超时（超过 {int(timeout)} 秒）。若模型显存溢出到 CPU（如 14B 跑在 8GB 显存上）"
+                    "或思考过程过长，建议改用可全显存运行的 7B/8B 模型（如 qwen2.5:7b / qwen3:8b）。"
+                ) from e
             time.sleep(1.5)
     if is_local and last is not None and is_connection_refused_error(last):
         if "11434" in url or "ollama" in url.lower():
@@ -685,7 +739,7 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
         raise LLMError("请先在设置里填写 DeepSeek API Key")
 
     eff_pubchem = bool(use_pubchem) and not eff_conf
-    system_prompt = SYSTEM
+    system_prompt = LOCAL_SYSTEM if is_local else SYSTEM
     if eff_conf:
         system_prompt += (
             "\n17. 保密离线模式已开启：PubChem 公网查询已禁用，仅可使用本地词典/缓存与 RDKit 解析；"
