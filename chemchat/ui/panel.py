@@ -9,9 +9,9 @@ import threading
 import tkinter as tk
 from tkinter import ttk
 
-from ..config import load_config, save_config
+from ..config import get_active_profile_name, get_profile, list_profiles, load_config, save_config
 from ..driver import winutil
-from ..probe import API_BASE_PRESETS, get_recommended_models, probe_models
+from ..probe import API_BASE_PRESETS, LOCAL_LLM_PRESETS, get_recommended_models, probe_models
 from ..styles import STYLE_CHOICES
 from .controller import PanelController
 
@@ -32,6 +32,7 @@ class SettingsDialog(tk.Toplevel):
         self.resizable(False, False)
         self.attributes("-topmost", True)
 
+        self.var_profile = tk.StringVar(value=getattr(c, "active_profile", "") or get_active_profile_name(c.cfg))
         self.var_key = tk.StringVar(value=c.api_key)
         self.var_base = tk.StringVar(value=c.cfg.get("api_base", ""))
         self.var_model = tk.StringVar(value=c.cfg.get("model", "deepseek-chat"))
@@ -40,29 +41,58 @@ class SettingsDialog(tk.Toplevel):
         init_style_display = next((desc for name, desc in STYLE_CHOICES if name.lower() == curr_style.lower()), curr_style)
         self.var_style = tk.StringVar(value=init_style_display)
 
+        self.var_confidential = tk.BooleanVar(value=bool(getattr(c, "confidential_mode", c.cfg.get("confidential_mode", False))))
         self.var_remember = tk.BooleanVar(value=bool(c.cfg.get("api_key")))
         self.var_native = tk.BooleanVar(value=c.cfg.get("native_labels", True))
         self.var_compact = tk.BooleanVar(value=c.cfg.get("compact_rows", False))
 
-        # ---- 行 0: API Key ----
-        tk.Label(self, text="API Key", font=FONT_UI).grid(row=0, column=0, sticky="w", padx=12, pady=5)
-        self.entry_key = tk.Entry(self, textvariable=self.var_key, show="*", width=42, font=FONT_UI)
-        self.entry_key.grid(row=0, column=1, sticky="w", padx=12, pady=5)
+        # ---- 行 0: 配置方案 (Profile) ----
+        tk.Label(self, text="配置方案", font=FONT_UI).grid(row=0, column=0, sticky="w", padx=12, pady=5)
+        profile_names = c.list_profiles() if hasattr(c, "list_profiles") else list_profiles(c.cfg)
+        self.cb_profile = ttk.Combobox(self, textvariable=self.var_profile, values=profile_names, width=40, font=FONT_UI)
+        self.cb_profile.grid(row=0, column=1, sticky="w", padx=12, pady=5)
+        self.cb_profile.bind("<<ComboboxSelected>>", self._on_profile_selected)
 
-        # ---- 行 1: API 地址 ----
-        tk.Label(self, text="API 地址", font=FONT_UI).grid(row=1, column=0, sticky="w", padx=12, pady=5)
+        # ---- 行 1: 本地私有模型一键预设 ----
+        tk.Label(self, text="本地一键预设", font=FONT_UI).grid(row=1, column=0, sticky="w", padx=12, pady=4)
+        preset_frame = tk.Frame(self)
+        preset_frame.grid(row=1, column=1, sticky="w", padx=12, pady=4)
+        self.preset_buttons: dict[str, tk.Button] = {}
+        for key, title in (("ollama", "Ollama"), ("vllm", "vLLM"), ("lmstudio", "LM Studio")):
+            btn = tk.Button(
+                preset_frame,
+                text=title,
+                command=lambda k=key: self.apply_local_preset(k),
+                bg="#e8f5e9",
+                fg="#1b5e20",
+                relief="groove",
+                font=("Microsoft YaHei UI", 9),
+                padx=8,
+                pady=2,
+                cursor="hand2",
+            )
+            btn.pack(side="left", padx=(0, 6))
+            self.preset_buttons[key] = btn
+
+        # ---- 行 2: API Key ----
+        tk.Label(self, text="API Key", font=FONT_UI).grid(row=2, column=0, sticky="w", padx=12, pady=5)
+        self.entry_key = tk.Entry(self, textvariable=self.var_key, show="*", width=42, font=FONT_UI)
+        self.entry_key.grid(row=2, column=1, sticky="w", padx=12, pady=5)
+
+        # ---- 行 3: API 地址 ----
+        tk.Label(self, text="API 地址", font=FONT_UI).grid(row=3, column=0, sticky="w", padx=12, pady=5)
         base_options = [url for url, _ in API_BASE_PRESETS]
         self.cb_base = ttk.Combobox(self, textvariable=self.var_base, values=base_options, width=40, font=FONT_UI)
-        self.cb_base.grid(row=1, column=1, sticky="w", padx=12, pady=5)
+        self.cb_base.grid(row=3, column=1, sticky="w", padx=12, pady=5)
         self.cb_base.bind("<<ComboboxSelected>>", self._on_base_changed)
 
-        tk.Label(self, text="（留空为官方 DeepSeek，支持 SiliconFlow / Ollama / vLLM / OpenAI 等）",
-                 font=("Microsoft YaHei UI", 8), fg="#777777").grid(row=2, column=1, sticky="w", padx=12)
+        tk.Label(self, text="（留空为官方 DeepSeek，支持 Ollama / vLLM / LM Studio / SiliconFlow 等）",
+                 font=("Microsoft YaHei UI", 8), fg="#777777").grid(row=4, column=1, sticky="w", padx=12)
 
-        # ---- 行 3: 模型名称 + 探测刷新 ----
-        tk.Label(self, text="模型名称", font=FONT_UI).grid(row=3, column=0, sticky="w", padx=12, pady=5)
+        # ---- 行 5: 模型名称 + 探测刷新 ----
+        tk.Label(self, text="模型名称", font=FONT_UI).grid(row=5, column=0, sticky="w", padx=12, pady=5)
         model_frame = tk.Frame(self)
-        model_frame.grid(row=3, column=1, sticky="w", padx=12, pady=5)
+        model_frame.grid(row=5, column=1, sticky="w", padx=12, pady=5)
 
         suggested_models = get_recommended_models(self.var_base.get(), self.var_key.get())
         self.cb_model = ttk.Combobox(model_frame, textvariable=self.var_model, values=suggested_models, width=28, font=FONT_UI)
@@ -72,29 +102,66 @@ class SettingsDialog(tk.Toplevel):
                                      bg="#e0e0e0", fg=DARK, relief="groove", font=("Microsoft YaHei UI", 9), padx=6, pady=2, cursor="hand2")
         self.btn_refresh.pack(side="left")
 
-        self.lbl_probe_status = tk.Label(self, text="（可根据 API 地址推荐模型，或点击 ⟳ 探测在线可用模型）",
+        self.lbl_probe_status = tk.Label(self, text="（可根据 API 地址推荐模型，或点击 ⟳ 探测 /v1/models 可用模型）",
                                          font=("Microsoft YaHei UI", 8), fg="#777777")
-        self.lbl_probe_status.grid(row=4, column=1, sticky="w", padx=12)
+        self.lbl_probe_status.grid(row=6, column=1, sticky="w", padx=12)
 
-        # ---- 行 5: 期刊排版风格 ----
-        tk.Label(self, text="期刊排版风格", font=FONT_UI).grid(row=5, column=0, sticky="w", padx=12, pady=5)
+        # ---- 行 7: 期刊排版风格 ----
+        tk.Label(self, text="期刊排版风格", font=FONT_UI).grid(row=7, column=0, sticky="w", padx=12, pady=5)
         style_options = [desc for _, desc in STYLE_CHOICES]
         self.cb_style = ttk.Combobox(self, textvariable=self.var_style, values=style_options, state="readonly", width=40, font=FONT_UI)
-        self.cb_style.grid(row=5, column=1, sticky="w", padx=12, pady=5)
+        self.cb_style.grid(row=7, column=1, sticky="w", padx=12, pady=5)
 
         # ---- 勾选项 ----
-        tk.Checkbutton(self, text="记住 Key（明文保存在本机用户目录）", variable=self.var_remember, font=FONT_UI).grid(row=6, column=1, sticky="w", padx=12, pady=(6, 0))
-        tk.Checkbutton(self, text="原子标签由 ChemDraw 排版（推荐）", variable=self.var_native, font=FONT_UI).grid(row=7, column=1, sticky="w", padx=12)
-        tk.Checkbutton(self, text="紧凑行距", variable=self.var_compact, font=FONT_UI).grid(row=8, column=1, sticky="w", padx=12)
+        tk.Checkbutton(
+            self,
+            text="保密离线模式（硬阻断 PubChem 等公网请求，仅允许本机/局域网模型）",
+            variable=self.var_confidential,
+            font=FONT_UI,
+        ).grid(row=8, column=1, sticky="w", padx=12, pady=(6, 0))
+        tk.Checkbutton(self, text="记住 Key（Windows 下用 DPAPI 加密保存在本机用户目录）", variable=self.var_remember, font=FONT_UI).grid(row=9, column=1, sticky="w", padx=12)
+        tk.Checkbutton(self, text="原子标签由 ChemDraw 排版（推荐）", variable=self.var_native, font=FONT_UI).grid(row=10, column=1, sticky="w", padx=12)
+        tk.Checkbutton(self, text="紧凑行距", variable=self.var_compact, font=FONT_UI).grid(row=11, column=1, sticky="w", padx=12)
 
         # ---- 底部保存 ----
         btn_frame = tk.Frame(self)
-        btn_frame.grid(row=9, column=1, sticky="e", padx=12, pady=10)
+        btn_frame.grid(row=12, column=1, sticky="e", padx=12, pady=10)
         tk.Button(btn_frame, text="保存", command=self.save, bg=DARK, fg="white", relief="flat", padx=16,
                   font=FONT_UI).pack(side="right")
 
         self.bind("<Return>", lambda e: self.save())
         self.bind("<Escape>", lambda e: self.destroy())
+
+    def _on_profile_selected(self, event=None):
+        name = self.var_profile.get().strip()
+        if not name:
+            return
+        prof = get_profile(self.panel.controller.cfg, name)
+        self.var_base.set(prof.get("api_base", ""))
+        self.var_model.set(prof.get("model", "") or "deepseek-chat")
+        self.var_key.set(prof.get("api_key", ""))
+        self.var_remember.set(bool(prof.get("api_key")))
+        self.var_confidential.set(bool(prof.get("confidential_mode", False)))
+        self.var_native.set(bool(prof.get("native_labels", True)))
+        self.var_compact.set(bool(prof.get("compact_rows", False)))
+        p_style = prof.get("style", "ACS 1996")
+        disp = next((desc for sname, desc in STYLE_CHOICES if sname.lower() == p_style.lower()), p_style)
+        self.var_style.set(disp)
+        self._on_base_changed()
+
+    def apply_local_preset(self, provider: str):
+        preset = LOCAL_LLM_PRESETS.get(provider)
+        if not preset:
+            return
+        self.var_base.set(preset["api_base"])
+        self.var_model.set(preset["default_model"])
+        self.var_confidential.set(bool(preset.get("confidential_mode", True)))
+        recs = get_recommended_models(preset["api_base"], self.var_key.get())
+        self.cb_model["values"] = recs
+        self.lbl_probe_status.configure(
+            text=f"已应用 {preset['label']} 预设并开启保密离线模式，可点击 ⟳ 探测可用模型",
+            fg="#2e7d32",
+        )
 
     def _on_base_changed(self, event=None):
         base = self.var_base.get()
@@ -102,19 +169,20 @@ class SettingsDialog(tk.Toplevel):
         recs = get_recommended_models(base, key)
         self.cb_model["values"] = recs
         if recs and (not self.var_model.get() or self.var_model.get() in (
-            "deepseek-chat", "gpt-4o", "deepseek-ai/DeepSeek-V3", "deepseek-r1:latest", "default"
+            "deepseek-chat", "gpt-4o", "deepseek-ai/DeepSeek-V3", "deepseek-r1:latest", "qwen2.5-coder:latest", "default"
         )):
             self.var_model.set(recs[0])
 
     def refresh_models(self):
         base = self.var_base.get().strip()
         key = self.var_key.get().strip()
+        conf = bool(self.var_confidential.get())
         self.btn_refresh.configure(state="disabled", text="探测中…")
         self.lbl_probe_status.configure(text="正在连接 API 端点探测可用模型…", fg="#555555")
 
         def _worker():
             try:
-                models = probe_models(base, key)
+                models = probe_models(base, key, confidential=conf)
                 self.after(0, lambda: self._on_probe_success(models))
             except Exception as e:
                 err_msg = str(e)
@@ -148,6 +216,8 @@ class SettingsDialog(tk.Toplevel):
             remember=self.var_remember.get(),
             api_base=self.var_base.get(),
             style=style_val,
+            confidential_mode=self.var_confidential.get(),
+            profile=self.var_profile.get().strip() or None,
         )
         self.destroy()
         self.panel.show_message("设置已保存。", "info")
@@ -174,6 +244,15 @@ class Panel:
         self.header = tk.Frame(r, bg=BG)
         self.header.pack(fill="x", padx=14, pady=(10, 0))
         tk.Label(self.header, text="ChemChat", font=FONT_TITLE, bg=BG, fg=FG).pack(side="left")
+        self.conf_badge = tk.Label(
+            self.header,
+            text="🔒 保密",
+            bg="#e8f5e9",
+            fg="#2e7d32",
+            font=("Microsoft YaHei UI", 8, "bold"),
+            padx=5,
+            pady=1,
+        )
         for text, cmd in (("×", self.quit), ("–", self.toggle_collapse), ("⤢", self.toggle_expand), ("···", self.open_menu)):
             b = tk.Label(self.header, text=text, bg=BG, fg=MUTED, font=FONT_UI, cursor="hand2", padx=5)
             b.pack(side="right")
@@ -221,6 +300,19 @@ class Panel:
 
     def bind_controller(self, controller: PanelController):
         self.controller = controller
+        self.set_confidential_badge(
+            bool(getattr(controller, "confidential_mode", False)),
+            getattr(controller, "active_profile", ""),
+        )
+
+    def set_confidential_badge(self, enabled: bool, profile_name: str = "") -> None:
+        """在标题栏显示或隐藏保密离线模式徽标。"""
+        if enabled:
+            label = f"🔒 {profile_name}" if profile_name else "🔒 保密"
+            self.conf_badge.configure(text=label)
+            self.conf_badge.pack(side="left", padx=(6, 0))
+        else:
+            self.conf_badge.pack_forget()
 
     # ---------------------------------------------------------- 视图接口（给控制器用）
     def get_input(self) -> str:
@@ -327,11 +419,29 @@ class Panel:
             u_cnt = len(self.controller.undo_stack)
             r_cnt = len(self.controller.redo_stack)
             m.add_command(label=f"查看操作历史 (撤销 {u_cnt} / 重做 {r_cnt})", command=self._on_show_history)
+        if self.controller is not None:
+            active_prof = getattr(self.controller, "active_profile", "")
+            for prof_name in self.controller.list_profiles():
+                mark = " ✓" if prof_name == active_prof else ""
+                m.add_command(
+                    label=f"配置：{prof_name}{mark}",
+                    command=lambda n=prof_name: self._on_switch_profile(n),
+                )
+            toggle_lbl = "关闭保密离线模式" if getattr(self.controller, "confidential_mode", False) else "开启保密离线模式"
+            m.add_command(label=toggle_lbl, command=self._on_toggle_confidential)
         m.add_command(label="设置…", command=self.open_settings)
         m.add_command(label="打开输出文件夹", command=self._open_output)
         m.add_command(label="退出", command=self.quit)
         x, y = self.menu_btn.winfo_rootx(), self.menu_btn.winfo_rooty() + 22
         m.tk_popup(x, y)
+
+    def _on_switch_profile(self, name: str):
+        if self.controller:
+            self.controller.switch_profile(name)
+
+    def _on_toggle_confidential(self):
+        if self.controller:
+            self.controller.set_confidential_mode(not getattr(self.controller, "confidential_mode", False))
 
     def _on_undo(self):
         if self.controller:

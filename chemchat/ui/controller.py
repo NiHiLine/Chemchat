@@ -13,7 +13,16 @@ import re
 import threading
 import time
 
-from ..config import get_api_base, is_local_url
+from ..config import (
+    get_active_profile_name,
+    get_api_base,
+    is_confidential_mode,
+    is_local_url,
+    list_profiles as list_config_profiles,
+    set_confidential_mode as set_process_confidential_mode,
+    switch_profile as switch_config_profile,
+    upsert_profile,
+)
 from ..log import get_logger
 
 _LOG = get_logger(__name__)
@@ -169,6 +178,8 @@ class PanelController:
         self.api_key = cfg.get("api_key") or os.environ.get("DEEPSEEK_API_KEY", "")
         self.api_base = get_api_base(cfg)
         self.style = cfg.get("style", "ACS 1996")
+        self.confidential_mode: bool = is_confidential_mode(cfg)
+        self.active_profile: str = get_active_profile_name(cfg)
         self.busy = False
         self._q: queue.Queue = queue.Queue()
         self.last_result = None
@@ -180,6 +191,11 @@ class PanelController:
         self.history_idx: int = -1
         self.pending_confirmation: dict | None = None
         self._pending_label: str = ""
+        self._notify_view_badges()
+
+    def _notify_view_badges(self) -> None:
+        if hasattr(self.view, "set_confidential_badge"):
+            self.view.set_confidential_badge(self.confidential_mode, self.active_profile)
 
     # ------------------------------------------------------------ 历史记录与辅助
     def history_prev(self) -> str | None:
@@ -351,9 +367,16 @@ class PanelController:
             self.view.show_message("正在处理上一个请求，请稍等。", "info")
             return False
 
-        # 检查是否为本地模型或需要 API Key（兼容环境变量配置的本地地址）
+        # 保密离线网关检查与 API Key 校验（兼容环境变量配置的本地地址与保密开关）
         effective_base = self.api_base or get_api_base(self.cfg)
         is_local = is_local_url(effective_base)
+        eff_conf = self.confidential_mode or is_confidential_mode(self.cfg)
+        if eff_conf and not is_local:
+            self.view.show_message(
+                "保密离线模式已开启，已拦截公网模型地址。请切换至「本地模型（保密）」配置（Ollama/vLLM/LM Studio）或在设置中关闭保密模式。",
+                "error",
+            )
+            return False
         if not self.api_key and not is_local:
             self.view.show_message("请先在设置里填写 API Key。", "warn")
             self.view.open_settings()
@@ -602,9 +625,68 @@ class PanelController:
         self.view.show_message(msg, level)
         self.view.focus_input()
 
-    # ------------------------------------------------------------ 设置
+    # ------------------------------------------------------------ 设置与多 Profile
+    def list_profiles(self) -> list[str]:
+        return list_config_profiles(self.cfg)
+
+    def _persist_cfg(self) -> None:
+        if self._save_cfg:
+            try:
+                self._save_cfg(self.cfg)
+            except OSError:
+                self.view.show_message("设置没能保存到磁盘（本次运行仍然有效）。", "warn")
+
+    def switch_profile(self, name: str) -> bool:
+        """切换多 Profile 配置（如“云端模型 ↔ 本地模型（保密）”）并同步保密网关与视图状态。"""
+        if self.busy:
+            self.view.show_message("正在处理请求，请稍等。", "info")
+            return False
+        try:
+            updated = switch_config_profile(self.cfg, name)
+        except KeyError as e:
+            self.view.show_message(str(e), "warn")
+            return False
+        self.cfg.clear()
+        self.cfg.update(updated)
+        self.api_key = self.cfg.get("api_key") or os.environ.get("DEEPSEEK_API_KEY", "")
+        self.api_base = get_api_base(self.cfg)
+        self.style = self.cfg.get("style", "ACS 1996")
+        self.confidential_mode = is_confidential_mode(self.cfg)
+        self.active_profile = get_active_profile_name(self.cfg)
+        set_process_confidential_mode(self.confidential_mode)
+        self._notify_view_badges()
+        self._persist_cfg()
+        note = "（保密离线模式）" if self.confidential_mode else ""
+        self.view.show_message(f"已切换至配置「{self.active_profile}」{note}。", "info")
+        self.view.focus_input()
+        return True
+
+    def set_confidential_mode(self, enabled: bool) -> bool:
+        """开启或关闭保密离线模式并同步写入当前激活 Profile。"""
+        if self.busy:
+            self.view.show_message("正在处理请求，请稍等。", "info")
+            return False
+        self.confidential_mode = bool(enabled)
+        self.cfg["confidential_mode"] = self.confidential_mode
+        if isinstance(self.cfg.get("profiles"), dict) and self.active_profile in self.cfg["profiles"]:
+            prof = self.cfg["profiles"][self.active_profile]
+            if isinstance(prof, dict):
+                prof["confidential_mode"] = self.confidential_mode
+        set_process_confidential_mode(self.confidential_mode)
+        self._notify_view_badges()
+        self._persist_cfg()
+        msg = (
+            "已开启保密离线模式（已阻断 PubChem 等公网请求）。"
+            if self.confidential_mode
+            else "已关闭保密离线模式。"
+        )
+        self.view.show_message(msg, "info")
+        self.view.focus_input()
+        return True
+
     def apply_settings(self, *, api_key: str, model: str, native_labels: bool, compact_rows: bool,
-                       remember: bool, api_base: str = "", style: str = "") -> None:
+                       remember: bool, api_base: str = "", style: str = "",
+                       confidential_mode: bool | None = None, profile: str | None = None) -> None:
         self.api_key = api_key.strip()
         if api_base:
             self.api_base = api_base.strip()
@@ -625,12 +707,36 @@ class PanelController:
         self.cfg["model"] = model.strip() or self.cfg.get("model", "")
         self.cfg["native_labels"] = bool(native_labels)
         self.cfg["compact_rows"] = bool(compact_rows)
+        if confidential_mode is not None:
+            self.confidential_mode = bool(confidential_mode)
+            self.cfg["confidential_mode"] = self.confidential_mode
+            set_process_confidential_mode(self.confidential_mode)
+        elif "confidential_mode" in self.cfg:
+            self.confidential_mode = bool(self.cfg["confidential_mode"])
         if remember:
             self.cfg["api_key"] = self.api_key
         else:
             self.cfg.pop("api_key", None)
-        if self._save_cfg:
-            try:
-                self._save_cfg(self.cfg)
-            except OSError:
-                self.view.show_message("设置没能保存到磁盘（本次运行仍然有效）。", "warn")
+
+        if profile is not None or isinstance(self.cfg.get("profiles"), dict):
+            target_prof = (profile or "").strip() or self.active_profile
+            prof_data = {
+                "api_base": api_base.strip() if api_base else "",
+                "model": self.cfg.get("model", ""),
+                "style": self.cfg.get("style", self.style),
+                "native_labels": bool(native_labels),
+                "compact_rows": bool(compact_rows),
+                "confidential_mode": self.confidential_mode,
+            }
+            if remember and self.api_key:
+                prof_data["api_key"] = self.api_key
+            updated = upsert_profile(self.cfg, target_prof, prof_data, activate=True)
+            if not remember:
+                updated["profiles"][target_prof].pop("api_key", None)
+                updated.pop("api_key", None)
+            self.cfg.clear()
+            self.cfg.update(updated)
+            self.active_profile = get_active_profile_name(self.cfg)
+
+        self._notify_view_badges()
+        self._persist_cfg()

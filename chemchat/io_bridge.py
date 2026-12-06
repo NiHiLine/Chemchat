@@ -419,9 +419,13 @@ def mol_identifiers(mol) -> dict[str, str]:
 
 def iupac_name(smiles: str, fetch: Callable[[str], str | None] | None = None) -> str:
     """反查 IUPAC / 常见名称；离线或失败时降级提示而不阻断导出。"""
+    from .config import ConfidentialModeError
+
     fn = fetch or fetch_name_by_smiles
     try:
         name = fn(smiles)
+    except ConfidentialModeError:
+        return "不可用（保密离线模式已拦截 PubChem 出网）"
     except Exception:                                               # noqa: BLE001
         name = None
     return name if name else "不可用（离线或未收录）"
