@@ -154,8 +154,12 @@ def _same_connectivity(smi_a: str, smi_b: str) -> bool:
 
 def resolve(c: Compound, use_pubchem: bool = True, prefetched: dict | None = None) -> Compound:
     from .chem2d import cip_labels, describe, invert_single_stereocenter
-    local = data.lookup_local_dict(c.query) if c.query else None
-    builtin = data.lookup_builtin(c.query) if c.query else None
+    local = (data.lookup_local_dict(c.query) if c.query else None) or (
+        data.lookup_local_dict(c.display) if c.display else None
+    )
+    builtin = (data.lookup_builtin(c.query) if c.query else None) or (
+        data.lookup_builtin(c.display) if c.display else None
+    )
     meta = local or builtin
     if meta and not c.display:
         c.display = meta["display"]
@@ -172,11 +176,20 @@ def resolve(c: Compound, use_pubchem: bool = True, prefetched: dict | None = Non
     if c.smiles:                                            # 1. 显式给定
         c.info = describe(c.smiles)
         c.source = "provided"
-        if c.query and local and local.get("prefer_local", True):
+        if (c.query or c.display) and local and local.get("prefer_local", True):
             if local.get("category") != "protecting_group":
                 linfo = describe(local["smiles"])
                 if linfo["formula"] == c.info["formula"] and _same_connectivity(c.smiles, local["smiles"]):
                     c.source = "provided (matches local-dict)"
+                else:
+                    label_ref = c.query or c.display
+                    c.warnings.append(
+                        f'给定 SMILES（{c.info["formula"]}）与 {label_ref!r} 在本地词典（{linfo["formula"]}）不一致，'
+                        f'已自动改用本地词典标准结构'
+                    )
+                    c.smiles = local["smiles"]
+                    c.info = linfo
+                    c.source = f"local-dict ({local['category']}, replaced mismatched SMILES)"
         elif c.query and use_pubchem:
             try:
                 psmi, cid = _fetch(c.query, prefetched)

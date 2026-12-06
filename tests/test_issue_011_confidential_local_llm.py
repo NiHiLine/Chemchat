@@ -35,7 +35,7 @@ def _fake_chat(seq):
 from chemchat import agent, compounds, config, io_bridge, probe, pubchem
 from chemchat.driver.com_port import ComPort
 from chemchat.driver.worker import ComWorker
-from chemchat.ir import PropertiesIR
+from chemchat.ir import PropertiesIR, pathway_from_plan
 from chemchat.linter import lint_cdxml
 from chemchat.options import RenderOptions
 from chemchat.prepare import prepare_units
@@ -193,6 +193,22 @@ class TestConfidentialGatewayBlocking(unittest.TestCase):
             # 未收录未知名称直接报拦截提示
             with self.assertRaises(config.ConfidentialModeError):
                 compounds.lookup("TotallyUnknownConfidentialMolecule123")
+
+            # 本地模型幻觉 SMILES 时自动被本地词典标准结构纠偏（按 query 或 display 命中）
+            c_cl = compounds.resolve(
+                compounds.Compound(query="chlorobenzene", display="氯苯", smiles="c1ccccc1"),
+                use_pubchem=True,
+            )
+            self.assertEqual(c_cl.smiles, "Clc1ccccc1")
+            self.assertIn("replaced mismatched SMILES", c_cl.source)
+            self.assertTrue(any("本地词典" in w for w in c_cl.warnings))
+
+            c_ba = compounds.resolve(
+                compounds.Compound(query="bromobenzene boronic acid", display="苯硼酸", smiles="c1ccccc1C(=O)Oc2ccccc2"),
+                use_pubchem=True,
+            )
+            self.assertEqual(c_ba.smiles, "OB(O)c1ccccc1")
+            self.assertIn("replaced mismatched SMILES", c_ba.source)
 
             # prepare_units 混排：本地词典 + 缓存 + 显式 SMILES 全部成功；未知分子精确报错
             units, errs = prepare_units(
@@ -398,13 +414,16 @@ class TestLocalLLMDeepAdaptation(unittest.TestCase):
         self.assertLess(compact_chars, 9500)
         self.assertLess(compact_chars * 2, full_chars)
 
-        # 全部 12 个工具名及顶层参数键完整保留
+        # 全部 12 个工具名及顶层参数键完整保留，且 reaction_steps 内层物种保留 name/smiles/label
         self.assertEqual([t["function"]["name"] for t in compact_tools], [t["function"]["name"] for t in full_tools])
         for full_t, comp_t in zip(full_tools, compact_tools):
             self.assertEqual(
                 set(comp_t["function"]["parameters"].get("properties", {})),
                 set(full_t["function"]["parameters"].get("properties", {})),
             )
+        comp_draw = next(t for t in compact_tools if t["function"]["name"] == "draw")["function"]["parameters"]
+        rxn_item_props = comp_draw["properties"]["reaction_steps"]["items"]["properties"]["reactants"]["items"]["properties"]
+        self.assertEqual(set(rxn_item_props), {"name", "smiles", "label"})
 
         # 本地端点使用 LOCAL_SYSTEM，云端端点仍用完整 SYSTEM
         seen_local: list[list[dict]] = []
@@ -447,6 +466,43 @@ class TestLocalLLMDeepAdaptation(unittest.TestCase):
         self.assertEqual(calls, 1)
         self.assertIn("响应超时", str(ctx.exception))
         self.assertIn("7B/8B", str(ctx.exception))
+
+    def test_normalize_tool_args_handles_local_7b_quirks(self):
+        # 1. reaction_steps 传成单个 dict + 字符串化清单 + 误填 standard_20 preset
+        malformed_draw = {
+            "reaction_steps": {
+                "reactants": {"name": "chlorobenzene"},
+                "products": '[{"name": "biphenyl", "smiles": "c1ccc(-c2ccccc2)cc1"}]',
+                "reagents_above": "Pd(OAc)2",
+                "conditions_below": ["THF", "80 °C"],
+                "yield": "92%",
+            },
+            "preset": "standard_20",
+            "preset_language": "zh",
+        }
+        norm = agent.normalize_tool_args("draw", malformed_draw, request="画一个 Suzuki 偶联反应")
+        self.assertIsInstance(norm["reaction_steps"], list)
+        self.assertEqual(len(norm["reaction_steps"]), 1)
+        self.assertEqual(norm["reaction_steps"][0]["reactants"], [{"name": "chlorobenzene"}])
+        self.assertEqual(norm["reaction_steps"][0]["reagents_above"], ["Pd(OAc)2"])
+        self.assertNotIn("preset", norm)
+        pathway = pathway_from_plan(norm)
+        self.assertIsNotNone(pathway)
+        pathway.validate()
+
+        # 2. 用户明确要求氨基酸时保留 preset
+        aa_norm = agent.normalize_tool_args(
+            "draw",
+            {"preset": "standard_20", "compounds": [{"name": "taurine"}]},
+            request="画所有天然氨基酸和牛磺酸",
+        )
+        self.assertEqual(aa_norm["preset"], "standard_20")
+
+        # 3. compounds / operations 单对象与字符串化 JSON 归一化
+        norm_cmp = agent.normalize_tool_args("draw", {"compounds": '{"name": "benzene"}'})
+        self.assertEqual(norm_cmp["compounds"], [{"name": "benzene"}])
+        norm_edit = agent.normalize_tool_args("edit_canvas", {"operations": {"op": "resize_arrow", "scale": 1.3}})
+        self.assertEqual(norm_edit["operations"], [{"op": "resize_arrow", "scale": 1.3}])
 
 
 class TestOfflineEndToEndAndUIIntegration(unittest.TestCase):

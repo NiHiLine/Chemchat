@@ -319,7 +319,7 @@ SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用�
 16. 需要时先 lookup_compound 确认，然后调用一次 draw、format_style、generate_scope、lint_chemistry、annotate_properties、import_structures、export_structures、draw_catalytic_cycle、edit_canvas 或 history_control 提交，不要做别的。回复用纯文本。"""
 
 LOCAL_SYSTEM = """你是 ChemChat，直接把用户需求转换成 ChemDraw 工具调用，一次做对：
-1. 绘图优先调用 draw（compounds/reaction_steps/preset）；常见反应选小巧经典示范，无机酸碱/气体/小分子试剂写入 reaction_steps.reagents_above，勿重复放入 reactants。
+1. 绘图优先调用 draw：反应式填 reaction_steps（必须是数组 [{reactants,products,reagents_above,conditions_below,yield,arrow_type}]），常见反应选小巧经典示范，无机酸碱/气体/小分子试剂写入 reagents_above，勿重复放入 reactants；preset 仅用于氨基酸清单，其他需求严禁填写 preset。
 2. 化合物必须提供可读英文名 name 或中文 label，严禁把原始 SMILES 当作 name/label；新写 SMILES 先用 check_smiles 校验。未要求分子式时 show_formula=false，未要求列数时不填 columns。
 3. 专项工具按需直调：format_style（期刊样式）、generate_scope（底物拓展表）、lint_chemistry（自检/修复）、annotate_properties（SI 性质）、import_structures（批量导入/实验段）、export_structures（多格式/3D 导出）、draw_catalytic_cycle（催化循环）、edit_canvas（选中或局部微调）、history_control（撤销/重做/历史）。
 4. 仅调用一次终端工具提交，纯文本简短回复。"""
@@ -556,23 +556,150 @@ def _short_desc(text: str, max_len: int = 18) -> str:
     return s[:max_len].rstrip("，,、:：")
 
 
-def _compact_schema(node: object, _depth: int = 0) -> object:
+_COMPACT_FIELD_HINTS = {
+    "preset": "仅氨基酸用，否则不填",
+    "reaction_steps": "步骤数组[{...}]",
+}
+
+
+def _compact_schema(node: object, _depth: int = 0, _prop_name: str = "") -> object:
     if isinstance(node, list):
         return [_compact_schema(item, _depth + 1) for item in node]
     if not isinstance(node, dict):
         return node
     if _depth >= 4 and node.get("type") == "object" and "properties" in node:
+        props = node.get("properties") or {}
+        if "smiles" in props:
+            return {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "smiles": {"type": "string"},
+                    "label": {"type": "string"},
+                },
+            }
         return {"type": "object"}
     out: dict = {}
     for k, v in node.items():
         if k == "description":
+            if _prop_name in _COMPACT_FIELD_HINTS:
+                out[k] = _COMPACT_FIELD_HINTS[_prop_name]
             continue
         if k == "properties" and isinstance(v, dict):
-            out[k] = {pk: _compact_schema(pv, _depth + 1) for pk, pv in v.items()}
+            out[k] = {pk: _compact_schema(pv, _depth + 1, pk) for pk, pv in v.items()}
         elif k == "items":
             out[k] = _compact_schema(v, _depth + 1)
         else:
             out[k] = v
+    return out
+
+
+_JSON_CONTAINER_FIELDS = (
+    "compounds",
+    "reaction",
+    "reaction_steps",
+    "nodes",
+    "edges",
+    "operations",
+    "substituents",
+    "fields",
+    "adducts",
+    "formats",
+    "rules",
+    "yields",
+)
+
+
+def _decode_json_container(val):
+    if isinstance(val, str):
+        s = val.strip()
+        if (s.startswith("[") and s.endswith("]")) or (s.startswith("{") and s.endswith("}")):
+            try:
+                return json.loads(s)
+            except json.JSONDecodeError:
+                return val
+    return val
+
+
+def _as_species_list(val):
+    val = _decode_json_container(val)
+    if val is None:
+        return []
+    if isinstance(val, list):
+        return val
+    if isinstance(val, dict):
+        return [val]
+    if isinstance(val, str):
+        s = val.strip()
+        return [{"name": s}] if s else []
+    return val
+
+
+def _as_str_list(val):
+    val = _decode_json_container(val)
+    if val is None:
+        return []
+    if isinstance(val, list):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        return [s] if s else []
+    return val
+
+
+def normalize_tool_args(name: str, args: dict, request: str = "") -> dict:
+    """对本地小模型常见的工具参数畸变（单对象替代数组、JSON 字符串化、误填 preset 等）做安全归一化。"""
+    if not isinstance(args, dict):
+        return {}
+    out = dict(args)
+    for k in _JSON_CONTAINER_FIELDS:
+        if k in out:
+            out[k] = _decode_json_container(out[k])
+
+    if name == "draw":
+        if isinstance(out.get("reaction_steps"), dict):
+            out["reaction_steps"] = [out["reaction_steps"]]
+        if isinstance(out.get("reaction_steps"), list):
+            norm_steps = []
+            for st in out["reaction_steps"]:
+                if isinstance(st, dict):
+                    st_copy = dict(st)
+                    if "reactants" in st_copy:
+                        st_copy["reactants"] = _as_species_list(st_copy["reactants"])
+                    if "products" in st_copy:
+                        st_copy["products"] = _as_species_list(st_copy["products"])
+                    if "reagents_above" in st_copy:
+                        st_copy["reagents_above"] = _as_str_list(st_copy["reagents_above"])
+                    if "conditions_below" in st_copy:
+                        st_copy["conditions_below"] = _as_str_list(st_copy["conditions_below"])
+                    norm_steps.append(st_copy)
+                else:
+                    norm_steps.append(st)
+            out["reaction_steps"] = norm_steps
+        if isinstance(out.get("reaction"), dict):
+            rxn = dict(out["reaction"])
+            if "reactants" in rxn:
+                rxn["reactants"] = _as_species_list(rxn["reactants"])
+            if "products" in rxn:
+                rxn["products"] = _as_species_list(rxn["products"])
+            out["reaction"] = rxn
+        if "compounds" in out and isinstance(out["compounds"], (dict, str)):
+            out["compounds"] = _as_species_list(out["compounds"])
+
+        has_explicit = bool(out.get("reaction_steps") or out.get("reaction") or out.get("compounds"))
+        req_low = (request or "").lower()
+        wants_aa = any(k in req_low for k in ("氨基酸", "amino acid", "amino_acid", "standard_20", "proteinogenic"))
+        if out.get("preset") and has_explicit and not wants_aa:
+            out.pop("preset", None)
+            out.pop("preset_language", None)
+    elif name == "draw_catalytic_cycle":
+        if isinstance(out.get("nodes"), dict):
+            out["nodes"] = [out["nodes"]]
+        if isinstance(out.get("edges"), dict):
+            out["edges"] = [out["edges"]]
+    elif name == "edit_canvas":
+        if isinstance(out.get("operations"), dict):
+            out["operations"] = [out["operations"]]
     return out
 
 
@@ -693,6 +820,7 @@ def _loop(request, api_key, model, system, tools, handle, log, chat_fn, max_roun
                 args = json.loads(fn.get("arguments") or "{}")
             except json.JSONDecodeError:
                 args = {}
+            args = normalize_tool_args(fn["name"], args, request=request)
             log(f"调用工具：{fn['name']}  {json.dumps(args, ensure_ascii=False)[:120]}")
             out, done = handle(fn["name"], args)
             if out.get("error"):
@@ -742,8 +870,9 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
     system_prompt = LOCAL_SYSTEM if is_local else SYSTEM
     if eff_conf:
         system_prompt += (
-            "\n17. 保密离线模式已开启：PubChem 公网查询已禁用，仅可使用本地词典/缓存与 RDKit 解析；"
-            "遇到生僻结构请直接给出 SMILES 并先调用 check_smiles 校验，不要依赖公网联网查询。"
+            "\n17. 保密离线模式已开启：PubChem 公网查询已完全禁用，仅可使用本地词典/缓存与 RDKit 解析。"
+            "每个化合物（包括常见分子如联苯/阿司匹林）都必须附上准确的 smiles 字段（与可读 name/label 一起填写），"
+            "拿不准分子式或手性时先调用 check_smiles 校验。"
         )
 
     def handle(name, args):
