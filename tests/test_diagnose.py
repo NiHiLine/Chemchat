@@ -168,15 +168,27 @@ class Report(unittest.TestCase):
             self.assertIsInstance(rep["text_capabilities"], list)
 
     def test_objecttag_roundtrip_100_percent_on_fakeapp(self):
+        from chemchat.diagnose import objecttag_probe_cdxml
+
+        probe = objecttag_probe_cdxml()
+        self.assertNotIn("BracketLipSize", probe)
+        self.assertIn('TagType="String"', probe)
+        self.assertIn('Visible="no"', probe)
         rep = diag(FakeApp())
         ot = rep["objecttag_roundtrip"]
         self.assertTrue(ot["tested"])
         self.assertTrue(ot["ok"])
+        self.assertTrue(ot["insert_ok"])
         self.assertEqual(ot["sent"], 5)
         self.assertEqual(ot["retained"], 5)
+        self.assertEqual(ot["retained_name_only"], 5)
         self.assertEqual(ot["retention_rate"], 1.0)
         self.assertEqual(
             ot["by_element"],
+            {"group": True, "fragment": True, "bond": True, "text": True, "graphic": True},
+        )
+        self.assertEqual(
+            ot["by_element_name_only"],
             {"group": True, "fragment": True, "bond": True, "text": True, "graphic": True},
         )
 

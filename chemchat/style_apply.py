@@ -42,14 +42,52 @@ _DRAWABLE_TAGS = frozenset({"group", "fragment", "n", "b", "t", "arrow", "graphi
 MECH_TAG_NAME = "ChemChat_Mech"
 
 
+def _mech_tag_values(el: ET.Element) -> list[str]:
+    return [
+        (ot.get("Value") or "").strip()
+        for ot in el.findall("objecttag")
+        if ot.get("Name") == MECH_TAG_NAME
+    ]
+
+
 def _has_mech_tag(el: ET.Element, prefixes: tuple[str, ...] | None = None) -> bool:
-    for ot in el.findall("objecttag"):
-        if ot.get("Name") != MECH_TAG_NAME:
-            continue
-        val = (ot.get("Value") or "").strip()
-        if not prefixes or any(val == p or val.startswith(f"{p}:") for p in prefixes):
-            return True
+    vals = _mech_tag_values(el)
+    if not vals:
+        return False
+    if not prefixes:
+        return True
+    return any(any(v == p or v.startswith(f"{p}:") for p in prefixes) for v in vals)
+
+
+def _is_mech_partial_bond(b: ET.Element) -> bool:
+    if _has_mech_tag(b, ("partial_bond",)):
+        return True
+    vals = _mech_tag_values(b)
+    return bool(vals) and all(not v for v in vals) and (b.get("Display") or "").strip() == "Dash"
+
+
+def _is_mech_bracket_mark(el: ET.Element) -> bool:
+    if el.tag != "t":
+        return False
+    if _has_mech_tag(el, ("ts_mark", "bracket_charge")):
+        return True
+    vals = _mech_tag_values(el)
+    if vals and all(not v for v in vals):
+        txt = "".join(el.itertext()).strip()
+        return txt in ("‡", "+", "-", "2+", "2-") and (el.get("Justification") or "").strip() == "Left"
     return False
+
+
+def _is_mech_bracket(el: ET.Element) -> bool:
+    if el.tag != "graphic":
+        return False
+    if _has_mech_tag(el, ("ts_bracket", "resonance_bracket")):
+        return True
+    return _has_mech_tag(el) and (el.get("GraphicType") or "").strip() == "Bracket"
+
+
+def _is_mech_overlay_text(el: ET.Element) -> bool:
+    return el.tag == "t" and _has_mech_tag(el) and not _is_mech_bracket_mark(el)
 
 
 def _in_mech_block(el: ET.Element, parent_map: dict[ET.Element, ET.Element]) -> bool:
@@ -388,7 +426,7 @@ def _style_fragment(
             d = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
             if d > 0.1:
                 all_lengths.append(d)
-                if not _has_mech_tag(b, ("partial_bond",)):
+                if not _is_mech_partial_bond(b):
                     non_partial_lengths.append(d)
 
     lengths = non_partial_lengths or all_lengths
@@ -765,6 +803,22 @@ def apply_style_to_cdxml(
 
     parent_map = {child: parent for parent in root.iter() for child in parent}
 
+    pre_mech_bboxes: dict[ET.Element, Rect] = {}
+    pre_mech_text_pos: dict[ET.Element, list[float]] = {}
+    mech_groups_scaled: set[ET.Element] = set()
+    scaled_overlays: set[ET.Element] = set()
+    for grp in root.iter("group"):
+        if grp in targets and _has_mech_tag(grp):
+            for sub in grp:
+                if sub.tag in ("fragment", "arrow", "graphic") or (sub.tag == "t" and _has_mech_tag(sub)):
+                    sbb = _element_bbox(sub)
+                    if sbb is not None:
+                        pre_mech_bboxes[sub] = sbb
+                    if sub.tag == "t":
+                        tp = _floats(sub.get("p"), 2)
+                        if tp:
+                            pre_mech_text_pos[sub] = tp
+
     # 1. 缩放片段并更新键样式（仅处理顶层 fragment，避免 nested superatom 重复缩放）
     fragments_styled = 0
     scaled_frags: dict[ET.Element, tuple[Rect, Rect]] = {}
@@ -781,7 +835,7 @@ def apply_style_to_cdxml(
         pre_lens = []
         pre_pos = {n.get("id"): _floats(n.get("p"), 2) for n in frag.findall("n") if n.get("id")}
         for b in frag.findall("b"):
-            if _has_mech_tag(b, ("partial_bond",)):
+            if _is_mech_partial_bond(b):
                 continue
             pa = pre_pos.get(b.get("B") or "")
             pb = pre_pos.get(b.get("E") or "")
@@ -797,10 +851,11 @@ def apply_style_to_cdxml(
             if p is not None and p.tag == "group" and _has_mech_tag(p) and pre_pts and pre_lens:
                 scale = preset.bond_length / statistics.median(pre_lens)
                 if abs(scale - 1.0) > 1e-4:
+                    mech_groups_scaled.add(p)
                     cx = sum(pt[0] for pt in pre_pts) / len(pre_pts)
                     cy = sum(pt[1] for pt in pre_pts) / len(pre_pts)
                     for sib in p:
-                        if sib.tag == "t" and _has_mech_tag(sib, ("charge", "delta", "radical", "annot")):
+                        if sib not in scaled_overlays and _is_mech_overlay_text(sib):
                             tp = _floats(sib.get("p"), 2)
                             if tp and (
                                 old_bb is None
@@ -810,36 +865,53 @@ def apply_style_to_cdxml(
                                 )
                             ):
                                 _shift_element(sib, (tp[0] - cx) * (scale - 1.0), (tp[1] - cy) * (scale - 1.0))
-                    # 若机理阶段带方括号，按新内容外框更新括号与 ‡ 位置
-                    brackets = [c for c in p if c.tag == "graphic" and _has_mech_tag(c, ("ts_bracket", "resonance_bracket"))]
-                    if brackets:
-                        gr = brackets[0]
-                        old_gr = _element_bbox(gr)
-                        content_bb: Rect | None = None
-                        for sib in p:
-                            if sib.tag in ("fragment", "arrow") or (
-                                sib.tag == "t" and _has_mech_tag(sib, ("charge", "delta", "radical", "annot"))
-                            ):
-                                sbb = _element_bbox(sib)
-                                if sbb is not None:
-                                    content_bb = sbb if content_bb is None else content_bb.union(sbb)
-                        if old_gr is not None and content_bb is not None:
-                            bx0 = content_bb.left - 12.0
-                            by0 = content_bb.top - 9.0
-                            bx1 = content_bb.right + 12.0
-                            by1 = content_bb.bottom + 9.0
-                            if by1 - by0 < 36.0:
-                                my = (by0 + by1) / 2.0
-                                by0, by1 = my - 18.0, my + 18.0
-                            if bx1 - bx0 < 40.0:
-                                mx = (bx0 + bx1) / 2.0
-                                bx0, bx1 = mx - 20.0, mx + 20.0
-                            gr.set("BoundingBox", f"{_fmt(bx0)} {_fmt(by0)} {_fmt(bx1)} {_fmt(by1)}")
-                            dx_m = bx1 - old_gr.right
-                            dy_m = by0 - old_gr.top
-                            for sib in p:
-                                if sib.tag == "t" and _has_mech_tag(sib, ("ts_mark", "bracket_charge")):
-                                    _shift_element(sib, dx_m, dy_m)
+                                scaled_overlays.add(sib)
+
+    for grp in root.iter("group"):
+        if grp not in mech_groups_scaled:
+            continue
+        for gr in grp:
+            if not _is_mech_bracket(gr):
+                continue
+            old_gr = pre_mech_bboxes.get(gr)
+            if old_gr is None:
+                continue
+            content_bb: Rect | None = None
+            for sib in grp:
+                if sib.tag in ("fragment", "arrow") or _is_mech_overlay_text(sib):
+                    pre_bb = pre_mech_bboxes.get(sib)
+                    if pre_bb is None:
+                        continue
+                    if (
+                        (old_gr.left - 2.0) <= pre_bb.cx <= (old_gr.right + 2.0)
+                        and (old_gr.top - 2.0) <= pre_bb.cy <= (old_gr.bottom + 2.0)
+                    ):
+                        cur_bb = _element_bbox(sib)
+                        if cur_bb is not None:
+                            content_bb = cur_bb if content_bb is None else content_bb.union(cur_bb)
+            if content_bb is None:
+                continue
+            bx0 = content_bb.left - 12.0
+            by0 = content_bb.top - 9.0
+            bx1 = content_bb.right + 12.0
+            by1 = content_bb.bottom + 9.0
+            if by1 - by0 < 36.0:
+                my = (by0 + by1) / 2.0
+                by0, by1 = my - 18.0, my + 18.0
+            if bx1 - bx0 < 40.0:
+                mx = (bx0 + bx1) / 2.0
+                bx0, bx1 = mx - 20.0, mx + 20.0
+            gr.set("BoundingBox", f"{_fmt(bx0)} {_fmt(by0)} {_fmt(bx1)} {_fmt(by1)}")
+            dx_m = bx1 - old_gr.right
+            dy_m = by0 - old_gr.top
+            for sib in grp:
+                if _is_mech_bracket_mark(sib):
+                    tp = pre_mech_text_pos.get(sib)
+                    if tp and (
+                        (old_gr.right - 2.0) <= tp[0] <= (old_gr.right + 22.0)
+                        and (old_gr.top - 10.0) <= tp[1] <= (old_gr.bottom + 10.0)
+                    ):
+                        _shift_element(sib, dx_m, dy_m)
 
     # 2. 刷新受影响 <group> 的外框（仅对单分子组且向下放大时保护标题）
     for grp in root.iter("group"):

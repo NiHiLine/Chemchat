@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass, field
 
 from ..cdxml_read import content_bounds, count_fragments, fragment_centroids, parse_page_size
+from ..log import get_logger
 from ..options import RenderOptions
 from ..placement import choose_cols, compute_moves, fatal, find_violations, pack_rects, plan_grid
 from ..prepare import Unit
@@ -22,6 +23,7 @@ from .payload import strip_xml_header, unit_cdxml, unit_molfile
 from .port import ChemDrawError, ChemDrawPort, InsertFailed
 from .worker import WedgedError
 
+_LOG = get_logger(__name__)
 MARGIN = 36.0
 
 
@@ -222,12 +224,20 @@ class DrawSession:
             try:
                 res = self.port.insert(self._payload(kind, cdxml, unit), mime)
             except ChemDrawError as e:
+                _LOG.warning("ChemDraw COM 插入异常 (mime=%s, kind=%s): %s", mime, kind, e)
                 if "没有响应" in str(e):
                     raise
                 continue                                                # 这个格式 COM 直接报错：换下一个
             if res.atoms_added > 0 or res.groups_added > 0:
                 self.preferred = (mime, kind)
                 return res, mime, kind
+            _LOG.warning(
+                "ChemDraw COM 静默忽略插入 (mime=%s, kind=%s, atoms_added=%s, groups_added=%s)",
+                mime,
+                kind,
+                res.atoms_added,
+                res.groups_added,
+            )
         raise InsertFailed("所有插入格式都没有真正插入内容")
 
     # ------------------------------------------------------------ 位置修正

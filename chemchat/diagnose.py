@@ -77,23 +77,23 @@ def objecttag_probe_cdxml() -> str:
         '<fonttable><font id="3" charset="iso-8859-1" name="Arial"/></fonttable>\n'
         '<page id="1" BoundingBox="0 0 540.00 720.00" HeightPages="1" WidthPages="1">\n'
         '<group id="2">'
-        '<objecttag id="10" TagType="Unknown" Name="ChemChat_Mech" Value="probe:group"/>'
         '<fragment id="3" BoundingBox="65.00 62.00 79.40 78.00">'
-        '<objecttag id="11" TagType="Unknown" Name="ChemChat_Mech" Value="probe:fragment"/>'
         '<n id="4" p="65.00 70.00"/>'
         '<n id="5" p="79.40 70.00"/>'
-        '<b id="6" B="4" E="5" Order="1" Display="Dash">'
-        '<objecttag id="12" TagType="Unknown" Name="ChemChat_Mech" Value="probe:bond"/>'
+        '<b id="6" B="4" E="5" Order="1" Display="Dash" IgnoreWarnings="yes">'
+        '<objecttag id="12" TagType="String" Visible="no" Persistent="yes" Name="ChemChat_Mech" Value="probe:bond"/>'
         '</b>'
+        '<objecttag id="11" TagType="String" Visible="no" Persistent="yes" Name="ChemChat_Mech" Value="probe:fragment"/>'
         '</fragment>'
         '<t id="7" p="92.00 58.00" Justification="Left" InterpretChemically="no">'
         '<s font="3" size="10" face="64">\u2021</s>'
-        '<objecttag id="13" TagType="Unknown" Name="ChemChat_Mech" Value="probe:text"/>'
+        '<objecttag id="13" TagType="String" Visible="no" Persistent="yes" Name="ChemChat_Mech" Value="probe:text"/>'
         '</t>'
         '<graphic id="8" BoundingBox="50.00 50.00 90.00 90.00" GraphicType="Bracket" '
-        'BracketType="SquarePair" BracketLipSize="5.00">'
-        '<objecttag id="14" TagType="Unknown" Name="ChemChat_Mech" Value="probe:graphic"/>'
+        'BracketType="SquarePair">'
+        '<objecttag id="14" TagType="String" Visible="no" Persistent="yes" Name="ChemChat_Mech" Value="probe:graphic"/>'
         '</graphic>'
+        '<objecttag id="10" TagType="String" Visible="no" Persistent="yes" Name="ChemChat_Mech" Value="probe:group"/>'
         '</group>\n'
         '</page>\n'
         '</CDXML>\n'
@@ -116,11 +116,13 @@ def probe_objecttag_roundtrip(
         "graphic": ("graphic", "probe:graphic"),
     }
     try:
-        port.insert(probe_xml, mime)
+        ins = port.insert(probe_xml, mime)
+        insert_ok = bool(ins.atoms_added > 0 or ins.groups_added > 0)
         after = port.export_cdxml()
         _, body = extract_xml_header(after)
         root = ET.fromstring(body)
         by_element: dict[str, bool] = {}
+        by_element_name_only: dict[str, bool] = {}
         anywhere: dict[str, bool] = {}
         all_ots = list(root.iter("objecttag"))
         for key, (tag_name, tag_val) in targets.items():
@@ -129,21 +131,32 @@ def probe_objecttag_roundtrip(
                 for el in root.iter(tag_name)
                 for ot in el.findall("objecttag")
             )
+            by_element_name_only[key] = any(
+                ot.get("Name") == "ChemChat_Mech"
+                for el in root.iter(tag_name)
+                for ot in el.findall("objecttag")
+            )
             anywhere[key] = any(
                 ot.get("Name") == "ChemChat_Mech" and ot.get("Value") == tag_val
                 for ot in all_ots
             )
         retained = sum(1 for v in by_element.values() if v)
+        retained_name_only = sum(1 for v in by_element_name_only.values() if v)
         retained_anywhere = sum(1 for v in anywhere.values() if v)
         return {
             "tested": True,
-            "ok": True,
+            "ok": insert_ok,
+            "insert_ok": insert_ok,
+            "atoms_added": ins.atoms_added,
+            "groups_added": ins.groups_added,
             "mime": mime,
             "sent": len(targets),
             "retained": retained,
+            "retained_name_only": retained_name_only,
             "retained_anywhere": retained_anywhere,
             "retention_rate": round(retained / len(targets), 3),
             "by_element": by_element,
+            "by_element_name_only": by_element_name_only,
         }
     finally:
         if restore_snapshot_xml is not None and mime == "text/xml" and hasattr(port, "restore_snapshot"):

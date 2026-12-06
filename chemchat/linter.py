@@ -177,9 +177,23 @@ def _has_mech_tag(el: ET.Element, prefixes: tuple[str, ...] | None = None) -> bo
     return any(any(v == p or v.startswith(f"{p}:") for p in prefixes) for v in vals)
 
 
+def _is_mech_partial_bond(b: ET.Element) -> bool:
+    if _has_mech_tag(b, ("partial_bond",)):
+        return True
+    vals = _mech_tags(b)
+    return bool(vals) and all(not v for v in vals) and (b.get("Display") or "").strip() == "Dash"
+
+
 def _in_mech_ts_scope(el: ET.Element, parent_map: dict[ET.Element, ET.Element] | None) -> bool:
     if _has_mech_tag(el, ("ts_fragment", "ts_group", "ts_bracket", "radical_fragment")):
         return True
+    if el.tag == "fragment" and _has_mech_tag(el) and all(not v for v in _mech_tags(el)):
+        if (
+            any((b.get("Display") or "").strip() == "Dash" for b in el.findall("b"))
+            or any((n.get("IgnoreWarnings") or "").strip() == "yes" for n in el.findall("n"))
+            or len(el.findall("n")) == 1
+        ):
+            return True
     if parent_map is None:
         return False
     cur = parent_map.get(el)
@@ -335,7 +349,7 @@ def _check_valence(
                 continue
             degree[bid_a] += 1
             degree[bid_b] += 1
-            if _has_mech_tag(b, ("partial_bond",)):
+            if _is_mech_partial_bond(b):
                 partial_bond_nodes.add(bid_a)
                 partial_bond_nodes.add(bid_b)
                 continue
@@ -485,7 +499,7 @@ def _check_topology(
                     )
                 )
                 continue
-            if _has_mech_tag(b, ("partial_bond",)):
+            if _is_mech_partial_bond(b):
                 exempt_topo_nodes.add(a_id)
                 exempt_topo_nodes.add(b_id)
             adj[a_id].append(b_id)
@@ -795,7 +809,7 @@ def _check_overlaps(
             if nid and p:
                 pos_map[nid] = p
         for b in frag.findall("b"):
-            if b not in targets or _has_mech_tag(b, ("partial_bond",)):
+            if b not in targets or _is_mech_partial_bond(b):
                 continue
             bid = b.get("id") or ""
             a_id = b.get("B") or ""

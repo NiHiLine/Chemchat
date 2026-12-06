@@ -103,7 +103,7 @@ class MechanismLayoutResult:
 
 def _mech_tag(tid: int, value: str) -> str:
     return (
-        f'<objecttag id="{tid}" TagType="Unknown" '
+        f'<objecttag id="{tid}" TagType="String" Visible="no" Persistent="yes" '
         f'Name="{MECH_TAG_NAME}" Value="{escape(value)}"/>'
     )
 
@@ -336,7 +336,7 @@ def _mech_fragment(
     atom_map_coords: dict[int, tuple[float, float]] = {}
     parts = [
         f'<fragment id="{next(ids)}" BoundingBox="{_fmt(frag_bbox.left)} {_fmt(frag_bbox.top)} '
-        f'{_fmt(frag_bbox.right)} {_fmt(frag_bbox.bottom)}">{frag_tag}'
+        f'{_fmt(frag_bbox.right)} {_fmt(frag_bbox.bottom)}">'
     ]
 
     for i, a in enumerate(mol.atoms):
@@ -357,6 +357,8 @@ def _mech_fragment(
         bare_carbon_charged = (a.z == 6 and has_nbrs[i] and a.charge != 0)
         if a.charge and not (bare_carbon_charged and has_circled_charge):
             attrs += f' Charge="{a.charge}"'
+        if is_ts or has_partial or has_radical_ov or bare_carbon_charged:
+            attrs += ' IgnoreWarnings="yes"'
         if bare_carbon_charged and has_circled_charge:
             node_tags.append(_mech_tag(next(ids), f"charge_host:{a.charge:+d}"))
         if has_radical_ov:
@@ -406,12 +408,14 @@ def _mech_fragment(
             pb_tag = _mech_tag(next(ids), f"partial_bond:{b.partial}")
             parts.append(
                 f'<b id="{next(ids)}" B="{atom_id[b.a]}" E="{atom_id[b.b]}" '
-                f'Order="1" Display="Dash">{pb_tag}</b>'
+                f'Order="1" Display="Dash" IgnoreWarnings="yes">{pb_tag}</b>'
             )
         else:
             disp = {"wedge": ' Display="WedgeBegin"', "hash": ' Display="WedgedHashBegin"'}.get(b.stereo, "")
             parts.append(f'<b id="{next(ids)}" B="{atom_id[b.a]}" E="{atom_id[b.b]}" Order="{b.order}"{disp}/>')
 
+    if frag_tag:
+        parts.append(frag_tag)
     parts.append("</fragment>")
 
     overlay_xmls: list[str] = []
@@ -509,14 +513,19 @@ def _measure_stage(stage: MechStageSpec, fs: float) -> _StageMetrics:
     has_bracket = kind in ("ts", "resonance")
     has_ts_mark = kind == "ts"
 
+    # 预留原语符号空间（⊕/⊖/δ±/• 外推约 12-16 pt）
+    has_overlays = bool(
+        stage.annotations
+        or any((not u.is_placeholder) and any(a.charge or a.radical for a in u.mol.atoms) for u in stage.units)
+    )
     unit_rects = [_unit_struct_rect(u) for u in stage.units]
     if kind == "resonance" and len(stage.units) >= 2:
         res_arrow_len = 36.0
-        res_gap = 10.0
+        res_gap = 14.0 if has_overlays else 10.0
         inner_w = sum(r.width for r in unit_rects) + (len(unit_rects) - 1) * (res_arrow_len + 2 * res_gap)
         inner_h = max((r.height for r in unit_rects), default=20.0)
     elif kind == "species" and len(stage.units) >= 2:
-        plus_slot = 26.0
+        plus_slot = 34.0 if has_overlays else 26.0
         inner_w = sum(r.width for r in unit_rects) + (len(unit_rects) - 1) * plus_slot
         inner_h = max((r.height for r in unit_rects), default=20.0)
     else:
@@ -524,11 +533,6 @@ def _measure_stage(stage: MechStageSpec, fs: float) -> _StageMetrics:
         inner_w = sum(r.width for r in unit_rects) + max(0, len(unit_rects) - 1) * item_gap
         inner_h = max((r.height for r in unit_rects), default=20.0)
 
-    # 预留原语符号空间（⊕/⊖/δ±/• 外推约 12-16 pt）
-    has_overlays = bool(
-        stage.annotations
-        or any((not u.is_placeholder) and any(a.charge or a.radical for a in u.mol.atoms) for u in stage.units)
-    )
     extra_pad_x = 24.0 if has_overlays else 4.0
     extra_pad_y = 14.0 if has_overlays else 2.0
 
@@ -586,10 +590,56 @@ def _emit_stage(
     right_mark_pad = 15.0 if (is_ts or (has_bracket and stage.bracket_charge)) else 0.0
     content_cx = cx - right_mark_pad / 2.0
 
+    # 按阶段内 atom_map 归属精确路由 annotations，并对未绑定 atom_map 的重复电荷符号去重
+    stage_map_owner: dict[int, int] = {}
+    stage_has_pos_charge = False
+    stage_has_neg_charge = False
+    stage_has_radical = False
+    for sp_idx, u in enumerate(stage.units):
+        if u.is_placeholder or not u.mol.atoms:
+            continue
+        for a in u.mol.atoms:
+            if a.atom_map > 0 and a.atom_map not in stage_map_owner:
+                stage_map_owner[a.atom_map] = sp_idx
+            if a.charge > 0:
+                stage_has_pos_charge = True
+            elif a.charge < 0:
+                stage_has_neg_charge = True
+            if a.radical > 0:
+                stage_has_radical = True
+
+    routed_annots: dict[int, list[MechAnnotationSpec]] = {}
+    n_units = len(stage.units)
+    for an in stage.annotations:
+        if an.atom_map > 0 and an.atom_map in stage_map_owner:
+            target_sp = stage_map_owner[an.atom_map]
+        elif an.atom_map == 0:
+            if an.symbol == "plus_circle" and stage.show_formal_charges and stage_has_pos_charge:
+                continue
+            if an.symbol == "minus_circle" and stage.show_formal_charges and stage_has_neg_charge:
+                continue
+            if an.symbol == "radical" and stage.show_radicals and stage_has_radical:
+                continue
+            target_sp = min(max(0, an.species_index), max(0, n_units - 1))
+        else:
+            target_sp = min(max(0, an.species_index), max(0, n_units - 1))
+        routed_annots.setdefault(target_sp, []).append(
+            MechAnnotationSpec(
+                symbol=an.symbol,
+                atom_map=an.atom_map,
+                species_index=target_sp,
+                position=an.position,
+            )
+        )
+
+    has_overlays = bool(
+        stage.annotations
+        or any((not u.is_placeholder) and any(a.charge or a.radical for a in u.mol.atoms) for u in stage.units)
+    )
     unit_rects = [_unit_struct_rect(u) for u in stage.units]
     res_arrow_len = 36.0
-    res_gap = 10.0
-    plus_slot = 26.0
+    res_gap = 14.0 if has_overlays else 10.0
+    plus_slot = 34.0 if has_overlays else 26.0
     item_gap = 14.0
 
     if kind == "resonance" and len(stage.units) >= 2:
@@ -622,6 +672,7 @@ def _emit_stage(
             inner_parts.append(t_xml)
             ubox = Rect(u_cx - ur.width / 2.0, yc - 9.0, u_cx + ur.width / 2.0, yc + 9.0)
             inner_bbox = ubox if inner_bbox is None else inner_bbox.union(ubox)
+            cur_x += ur.width
         else:
             dx = u_cx - ur.cx
             dy = yc - ur.cy
@@ -636,15 +687,15 @@ def _emit_stage(
                 is_ts=is_ts,
                 show_formal_charges=stage.show_formal_charges,
                 show_radicals=stage.show_radicals,
-                extra_annotations=stage.annotations,
+                extra_annotations=routed_annots.get(sp_idx, []),
             )
             inner_parts.append(frag_xml)
             inner_parts.extend(ov_xmls)
             inner_bbox = cbox if inner_bbox is None else inner_bbox.union(cbox)
             for mk, xy in amap_xy.items():
                 atom_coords[mk] = xy
+            cur_x = max(cur_x + ur.width, cbox.right + 4.0)
 
-        cur_x += ur.width
         if sp_idx < len(stage.units) - 1:
             if kind == "resonance":
                 ax0 = cur_x + res_gap
@@ -682,12 +733,11 @@ def _emit_stage(
         if bx1 - bx0 < 40.0:
             mid_x = (bx0 + bx1) / 2.0
             bx0, bx1 = mid_x - 20.0, mid_x + 20.0
-        lip = min(8.0, max(4.5, (by1 - by0) * 0.14))
         b_tag_val = "ts_bracket" if is_ts else "resonance_bracket"
         b_tag = _mech_tag(next(ids), b_tag_val)
         bracket_xml = (
             f'<graphic id="{next(ids)}" BoundingBox="{_fmt(bx0)} {_fmt(by0)} {_fmt(bx1)} {_fmt(by1)}" '
-            f'GraphicType="Bracket" BracketType="SquarePair" BracketLipSize="{_fmt(lip)}">'
+            f'GraphicType="Bracket" BracketType="SquarePair">'
             f"{b_tag}</graphic>"
         )
         inner_parts.append(bracket_xml)
@@ -747,15 +797,7 @@ def _emit_stage(
             lw = max(10.0, text_width(line_txt, l_fs))
             stage_bbox = stage_bbox.union(Rect(content_cx - lw / 2.0, ly - l_fs, content_cx + lw / 2.0, ly + 3.0))
 
-    grp_tag_val = f"{kind}_group"
-    grp_xml = (
-        f'<group id="{next(ids)}" BoundingBox="{_fmt(stage_bbox.left)} {_fmt(stage_bbox.top)} '
-        f'{_fmt(stage_bbox.right)} {_fmt(stage_bbox.bottom)}">'
-        f"{_mech_tag(next(ids), grp_tag_val)}"
-        f'{"".join(inner_parts)}'
-        f"</group>"
-    )
-    return grp_xml, stage_bbox, atom_coords
+    return "".join(inner_parts), stage_bbox, atom_coords
 
 
 def _build_angled_arrow_xml(
@@ -1045,22 +1087,28 @@ def plan_mechanism_layout(
     usable_w = max(240.0, page_w - 2.0 * MARGIN)
 
     if mode == "linear":
-        # 将 stages 与相邻箭头切分为自动折行
+        # 将 stages 与相邻箭头切分为自动折行（折行行首保留入箭头）
         rows: list[list[str]] = []
+        row_lead_arrow: list[_ArrowSpec | None] = []
         cur_row: list[str] = []
         cur_w = 0.0
         for idx, st in enumerate(ordered_stages):
             sm = metrics_map[st.id]
             in_ar = arrow_specs_map.get((ordered_stages[idx - 1].id, st.id)) if idx > 0 else None
-            ar_w = (in_ar[1].eff_arrow_len + 2.0 * arrow_pad) if in_ar is not None else (
+            in_aspec = in_ar[1] if in_ar is not None else None
+            ar_w = (in_aspec.eff_arrow_len + 2.0 * arrow_pad) if in_aspec is not None else (
                 (scheme.arrow_len + 2.0 * arrow_pad) if idx > 0 else 0.0
             )
             add_w = sm.width if not cur_row else (ar_w + sm.width)
             if cur_row and (cur_w + add_w > usable_w):
                 rows.append(cur_row)
                 cur_row = [st.id]
-                cur_w = sm.width
+                lead_aspec = in_aspec
+                row_lead_arrow.append(lead_aspec)
+                cur_w = (lead_aspec.eff_arrow_len + arrow_pad if lead_aspec is not None else 0.0) + sm.width
             else:
+                if not cur_row:
+                    row_lead_arrow.append(None)
                 cur_row.append(st.id)
                 cur_w += add_w
         if cur_row:
@@ -1069,10 +1117,15 @@ def plan_mechanism_layout(
         row_widths: list[float] = []
         row_tops: list[float] = []
         row_bots: list[float] = []
-        for row in rows:
+        for r_idx, row in enumerate(rows):
             rw = 0.0
             rt = 0.0
             rb = 0.0
+            lead_aspec = row_lead_arrow[r_idx] if r_idx < len(row_lead_arrow) else None
+            if lead_aspec is not None:
+                rw += lead_aspec.eff_arrow_len + arrow_pad
+                rt = max(rt, lead_aspec.top_req)
+                rb = max(rb, lead_aspec.bottom_req)
             for pos, sid in enumerate(row):
                 sm = metrics_map[sid]
                 rw += sm.width
@@ -1098,7 +1151,8 @@ def plan_mechanism_layout(
 
         for r_idx, row in enumerate(rows):
             yc = cur_y + row_tops[r_idx]
-            cur_x = block_x
+            lead_aspec = row_lead_arrow[r_idx] if r_idx < len(row_lead_arrow) else None
+            cur_x = block_x + (lead_aspec.eff_arrow_len + arrow_pad if lead_aspec is not None else 0.0)
             for pos, sid in enumerate(row):
                 sm = metrics_map[sid]
                 stage_centers[sid] = (cur_x + sm.width / 2.0, yc)
@@ -1193,11 +1247,11 @@ def plan_mechanism_layout(
         _, sy_to = stage_centers[ar.to_stage]
         _, aspec = arrow_specs_map[(ar.from_stage, ar.to_stage)]
 
-        if mode == "linear" and b_to.left < b_from.right:
-            # 折行换行处：在本行末尾向右画出箭头并带条件，避免倒飞穿过整页
-            ax0 = b_from.right + arrow_pad
-            ax1 = ax0 + aspec.eff_arrow_len
-            ay0 = ay1 = sy_from
+        if mode == "linear" and (sy_to > sy_from + 4.0 or b_to.left < b_from.right):
+            # 折行换行处：将入箭头放在新行左侧并指向下一阶段，保持画布宽度不外溢
+            ax1 = b_to.left - arrow_pad
+            ax0 = ax1 - aspec.eff_arrow_len
+            ay0 = ay1 = sy_to
         else:
             ax0 = b_from.right + arrow_pad
             ax1 = max(ax0 + 28.0, b_to.left - arrow_pad)
@@ -1247,10 +1301,9 @@ def plan_mechanism_layout(
         }
 
     block_xml = (
-        f'<group id="{next(ids)}" BoundingBox="{_fmt(overall_rect.left)} {_fmt(overall_rect.top)} '
-        f'{_fmt(overall_rect.right)} {_fmt(overall_rect.bottom)}">'
-        f'{_mech_tag(next(ids), "block")}'
+        f'<group id="{next(ids)}">'
         f'{"".join(body_parts)}'
+        f'{_mech_tag(next(ids), "block")}'
         f"</group>"
     )
     full_cdxml = _wrap_cdxml(
