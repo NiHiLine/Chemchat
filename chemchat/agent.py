@@ -855,6 +855,50 @@ def run_tool(name: str, args: dict, use_pubchem: bool = True) -> dict:
         return dict(error=str(e))
 
 
+def _find_unrescuable_invalid_smiles(args: dict) -> list[str]:
+    """检查 draw 载荷中是否有无法被本地词典/内置库/缓存挽救的非法 SMILES。"""
+    try:
+        from .chem2d import describe
+    except ImportError:
+        return []
+    from . import data, pubchem
+
+    species_list: list[dict] = []
+    if isinstance(args.get("compounds"), list):
+        species_list.extend(x for x in args["compounds"] if isinstance(x, dict))
+    if isinstance(args.get("reaction"), dict):
+        rxn = args["reaction"]
+        for key in ("reactants", "products"):
+            if isinstance(rxn.get(key), list):
+                species_list.extend(x for x in rxn[key] if isinstance(x, dict))
+    if isinstance(args.get("reaction_steps"), list):
+        for st in args["reaction_steps"]:
+            if isinstance(st, dict):
+                for key in ("reactants", "products"):
+                    if isinstance(st.get(key), list):
+                        species_list.extend(x for x in st[key] if isinstance(x, dict))
+
+    bad: list[str] = []
+    for sp in species_list:
+        if sp.get("placeholder"):
+            continue
+        smi = str(sp.get("smiles") or "").strip()
+        if not smi:
+            continue
+        try:
+            describe(smi)
+        except Exception as e:
+            name = str(sp.get("name") or "").strip()
+            label = str(sp.get("label") or "").strip()
+            rescuable = any(
+                k and (data.lookup_local_dict(k) or data.lookup_builtin(k) or pubchem.get_cached(k, kind="name"))
+                for k in (name, label)
+            )
+            if not rescuable:
+                bad.append(f"{name or label or '?'} ({smi}): {e}")
+    return bad
+
+
 def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: None,
          use_pubchem: bool = True, chat_fn=None, api_base: str = "",
          confidential: bool | None = None) -> dict:
@@ -875,8 +919,20 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
             "拿不准分子式或手性时先调用 check_smiles 校验。"
         )
 
+    draw_repairs = [0]
+
     def handle(name, args):
         if name == "draw":
+            if draw_repairs[0] < 2:
+                bad = _find_unrescuable_invalid_smiles(args)
+                if bad:
+                    draw_repairs[0] += 1
+                    return {
+                        "error": (
+                            "以下化合物的 SMILES 无效且本地词典未收录，请修正（建议先用 check_smiles 校验）后重新调用 draw："
+                            + "；".join(bad)
+                        )
+                    }, None
             return {"ok": True, "note": "清单已提交，正在画"}, args
         if name == "format_style":
             return {"ok": True, "note": "样式规范化指令已提交"}, {

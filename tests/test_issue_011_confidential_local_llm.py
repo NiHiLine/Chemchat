@@ -1,7 +1,7 @@
 """ISSUE-011 专项单元测试：保密离线模式、全局出网拦截网关、多 Profile 切换与本地大模型深度适配。
 
 覆盖：
-  1. config.py schema_version=2 迁移、多 Profile 管理（云端主力 ↔ 本地保密）、DPAPI 密钥保护与环境变量覆盖；
+  1. config.py schema_version=2 迁移、多 Profile 管理（云端模型 ↔ 本地模型（保密））、DPAPI 密钥保护与环境变量覆盖；
   2. 保密离线模式全局出网硬拦截（PubChem 名称/反查、probe_models、agent.chat/plan 公网地址均零出网并给明确提示）；
   3. 离线链路可用性（本地词典/缓存/内置库/RDKit 照常解析，iupac_name/annotate_cdxml 优雅降级）；
   4. 本地大模型深度适配（Ollama/vLLM/LM Studio 一键预设、/v1/models 探测、<think>...</think> 剥离、非严格 tools 协议降级与 JSON 文本兜底）；
@@ -32,7 +32,8 @@ def _fake_chat(seq):
         return seq.pop(0)
     return _chat
 
-from chemchat import agent, compounds, config, io_bridge, probe, pubchem
+from chemchat import agent, compounds, config, data, io_bridge, probe, pubchem
+from chemchat.chem2d import describe
 from chemchat.driver.com_port import ComPort
 from chemchat.driver.worker import ComWorker
 from chemchat.ir import PropertiesIR, pathway_from_plan
@@ -69,6 +70,23 @@ class TestConfigV2AndProfiles(unittest.TestCase):
         m_local = config.migrate_config(v1_local)
         self.assertEqual(m_local["active_profile"], config.DEFAULT_PROFILE_LOCAL)
         self.assertEqual(m_local["profiles"][config.DEFAULT_PROFILE_LOCAL]["api_base"], "http://localhost:11434/v1")
+
+        # 旧版 v2 名称（云端主力 / 本地保密）自动平滑迁移为新名称（云端模型 / 本地模型（保密））
+        legacy_v2 = {
+            "schema_version": 2,
+            "active_profile": "本地保密",
+            "profiles": {
+                "云端主力": {"api_base": "", "model": "deepseek-chat", "confidential_mode": False},
+                "本地保密": {"api_base": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b", "confidential_mode": True},
+            },
+        }
+        migrated_v2 = config.migrate_config(legacy_v2)
+        self.assertEqual(migrated_v2["active_profile"], "本地模型（保密）")
+        self.assertIn("云端模型", migrated_v2["profiles"])
+        self.assertIn("本地模型（保密）", migrated_v2["profiles"])
+        self.assertNotIn("云端主力", migrated_v2["profiles"])
+        self.assertNotIn("本地保密", migrated_v2["profiles"])
+        self.assertEqual(migrated_v2["profiles"]["本地模型（保密）"]["model"], "qwen2.5:7b")
 
     def test_profile_switching_upsert_delete_and_dpapi_protection(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -209,6 +227,30 @@ class TestConfidentialGatewayBlocking(unittest.TestCase):
             )
             self.assertEqual(c_ba.smiles, "OB(O)c1ccccc1")
             self.assertIn("replaced mismatched SMILES", c_ba.source)
+
+            # 无效 SMILES（如截图中幻觉 c1cc(C(=O)O)cccc1）自动按名称挽救并替换为内置标准结构
+            c_ac_invalid = compounds.resolve(
+                compounds.Compound(query="acetophenone", display="苯乙酮", smiles="c1cc(C(=O)O)cccc1"),
+                use_pubchem=True,
+            )
+            self.assertEqual(c_ac_invalid.smiles, "CC(=O)c1ccccc1")
+            self.assertEqual(c_ac_invalid.source, "built-in")
+            self.assertTrue(any("无效" in w for w in c_ac_invalid.warnings))
+
+            # 语法合法但结构错误的 SMILES（如把苯乙酮写成苯甲酸）在离线/保密模式下自动按内置标准库纠偏
+            c_ac_wrong = compounds.resolve(
+                compounds.Compound(query="acetophenone", display="苯乙酮", smiles="c1ccccc1C(=O)O"),
+                use_pubchem=True,
+            )
+            self.assertEqual(c_ac_wrong.smiles, "CC(=O)c1ccccc1")
+            self.assertIn("replaced mismatched SMILES", c_ac_wrong.source)
+            self.assertTrue(any("内置标准结构" in w for w in c_ac_wrong.warnings))
+
+            # 常见有机骨架内置库（苯酚/苯胺/联苯/苯乙酮等）全部可被 RDKit 合法解析
+            for cname in ("phenol", "aniline", "benzoic acid", "biphenyl", "bromobenzene", "acetophenone", "aspirin"):
+                entry = data.lookup_builtin(cname)
+                self.assertIsNotNone(entry, cname)
+                self.assertTrue(describe(entry["smiles"])["formula"], cname)
 
             # prepare_units 混排：本地词典 + 缓存 + 显式 SMILES 全部成功；未知分子精确报错
             units, errs = prepare_units(
@@ -504,6 +546,64 @@ class TestLocalLLMDeepAdaptation(unittest.TestCase):
         norm_edit = agent.normalize_tool_args("edit_canvas", {"operations": {"op": "resize_arrow", "scale": 1.3}})
         self.assertEqual(norm_edit["operations"], [{"op": "resize_arrow", "scale": 1.3}])
 
+    def test_plan_draw_self_heals_unrescuable_invalid_smiles(self):
+        # 未知自定义分子第一次提交非法 SMILES -> 返回工具错误给模型自愈 -> 第二轮修正后成功提交
+        seq = [
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "draw",
+                                        "arguments": json.dumps(
+                                            {"compounds": [{"name": "CustomLeadX", "smiles": "c1cc(C(=O)O)cccc1"}]}
+                                        ),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            },
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_2",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "draw",
+                                        "arguments": json.dumps(
+                                            {"compounds": [{"name": "CustomLeadX", "smiles": "CC(=O)c1ccccc1"}]}
+                                        ),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            },
+        ]
+        seen: list[list[dict]] = []
+        out = agent.plan(
+            "画 CustomLeadX",
+            api_key="",
+            api_base="http://127.0.0.1:11434/v1",
+            confidential=True,
+            chat_fn=lambda msgs, k, m, tls: (seen.append(list(msgs)), seq.pop(0))[1],
+        )
+        self.assertEqual(len(seen), 2)
+        self.assertIn("SMILES 无效", seen[1][-1]["content"])
+        self.assertEqual(out["plan"]["compounds"][0]["smiles"], "CC(=O)c1ccccc1")
+
 
 class TestOfflineEndToEndAndUIIntegration(unittest.TestCase):
     def tearDown(self):
@@ -592,11 +692,11 @@ class TestOfflineEndToEndAndUIIntegration(unittest.TestCase):
             p.bind_controller(ctrl)
             self.assertFalse(p.conf_badge.packed)
 
-            # 切至本地保密 Profile -> 顶部保密徽标亮起
+            # 切至本地模型（保密） Profile -> 顶部保密徽标亮起
             self.assertTrue(ctrl.switch_profile(config.DEFAULT_PROFILE_LOCAL))
             self.assertTrue(ctrl.confidential_mode)
             self.assertTrue(p.conf_badge.packed)
-            self.assertIn("本地保密", p.conf_badge.text)
+            self.assertIn("本地模型（保密）", p.conf_badge.text)
 
             # 在保密模式下若把地址改成公网并尝试提交 -> 前端直接硬拦截并阻止启动 Runner
             ctrl.api_base = "https://api.deepseek.com"
@@ -608,7 +708,7 @@ class TestOfflineEndToEndAndUIIntegration(unittest.TestCase):
             p.open_menu()
             menus = [w for w in faketk.Widget.registry if isinstance(w, faketk.Menu)]
             labels = [lbl for lbl, _ in menus[-1].items]
-            self.assertTrue(any("配置：本地保密 ✓" == l for l in labels))
+            self.assertTrue(any("配置：本地模型（保密） ✓" == l for l in labels))
             self.assertIn("关闭保密离线模式", labels)
 
             # 设置弹窗一键预设按钮（LM Studio）与保存联动

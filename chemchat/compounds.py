@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 import re
 
 from . import data, pubchem
-from .config import ConfidentialModeError
+from .config import ConfidentialModeError, is_confidential_mode
 
 
 @dataclass
@@ -152,6 +152,22 @@ def _same_connectivity(smi_a: str, smi_b: str) -> bool:
         return False
 
 
+def _cross_check_builtin(c: Compound, builtin: dict, describe_fn) -> None:
+    """用内置标准库核对给定 SMILES；不一致时自动纠正。"""
+    binfo = describe_fn(builtin["smiles"])
+    if binfo["formula"] == c.info["formula"] and _same_connectivity(c.smiles, builtin["smiles"]):
+        c.source = "provided (matches built-in)"
+        return
+    label_ref = c.query or c.display
+    c.warnings.append(
+        f'给定 SMILES（{c.info["formula"]}）与 {label_ref!r} 内置标准结构（{binfo["formula"]}）不一致，'
+        f'已自动改用内置标准结构'
+    )
+    c.smiles = builtin["smiles"]
+    c.info = binfo
+    c.source = "built-in (replaced mismatched SMILES)"
+
+
 def resolve(c: Compound, use_pubchem: bool = True, prefetched: dict | None = None) -> Compound:
     from .chem2d import cip_labels, describe, invert_single_stereocenter
     local = (data.lookup_local_dict(c.query) if c.query else None) or (
@@ -173,8 +189,18 @@ def resolve(c: Compound, use_pubchem: bool = True, prefetched: dict | None = Non
     c.display = c.display or c.query
     expected_cip = _expected_single_cip(c.query) or _expected_single_cip(c.display)
 
-    if c.smiles:                                            # 1. 显式给定
-        c.info = describe(c.smiles)
+    invalid_smiles_err: Exception | None = None
+    if c.smiles:                                            # 1. 显式给定（先校验合法性，失败则按名称兜底）
+        try:
+            c.info = describe(c.smiles)
+        except Exception as e:
+            if not (c.query or c.display):
+                raise
+            invalid_smiles_err = e
+            c.warnings.append(f"给定 SMILES ({c.smiles}) 无效，已自动按名称回退解析")
+            c.smiles = ""
+
+    if c.smiles:
         c.source = "provided"
         if (c.query or c.display) and local and local.get("prefer_local", True):
             if local.get("category") != "protecting_group":
@@ -190,6 +216,8 @@ def resolve(c: Compound, use_pubchem: bool = True, prefetched: dict | None = Non
                     c.smiles = local["smiles"]
                     c.info = linfo
                     c.source = f"local-dict ({local['category']}, replaced mismatched SMILES)"
+        elif (c.query or c.display) and builtin and (not use_pubchem or is_confidential_mode()):
+            _cross_check_builtin(c, builtin, describe)
         elif c.query and use_pubchem:
             try:
                 psmi, cid = _fetch(c.query, prefetched)
@@ -220,7 +248,10 @@ def resolve(c: Compound, use_pubchem: bool = True, prefetched: dict | None = Non
                 else:
                     c.source = f"provided (formula matches PubChem CID {cid})"
             except ConfidentialModeError:
-                c.warnings.append("保密离线模式已拦截 PubChem 交叉验证，已保留给定 SMILES 的本地 RDKit 解析结果")
+                if builtin:
+                    _cross_check_builtin(c, builtin, describe)
+                else:
+                    c.warnings.append("保密离线模式已拦截 PubChem 交叉验证，已保留给定 SMILES 的本地 RDKit 解析结果")
             except Exception:
                 c.warnings.append("无法在 PubChem 交叉验证给定的 SMILES")
         if (
@@ -234,7 +265,7 @@ def resolve(c: Compound, use_pubchem: bool = True, prefetched: dict | None = Non
                 c.smiles = fixed
                 c.info = describe(fixed)
                 c.warnings.append(f"给定 SMILES 手性构型为对映异构体，已按名称 ({expected_cip}) 自动纠正")
-    else:
+    if not c.smiles:
         got = None
         blocked_err: ConfidentialModeError | None = None
         if local and local.get("prefer_local", True):       # 2. 本地扩展词典优先（零出网）
@@ -259,9 +290,10 @@ def resolve(c: Compound, use_pubchem: bool = True, prefetched: dict | None = Non
             if cip_labels(c.smiles) != builtin["cip"]:
                 c.warnings.append("内置 SMILES 手性与期望不符，请人工核对")
         if not c.smiles:
+            suffix = f"（给定 SMILES 无效：{invalid_smiles_err}）" if invalid_smiles_err is not None else ""
             if blocked_err is not None:
-                raise LookupError(f"无法解析 {c.query!r}：{blocked_err}（本地词典与缓存均未命中，请直接提供 SMILES）")
-            raise LookupError(f"无法解析 {c.query!r}：PubChem 查不到、内置库没有，也未提供 SMILES")
+                raise LookupError(f"无法解析 {c.query!r}：{blocked_err}（本地词典与缓存均未命中，请直接提供 SMILES）{suffix}")
+            raise LookupError(f"无法解析 {c.query!r}：PubChem 查不到、内置库没有，也未提供 SMILES{suffix}")
         c.info = describe(c.smiles)
         if (
             expected_cip

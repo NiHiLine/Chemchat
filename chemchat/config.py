@@ -21,8 +21,12 @@ CONFIG_SCHEMA_VERSION = 2
 PUBCHEM_CACHE_ENV = "CHEMCHAT_PUBCHEM_CACHE"
 CONFIDENTIAL_MODE_ENV = "CHEMCHAT_CONFIDENTIAL_MODE"
 
-DEFAULT_PROFILE_CLOUD = "云端主力"
-DEFAULT_PROFILE_LOCAL = "本地保密"
+DEFAULT_PROFILE_CLOUD = "云端模型"
+DEFAULT_PROFILE_LOCAL = "本地模型（保密）"
+_LEGACY_PROFILE_RENAMES: dict[str, str] = {
+    "云端主力": DEFAULT_PROFILE_CLOUD,
+    "本地保密": DEFAULT_PROFILE_LOCAL,
+}
 PROFILE_FIELDS = (
     "api_key",
     "api_base",
@@ -235,12 +239,23 @@ def migrate_config(data: dict) -> dict:
         out["profiles"] = profiles
         out["active_profile"] = active_name
     else:
-        out["profiles"] = valid_profiles
+        remapped: dict[str, dict] = {}
+        for k, v in valid_profiles.items():
+            target_k = _LEGACY_PROFILE_RENAMES.get(k, k)
+            if target_k in remapped and target_k != k:
+                remapped[k] = v
+            else:
+                remapped[target_k] = v
+        out["profiles"] = remapped
         active_name = out.get("active_profile")
-        if not isinstance(active_name, str) or active_name not in valid_profiles:
-            active_name = next(iter(valid_profiles))
-            out["active_profile"] = active_name
-        active_prof = valid_profiles[active_name]
+        if isinstance(active_name, str):
+            mapped_active = _LEGACY_PROFILE_RENAMES.get(active_name, active_name)
+            if mapped_active in remapped:
+                active_name = mapped_active
+        if not isinstance(active_name, str) or active_name not in remapped:
+            active_name = next(iter(remapped))
+        out["active_profile"] = active_name
+        active_prof = remapped[active_name]
         for field in PROFILE_FIELDS:
             if field not in out and field in active_prof:
                 out[field] = active_prof[field]

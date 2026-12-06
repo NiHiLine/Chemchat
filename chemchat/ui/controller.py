@@ -373,7 +373,7 @@ class PanelController:
         eff_conf = self.confidential_mode or is_confidential_mode(self.cfg)
         if eff_conf and not is_local:
             self.view.show_message(
-                "保密离线模式已开启，已拦截公网模型地址。请切换至「本地保密」配置（Ollama/vLLM/LM Studio）或在设置中关闭保密模式。",
+                "保密离线模式已开启，已拦截公网模型地址。请切换至「本地模型（保密）」配置（Ollama/vLLM/LM Studio）或在设置中关闭保密模式。",
                 "error",
             )
             return False
@@ -637,7 +637,7 @@ class PanelController:
                 self.view.show_message("设置没能保存到磁盘（本次运行仍然有效）。", "warn")
 
     def switch_profile(self, name: str) -> bool:
-        """切换多 Profile 配置（如“云端主力 ↔ 本地保密”）并同步保密网关与视图状态。"""
+        """切换多 Profile 配置（如“云端模型 ↔ 本地模型（保密）”）并同步保密网关与视图状态。"""
         if self.busy:
             self.view.show_message("正在处理请求，请稍等。", "info")
             return False
