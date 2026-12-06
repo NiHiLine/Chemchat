@@ -220,12 +220,14 @@ class ReactionPathwayIR:
 
     steps: list[ReactionStepIR] = field(default_factory=list)
     title: str = ""
+    revision_of: str = ""
 
     def validate(self) -> None:
         if not self.steps:
             raise IRValidationError("反应路线至少需要包含 1 个反应步骤")
         for idx, step in enumerate(self.steps):
             step.validate(step_index=idx, allow_implicit_reactant=(idx > 0))
+        self.revision_of = str(self.revision_of or "").strip()
 
     @classmethod
     def from_dict(cls, d: dict) -> "ReactionPathwayIR":
@@ -237,21 +239,24 @@ class ReactionPathwayIR:
         return cls(
             steps=[ReactionStepIR.from_dict(s) for s in raw_steps],
             title=str(d.get("title") or "").strip(),
+            revision_of=str(d.get("revision_of") or "").strip(),
         )
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {"steps": [s.to_dict() for s in self.steps]}
         if self.title:
             out["title"] = self.title
+        if self.revision_of:
+            out["revision_of"] = self.revision_of
         return out
 
 
-def legacy_reaction_to_ir(rxn: dict, title: str = "") -> ReactionPathwayIR:
+def legacy_reaction_to_ir(rxn: dict, title: str = "", revision_of: str = "") -> ReactionPathwayIR:
     """将旧版单步 `reaction` 字典转换为 1 步 ReactionPathwayIR。"""
     if not isinstance(rxn, dict):
         raise IRValidationError(f"reaction 必须为字典，收到 {type(rxn).__name__}")
     step = ReactionStepIR.from_dict(rxn)
-    return ReactionPathwayIR(steps=[step], title=title.strip())
+    return ReactionPathwayIR(steps=[step], title=title.strip(), revision_of=revision_of.strip())
 
 
 def pathway_from_plan(plan: dict) -> ReactionPathwayIR | None:
@@ -259,10 +264,13 @@ def pathway_from_plan(plan: dict) -> ReactionPathwayIR | None:
     if not isinstance(plan, dict):
         return None
     title = str(plan.get("title") or "").strip()
+    revision_of = str(plan.get("revision_of") or "").strip()
     if plan.get("reaction_steps"):
-        return ReactionPathwayIR.from_dict({"steps": plan["reaction_steps"], "title": title})
+        return ReactionPathwayIR.from_dict(
+            {"steps": plan["reaction_steps"], "title": title, "revision_of": revision_of}
+        )
     if plan.get("reaction"):
-        return legacy_reaction_to_ir(plan["reaction"], title=title)
+        return legacy_reaction_to_ir(plan["reaction"], title=title, revision_of=revision_of)
     return None
 
 
@@ -1285,6 +1293,7 @@ class CatalyticCycleIR:
     title: str = ""
     center_label: str = ""
     style: str = ""
+    revision_of: str = ""
 
     def validate(self) -> None:
         self.direction = normalize_cycle_direction(self.direction)
@@ -1297,6 +1306,7 @@ class CatalyticCycleIR:
         self.title = self.title.strip()
         self.center_label = self.center_label.strip()
         self.style = self.style.strip()
+        self.revision_of = str(self.revision_of or "").strip()
 
         if not isinstance(self.nodes, list) or len(self.nodes) < 3:
             cnt = len(self.nodes) if isinstance(self.nodes, list) else 0
@@ -1336,6 +1346,7 @@ class CatalyticCycleIR:
             title=str(d.get("title") or "").strip(),
             center_label=str(d.get("center_label") or "").strip(),
             style=str(d.get("style") or "").strip(),
+            revision_of=str(d.get("revision_of") or "").strip(),
         )
         ir.validate()
         return ir
@@ -1352,6 +1363,8 @@ class CatalyticCycleIR:
             out["center_label"] = self.center_label
         if self.style:
             out["style"] = self.style
+        if self.revision_of:
+            out["revision_of"] = self.revision_of
         return out
 
 
@@ -1359,10 +1372,17 @@ def cycle_from_plan(plan: dict) -> CatalyticCycleIR | None:
     """从 agent.plan() 输出字典中提取 CatalyticCycleIR。"""
     if not isinstance(plan, dict):
         return None
+    top_rev = str(plan.get("revision_of") or "").strip()
     if isinstance(plan.get("draw_catalytic_cycle"), dict):
-        return CatalyticCycleIR.from_dict(plan["draw_catalytic_cycle"])
+        d = dict(plan["draw_catalytic_cycle"])
+        if top_rev and not d.get("revision_of"):
+            d["revision_of"] = top_rev
+        return CatalyticCycleIR.from_dict(d)
     if isinstance(plan.get("catalytic_cycle"), dict):
-        return CatalyticCycleIR.from_dict(plan["catalytic_cycle"])
+        d = dict(plan["catalytic_cycle"])
+        if top_rev and not d.get("revision_of"):
+            d["revision_of"] = top_rev
+        return CatalyticCycleIR.from_dict(d)
     if plan.get("action") == "draw_catalytic_cycle":
         return CatalyticCycleIR.from_dict(plan)
     return None

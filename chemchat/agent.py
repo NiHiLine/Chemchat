@@ -96,6 +96,7 @@ TOOLS = [
          "style": {"type": "string", "enum": ["acs", "rsc", "wiley", "nature"],
                    "description": "期刊排版风格预设：acs (默认 ACS 1996), rsc, wiley, nature"},
          "title": {"type": "string", "description": "仅当用户明确要求标题时填"},
+         "revision_of": {"type": "string", "description": "基于[会话记忆]修改最近反应 IR 快照时填对应 IR ID（如 \"ir-1\"）；全新绘图留空"},
          "notes": {"type": "string", "description": "一句话说明：选了哪些、顺序依据、舍去了什么（显示给用户）"}}}},
     {"name": "format_style",
      "description": "按指定学术期刊样式规范化整理当前 ChemDraw 画布或选中对象（修改键长、线宽、字体、化学式上下标及同行对齐）。当用户要求对画布或选区做期刊格式/样式整理时调用此工具。",
@@ -242,6 +243,7 @@ TOOLS = [
          "title": {"type": "string", "description": "可选催化循环标题"},
          "center_label": {"type": "string", "description": "可选环中心文字（如 Suzuki-Miyaura Cycle）"},
          "style": {"type": "string", "description": "期刊排版样式预设，如 ACS 1996, RSC, Wiley, Nature"},
+         "revision_of": {"type": "string", "description": "基于[会话记忆]修改最近催化循环 IR 快照时填对应 IR ID（如 \"ir-1\"）；全新绘图留空"},
          "notes": {"type": "string", "description": "简要说明"}
      }, "required": ["nodes"]}},
     {"name": "edit_canvas",
@@ -316,13 +318,15 @@ SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用�
 15. 原地局部微调与多步历史控制：
    - 当用户要求原地修改当前画布或选区中的某个部分（如“把选中的结构换成萘”“把反应条件里的 20 °C 改成 80 °C”“把箭头拉长 30%”），必须调用 edit_canvas 工具（不要用 draw 重新画整张图）。若上下文中有 `[ChemDraw 选区: ...]` 提供的 `fragment#ID`、`text#ID`、`arrow#ID`，优先把对应 ID 填入 `target_id`；替换结构时可先 lookup_compound/check_smiles 再填 `new_smiles` 与 `new_name`。若上下文没有 `[ChemDraw 选区: ...]` 且用户未指明具体要改哪一个对象（如只说“把结构换成萘”），请将 `target_id`/`target_name`/`target_smiles`/`target_text` 全部留空，由程序自动列出候选对象向用户确认，严禁自行猜测目标。
    - 当用户用自然语言要求撤销/撤回/回退 N 步、重做 N 步或查看操作历史时，调用 history_control 工具。
-16. 需要时先 lookup_compound 确认，然后调用一次 draw、format_style、generate_scope、lint_chemistry、annotate_properties、import_structures、export_structures、draw_catalytic_cycle、edit_canvas 或 history_control 提交，不要做别的。回复用纯文本。"""
+16. 会话记忆与多轮增量修改：若输入前缀包含 `[会话记忆]...[/会话记忆]`，必须遵守其中的 `自定义缩写`，复用 `实体账本` 中已有编号（如 1a / INT-2 / TS-1）的名称与 SMILES；当用户要求基于最近绘制的反应路线或催化循环做微调（如修改某一步条件、替换金属与方向）时，调用对应原工具（`draw` 或 `draw_catalytic_cycle`），填上 `revision_of`（如 `"ir-1"`）并在该快照基础上给出更新后的完整数组。
+17. 需要时先 lookup_compound 确认，然后调用一次 draw、format_style、generate_scope、lint_chemistry、annotate_properties、import_structures、export_structures、draw_catalytic_cycle、edit_canvas 或 history_control 提交，不要做别的。回复用纯文本。"""
 
 LOCAL_SYSTEM = """你是 ChemChat，直接把用户需求转换成 ChemDraw 工具调用，一次做对：
 1. 绘图优先调用 draw：反应式填 reaction_steps（必须是数组 [{reactants,products,reagents_above,conditions_below,yield,arrow_type}]），常见反应选小巧经典示范，无机酸碱/气体/小分子试剂写入 reagents_above，勿重复放入 reactants；preset 仅用于氨基酸清单，其他需求严禁填写 preset。
 2. 化合物必须提供可读英文名 name 或中文 label，严禁把原始 SMILES 当作 name/label；新写 SMILES 先用 check_smiles 校验。未要求分子式时 show_formula=false，未要求列数时不填 columns。
 3. 专项工具按需直调：format_style（期刊样式）、generate_scope（底物拓展表）、lint_chemistry（自检/修复）、annotate_properties（SI 性质）、import_structures（批量导入/实验段）、export_structures（多格式/3D 导出）、draw_catalytic_cycle（催化循环）、edit_canvas（局部微调：替换选区结构务必填纯数字 target_id、new_name、new_label 及 new_smiles）、history_control（撤销/重做/历史）。
-4. 仅调用一次终端工具提交，纯文本简短回复。"""
+4. 仅调用一次终端工具提交，纯文本简短回复。
+5. 有[会话记忆]时遵守缩写，改最近IR填revision_of。"""
 
 
 class LLMError(Exception):
@@ -695,11 +699,15 @@ def normalize_tool_args(name: str, args: dict, request: str = "") -> dict:
         if out.get("preset") and has_explicit and not wants_aa:
             out.pop("preset", None)
             out.pop("preset_language", None)
+        if "revision_of" in out:
+            out["revision_of"] = str(out.get("revision_of") or "").strip().lstrip("#")
     elif name == "draw_catalytic_cycle":
         if isinstance(out.get("nodes"), dict):
             out["nodes"] = [out["nodes"]]
         if isinstance(out.get("edges"), dict):
             out["edges"] = [out["edges"]]
+        if "revision_of" in out:
+            out["revision_of"] = str(out.get("revision_of") or "").strip().lstrip("#")
     elif name == "edit_canvas":
         if isinstance(out.get("operations"), dict):
             out["operations"] = [out["operations"]]
@@ -991,11 +999,14 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
                 "notes": args.get("notes", ""),
             }
         if name == "draw_catalytic_cycle":
-            return {"ok": True, "note": "催化循环绘制指令已提交"}, {
+            payload = {
                 "action": "draw_catalytic_cycle",
                 "draw_catalytic_cycle": dict(args),
                 "notes": args.get("notes", ""),
             }
+            if args.get("revision_of"):
+                payload["revision_of"] = str(args["revision_of"]).strip()
+            return {"ok": True, "note": "催化循环绘制指令已提交"}, payload
         if name == "edit_canvas":
             return {"ok": True, "note": "局部微调指令已提交"}, {
                 "action": "edit_canvas",

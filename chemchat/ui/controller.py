@@ -24,6 +24,7 @@ from ..config import (
     upsert_profile,
 )
 from ..log import get_logger
+from ..memory import SessionMemory, extract_alias_declarations
 
 _LOG = get_logger(__name__)
 MAX_WARNINGS_SHOWN = 4
@@ -99,6 +100,7 @@ class UndoEntry:
     label: str = ""
     action: str = ""
     timestamp: float = field(default_factory=time.time)
+    memory_version: int | None = None
 
     def __iter__(self):
         yield self.runner
@@ -191,6 +193,7 @@ class PanelController:
         self.history_idx: int = -1
         self.pending_confirmation: dict | None = None
         self._pending_label: str = ""
+        self.memory: SessionMemory = SessionMemory()
         self._notify_view_badges()
 
     def _notify_view_badges(self) -> None:
@@ -288,6 +291,7 @@ class PanelController:
         self.view.set_status("正在撤销")
         msg_prefix = f"正在撤销最近 {actual_steps} 步操作…" if actual_steps > 1 else "正在恢复到生成前状态…"
         self.view.show_message(msg_prefix, "info")
+        before_undo_mem_ver = self.memory.current_version
 
         def _do_undo():
             try:
@@ -300,9 +304,9 @@ class PanelController:
                     res.summary = msg
                     if not getattr(res, "notes", ""):
                         res.notes = msg
-                self._q.put(("undo_result", res, (target_runner, snap, from_stack, before_undo, popped)))
+                self._q.put(("undo_result", res, (target_runner, snap, from_stack, before_undo, popped, before_undo_mem_ver)))
             except Exception as e:                             # noqa: BLE001
-                self._q.put(("undo_crash", f"撤销失败: {e}", (target_runner, snap, from_stack, None, popped)))
+                self._q.put(("undo_crash", f"撤销失败: {e}", (target_runner, snap, from_stack, None, popped, before_undo_mem_ver)))
 
         self._thread(target=_do_undo, daemon=True).start()
         return True
@@ -325,6 +329,7 @@ class PanelController:
         self.view.set_status("正在重做")
         msg_prefix = f"正在重做 {actual_steps} 步操作…" if actual_steps > 1 else "正在重做上一步操作…"
         self.view.show_message(msg_prefix, "info")
+        before_redo_mem_ver = self.memory.current_version
 
         def _do_redo():
             try:
@@ -340,9 +345,9 @@ class PanelController:
                     res = target_runner.restore(redo_snap, message=note_msg)
                 else:
                     res = target_runner.undo(redo_snap)
-                self._q.put(("redo_result", res, (target_runner, redo_snap, before_redo, popped)))
+                self._q.put(("redo_result", res, (target_runner, redo_snap, before_redo, popped, before_redo_mem_ver)))
             except Exception as e:                             # noqa: BLE001
-                self._q.put(("redo_crash", f"重做失败: {e}", (target_runner, redo_snap, None, popped)))
+                self._q.put(("redo_crash", f"重做失败: {e}", (target_runner, redo_snap, None, popped, before_redo_mem_ver)))
 
         self._thread(target=_do_redo, daemon=True).start()
         return True
@@ -362,6 +367,26 @@ class PanelController:
             if act == "redo":
                 return self.redo(steps)
             return self.show_history()
+
+        alias_decls, remainder = extract_alias_declarations(text)
+        if alias_decls and not remainder:
+            if self.busy:
+                self.view.show_message("正在处理上一个请求，请稍等。", "info")
+                return False
+            self.view.clear_input()
+            if not self.history or self.history[-1] != text:
+                self.history.append(text)
+            self.history_idx = len(self.history)
+            saved_items = []
+            for sym, tgt in alias_decls:
+                rec = self.memory.set_alias(sym, tgt)
+                if rec.smiles:
+                    saved_items.append(f"{rec.symbol} = {rec.target} ({rec.smiles})")
+                else:
+                    saved_items.append(f"{rec.symbol} = {rec.target}")
+            self.view.show_message("已记住会话缩写：" + "；".join(saved_items), "info")
+            self.view.focus_input()
+            return True
 
         if self.busy:
             self.view.show_message("正在处理上一个请求，请稍等。", "info")
@@ -387,15 +412,22 @@ class PanelController:
             self.history.append(text)
         self.history_idx = len(self.history)
 
+        work_text = text
+        if alias_decls and remainder:
+            for sym, tgt in alias_decls:
+                self.memory.set_alias(sym, tgt)
+            work_text = remainder
+
         self.busy = True
-        self._pending_label = text[:48]
+        self._pending_label = work_text[:48]
         self.view.set_busy(True)
         self.view.set_status("Thinking")
         self.view.show_message("", "none")
         self.view.clear_input()
         runner = self._runner_factory(self.cfg, self._on_event)
+        mem_snapshot = self.memory.clone()
 
-        self._thread(target=self._work, args=(runner, text), daemon=True).start()
+        self._thread(target=self._work, args=(runner, work_text, mem_snapshot), daemon=True).start()
         return True
 
     def _on_event(self, kind: str, info: dict) -> None:           # 在后台线程里被调用
@@ -417,8 +449,10 @@ class PanelController:
                     return c
         return None
 
-    def _work(self, runner, text: str) -> None:
+    def _work(self, runner, text: str, mem_snapshot: SessionMemory | None = None) -> None:
         try:
+            if mem_snapshot is not None and hasattr(runner, "session_memory"):
+                runner.session_memory = mem_snapshot
             final_prompt = text
             if self.pending_confirmation:
                 cands = self.pending_confirmation.get("candidates") or []
@@ -447,6 +481,11 @@ class PanelController:
                             final_prompt = f"{sel_ctx} 用户要求：{final_prompt}"
                     except Exception as e:                      # noqa: BLE001
                         _LOG.warning("读取选区上下文失败: %s", e)
+            if mem_snapshot is not None and not mem_snapshot.is_empty:
+                is_local = is_local_url(self.api_base or get_api_base(self.cfg))
+                mem_ctx = mem_snapshot.format_context(text, compact=is_local)
+                if mem_ctx:
+                    final_prompt = f"{mem_ctx}\n{final_prompt}"
             res = runner.run(final_prompt, self.api_key)
             self._q.put(("result", res, runner))
         except Exception as e:                                    # noqa: BLE001  兜底，界面绝不能卡在 Thinking
@@ -471,7 +510,10 @@ class PanelController:
             elif kind == "undo_result":
                 res, meta = item[1], item[2]
                 popped = list(meta[4]) if (meta and len(meta) >= 5 and meta[4]) else []
+                before_undo_mem_ver = meta[5] if (meta and len(meta) >= 6) else None
                 if res.ok:
+                    if popped and popped[-1].memory_version is not None:
+                        self.memory.restore_version(popped[-1].memory_version)
                     before_undo = meta[3] if (meta and len(meta) >= 4) else None
                     if before_undo and popped:
                         # popped[0] 为最新操作，popped[-1] 为本次恢复到的目标快照
@@ -482,6 +524,7 @@ class PanelController:
                                 snapshot=before_undo,
                                 label=newest.label,
                                 action=newest.action,
+                                memory_version=before_undo_mem_ver,
                             )
                         )
                         for idx in range(len(popped) - 1):
@@ -493,6 +536,7 @@ class PanelController:
                                     snapshot=cur.snapshot,
                                     label=nxt.label,
                                     action=nxt.action,
+                                    memory_version=cur.memory_version,
                                 )
                             )
                         while len(self.redo_stack) > MAX_UNDO:
@@ -514,7 +558,10 @@ class PanelController:
             elif kind == "redo_result":
                 res, meta = item[1], item[2]
                 popped = list(meta[3]) if (meta and len(meta) >= 4 and meta[3]) else []
+                before_redo_mem_ver = meta[4] if (meta and len(meta) >= 5) else None
                 if res.ok:
+                    if popped and popped[-1].memory_version is not None:
+                        self.memory.restore_version(popped[-1].memory_version)
                     before_redo = meta[2] if (meta and len(meta) >= 3) else None
                     if before_redo and popped:
                         first_r = popped[0]
@@ -524,6 +571,7 @@ class PanelController:
                                 snapshot=before_redo,
                                 label=first_r.label,
                                 action=first_r.action,
+                                memory_version=before_redo_mem_ver,
                             )
                         )
                         for idx in range(1, len(popped)):
@@ -535,6 +583,7 @@ class PanelController:
                                     snapshot=prev_r.snapshot,
                                     label=cur_r.label,
                                     action=cur_r.action,
+                                    memory_version=prev_r.memory_version,
                                 )
                             )
                         while len(self.undo_stack) > MAX_UNDO:
@@ -608,13 +657,27 @@ class PanelController:
             self.last_markdown_table = str(meta["markdown_table"])
         if res.ok and runner is not None:
             self.pending_confirmation = None
+            before_mem_ver = self.memory.current_version
+            mem_update = getattr(runner, "last_memory_update", None)
+            if not mem_update and isinstance(meta, dict):
+                mem_update = meta.get("memory_update")
+            if mem_update:
+                self.memory.apply_update(mem_update)
             snap = getattr(runner, "last_snapshot", None)
             if not snap and getattr(res, "report", None) is not None:
                 snap = getattr(res.report, "snapshot", None)
             if snap:
                 action_kind = getattr(rep, "kind", "") or "draw"
                 label = self._pending_label or res.summary or action_kind
-                self.undo_stack.append(UndoEntry(runner=runner, snapshot=snap, label=label, action=action_kind))
+                self.undo_stack.append(
+                    UndoEntry(
+                        runner=runner,
+                        snapshot=snap,
+                        label=label,
+                        action=action_kind,
+                        memory_version=before_mem_ver,
+                    )
+                )
                 if len(self.undo_stack) > MAX_UNDO:
                     self.undo_stack.pop(0)
                 self.redo_stack.clear()
