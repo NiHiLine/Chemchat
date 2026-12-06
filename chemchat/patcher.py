@@ -96,8 +96,13 @@ def _default_resolve_mol(smiles: str, name: str) -> Mol2D:
 
     smi = (smiles or "").strip()
     nm = (name or "").strip()
+    if smi and nm:
+        comp = Compound(query=nm, display=nm, smiles=smi)
+        resolve(comp, use_pubchem=False)
+        dep = depict(comp.smiles, comp.display or nm)
+        return dep.mol2d
     if smi:
-        dep = depict(smi, nm)
+        dep = depict(smi, "")
         return dep.mol2d
     if nm:
         comp = Compound(query=nm)
@@ -231,11 +236,17 @@ def _filter_candidates(
     target_text = (getattr(op, "target_text", "") or "").strip()
     if target_text:
         tl = target_text.lower()
-        exact = [el for el in filtered if "".join(el.itertext()).strip().lower() == tl]
-        if exact:
-            filtered = exact
+        if getattr(op, "op", "") == "replace_fragment":
+            exact = [el for el in filtered if _fragment_caption_text(el, parent_map.get(el)).strip().lower() == tl]
+            filtered = exact or [
+                el for el in filtered if tl in _fragment_caption_text(el, parent_map.get(el)).strip().lower()
+            ]
         else:
-            filtered = [el for el in filtered if tl in "".join(el.itertext()).strip().lower()]
+            exact = [el for el in filtered if "".join(el.itertext()).strip().lower() == tl]
+            if exact:
+                filtered = exact
+            else:
+                filtered = [el for el in filtered if tl in "".join(el.itertext()).strip().lower()]
 
     target_smiles = (getattr(op, "target_smiles", "") or "").strip()
     if target_smiles and getattr(op, "op", "") == "replace_fragment":
@@ -324,6 +335,8 @@ def _resolve_op_target(
                     if p is not None and p in targets:
                         pool.append(el)
 
+    from_selection = bool(pool)
+
     # 3. 无选区时全画布按条件检索
     if not pool:
         pool = valid_pool
@@ -333,6 +346,8 @@ def _resolve_op_target(
         return None, [], f"当前画布中没有可编辑的{kind_zh}。"
 
     matches = _filter_candidates(pool, op, parent_map)
+    if not matches and from_selection and len(pool) == 1 and getattr(op, "target_index", None) is None:
+        return pool[0], [], ""
     if not matches:
         return None, [], "未匹配到符合条件的目标对象，请先在 ChemDraw 中选中目标或更具体地描述它。"
     if len(matches) == 1:

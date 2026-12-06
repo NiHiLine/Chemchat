@@ -36,12 +36,14 @@ from chemchat import agent, compounds, config, data, io_bridge, probe, pubchem
 from chemchat.chem2d import describe
 from chemchat.driver.com_port import ComPort
 from chemchat.driver.worker import ComWorker
-from chemchat.ir import PropertiesIR, pathway_from_plan
+from chemchat.ir import EditCanvasIR, PatchOperationIR, PropertiesIR, pathway_from_plan
 from chemchat.linter import lint_cdxml
 from chemchat.options import RenderOptions
+from chemchat.patcher import apply_patch_to_cdxml
 from chemchat.prepare import prepare_units
 from chemchat.properties import annotate_cdxml
 from chemchat.runner import Runner
+from chemchat.selfcheck import cdxml_to_mols
 from chemchat.style_apply import apply_style_to_cdxml
 from chemchat.ui.controller import PanelController
 
@@ -556,6 +558,61 @@ class TestLocalLLMDeepAdaptation(unittest.TestCase):
         self.assertEqual([op["target_id"] for op in norm_edit["operations"]], ["302", "45", "12"])
         norm_single_edit = agent.normalize_tool_args("edit_canvas", {"operations": {"op": "resize_arrow", "scale": 1.3}})
         self.assertEqual(norm_single_edit["operations"], [{"op": "resize_arrow", "scale": 1.3}])
+
+    def test_patcher_single_selection_handles_target_text_and_mismatched_target_smiles(self):
+        cdxml_doc = (
+            '<?xml version="1.0" encoding="UTF-8" ?>'
+            '<CDXML BondLength="14.4"><page id="1">'
+            '<group id="10">'
+            '<fragment id="11"><n id="12" p="100 100" Element="6"/><n id="13" p="114.4 100" Element="6"/>'
+            '<b id="14" B="12" E="13"/></fragment>'
+            '<t id="15" p="107 130"><s>Ethane</s></t>'
+            '</group>'
+            '<fragment id="21"><n id="22" p="200 100" Element="6"/><n id="23" p="214.4 100" Element="8"/>'
+            '<b id="24" B="22" E="23"/></fragment>'
+            '</page></CDXML>'
+        )
+        sel_xml = '<CDXML><page><fragment id="11"/></page></CDXML>'
+        with config.confidential_scope(True):
+            # 1. replace_fragment 传 target_text="Ethane" 命中图注而非 fragment 空 itertext
+            rep1 = apply_patch_to_cdxml(
+                cdxml_doc,
+                EditCanvasIR(
+                    operations=[
+                        PatchOperationIR(
+                            op="replace_fragment",
+                            target_text="Ethane",
+                            new_name="toluene",
+                            new_label="Toluene",
+                            new_smiles="Cc1ccccc1",
+                        )
+                    ]
+                ),
+                selection_cdxml=sel_xml,
+            )
+            self.assertEqual(rep1.applied, 1)
+            self.assertIn("Toluene", rep1.cdxml)
+
+            # 2. 单一选区时即便 LLM 写错 target_smiles 且把甲苯猜成环己烷 C1CCCCC1，仍命中并自动纠偏为甲苯 Cc1ccccc1
+            rep2 = apply_patch_to_cdxml(
+                cdxml_doc,
+                EditCanvasIR(
+                    operations=[
+                        PatchOperationIR(
+                            op="replace_fragment",
+                            target_smiles="c1ccccc1",
+                            new_name="甲苯",
+                            new_label="甲苯",
+                            new_smiles="C1CCCCC1",
+                        )
+                    ]
+                ),
+                selection_cdxml=sel_xml,
+            )
+            self.assertEqual(rep2.applied, 1)
+            self.assertIn("甲苯", rep2.cdxml)
+            mols = cdxml_to_mols(rep2.cdxml)
+            self.assertEqual(mols[0][1].GetNumHeavyAtoms(), 7)
 
     def test_plan_draw_self_heals_unrescuable_invalid_smiles(self):
         # 未知自定义分子第一次提交非法 SMILES -> 返回工具错误给模型自愈 -> 第二轮修正后成功提交
