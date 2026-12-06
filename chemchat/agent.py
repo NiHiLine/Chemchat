@@ -286,6 +286,74 @@ TOOLS = [
          "steps": {"type": "integer", "description": "撤销或重做的步数（>= 1，默认 1）"},
          "notes": {"type": "string", "description": "简要说明"}
      }, "required": ["action"]}},
+    {"name": "draw_mechanism",
+     "description": "绘制反应机理基元步与出版级机理原语（过渡态自适应方括号 [ ... ]‡、共振结构 [ A ↔ B ]、虚线部分成键/断键、⊕/⊖ 形式电荷圆圈、δ+/δ- 偶极、• 自由基点，支持线性或分支多步基元机理）。",
+     "input_schema": {"type": "object", "properties": {
+         "stages": {
+             "type": "array",
+             "description": "机理阶段列表（按基元步顺序排列；每项含 id, kind(species/ts/resonance), species, label, partial_bonds, annotations, bracket_charge）",
+             "items": {
+                 "type": "object",
+                 "properties": {
+                     "id": {"type": "string", "description": "阶段唯一标识，如 s1, ts1, int1"},
+                     "kind": {"type": "string", "enum": ["species", "ts", "resonance"], "description": "阶段类型：species(普通物种/中间体), ts(过渡态[…]‡), resonance(共振杂化[A↔B])"},
+                     "species": {"type": "array", "items": _ITEM, "description": "本阶段包含的物种结构数组（resonance 至少 2 项；过渡态可用带 :1/:2 原子映射号的 SMILES）"},
+                     "label": {"type": "string", "description": "阶段下方标题（如 TS-1, INT-1）"},
+                     "sublabel": {"type": "string", "description": "副标签"},
+                     "partial_bonds": {
+                         "type": "array",
+                         "description": "过渡态虚线部分成键/断键（用 SMILES 原子映射号定位，禁止猜原子序号）",
+                         "items": {
+                             "type": "object",
+                             "properties": {
+                                 "a_map": {"type": "integer"},
+                                 "b_map": {"type": "integer"},
+                                 "kind": {"type": "string", "enum": ["forming", "breaking", "partial"]},
+                             },
+                             "required": ["a_map", "b_map"],
+                         },
+                     },
+                     "annotations": {
+                         "type": "array",
+                         "description": "额外机理原语符号（δ+/δ-/⊕/⊖/•，按 atom_map 定位）",
+                         "items": {
+                             "type": "object",
+                             "properties": {
+                                 "symbol": {"type": "string", "enum": ["plus_circle", "minus_circle", "delta_plus", "delta_minus", "radical", "ts"]},
+                                 "atom_map": {"type": "integer"},
+                                 "position": {"type": "string"},
+                             },
+                             "required": ["symbol"],
+                         },
+                     },
+                     "bracket_charge": {"type": "string", "description": "方括号外总体电荷角标（如 -, +, 2-）"},
+                 },
+                 "required": ["species"],
+             },
+         },
+         "arrows": {
+             "type": "array",
+             "description": "阶段间基元步箭头列表（线性机理可省略自动串联；分支机理必传 from_stage/to_stage）",
+             "items": {
+                 "type": "object",
+                 "properties": {
+                     "from_stage": {"type": "string"},
+                     "to_stage": {"type": "string"},
+                     "arrow_type": {"type": "string", "enum": ["single", "equilibrium", "resonance", "dashed", "retrosynthesis"]},
+                     "reagents_above": {"type": "array", "items": {"type": "string"}},
+                     "conditions_below": {"type": "array", "items": {"type": "string"}},
+                     "yield": {"type": "string"},
+                     "branch": {"type": "string", "enum": ["main", "upper", "lower"]},
+                 },
+                 "required": ["from_stage", "to_stage"],
+             },
+         },
+         "layout": {"type": "string", "enum": ["linear", "branched"], "description": "布局模式：linear(线性串联) 或 branched(分支分叉)"},
+         "title": {"type": "string", "description": "可选机理图标题"},
+         "style": {"type": "string", "description": "期刊排版样式预设，如 ACS 1996, RSC, Wiley, Nature"},
+         "revision_of": {"type": "string", "description": "基于[会话记忆]修改最近机理 IR 快照时填对应 IR ID（如 \"ir-1\"）；全新绘图留空"},
+         "notes": {"type": "string", "description": "简要说明"},
+     }, "required": ["stages"]}},
 ]
 
 SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用户只会说一句话，你提交的清单会被**立即画进 ChemDraw，没有任何确认环节**，所以要像一位熟练的化学家那样一次做对：
@@ -318,13 +386,14 @@ SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用�
 15. 原地局部微调与多步历史控制：
    - 当用户要求原地修改当前画布或选区中的某个部分（如“把选中的结构换成萘”“把反应条件里的 20 °C 改成 80 °C”“把箭头拉长 30%”），必须调用 edit_canvas 工具（不要用 draw 重新画整张图）。若上下文中有 `[ChemDraw 选区: ...]` 提供的 `fragment#ID`、`text#ID`、`arrow#ID`，优先把对应 ID 填入 `target_id`；替换结构时可先 lookup_compound/check_smiles 再填 `new_smiles` 与 `new_name`。若上下文没有 `[ChemDraw 选区: ...]` 且用户未指明具体要改哪一个对象（如只说“把结构换成萘”），请将 `target_id`/`target_name`/`target_smiles`/`target_text` 全部留空，由程序自动列出候选对象向用户确认，严禁自行猜测目标。
    - 当用户用自然语言要求撤销/撤回/回退 N 步、重做 N 步或查看操作历史时，调用 history_control 工具。
-16. 会话记忆与多轮增量修改：若输入前缀包含 `[会话记忆]...[/会话记忆]`，必须遵守其中的 `自定义缩写`，复用 `实体账本` 中已有编号（如 1a / INT-2 / TS-1）的名称与 SMILES；当用户要求基于最近绘制的反应路线或催化循环做微调（如修改某一步条件、替换金属与方向）时，调用对应原工具（`draw` 或 `draw_catalytic_cycle`），填上 `revision_of`（如 `"ir-1"`）并在该快照基础上给出更新后的完整数组。
-17. 需要时先 lookup_compound 确认，然后调用一次 draw、format_style、generate_scope、lint_chemistry、annotate_properties、import_structures、export_structures、draw_catalytic_cycle、edit_canvas 或 history_control 提交，不要做别的。回复用纯文本。"""
+16. 会话记忆与多轮增量修改：若输入前缀包含 `[会话记忆]...[/会话记忆]`，必须遵守其中的 `自定义缩写`，复用 `实体账本` 中已有编号（如 1a / INT-2 / TS-1）的名称与 SMILES；当用户要求基于最近绘制的反应路线、催化循环或反应机理做微调（如修改某一步条件、替换金属与方向、增删过渡态）时，调用对应原工具（`draw`、`draw_catalytic_cycle` 或 `draw_mechanism`），填上 `revision_of`（如 `"ir-1"`）并在该快照基础上给出更新后的完整数组。
+17. 基元机理与原语排版：当用户要求绘制带过渡态方括号 `[ ... ]‡`、共振贡献式 `[ A ↔ B ]`、虚线部分成键/断键、形式电荷圆圈 `⊕`/`⊖`、偶极 `δ+`/`δ-`、自由基点 `•`、或线性/分支多步基元机理时，调用 `draw_mechanism` 工具；过渡态断成键请使用 SMILES 原子映射号（如 `[OH-:1].[CH3:2][Br:3]` 配 `partial_bonds=[{a_map:1, b_map:2, kind:"forming"}, {a_map:2, b_map:3, kind:"breaking"}]`），禁止猜测原子序号。
+18. 需要时先 lookup_compound 确认，然后调用一次 draw、format_style、generate_scope、lint_chemistry、annotate_properties、import_structures、export_structures、draw_catalytic_cycle、draw_mechanism、edit_canvas 或 history_control 提交，不要做别的。回复用纯文本。"""
 
 LOCAL_SYSTEM = """你是 ChemChat，直接把用户需求转换成 ChemDraw 工具调用，一次做对：
 1. 绘图优先调用 draw：反应式填 reaction_steps（必须是数组 [{reactants,products,reagents_above,conditions_below,yield,arrow_type}]），常见反应选小巧经典示范，无机酸碱/气体/小分子试剂写入 reagents_above，勿重复放入 reactants；preset 仅用于氨基酸清单，其他需求严禁填写 preset。
 2. 化合物必须提供可读英文名 name 或中文 label，严禁把原始 SMILES 当作 name/label；新写 SMILES 先用 check_smiles 校验。未要求分子式时 show_formula=false，未要求列数时不填 columns。
-3. 专项工具按需直调：format_style（期刊样式）、generate_scope（底物拓展表）、lint_chemistry（自检/修复）、annotate_properties（SI 性质）、import_structures（批量导入/实验段）、export_structures（多格式/3D 导出）、draw_catalytic_cycle（催化循环）、edit_canvas（局部微调：替换选区结构务必填纯数字 target_id、new_name、new_label 及 new_smiles）、history_control（撤销/重做/历史）。
+3. 专项工具按需直调：format_style（期刊样式）、generate_scope（底物拓展表）、lint_chemistry（自检/修复）、annotate_properties（SI 性质）、import_structures（批量导入/实验段）、export_structures（多格式/3D 导出）、draw_catalytic_cycle（催化循环）、draw_mechanism（基元机理/过渡态[…]‡/共振[A↔B]/虚键与电荷自由基符号）、edit_canvas（局部微调：替换选区结构务必填纯数字 target_id、new_name、new_label 及 new_smiles）、history_control（撤销/重做/历史）。
 4. 仅调用一次终端工具提交，纯文本简短回复。
 5. 有[会话记忆]时遵守缩写，改最近IR填revision_of。"""
 
@@ -563,6 +632,7 @@ def _short_desc(text: str, max_len: int = 18) -> str:
 _COMPACT_FIELD_HINTS = {
     "preset": "仅氨基酸用，否则不填",
     "reaction_steps": "步骤数组[{...}]",
+    "stages": "阶段数组[{id,kind,species,partial_bonds,annotations}]",
 }
 
 
@@ -571,7 +641,7 @@ def _compact_schema(node: object, _depth: int = 0, _prop_name: str = "") -> obje
         return [_compact_schema(item, _depth + 1) for item in node]
     if not isinstance(node, dict):
         return node
-    if _depth >= 4 and node.get("type") == "object" and "properties" in node:
+    if _depth >= 3 and node.get("type") == "object" and "properties" in node:
         props = node.get("properties") or {}
         if "smiles" in props:
             return {
@@ -582,12 +652,32 @@ def _compact_schema(node: object, _depth: int = 0, _prop_name: str = "") -> obje
                     "label": {"type": "string"},
                 },
             }
-        return {"type": "object"}
+        if "a_map" in props:
+            return {
+                "type": "object",
+                "properties": {
+                    "a_map": {"type": "integer"},
+                    "b_map": {"type": "integer"},
+                    "kind": {"type": "string"},
+                },
+            }
+        if "atom_map" in props and "symbol" in props:
+            return {
+                "type": "object",
+                "properties": {
+                    "symbol": {"type": "string"},
+                    "atom_map": {"type": "integer"},
+                },
+            }
+        if _depth >= 4:
+            return {"type": "object"}
     out: dict = {}
     for k, v in node.items():
         if k == "description":
             if _prop_name in _COMPACT_FIELD_HINTS:
                 out[k] = _COMPACT_FIELD_HINTS[_prop_name]
+            continue
+        if k == "required" and _depth >= 2:
             continue
         if k == "properties" and isinstance(v, dict):
             out[k] = {pk: _compact_schema(pv, _depth + 1, pk) for pk, pv in v.items()}
@@ -604,6 +694,10 @@ _JSON_CONTAINER_FIELDS = (
     "reaction_steps",
     "nodes",
     "edges",
+    "stages",
+    "arrows",
+    "partial_bonds",
+    "annotations",
     "operations",
     "substituents",
     "fields",
@@ -706,6 +800,45 @@ def normalize_tool_args(name: str, args: dict, request: str = "") -> dict:
             out["nodes"] = [out["nodes"]]
         if isinstance(out.get("edges"), dict):
             out["edges"] = [out["edges"]]
+        if "revision_of" in out:
+            out["revision_of"] = str(out.get("revision_of") or "").strip().lstrip("#")
+    elif name == "draw_mechanism":
+        if isinstance(out.get("stages"), dict):
+            out["stages"] = [out["stages"]]
+        if isinstance(out.get("arrows"), dict):
+            out["arrows"] = [out["arrows"]]
+        if isinstance(out.get("stages"), list):
+            norm_stages = []
+            for st in out["stages"]:
+                if isinstance(st, dict):
+                    st_copy = dict(st)
+                    if "species" in st_copy:
+                        st_copy["species"] = _as_species_list(st_copy["species"])
+                    if "partial_bonds" in st_copy:
+                        st_copy["partial_bonds"] = _decode_json_container(st_copy["partial_bonds"])
+                        if isinstance(st_copy["partial_bonds"], dict):
+                            st_copy["partial_bonds"] = [st_copy["partial_bonds"]]
+                    if "annotations" in st_copy:
+                        st_copy["annotations"] = _decode_json_container(st_copy["annotations"])
+                        if isinstance(st_copy["annotations"], (dict, str)):
+                            st_copy["annotations"] = [st_copy["annotations"]]
+                    norm_stages.append(st_copy)
+                else:
+                    norm_stages.append(st)
+            out["stages"] = norm_stages
+        if isinstance(out.get("arrows"), list):
+            norm_arrows = []
+            for ar in out["arrows"]:
+                if isinstance(ar, dict):
+                    ar_copy = dict(ar)
+                    if "reagents_above" in ar_copy:
+                        ar_copy["reagents_above"] = _as_str_list(ar_copy["reagents_above"])
+                    if "conditions_below" in ar_copy:
+                        ar_copy["conditions_below"] = _as_str_list(ar_copy["conditions_below"])
+                    norm_arrows.append(ar_copy)
+                else:
+                    norm_arrows.append(ar)
+            out["arrows"] = norm_arrows
         if "revision_of" in out:
             out["revision_of"] = str(out.get("revision_of") or "").strip().lstrip("#")
     elif name == "edit_canvas":
@@ -1007,6 +1140,15 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
             if args.get("revision_of"):
                 payload["revision_of"] = str(args["revision_of"]).strip()
             return {"ok": True, "note": "催化循环绘制指令已提交"}, payload
+        if name == "draw_mechanism":
+            payload = {
+                "action": "draw_mechanism",
+                "draw_mechanism": dict(args),
+                "notes": args.get("notes", ""),
+            }
+            if args.get("revision_of"):
+                payload["revision_of"] = str(args["revision_of"]).strip()
+            return {"ok": True, "note": "反应机理绘制指令已提交"}, payload
         if name == "edit_canvas":
             return {"ok": True, "note": "局部微调指令已提交"}, {
                 "action": "edit_canvas",
@@ -1035,6 +1177,7 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
         "import_structures",
         "export_structures",
         "draw_catalytic_cycle",
+        "draw_mechanism",
         "edit_canvas",
         "history_control",
     ):

@@ -1,0 +1,1274 @@
+"""机理出版级原语与基元步排版引擎（ISSUE-013）。
+
+提供：
+  - 过渡态自适应方括号 `[ ... ]‡`（CDXML `<graphic GraphicType="Bracket" BracketType="SquarePair">`）
+  - 共振结构 `[ A ↔ B ]`（多贡献式 + 共振双箭头 + 自适应方括号）
+  - 虚线部分成键 / 断键（`<b Order="1" Display="Dash">` + `ChemChat_Mech` 标签）
+  - 形式电荷圆圈 `⊕`/`⊖`、偶极 `δ+`/`δ-`、自由基点 `•`、过渡态角标 `‡`（统一复用 `chemchat.richtext` 原语）
+  - 线性自动折行与分支多步基元机理拓扑排版（单顶层 `<group>` 原子化 `full_cdxml` 输出）
+  - 全原语统一挂载 `<objecttag Name="ChemChat_Mech" Value="..."/>`，供 `linter.py` 与 `style_apply.py` 精准豁免
+"""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+import itertools
+import math
+from xml.sax.saxutils import escape
+
+from .cdxml import FONT_ID, _fmt, _rich_text_el, _text_el, _wrap_width
+from .ir import normalize_arrow_type, normalize_mech_layout, normalize_mech_stage_kind
+from .labels import compute_labels, needs_label
+from .model import Atom2D, Mol2D, Rect
+from .prepare import Unit
+from .reactions import (
+    _ArrowSpec,
+    _build_arrow_xml,
+    _condition_text_el,
+    _format_chem_label,
+    _prepare_arrow_conditions,
+    _wrap_cdxml,
+)
+from .richtext import FACE_PLAIN, mech_symbol_runs, runs_to_cdxml
+from .styles import StylePreset, get_style
+from .tidy import text_width
+
+MECH_TAG_NAME = "ChemChat_Mech"
+MARGIN = 36.0
+
+
+@dataclass
+class MechAnnotationSpec:
+    """已绑定的单个原语标注规格。"""
+
+    symbol: str
+    atom_map: int = 0
+    species_index: int = 0
+    position: str = "auto"
+
+
+@dataclass
+class MechStageSpec:
+    """机理排版中的单个阶段（已解析为 Unit 列表）。"""
+
+    id: str
+    kind: str = "species"
+    units: list[Unit] = field(default_factory=list)
+    label: str = ""
+    sublabel: str = ""
+    annotations: list[MechAnnotationSpec] = field(default_factory=list)
+    bracket_charge: str = ""
+    show_formal_charges: bool = True
+    show_radicals: bool = True
+
+
+@dataclass
+class MechArrowSpec:
+    """机理排版中的阶段间箭头规格。"""
+
+    from_stage: str
+    to_stage: str
+    arrow_type: str = "single"
+    reagents_above: list[str] = field(default_factory=list)
+    conditions_below: list[str] = field(default_factory=list)
+    yield_text: str = ""
+    branch: str = ""
+
+
+@dataclass
+class MechanismScheme:
+    """反应机理完整排版输入。"""
+
+    stages: list[MechStageSpec]
+    arrows: list[MechArrowSpec] = field(default_factory=list)
+    layout: str = "linear"
+    title: str = ""
+    arrow_len: float = 68.0
+    gap: float = 14.0
+    plus_gap: float = 14.0
+
+
+@dataclass
+class MechanismLayoutResult:
+    """机理排版输出与几何元数据（供绘图、SessionMemory 与测试断言使用）。"""
+
+    cdxml: str
+    rect: Rect
+    stage_boxes: dict[str, Rect]
+    atom_coords: dict[str, dict[int, tuple[float, float]]]
+    drawn_units: list[Unit]
+    layout_mode: str
+    warnings: list[str] = field(default_factory=list)
+
+
+def _mech_tag(tid: int, value: str) -> str:
+    return (
+        f'<objecttag id="{tid}" TagType="Unknown" '
+        f'Name="{MECH_TAG_NAME}" Value="{escape(value)}"/>'
+    )
+
+
+def _mech_symbol_el(
+    tid: int,
+    x: float,
+    y: float,
+    symbol_kind: str,
+    fs: float,
+    ids,
+    *,
+    tag_value: str,
+    just: str = "Center",
+    base_face: int = FACE_PLAIN,
+) -> str:
+    """严格复用 richtext.mech_symbol_runs 生成机理符号 <t>，并附带 ChemChat_Mech 标签。"""
+    runs = mech_symbol_runs(symbol_kind, base_face=base_face)
+    inner = runs_to_cdxml(runs, FONT_ID, fs)
+    plain = "".join(t for t, _ in runs)
+    tag = _mech_tag(next(ids), tag_value)
+    return (
+        f'<t id="{tid}" p="{_fmt(x)} {_fmt(y)}" Justification="{just}" '
+        f'WordWrapWidth="{_wrap_width(plain, fs)}" InterpretChemically="no">'
+        f"{inner}{tag}</t>"
+    )
+
+
+def _symbol_box(x: float, y: float, symbol_kind: str, fs: float, just: str = "Center") -> Rect:
+    runs = mech_symbol_runs(symbol_kind)
+    txt = "".join(t for t, _ in runs)
+    w = max(7.0, text_width(txt, fs) + 2.0)
+    h = max(8.0, fs * 1.1)
+    if just == "Left":
+        return Rect(x, y - h * 0.75, x + w, y + h * 0.25)
+    if just == "Right":
+        return Rect(x - w, y - h * 0.75, x, y + h * 0.25)
+    return Rect(x - w / 2.0, y - h * 0.65, x + w / 2.0, y + h * 0.35)
+
+
+def _unit_struct_rect(u: Unit) -> Rect:
+    if u.is_placeholder or not u.mol.atoms:
+        disp = f"[{_format_chem_label(u.name) or 'Species'}]"
+        w = max(36.0, text_width(disp, 10.0) + 10.0)
+        return Rect(-w / 2.0, -9.0, w / 2.0, 9.0)
+    x0, y0, x1, y1 = u.mol.bbox()
+    return Rect(x0, y0, x1, y1)
+
+
+def _order_stages_and_mode(scheme: MechanismScheme) -> tuple[list[MechStageSpec], str]:
+    """确定机理阶段的排版模式（linear/branched）与发射顺序。"""
+    if not scheme.stages:
+        return [], "linear"
+    stage_map = {st.id: st for st in scheme.stages}
+    out_edges: dict[str, list[MechArrowSpec]] = {st.id: [] for st in scheme.stages}
+    in_deg: dict[str, int] = {st.id: 0 for st in scheme.stages}
+    for ar in scheme.arrows:
+        if ar.from_stage in stage_map and ar.to_stage in stage_map:
+            out_edges[ar.from_stage].append(ar)
+            in_deg[ar.to_stage] += 1
+
+    mode = normalize_mech_layout(scheme.layout)
+    if any(len(v) >= 2 for v in out_edges.values()) or any(v >= 2 for v in in_deg.values()):
+        mode = "branched"
+
+    if mode == "branched":
+        # 拓扑列序优先，保证 XML 与 drawn_units 顺序确定且一致
+        col = _assign_columns(scheme.stages, scheme.arrows)
+        ordered = sorted(
+            scheme.stages,
+            key=lambda st: (col.get(st.id, 0), scheme.stages.index(st)),
+        )
+        return ordered, "branched"
+
+    # 线性模式：沿链序（若无完整链则保持原始顺序）
+    if not scheme.arrows:
+        return list(scheme.stages), "linear"
+    roots = [st.id for st in scheme.stages if in_deg[st.id] == 0]
+    start_id = roots[0] if roots else scheme.stages[0].id
+    ordered_ids: list[str] = []
+    seen: set[str] = set()
+    cur: str | None = start_id
+    while cur is not None and cur not in seen:
+        seen.add(cur)
+        ordered_ids.append(cur)
+        nxts = out_edges.get(cur) or []
+        cur = nxts[0].to_stage if nxts else None
+    for st in scheme.stages:
+        if st.id not in seen:
+            ordered_ids.append(st.id)
+    return [stage_map[sid] for sid in ordered_ids], "linear"
+
+
+def mechanism_drawn_units(scheme: MechanismScheme) -> list[Unit]:
+    """按 XML 发射顺序返回机理图中所有非占位符 Unit（供 default_checker 1:1 核对）。"""
+    ordered, _ = _order_stages_and_mode(scheme)
+    out: list[Unit] = []
+    for st in ordered:
+        for u in st.units:
+            if not u.is_placeholder and u.mol.atoms:
+                out.append(u)
+    return out
+
+
+def _open_direction(mol: Mol2D, atom_idx: int, pos_hint: str = "auto") -> tuple[float, float]:
+    """计算第 atom_idx 个原子避开已成键邻居的外推单位方向向量。"""
+    hint_map = {
+        "top": (0.0, -1.0),
+        "up": (0.0, -1.0),
+        "bottom": (0.0, 1.0),
+        "down": (0.0, 1.0),
+        "left": (-1.0, 0.0),
+        "right": (1.0, 0.0),
+        "top_right": (0.707, -0.707),
+        "top_left": (-0.707, -0.707),
+        "bottom_right": (0.707, 0.707),
+        "bottom_left": (-0.707, 0.707),
+    }
+    if pos_hint in hint_map:
+        return hint_map[pos_hint]
+
+    a = mol.atoms[atom_idx]
+    nbrs = []
+    for b in mol.bonds:
+        if b.a == atom_idx:
+            nbrs.append(mol.atoms[b.b])
+        elif b.b == atom_idx:
+            nbrs.append(mol.atoms[b.a])
+    if not nbrs:
+        return (0.78, -0.62)
+    vx = sum(a.x - nb.x for nb in nbrs)
+    vy = sum(a.y - nb.y for nb in nbrs)
+    norm = math.hypot(vx, vy)
+    if norm < 1e-4:
+        return (0.707, -0.707)
+    ux, uy = vx / norm, vy / norm
+    # 若仅有一个水平向左/右邻居，微向上抬 22° 使电荷/自由基更符合教科书视觉重心
+    if len(nbrs) == 1 and abs(uy) < 0.25:
+        uy = -0.38
+        n2 = math.hypot(ux, uy)
+        ux, uy = ux / n2, uy / n2
+    return (ux, uy)
+
+
+def _rotate_vec(ux: float, uy: float, deg: float) -> tuple[float, float]:
+    rad = math.radians(deg)
+    c, s = math.cos(rad), math.sin(rad)
+    return (ux * c - uy * s, ux * s + uy * c)
+
+
+def _collect_atom_overlays(
+    mol: Mol2D,
+    *,
+    species_index: int,
+    show_formal_charges: bool,
+    show_radicals: bool,
+    extra_annotations: list[MechAnnotationSpec],
+) -> tuple[dict[int, list[tuple[str, str]]], list[MechAnnotationSpec]]:
+    """汇总某物种每个原子上的原语标注 [(symbol_kind, pos_hint), ...]，返回 (per_atom, unmapped)。"""
+    map_to_idx: dict[int, int] = {}
+    for idx, a in enumerate(mol.atoms):
+        if a.atom_map > 0 and a.atom_map not in map_to_idx:
+            map_to_idx[a.atom_map] = idx
+
+    per_atom: dict[int, list[tuple[str, str]]] = {}
+    unmapped: list[MechAnnotationSpec] = []
+
+    for an in extra_annotations:
+        if an.species_index != species_index:
+            continue
+        if an.atom_map > 0 and an.atom_map in map_to_idx:
+            aidx = map_to_idx[an.atom_map]
+            per_atom.setdefault(aidx, []).append((an.symbol, an.position))
+        else:
+            unmapped.append(an)
+
+    for idx, a in enumerate(mol.atoms):
+        existing = {sym for sym, _ in per_atom.get(idx, ())}
+        if show_formal_charges and a.charge != 0:
+            csym = "plus_circle" if a.charge > 0 else "minus_circle"
+            if csym not in existing:
+                per_atom.setdefault(idx, []).append((csym, "auto"))
+        if show_radicals and a.radical > 0:
+            if "radical" not in existing:
+                per_atom.setdefault(idx, []).append(("radical", "auto"))
+
+    return per_atom, unmapped
+
+
+def _mech_fragment(
+    mol: Mol2D,
+    dx: float,
+    dy: float,
+    ids,
+    fs: float,
+    native_labels: bool,
+    *,
+    species_index: int = 0,
+    is_ts: bool = False,
+    show_formal_charges: bool = True,
+    show_radicals: bool = True,
+    extra_annotations: list[MechAnnotationSpec] | None = None,
+) -> tuple[str, list[str], Rect, dict[int, tuple[float, float]]]:
+    """生成带 ChemChat_Mech 标签的 <fragment>、虚线部分键与原语符号 <t> 列表。"""
+    n = len(mol.atoms)
+    has_nbrs = [False] * n
+    for b in mol.bonds:
+        has_nbrs[b.a] = has_nbrs[b.b] = True
+
+    per_atom, unmapped = _collect_atom_overlays(
+        mol,
+        species_index=species_index,
+        show_formal_charges=show_formal_charges,
+        show_radicals=show_radicals,
+        extra_annotations=list(extra_annotations or ()),
+    )
+
+    labels = compute_labels(mol, fs)
+    x0, y0, x1, y1 = mol.bbox()
+    frag_bbox = Rect(x0 + dx, y0 + dy, x1 + dx, y1 + dy)
+    has_partial = any(b.partial for b in mol.bonds)
+
+    frag_tag = ""
+    if is_ts or has_partial:
+        frag_tag = _mech_tag(next(ids), "ts_fragment")
+    elif any(a.radical > 0 for a in mol.atoms) and n == 1:
+        frag_tag = _mech_tag(next(ids), "radical_fragment")
+
+    atom_id: dict[int, int] = {}
+    atom_map_coords: dict[int, tuple[float, float]] = {}
+    parts = [
+        f'<fragment id="{next(ids)}" BoundingBox="{_fmt(frag_bbox.left)} {_fmt(frag_bbox.top)} '
+        f'{_fmt(frag_bbox.right)} {_fmt(frag_bbox.bottom)}">{frag_tag}'
+    ]
+
+    for i, a in enumerate(mol.atoms):
+        atom_id[i] = next(ids)
+        ax, ay = a.x + dx, a.y + dy
+        if a.atom_map > 0:
+            atom_map_coords[a.atom_map] = (ax, ay)
+
+        overlays_i = per_atom.get(i, ())
+        has_circled_charge = any(sym in ("plus_circle", "minus_circle") for sym, _ in overlays_i)
+        has_radical_ov = any(sym == "radical" for sym, _ in overlays_i)
+
+        attrs = f'id="{atom_id[i]}" p="{_fmt(ax)} {_fmt(ay)}"'
+        if a.z != 6:
+            attrs += f' Element="{a.z}"'
+
+        node_tags: list[str] = []
+        bare_carbon_charged = (a.z == 6 and has_nbrs[i] and a.charge != 0)
+        if a.charge and not (bare_carbon_charged and has_circled_charge):
+            attrs += f' Charge="{a.charge}"'
+        if bare_carbon_charged and has_circled_charge:
+            node_tags.append(_mech_tag(next(ids), f"charge_host:{a.charge:+d}"))
+        if has_radical_ov:
+            node_tags.append(_mech_tag(next(ids), f"radical_atom:{max(1, a.radical)}"))
+
+        # 当使用圆圈电荷 ⊕/⊖ 时，显式写出不含 +/- 的原子文本，避免 ChemDraw 叠绘双重 +/-
+        if has_circled_charge and i in labels and not (bare_carbon_charged):
+            text, just, pdx = labels[i]
+            attrs += f' NumHydrogens="{a.h}"'
+            runs_xml = f'<s font="{FONT_ID}" size="{fs}" face="96">{escape(text)}</s>'
+            tag_xml = "".join(node_tags)
+            parts.append(
+                f'<n {attrs}><t id="{next(ids)}" p="{_fmt(ax + pdx)} {_fmt(ay + fs * 0.36)}" '
+                f'LabelJustification="{just}" LabelAlignment="{just}">{runs_xml}</t>{tag_xml}</n>'
+            )
+            continue
+
+        if native_labels:
+            if needs_label(a, has_nbrs[i]) and not bare_carbon_charged:
+                attrs += f' NumHydrogens="{a.h}"'
+            if node_tags:
+                parts.append(f'<n {attrs}>{"".join(node_tags)}</n>')
+            else:
+                parts.append(f"<n {attrs}/>")
+            continue
+
+        if i not in labels or bare_carbon_charged:
+            if node_tags:
+                parts.append(f'<n {attrs}>{"".join(node_tags)}</n>')
+            else:
+                parts.append(f"<n {attrs}/>")
+            continue
+
+        text, just, pdx = labels[i]
+        attrs += f' NumHydrogens="{a.h}"'
+        runs_xml = f'<s font="{FONT_ID}" size="{fs}" face="96">{escape(text)}</s>'
+        if a.charge and not has_circled_charge:
+            sign = (str(abs(a.charge)) if abs(a.charge) > 1 else "") + ("+" if a.charge > 0 else "-")
+            runs_xml += f'<s font="{FONT_ID}" size="{fs}" face="64">{sign}</s>'
+        parts.append(
+            f'<n {attrs}><t id="{next(ids)}" p="{_fmt(ax + pdx)} {_fmt(ay + fs * 0.36)}" '
+            f'LabelJustification="{just}" LabelAlignment="{just}">{runs_xml}</t>{"".join(node_tags)}</n>'
+        )
+
+    for b in mol.bonds:
+        if b.partial:
+            pb_tag = _mech_tag(next(ids), f"partial_bond:{b.partial}")
+            parts.append(
+                f'<b id="{next(ids)}" B="{atom_id[b.a]}" E="{atom_id[b.b]}" '
+                f'Order="1" Display="Dash">{pb_tag}</b>'
+            )
+        else:
+            disp = {"wedge": ' Display="WedgeBegin"', "hash": ' Display="WedgedHashBegin"'}.get(b.stereo, "")
+            parts.append(f'<b id="{next(ids)}" B="{atom_id[b.a]}" E="{atom_id[b.b]}" Order="{b.order}"{disp}/>')
+
+    parts.append("</fragment>")
+
+    overlay_xmls: list[str] = []
+    combined_rect = frag_bbox
+
+    # 发射原子级原语叠加符号（⊕ / ⊖ / δ+ / δ- / •）
+    for idx, ovs in per_atom.items():
+        a = mol.atoms[idx]
+        ax, ay = a.x + dx, a.y + dy
+        ux, uy = _open_direction(mol, idx, ovs[0][1])
+        m = len(ovs)
+        for k, (sym, pos_hint) in enumerate(ovs):
+            if pos_hint != "auto":
+                dux, duy = _open_direction(mol, idx, pos_hint)
+            elif m > 1:
+                spread = (k - (m - 1) / 2.0) * 38.0
+                dux, duy = _rotate_vec(ux, uy, spread)
+            else:
+                dux, duy = ux, uy
+
+            if sym in ("delta_plus", "delta_minus"):
+                dist = max(13.5, fs * 1.35)
+                tag_val = f"delta:{sym}"
+            elif sym == "radical":
+                dist = max(10.0, fs * 1.0)
+                tag_val = "radical"
+            elif sym in ("plus_circle", "minus_circle"):
+                dist = max(11.5, fs * 1.15)
+                tag_val = f"charge:{sym}"
+            else:
+                dist = max(11.5, fs * 1.15)
+                tag_val = f"annot:{sym}"
+
+            # 若原子带显式标签且在水平偏右方向，适度外扩避免遮挡字母
+            if needs_label(a, has_nbrs[idx]) and abs(dux) > 0.35:
+                dist += 3.0
+
+            ox = ax + dux * dist
+            oy = ay + duy * dist + fs * 0.32
+            ov_fs = max(7.5, fs - 1.0) if sym in ("delta_plus", "delta_minus") else fs
+            overlay_xmls.append(
+                _mech_symbol_el(
+                    next(ids),
+                    ox,
+                    oy,
+                    sym,
+                    ov_fs,
+                    ids,
+                    tag_value=tag_val,
+                    just="Center",
+                )
+            )
+            combined_rect = combined_rect.union(_symbol_box(ox, oy, sym, ov_fs, just="Center"))
+
+    # 未绑定 atom_map 的阶段级原语符号放置在分子右上角
+    for k, an in enumerate(unmapped):
+        ox = frag_bbox.right + 7.0 + k * 11.0
+        oy = frag_bbox.top + fs * 0.45
+        tag_val = (
+            f"charge:{an.symbol}"
+            if an.symbol in ("plus_circle", "minus_circle")
+            else (f"delta:{an.symbol}" if an.symbol in ("delta_plus", "delta_minus") else an.symbol)
+        )
+        overlay_xmls.append(
+            _mech_symbol_el(
+                next(ids),
+                ox,
+                oy,
+                an.symbol,
+                fs,
+                ids,
+                tag_value=tag_val,
+                just="Center",
+            )
+        )
+        combined_rect = combined_rect.union(_symbol_box(ox, oy, an.symbol, fs, just="Center"))
+
+    return "".join(parts), overlay_xmls, combined_rect, atom_map_coords
+
+
+@dataclass
+class _StageMetrics:
+    stage: MechStageSpec
+    width: float
+    top_span: float
+    bot_span: float
+    name_lines: list[str]
+    has_bracket: bool
+    has_ts_mark: bool
+
+
+def _measure_stage(stage: MechStageSpec, fs: float) -> _StageMetrics:
+    """预计算单个机理阶段的净外框尺寸（以内容中心 y=0 为参考）。"""
+    kind = normalize_mech_stage_kind(stage.kind)
+    has_bracket = kind in ("ts", "resonance")
+    has_ts_mark = kind == "ts"
+
+    unit_rects = [_unit_struct_rect(u) for u in stage.units]
+    if kind == "resonance" and len(stage.units) >= 2:
+        res_arrow_len = 36.0
+        res_gap = 10.0
+        inner_w = sum(r.width for r in unit_rects) + (len(unit_rects) - 1) * (res_arrow_len + 2 * res_gap)
+        inner_h = max((r.height for r in unit_rects), default=20.0)
+    elif kind == "species" and len(stage.units) >= 2:
+        plus_slot = 26.0
+        inner_w = sum(r.width for r in unit_rects) + (len(unit_rects) - 1) * plus_slot
+        inner_h = max((r.height for r in unit_rects), default=20.0)
+    else:
+        item_gap = 14.0
+        inner_w = sum(r.width for r in unit_rects) + max(0, len(unit_rects) - 1) * item_gap
+        inner_h = max((r.height for r in unit_rects), default=20.0)
+
+    # 预留原语符号空间（⊕/⊖/δ±/• 外推约 12-16 pt）
+    has_overlays = bool(
+        stage.annotations
+        or any((not u.is_placeholder) and any(a.charge or a.radical for a in u.mol.atoms) for u in stage.units)
+    )
+    extra_pad_x = 24.0 if has_overlays else 4.0
+    extra_pad_y = 14.0 if has_overlays else 2.0
+
+    content_w = max(32.0, inner_w + extra_pad_x)
+    content_h = max(22.0, inner_h + extra_pad_y)
+
+    if has_bracket:
+        box_w = max(44.0, content_w + 24.0)
+        box_h = max(36.0, content_h + 18.0)
+        right_mark_pad = 15.0 if (has_ts_mark or stage.bracket_charge) else 0.0
+    else:
+        box_w = content_w
+        box_h = content_h
+        right_mark_pad = 0.0
+
+    lbl = _format_chem_label(stage.label)
+    name_lines = [lbl] if lbl else []
+    if stage.sublabel and stage.sublabel.strip():
+        name_lines.append(stage.sublabel.strip())
+    lbl_w = max((text_width(ln, fs) for ln in name_lines), default=0.0)
+
+    total_w = max(box_w + right_mark_pad, lbl_w)
+    top_span = box_h / 2.0 + 6.0
+    if name_lines:
+        bot_span = box_h / 2.0 + 10.0 + fs + (len(name_lines) - 1) * (fs + 2.5) + 4.0
+    else:
+        bot_span = box_h / 2.0 + 6.0
+
+    return _StageMetrics(
+        stage=stage,
+        width=total_w,
+        top_span=top_span,
+        bot_span=bot_span,
+        name_lines=name_lines,
+        has_bracket=has_bracket,
+        has_ts_mark=has_ts_mark,
+    )
+
+
+def _emit_stage(
+    metrics: _StageMetrics,
+    cx: float,
+    yc: float,
+    ids,
+    fs: float,
+    native_labels: bool,
+) -> tuple[str, Rect, dict[int, tuple[float, float]]]:
+    """在页面坐标中心 (cx, yc) 渲染单个机理阶段，返回 (XML, 外框 Rect, atom_map 坐标)。"""
+    stage = metrics.stage
+    kind = normalize_mech_stage_kind(stage.kind)
+    is_ts = kind == "ts"
+    has_bracket = kind in ("ts", "resonance")
+
+    # 内容区域水平居中（若右侧有 ‡/电荷角标，稍微左偏以使整体视觉居中）
+    right_mark_pad = 15.0 if (is_ts or (has_bracket and stage.bracket_charge)) else 0.0
+    content_cx = cx - right_mark_pad / 2.0
+
+    unit_rects = [_unit_struct_rect(u) for u in stage.units]
+    res_arrow_len = 36.0
+    res_gap = 10.0
+    plus_slot = 26.0
+    item_gap = 14.0
+
+    if kind == "resonance" and len(stage.units) >= 2:
+        inner_w = sum(r.width for r in unit_rects) + (len(unit_rects) - 1) * (res_arrow_len + 2 * res_gap)
+    elif kind == "species" and len(stage.units) >= 2:
+        inner_w = sum(r.width for r in unit_rects) + (len(unit_rects) - 1) * plus_slot
+    else:
+        inner_w = sum(r.width for r in unit_rects) + max(0, len(unit_rects) - 1) * item_gap
+
+    cur_x = content_cx - inner_w / 2.0
+    inner_parts: list[str] = []
+    inner_bbox: Rect | None = None
+    atom_coords: dict[int, tuple[float, float]] = {}
+
+    for sp_idx, (u, ur) in enumerate(zip(stage.units, unit_rects)):
+        u_cx = cur_x + ur.width / 2.0
+        if u.is_placeholder or not u.mol.atoms:
+            disp = f"[{_format_chem_label(u.name) or 'Species'}]"
+            t_xml = _rich_text_el(
+                next(ids),
+                u_cx,
+                yc + 3.0,
+                disp,
+                fs,
+                base_face=1,
+                formulas=True,
+                italics=True,
+                formula_mode="explicit",
+            )
+            inner_parts.append(t_xml)
+            ubox = Rect(u_cx - ur.width / 2.0, yc - 9.0, u_cx + ur.width / 2.0, yc + 9.0)
+            inner_bbox = ubox if inner_bbox is None else inner_bbox.union(ubox)
+        else:
+            dx = u_cx - ur.cx
+            dy = yc - ur.cy
+            frag_xml, ov_xmls, cbox, amap_xy = _mech_fragment(
+                u.mol,
+                dx,
+                dy,
+                ids,
+                fs,
+                native_labels,
+                species_index=sp_idx,
+                is_ts=is_ts,
+                show_formal_charges=stage.show_formal_charges,
+                show_radicals=stage.show_radicals,
+                extra_annotations=stage.annotations,
+            )
+            inner_parts.append(frag_xml)
+            inner_parts.extend(ov_xmls)
+            inner_bbox = cbox if inner_bbox is None else inner_bbox.union(cbox)
+            for mk, xy in amap_xy.items():
+                atom_coords[mk] = xy
+
+        cur_x += ur.width
+        if sp_idx < len(stage.units) - 1:
+            if kind == "resonance":
+                ax0 = cur_x + res_gap
+                ax1 = ax0 + res_arrow_len
+                raw_res_arrow = _build_arrow_xml(ax0, ax1, yc, "resonance", ids)[0]
+                res_tag = _mech_tag(next(ids), "resonance_arrow")
+                raw_res_arrow = raw_res_arrow.replace("/>", f">{res_tag}</arrow>", 1)
+                inner_parts.append(raw_res_arrow)
+                abox = Rect(ax0, yc - 4.0, ax1, yc + 4.0)
+                inner_bbox = abox if inner_bbox is None else inner_bbox.union(abox)
+                cur_x = ax1 + res_gap
+            elif kind == "species":
+                plus_cx = cur_x + plus_slot / 2.0
+                inner_parts.append(_text_el(next(ids), plus_cx, yc + 3.0, "+", fs + 2, face=1))
+                pbox = Rect(plus_cx - 4.0, yc - 5.0, plus_cx + 4.0, yc + 5.0)
+                inner_bbox = pbox if inner_bbox is None else inner_bbox.union(pbox)
+                cur_x += plus_slot
+            else:
+                cur_x += item_gap
+
+    if inner_bbox is None:
+        inner_bbox = Rect(content_cx - 16.0, yc - 12.0, content_cx + 16.0, yc + 12.0)
+
+    stage_bbox = inner_bbox
+    if has_bracket:
+        pad_x = 12.0
+        pad_y = 9.0
+        bx0 = inner_bbox.left - pad_x
+        by0 = inner_bbox.top - pad_y
+        bx1 = inner_bbox.right + pad_x
+        by1 = inner_bbox.bottom + pad_y
+        if by1 - by0 < 36.0:
+            mid_y = (by0 + by1) / 2.0
+            by0, by1 = mid_y - 18.0, mid_y + 18.0
+        if bx1 - bx0 < 40.0:
+            mid_x = (bx0 + bx1) / 2.0
+            bx0, bx1 = mid_x - 20.0, mid_x + 20.0
+        lip = min(8.0, max(4.5, (by1 - by0) * 0.14))
+        b_tag_val = "ts_bracket" if is_ts else "resonance_bracket"
+        b_tag = _mech_tag(next(ids), b_tag_val)
+        bracket_xml = (
+            f'<graphic id="{next(ids)}" BoundingBox="{_fmt(bx0)} {_fmt(by0)} {_fmt(bx1)} {_fmt(by1)}" '
+            f'GraphicType="Bracket" BracketType="SquarePair" BracketLipSize="{_fmt(lip)}">'
+            f"{b_tag}</graphic>"
+        )
+        inner_parts.append(bracket_xml)
+        stage_bbox = stage_bbox.union(Rect(bx0, by0, bx1, by1))
+
+        if is_ts:
+            ts_x = bx1 + 4.0
+            ts_y = by0 + fs * 0.65
+            inner_parts.append(
+                _mech_symbol_el(
+                    next(ids),
+                    ts_x,
+                    ts_y,
+                    "ts",
+                    fs,
+                    ids,
+                    tag_value="ts_mark",
+                    just="Left",
+                )
+            )
+            stage_bbox = stage_bbox.union(_symbol_box(ts_x, ts_y, "ts", fs, just="Left"))
+
+        if stage.bracket_charge:
+            bc_x = bx1 + 4.0
+            bc_y = (by0 + fs * 1.65) if is_ts else (by0 + fs * 0.65)
+            bc_tag = _mech_tag(next(ids), "bracket_charge")
+            bc_xml = (
+                f'<t id="{next(ids)}" p="{_fmt(bc_x)} {_fmt(bc_y)}" Justification="Left" '
+                f'WordWrapWidth="{_wrap_width(stage.bracket_charge, fs)}" InterpretChemically="no">'
+                f'<s font="{FONT_ID}" size="{fs}" face="64">{escape(stage.bracket_charge)}</s>'
+                f"{bc_tag}</t>"
+            )
+            inner_parts.append(bc_xml)
+            bc_w = max(8.0, text_width(stage.bracket_charge, fs) + 2.0)
+            stage_bbox = stage_bbox.union(Rect(bc_x, bc_y - fs, bc_x + bc_w, bc_y + 2.0))
+
+    # 阶段下方标题/副标题（不打 ChemChat_Mech 豁免标签，交由 linter 核验无重叠）
+    if metrics.name_lines:
+        lbl_y = stage_bbox.bottom + 10.0 + fs
+        for li, line_txt in enumerate(metrics.name_lines):
+            ly = lbl_y + li * (fs + 2.5)
+            l_fs = fs if li == 0 else max(7.0, fs - 1.0)
+            l_face = 1 if li == 0 else 0
+            inner_parts.append(
+                _rich_text_el(
+                    next(ids),
+                    content_cx,
+                    ly,
+                    line_txt,
+                    l_fs,
+                    base_face=l_face,
+                    formulas=True,
+                    italics=True,
+                    formula_mode="explicit",
+                )
+            )
+            lw = max(10.0, text_width(line_txt, l_fs))
+            stage_bbox = stage_bbox.union(Rect(content_cx - lw / 2.0, ly - l_fs, content_cx + lw / 2.0, ly + 3.0))
+
+    grp_tag_val = f"{kind}_group"
+    grp_xml = (
+        f'<group id="{next(ids)}" BoundingBox="{_fmt(stage_bbox.left)} {_fmt(stage_bbox.top)} '
+        f'{_fmt(stage_bbox.right)} {_fmt(stage_bbox.bottom)}">'
+        f"{_mech_tag(next(ids), grp_tag_val)}"
+        f'{"".join(inner_parts)}'
+        f"</group>"
+    )
+    return grp_xml, stage_bbox, atom_coords
+
+
+def _build_angled_arrow_xml(
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    arrow_type: str,
+    ids,
+) -> list[str]:
+    """构造任意角度起点 (x0,y0) -> 终点 (x1,y1) 的 CDXML <arrow>（支持 5 种箭头）。"""
+    if abs(y1 - y0) <= 2.0:
+        return _build_arrow_xml(x0, x1, (y0 + y1) / 2.0, arrow_type, ids)
+
+    dx, dy = x1 - x0, y1 - y0
+    length = max(1.0, math.hypot(dx, dy))
+    nx, ny = dy / length, -dx / length
+    bb_pad = 4.5
+
+    def _bb(ax0: float, ay0: float, ax1: float, ay1: float) -> str:
+        return (
+            f"{_fmt(min(ax0, ax1) - bb_pad)} {_fmt(min(ay0, ay1) - bb_pad)} "
+            f"{_fmt(max(ax0, ax1) + bb_pad)} {_fmt(max(ay0, ay1) + bb_pad)}"
+        )
+
+    if arrow_type == "equilibrium":
+        off = 2.2
+        ax0, ay0, ax1, ay1 = x0 + nx * off, y0 + ny * off, x1 + nx * off, y1 + ny * off
+        bx0, by0, bx1, by1 = x0 - nx * off, y0 - ny * off, x1 - nx * off, y1 - ny * off
+        return [
+            (
+                f'<arrow id="{next(ids)}" BoundingBox="{_bb(ax0, ay0, ax1, ay1)}" '
+                f'ArrowheadType="Solid" ArrowheadHead="HalfLeft" HeadSize="1000" ArrowheadWidth="250" '
+                f'Head3D="{_fmt(ax1)} {_fmt(ay1)} 0.0" Tail3D="{_fmt(ax0)} {_fmt(ay0)} 0.0"/>'
+            ),
+            (
+                f'<arrow id="{next(ids)}" BoundingBox="{_bb(bx0, by0, bx1, by1)}" '
+                f'ArrowheadType="Solid" ArrowheadHead="HalfLeft" HeadSize="1000" ArrowheadWidth="250" '
+                f'Head3D="{_fmt(bx0)} {_fmt(by0)} 0.0" Tail3D="{_fmt(bx1)} {_fmt(by1)} 0.0"/>'
+            ),
+        ]
+    if arrow_type == "resonance":
+        return [
+            (
+                f'<arrow id="{next(ids)}" BoundingBox="{_bb(x0, y0, x1, y1)}" '
+                f'ArrowheadType="Solid" ArrowheadHead="Full" ArrowheadTail="Full" '
+                f'HeadSize="1000" ArrowheadWidth="250" '
+                f'Head3D="{_fmt(x1)} {_fmt(y1)} 0.0" Tail3D="{_fmt(x0)} {_fmt(y0)} 0.0"/>'
+            )
+        ]
+    if arrow_type == "dashed":
+        return [
+            (
+                f'<arrow id="{next(ids)}" LineType="Dashed" BoundingBox="{_bb(x0, y0, x1, y1)}" '
+                f'ArrowheadType="Solid" ArrowheadHead="Full" HeadSize="1000" ArrowheadWidth="250" '
+                f'Head3D="{_fmt(x1)} {_fmt(y1)} 0.0" Tail3D="{_fmt(x0)} {_fmt(y0)} 0.0"/>'
+            )
+        ]
+    if arrow_type == "retrosynthesis":
+        return [
+            (
+                f'<arrow id="{next(ids)}" BoundingBox="{_bb(x0, y0, x1, y1)}" '
+                f'ArrowheadType="Hollow" ArrowheadHead="Full" ArrowShaftSpacing="300" '
+                f'HeadSize="1200" ArrowheadWidth="350" '
+                f'Head3D="{_fmt(x1)} {_fmt(y1)} 0.0" Tail3D="{_fmt(x0)} {_fmt(y0)} 0.0"/>'
+            )
+        ]
+    return [
+        (
+            f'<arrow id="{next(ids)}" BoundingBox="{_bb(x0, y0, x1, y1)}" '
+            f'ArrowheadType="Solid" ArrowheadHead="Full" HeadSize="1000" ArrowheadWidth="250" '
+            f'Head3D="{_fmt(x1)} {_fmt(y1)} 0.0" Tail3D="{_fmt(x0)} {_fmt(y0)} 0.0"/>'
+        )
+    ]
+
+
+def _emit_arrow_with_conditions(
+    x0: float,
+    y0: float,
+    x1: float,
+    y1: float,
+    aspec: _ArrowSpec,
+    ids,
+    cfs: float,
+) -> tuple[list[str], Rect]:
+    parts = _build_angled_arrow_xml(x0, y0, x1, y1, aspec.arrow_type, ids)
+    rect = Rect(min(x0, x1), min(y0, y1) - 4.0, max(x0, x1), max(y0, y1) + 4.0)
+    mx = (x0 + x1) / 2.0
+    my = (y0 + y1) / 2.0
+
+    if abs(y1 - y0) <= 2.0:
+        if aspec.above_lines:
+            base_ab = my - (aspec.shaft_pad + 5.5)
+            n_ab = len(aspec.above_lines)
+            for li, line_txt in enumerate(aspec.above_lines):
+                ly = base_ab - (n_ab - 1 - li) * aspec.line_h
+                parts.append(_condition_text_el(next(ids), mx, ly, line_txt, cfs))
+                lw = text_width(line_txt, cfs)
+                rect = rect.union(Rect(mx - lw / 2.0, ly - cfs, mx + lw / 2.0, ly + 2.0))
+        if aspec.below_lines:
+            base_bl = my + (aspec.shaft_pad + 11.5)
+            for li, line_txt in enumerate(aspec.below_lines):
+                ly = base_bl + li * aspec.line_h
+                parts.append(_condition_text_el(next(ids), mx, ly, line_txt, cfs))
+                lw = text_width(line_txt, cfs)
+                rect = rect.union(Rect(mx - lw / 2.0, ly - cfs, mx + lw / 2.0, ly + 2.0))
+        return parts, rect
+
+    # 斜向分支箭头：沿法线外侧偏移摆放条件文字，防止压到箭身
+    dx, dy = x1 - x0, y1 - y0
+    length = max(1.0, math.hypot(dx, dy))
+    nx, ny = dy / length, -dx / length
+    if ny > 0:
+        nx, ny = -nx, -ny
+
+    if aspec.above_lines:
+        n_ab = len(aspec.above_lines)
+        for li, line_txt in enumerate(aspec.above_lines):
+            dist = aspec.shaft_pad + 10.0 + (n_ab - 1 - li) * aspec.line_h
+            lx = mx + nx * dist
+            ly = my + ny * dist
+            parts.append(_condition_text_el(next(ids), lx, ly, line_txt, cfs))
+            lw = text_width(line_txt, cfs)
+            rect = rect.union(Rect(lx - lw / 2.0, ly - cfs, lx + lw / 2.0, ly + 2.0))
+    if aspec.below_lines:
+        for li, line_txt in enumerate(aspec.below_lines):
+            dist = aspec.shaft_pad + 14.0 + li * aspec.line_h
+            lx = mx - nx * dist
+            ly = my - ny * dist
+            parts.append(_condition_text_el(next(ids), lx, ly, line_txt, cfs))
+            lw = text_width(line_txt, cfs)
+            rect = rect.union(Rect(lx - lw / 2.0, ly - cfs, lx + lw / 2.0, ly + 2.0))
+    return parts, rect
+
+
+def _assign_columns(stages: list[MechStageSpec], arrows: list[MechArrowSpec]) -> dict[str, int]:
+    ids = [st.id for st in stages]
+    id_set = set(ids)
+    out_adj: dict[str, list[str]] = {sid: [] for sid in ids}
+    in_deg: dict[str, int] = {sid: 0 for sid in ids}
+    for ar in arrows:
+        if ar.from_stage in id_set and ar.to_stage in id_set:
+            out_adj[ar.from_stage].append(ar.to_stage)
+            in_deg[ar.to_stage] += 1
+
+    col: dict[str, int] = {sid: 0 for sid in ids}
+    q: deque[str] = deque(sid for sid in ids if in_deg[sid] == 0)
+    if not q and ids:
+        q.append(ids[0])
+    visits: dict[str, int] = {sid: 0 for sid in ids}
+    max_visits = max(4, len(ids) * 2)
+    while q:
+        u = q.popleft()
+        for v in out_adj[u]:
+            if col[v] < col[u] + 1 and visits[v] < max_visits:
+                col[v] = col[u] + 1
+                visits[v] += 1
+                q.append(v)
+    return col
+
+
+def _assign_lanes(
+    stages: list[MechStageSpec],
+    arrows: list[MechArrowSpec],
+    col: dict[str, int],
+) -> dict[str, float]:
+    ids = [st.id for st in stages]
+    id_set = set(ids)
+    out_edges: dict[str, list[MechArrowSpec]] = {sid: [] for sid in ids}
+    in_edges: dict[str, list[MechArrowSpec]] = {sid: [] for sid in ids}
+    for ar in arrows:
+        if ar.from_stage in id_set and ar.to_stage in id_set:
+            out_edges[ar.from_stage].append(ar)
+            in_edges[ar.to_stage].append(ar)
+
+    lane: dict[str, float] = {}
+    roots = [sid for sid in ids if not in_edges[sid]]
+    if not roots and ids:
+        roots = [ids[0]]
+    for idx, r in enumerate(roots):
+        lane[r] = float(idx)
+
+    # 按拓扑列序分配分支纵向泳道
+    for sid in sorted(ids, key=lambda s: (col.get(s, 0), ids.index(s))):
+        base_lane = lane.get(sid, 0.0)
+        outs = out_edges[sid]
+        if len(outs) == 1:
+            tgt = outs[0].to_stage
+            if tgt not in lane:
+                br = outs[0].branch
+                if br in ("upper", "top", "up"):
+                    lane[tgt] = base_lane - 1.0
+                elif br in ("lower", "bottom", "down"):
+                    lane[tgt] = base_lane + 1.0
+                else:
+                    lane[tgt] = base_lane
+        elif len(outs) >= 2:
+            n_out = len(outs)
+            default_offsets = (
+                [-1.0, 1.0]
+                if n_out == 2
+                else [float(i) - (n_out - 1) / 2.0 for i in range(n_out)]
+            )
+            used_offsets: set[float] = set()
+            pending: list[tuple[int, str]] = []
+            for idx_e, ar in enumerate(outs):
+                tgt = ar.to_stage
+                if ar.branch in ("upper", "top", "up"):
+                    off = -1.0
+                elif ar.branch in ("lower", "bottom", "down"):
+                    off = 1.0
+                elif ar.branch in ("main", "center", "middle"):
+                    off = 0.0
+                else:
+                    pending.append((idx_e, tgt))
+                    continue
+                while off in used_offsets:
+                    off += 1.0
+                used_offsets.add(off)
+                if tgt not in lane:
+                    lane[tgt] = base_lane + off
+            avail = [o for o in default_offsets if o not in used_offsets]
+            for _, tgt in pending:
+                off = avail.pop(0) if avail else (max(used_offsets, default=0.0) + 1.0)
+                used_offsets.add(off)
+                if tgt not in lane:
+                    lane[tgt] = base_lane + off
+
+    for sid in ids:
+        lane.setdefault(sid, 0.0)
+
+    # 解决同列同泳道碰撞
+    occupied: set[tuple[int, float]] = set()
+    for sid in sorted(ids, key=lambda s: (col.get(s, 0), lane[s], ids.index(s))):
+        c = col.get(sid, 0)
+        ln = lane[sid]
+        while (c, ln) in occupied:
+            ln += 1.0
+        lane[sid] = ln
+        occupied.add((c, ln))
+    return lane
+
+
+def plan_mechanism_layout(
+    scheme: MechanismScheme,
+    *,
+    page_w: float = 540.0,
+    page_h: float = 720.0,
+    origin_y: float = 36.0,
+    style: str | StylePreset | None = None,
+    font_size: float = 10.0,
+    native_labels: bool = True,
+) -> MechanismLayoutResult:
+    """规划线性或分支多步基元机理排版并生成单顶层 <group> full_cdxml。"""
+    if not scheme.stages:
+        raise ValueError("机理图至少需要包含 1 个阶段")
+
+    preset = style if isinstance(style, StylePreset) else get_style(style)
+    fs = font_size
+    cfs = max(6.0, fs - 1.0)
+    ids = itertools.count(400)
+    warnings: list[str] = []
+
+    ordered_stages, mode = _order_stages_and_mode(scheme)
+    metrics_map: dict[str, _StageMetrics] = {
+        st.id: _measure_stage(st, fs) for st in ordered_stages
+    }
+
+    arrow_specs_map: dict[tuple[str, str], tuple[MechArrowSpec, _ArrowSpec]] = {}
+    for ar in scheme.arrows:
+        aspec = _prepare_arrow_conditions(
+            ar.reagents_above,
+            ar.conditions_below,
+            ar.yield_text,
+            normalize_arrow_type(ar.arrow_type),
+            fs,
+            scheme.arrow_len,
+            max_cond_width=110.0,
+            arrow_margin=22.0,
+            min_arrow_len=52.0,
+        )
+        arrow_specs_map[(ar.from_stage, ar.to_stage)] = (ar, aspec)
+
+    stage_centers: dict[str, tuple[float, float]] = {}
+    arrow_pad = 10.0
+    gap = max(8.0, scheme.gap)
+    usable_w = max(240.0, page_w - 2.0 * MARGIN)
+
+    if mode == "linear":
+        # 将 stages 与相邻箭头切分为自动折行
+        rows: list[list[str]] = []
+        cur_row: list[str] = []
+        cur_w = 0.0
+        for idx, st in enumerate(ordered_stages):
+            sm = metrics_map[st.id]
+            in_ar = arrow_specs_map.get((ordered_stages[idx - 1].id, st.id)) if idx > 0 else None
+            ar_w = (in_ar[1].eff_arrow_len + 2.0 * arrow_pad) if in_ar is not None else (
+                (scheme.arrow_len + 2.0 * arrow_pad) if idx > 0 else 0.0
+            )
+            add_w = sm.width if not cur_row else (ar_w + sm.width)
+            if cur_row and (cur_w + add_w > usable_w):
+                rows.append(cur_row)
+                cur_row = [st.id]
+                cur_w = sm.width
+            else:
+                cur_row.append(st.id)
+                cur_w += add_w
+        if cur_row:
+            rows.append(cur_row)
+
+        row_widths: list[float] = []
+        row_tops: list[float] = []
+        row_bots: list[float] = []
+        for row in rows:
+            rw = 0.0
+            rt = 0.0
+            rb = 0.0
+            for pos, sid in enumerate(row):
+                sm = metrics_map[sid]
+                rw += sm.width
+                rt = max(rt, sm.top_span)
+                rb = max(rb, sm.bot_span)
+                if pos < len(row) - 1:
+                    nxt = row[pos + 1]
+                    ar_pair = arrow_specs_map.get((sid, nxt))
+                    aspec = ar_pair[1] if ar_pair else _prepare_arrow_conditions(
+                        [], [], "", "single", fs, scheme.arrow_len
+                    )
+                    rw += aspec.eff_arrow_len + 2.0 * arrow_pad
+                    rt = max(rt, aspec.top_req)
+                    rb = max(rb, aspec.bottom_req)
+            row_widths.append(rw)
+            row_tops.append(rt)
+            row_bots.append(rb)
+
+        title_h = (fs + 16.0) if scheme.title else 0.0
+        max_rw = max(row_widths)
+        block_x = max(MARGIN, (page_w - max_rw) / 2.0)
+        cur_y = origin_y + title_h
+
+        for r_idx, row in enumerate(rows):
+            yc = cur_y + row_tops[r_idx]
+            cur_x = block_x
+            for pos, sid in enumerate(row):
+                sm = metrics_map[sid]
+                stage_centers[sid] = (cur_x + sm.width / 2.0, yc)
+                cur_x += sm.width
+                if pos < len(row) - 1:
+                    nxt = row[pos + 1]
+                    ar_pair = arrow_specs_map.get((sid, nxt))
+                    alen = ar_pair[1].eff_arrow_len if ar_pair else scheme.arrow_len
+                    cur_x += alen + 2.0 * arrow_pad
+            cur_y = yc + row_bots[r_idx] + 24.0
+    else:
+        col_map = _assign_columns(ordered_stages, scheme.arrows)
+        lane_map = _assign_lanes(ordered_stages, scheme.arrows, col_map)
+        max_col = max(col_map.values(), default=0)
+
+        col_widths: dict[int, float] = {}
+        for c in range(max_col + 1):
+            c_stages = [st.id for st in ordered_stages if col_map[st.id] == c]
+            col_widths[c] = max((metrics_map[sid].width for sid in c_stages), default=44.0)
+
+        inter_gaps: dict[int, float] = {}
+        for c in range(max_col):
+            max_ar = scheme.arrow_len
+            for ar, aspec in arrow_specs_map.values():
+                if col_map.get(ar.from_stage, 0) <= c < col_map.get(ar.to_stage, 0):
+                    max_ar = max(max_ar, aspec.eff_arrow_len)
+            inter_gaps[c] = max_ar + 2.0 * arrow_pad + max(6.0, gap - 8.0)
+
+        total_w = sum(col_widths.values()) + sum(inter_gaps.values())
+        start_x = max(MARGIN, (page_w - total_w) / 2.0)
+        col_x: dict[int, float] = {}
+        cx_acc = start_x
+        for c in range(max_col + 1):
+            col_x[c] = cx_acc
+            cx_acc += col_widths[c] + inter_gaps.get(c, 0.0)
+
+        distinct_lanes = sorted(set(lane_map.values()))
+        lane_top: dict[float, float] = {}
+        lane_bot: dict[float, float] = {}
+        for ln in distinct_lanes:
+            ln_stages = [st.id for st in ordered_stages if lane_map[st.id] == ln]
+            lane_top[ln] = max((metrics_map[sid].top_span for sid in ln_stages), default=28.0)
+            lane_bot[ln] = max((metrics_map[sid].bot_span for sid in ln_stages), default=28.0)
+
+        title_h = (fs + 16.0) if scheme.title else 0.0
+        lane_gap = 32.0
+        lane_yc: dict[float, float] = {}
+        for i, ln in enumerate(distinct_lanes):
+            if i == 0:
+                lane_yc[ln] = origin_y + title_h + lane_top[ln]
+            else:
+                prev_ln = distinct_lanes[i - 1]
+                lane_yc[ln] = lane_yc[prev_ln] + lane_bot[prev_ln] + lane_gap + lane_top[ln]
+
+        for st in ordered_stages:
+            c = col_map[st.id]
+            ln = lane_map[st.id]
+            stage_centers[st.id] = (col_x[c] + col_widths[c] / 2.0, lane_yc[ln])
+
+    # 渲染阶段、箭头与标题
+    body_parts: list[str] = []
+    stage_boxes: dict[str, Rect] = {}
+    atom_coords: dict[str, dict[int, tuple[float, float]]] = {}
+    drawn_units: list[Unit] = []
+    overall_rect: Rect | None = None
+
+    for st in ordered_stages:
+        for u in st.units:
+            if not u.is_placeholder and u.mol.atoms:
+                drawn_units.append(u)
+        scx, syc = stage_centers[st.id]
+        st_xml, st_rect, st_amap = _emit_stage(
+            metrics_map[st.id],
+            scx,
+            syc,
+            ids,
+            fs,
+            native_labels,
+        )
+        body_parts.append(st_xml)
+        stage_boxes[st.id] = st_rect
+        atom_coords[st.id] = st_amap
+        overall_rect = st_rect if overall_rect is None else overall_rect.union(st_rect)
+
+    # 渲染箭头（跳过线性折行跨行的不可达直接连线时仍给出清晰折行指示或仅连同行/相邻步）
+    for ar in scheme.arrows:
+        if ar.from_stage not in stage_boxes or ar.to_stage not in stage_boxes:
+            continue
+        b_from = stage_boxes[ar.from_stage]
+        b_to = stage_boxes[ar.to_stage]
+        _, sy_from = stage_centers[ar.from_stage]
+        _, sy_to = stage_centers[ar.to_stage]
+        _, aspec = arrow_specs_map[(ar.from_stage, ar.to_stage)]
+
+        if mode == "linear" and b_to.left < b_from.right:
+            # 折行换行处：在本行末尾向右画出箭头并带条件，避免倒飞穿过整页
+            ax0 = b_from.right + arrow_pad
+            ax1 = ax0 + aspec.eff_arrow_len
+            ay0 = ay1 = sy_from
+        else:
+            ax0 = b_from.right + arrow_pad
+            ax1 = max(ax0 + 28.0, b_to.left - arrow_pad)
+            ay0 = sy_from
+            ay1 = sy_to
+
+        ar_xmls, ar_rect = _emit_arrow_with_conditions(ax0, ay0, ax1, ay1, aspec, ids, cfs)
+        body_parts.extend(ar_xmls)
+        overall_rect = ar_rect if overall_rect is None else overall_rect.union(ar_rect)
+
+    assert overall_rect is not None
+    if scheme.title:
+        title_cx = overall_rect.cx
+        title_y = origin_y + fs + 2.0
+        title_xml = _rich_text_el(
+            next(ids),
+            title_cx,
+            title_y,
+            scheme.title,
+            fs + 2.0,
+            base_face=1,
+            formulas=True,
+            italics=True,
+            formula_mode="explicit",
+        )
+        body_parts.insert(0, title_xml)
+        tw = max(40.0, text_width(scheme.title, fs + 2.0))
+        overall_rect = overall_rect.union(
+            Rect(title_cx - tw / 2.0, title_y - (fs + 2.0), title_cx + tw / 2.0, title_y + 3.0)
+        )
+
+    # 强制左边界 >= MARGIN
+    if overall_rect.left < MARGIN:
+        import xml.etree.ElementTree as ET
+        from .style_apply import _shift_element
+
+        shift_dx = MARGIN - overall_rect.left
+        wrapper = ET.fromstring(f'<root>{"".join(body_parts)}</root>')
+        for ch in wrapper:
+            _shift_element(ch, shift_dx, 0.0)
+        body_parts = [ET.tostring(ch, encoding="unicode") for ch in wrapper]
+        overall_rect = overall_rect.moved(shift_dx, 0.0)
+        stage_boxes = {k: v.moved(shift_dx, 0.0) for k, v in stage_boxes.items()}
+        atom_coords = {
+            k: {mk: (xy[0] + shift_dx, xy[1]) for mk, xy in mp.items()}
+            for k, mp in atom_coords.items()
+        }
+
+    block_xml = (
+        f'<group id="{next(ids)}" BoundingBox="{_fmt(overall_rect.left)} {_fmt(overall_rect.top)} '
+        f'{_fmt(overall_rect.right)} {_fmt(overall_rect.bottom)}">'
+        f'{_mech_tag(next(ids), "block")}'
+        f'{"".join(body_parts)}'
+        f"</group>"
+    )
+    full_cdxml = _wrap_cdxml(
+        block_xml,
+        preset,
+        overall_rect.right + MARGIN,
+        overall_rect.bottom + MARGIN,
+        ids,
+        page_w=page_w,
+        page_h=page_h,
+        pad=0.0,
+    )
+    return MechanismLayoutResult(
+        cdxml=full_cdxml,
+        rect=overall_rect,
+        stage_boxes=stage_boxes,
+        atom_coords=atom_coords,
+        drawn_units=drawn_units,
+        layout_mode=mode,
+        warnings=warnings,
+    )

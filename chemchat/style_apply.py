@@ -39,6 +39,26 @@ _XML_HEADER_RE = re.compile(
 )
 
 _DRAWABLE_TAGS = frozenset({"group", "fragment", "n", "b", "t", "arrow", "graphic", "curve"})
+MECH_TAG_NAME = "ChemChat_Mech"
+
+
+def _has_mech_tag(el: ET.Element, prefixes: tuple[str, ...] | None = None) -> bool:
+    for ot in el.findall("objecttag"):
+        if ot.get("Name") != MECH_TAG_NAME:
+            continue
+        val = (ot.get("Value") or "").strip()
+        if not prefixes or any(val == p or val.startswith(f"{p}:") for p in prefixes):
+            return True
+    return False
+
+
+def _in_mech_block(el: ET.Element, parent_map: dict[ET.Element, ET.Element]) -> bool:
+    cur = el
+    while cur is not None:
+        if _has_mech_tag(cur):
+            return True
+        cur = parent_map.get(cur)
+    return False
 
 # 向后兼容别名（供 patcher.py 等外部调用方复用统一富文本引擎）
 _formula_body_to_runs = formula_body_to_runs
@@ -358,7 +378,8 @@ def _style_fragment(
 
     old_bbox = _element_bbox(frag) if nodes else None
     new_bbox = old_bbox
-    lengths: list[float] = []
+    non_partial_lengths: list[float] = []
+    all_lengths: list[float] = []
     bonds = frag.findall("b")
     for b in bonds:
         pa = pos.get(b.get("B") or "")
@@ -366,8 +387,11 @@ def _style_fragment(
         if pa and pb:
             d = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
             if d > 0.1:
-                lengths.append(d)
+                all_lengths.append(d)
+                if not _has_mech_tag(b, ("partial_bond",)):
+                    non_partial_lengths.append(d)
 
+    lengths = non_partial_lengths or all_lengths
     if lengths and pos:
         cur_len = statistics.median(lengths)
         scale = preset.bond_length / cur_len
@@ -593,7 +617,7 @@ def _align_rows_and_arrows(
     for child in container:
         if child.tag not in ("group", "fragment", "arrow"):
             continue
-        if child not in targets:
+        if child not in targets or _has_mech_tag(child):
             continue
         if child.tag == "group":
             frags = child.findall("fragment")
@@ -750,11 +774,72 @@ def apply_style_to_cdxml(
         p = parent_map.get(frag)
         if p is not None and p.tag == "n":
             continue
+        # 记录缩放前的锚点与比例，便于同步缩放同一机理阶段组的叠加原语与括号
+        pre_pts = [
+            pt for n in frag.findall("n") if (pt := _floats(n.get("p"), 2)) is not None
+        ]
+        pre_lens = []
+        pre_pos = {n.get("id"): _floats(n.get("p"), 2) for n in frag.findall("n") if n.get("id")}
+        for b in frag.findall("b"):
+            if _has_mech_tag(b, ("partial_bond",)):
+                continue
+            pa = pre_pos.get(b.get("B") or "")
+            pb = pre_pos.get(b.get("E") or "")
+            if pa and pb:
+                d = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
+                if d > 0.1:
+                    pre_lens.append(d)
         ok, old_bb, new_bb = _style_fragment(frag, preset, is_selection_mode=is_selection_mode)
         if ok:
             fragments_styled += 1
             if old_bb is not None and new_bb is not None:
                 scaled_frags[frag] = (old_bb, new_bb)
+            if p is not None and p.tag == "group" and _has_mech_tag(p) and pre_pts and pre_lens:
+                scale = preset.bond_length / statistics.median(pre_lens)
+                if abs(scale - 1.0) > 1e-4:
+                    cx = sum(pt[0] for pt in pre_pts) / len(pre_pts)
+                    cy = sum(pt[1] for pt in pre_pts) / len(pre_pts)
+                    for sib in p:
+                        if sib.tag == "t" and _has_mech_tag(sib, ("charge", "delta", "radical", "annot")):
+                            tp = _floats(sib.get("p"), 2)
+                            if tp and (
+                                old_bb is None
+                                or (
+                                    (old_bb.left - 24.0) <= tp[0] <= (old_bb.right + 24.0)
+                                    and (old_bb.top - 24.0) <= tp[1] <= (old_bb.bottom + 24.0)
+                                )
+                            ):
+                                _shift_element(sib, (tp[0] - cx) * (scale - 1.0), (tp[1] - cy) * (scale - 1.0))
+                    # 若机理阶段带方括号，按新内容外框更新括号与 ‡ 位置
+                    brackets = [c for c in p if c.tag == "graphic" and _has_mech_tag(c, ("ts_bracket", "resonance_bracket"))]
+                    if brackets:
+                        gr = brackets[0]
+                        old_gr = _element_bbox(gr)
+                        content_bb: Rect | None = None
+                        for sib in p:
+                            if sib.tag in ("fragment", "arrow") or (
+                                sib.tag == "t" and _has_mech_tag(sib, ("charge", "delta", "radical", "annot"))
+                            ):
+                                sbb = _element_bbox(sib)
+                                if sbb is not None:
+                                    content_bb = sbb if content_bb is None else content_bb.union(sbb)
+                        if old_gr is not None and content_bb is not None:
+                            bx0 = content_bb.left - 12.0
+                            by0 = content_bb.top - 9.0
+                            bx1 = content_bb.right + 12.0
+                            by1 = content_bb.bottom + 9.0
+                            if by1 - by0 < 36.0:
+                                my = (by0 + by1) / 2.0
+                                by0, by1 = my - 18.0, my + 18.0
+                            if bx1 - bx0 < 40.0:
+                                mx = (bx0 + bx1) / 2.0
+                                bx0, bx1 = mx - 20.0, mx + 20.0
+                            gr.set("BoundingBox", f"{_fmt(bx0)} {_fmt(by0)} {_fmt(bx1)} {_fmt(by1)}")
+                            dx_m = bx1 - old_gr.right
+                            dy_m = by0 - old_gr.top
+                            for sib in p:
+                                if sib.tag == "t" and _has_mech_tag(sib, ("ts_mark", "bracket_charge")):
+                                    _shift_element(sib, dx_m, dy_m)
 
     # 2. 刷新受影响 <group> 的外框（仅对单分子组且向下放大时保护标题）
     for grp in root.iter("group"):
@@ -779,6 +864,11 @@ def apply_style_to_cdxml(
     descriptors_italicized = 0
     for t in root.iter("t"):
         if t not in targets:
+            continue
+        if _has_mech_tag(t):
+            for s in t.findall("s"):
+                s.set("font", font_id)
+            texts_styled += 1
             continue
         parent = parent_map.get(t)
         is_atom_label = parent is not None and parent.tag == "n"
@@ -816,6 +906,8 @@ def apply_style_to_cdxml(
             arrows_adjusted += aa
         for grp in root.iter("group"):
             if grp in targets and (grp.findall("arrow") or len(grp.findall("fragment")) > 1):
+                if _in_mech_block(grp, parent_map):
+                    continue
                 ra, aa = _align_rows_and_arrows(grp, targets, preset)
                 rows_aligned += ra
                 arrows_adjusted += aa

@@ -22,6 +22,9 @@ from .ir import (
     CycleBranchIR,
     CycleEdgeIR,
     CycleNodeIR,
+    MechArrowIR,
+    MechanismIR,
+    MechStageIR,
     ReactionPathwayIR,
     ReactionStepIR,
     SpeciesIR,
@@ -578,6 +581,10 @@ _CYCLE_EDIT_CUE_RE = re.compile(
     r"循环里|循环中|这个循环|那个循环)",
     re.IGNORECASE,
 )
+_MECH_EDIT_CUE_RE = re.compile(
+    r"(?:机理|过渡态|共振|基元步|方括号|虚键|transition\s*state|resonance|mechanism)",
+    re.IGNORECASE,
+)
 _EDIT_VERB_RE = re.compile(
     r"(?:加上|增加|补充|加个|加一个|改[成为]|换[成为]|替换为|去掉|删除|微调|调整|改成|换成)"
 )
@@ -612,9 +619,11 @@ def detect_revision_intent(raw_text: str, memory: "SessionMemory | None" = None)
     if memory is not None and memory.get_active_snapshot() is not None:
         if _CYCLE_EDIT_CUE_RE.search(s) and _EDIT_VERB_RE.search(s):
             return True
+        if _MECH_EDIT_CUE_RE.search(s) and _EDIT_VERB_RE.search(s):
+            return True
         if _EDIT_VERB_RE.search(s) and (
             _ENTITY_REF_CUE_RE.search(s)
-            or any(k in s for k in ("催化循环", "循环", "反应式", "反应", "步骤", "条件", "温度", "收率", "溶剂", "试剂"))
+            or any(k in s for k in ("催化循环", "循环", "机理", "过渡态", "共振", "反应式", "反应", "步骤", "条件", "温度", "收率", "溶剂", "试剂"))
         ):
             return True
     return False
@@ -872,6 +881,10 @@ class SessionMemory:
             cyc = self.get_active_snapshot("cycle") or self.get_latest_snapshot("cycle")
             if cyc is not None:
                 return cyc
+        if _MECH_EDIT_CUE_RE.search(s):
+            mech = self.get_active_snapshot("mechanism") or self.get_latest_snapshot("mechanism")
+            if mech is not None:
+                return mech
         if _STEP_CUE_RE.search(s) or any(k in s for k in ("反应", "条件", "温度", "收率", "溶剂", "试剂")):
             rxn = self.get_active_snapshot("reaction") or self.get_latest_snapshot("reaction")
             if rxn is not None:
@@ -941,7 +954,11 @@ class SessionMemory:
                 avail_ir = max(120, budget - overhead)
                 if len(ir_json) > avail_ir:
                     ir_json = _compact_ir_json_for_budget(snap, avail_ir)
-                tool_hint = "draw" if snap.kind == "reaction" else "draw_catalytic_cycle"
+                tool_hint = (
+                    "draw"
+                    if snap.kind == "reaction"
+                    else ("draw_mechanism" if snap.kind == "mechanism" else "draw_catalytic_cycle")
+                )
                 lines.append(f"最近IR[{snap.uid}|{snap.kind}]: {ir_json}")
                 lines.append(f'增量修改要求: 调{tool_hint}并填revision_of="{snap.uid}"，在上面IR基础上改动并提交完整数组。')
 
@@ -969,6 +986,11 @@ def _compact_ir_json_for_budget(snap: IRSnapshot, avail: int) -> str:
             sp = nd.get("species")
             if isinstance(sp, dict) and len(str(sp.get("smiles") or "")) > 24:
                 sp.pop("smiles", None)
+    elif snap.kind == "mechanism" and isinstance(d.get("stages"), list):
+        for st in d["stages"]:
+            for sp in st.get("species") or []:
+                if isinstance(sp, dict) and len(str(sp.get("smiles") or "")) > 28:
+                    sp.pop("smiles", None)
     s = json.dumps(d, ensure_ascii=False, separators=(",", ":"))
     if len(s) <= avail:
         return s
@@ -1281,6 +1303,97 @@ def backfill_cycle_plan(
     for ed in new_ir.edges:
         ed.entering = [_expand_branch_species(b, memory) for b in ed.entering]
         ed.leaving = [_expand_branch_species(b, memory) for b in ed.leaving]
+    ir_dict = new_ir.to_dict()
+    if key:
+        out[key] = ir_dict
+    else:
+        out.update(ir_dict)
+    return out, None
+
+
+def backfill_mechanism_plan(
+    plan: dict,
+    memory: SessionMemory | None,
+    raw_request: str = "",
+) -> tuple[dict, IRSnapshot | None]:
+    """基于最近机理 IR 快照与会话缩写，补全增量编辑返回的 draw_mechanism 参数。"""
+    if not isinstance(plan, dict):
+        return plan, None
+    out = copy.deepcopy(plan)
+    if isinstance(out.get("draw_mechanism"), dict):
+        key = "draw_mechanism"
+        raw_mech = out[key]
+    elif isinstance(out.get("mechanism"), dict):
+        key = "mechanism"
+        raw_mech = out[key]
+    else:
+        key = ""
+        raw_mech = out
+
+    try:
+        new_ir = MechanismIR.from_dict(raw_mech)
+    except Exception:
+        return out, None
+
+    explicit_uid = str(raw_mech.get("revision_of") or out.get("revision_of") or "").strip()
+    target_snap = _infer_target_snapshot(memory, explicit_uid, "mechanism", raw_request)
+
+    if target_snap is not None:
+        base_ir = MechanismIR.from_dict(target_snap.ir_dict)
+        if not new_ir.title and base_ir.title:
+            new_ir.title = base_ir.title
+        if not new_ir.style and base_ir.style:
+            new_ir.style = base_ir.style
+
+        base_by_id = {st.id: st for st in base_ir.stages}
+        for idx, st in enumerate(new_ir.stages):
+            bst = base_by_id.get(st.id) or (base_ir.stages[idx] if idx < len(base_ir.stages) else None)
+            if bst is not None:
+                if not st.label and bst.label:
+                    st.label = bst.label
+                if not st.sublabel and bst.sublabel:
+                    st.sublabel = bst.sublabel
+                if not st.bracket_charge and bst.bracket_charge:
+                    st.bracket_charge = bst.bracket_charge
+                if not st.partial_bonds and bst.partial_bonds and st.kind == bst.kind == "ts":
+                    st.partial_bonds = copy.deepcopy(bst.partial_bonds)
+                if not st.annotations and bst.annotations and len(st.species) == len(bst.species):
+                    st.annotations = copy.deepcopy(bst.annotations)
+                for sp_i, sp in enumerate(st.species):
+                    bsp = bst.species[sp_i] if sp_i < len(bst.species) else None
+                    if bsp is not None and not sp.smiles and bsp.smiles and not sp.placeholder:
+                        if sp.name.strip().lower() == bsp.name.strip().lower() or (
+                            sp.label and sp.label.strip().lower() == bsp.label.strip().lower()
+                        ):
+                            sp.smiles = bsp.smiles
+            st.species = [expand_species_with_aliases(sp, memory) for sp in st.species]
+
+        base_arrows = {(a.from_stage, a.to_stage): a for a in base_ir.arrows}
+        req = raw_request or ""
+        for idx, ar in enumerate(new_ir.arrows):
+            bar = base_arrows.get((ar.from_stage, ar.to_stage)) or (
+                base_ir.arrows[idx] if idx < len(base_ir.arrows) else None
+            )
+            if bar is not None:
+                if not ar.reagents_above and bar.reagents_above and not _CLEAR_COND_CUE_RE.search(req):
+                    ar.reagents_above = list(bar.reagents_above)
+                ar.conditions_below = _merge_conditions(bar.conditions_below, ar.conditions_below, req)
+                if not ar.yield_text and bar.yield_text and not _CLEAR_YIELD_CUE_RE.search(req):
+                    ar.yield_text = bar.yield_text
+                if ar.arrow_type == "single" and bar.arrow_type != "single" and not _ARROW_CUE_RE.search(req):
+                    ar.arrow_type = bar.arrow_type
+
+        new_ir.revision_of = target_snap.uid
+        ir_dict = new_ir.to_dict()
+        if key:
+            out[key] = ir_dict
+            out["revision_of"] = target_snap.uid
+        else:
+            out.update(ir_dict)
+        return out, target_snap
+
+    for st in new_ir.stages:
+        st.species = [expand_species_with_aliases(sp, memory) for sp in st.species]
     ir_dict = new_ir.to_dict()
     if key:
         out[key] = ir_dict

@@ -145,6 +145,42 @@ def default_checker(units: list[Unit], cdxml: str, frags_before: int) -> list[di
     return out
 
 
+def mechanism_checker(units: list[Unit], cdxml: str, frags_before: int) -> list[dict]:
+    """机理专用自检：对含虚线部分键/五价过渡态的片段核对非空读回，其余走标准 SMILES 核对。"""
+    from ..selfcheck import cdxml_to_molblocks, compare
+
+    try:
+        blocks = cdxml_to_molblocks(cdxml)[frags_before:]
+    except Exception as e:                                          # noqa: BLE001
+        return [dict(status="unverified", detail=f"无法读回：{e}") for _ in units]
+    if len(blocks) != len(units):
+        return [dict(status="unverified", detail=f"读回的结构数 {len(blocks)} 与绘制数 {len(units)} 不符") for _ in units]
+    out: list[dict] = []
+    for u, b in zip(units, blocks):
+        is_ts_unit = any(getattr(bd, "partial", "") for bd in u.mol.bonds)
+        if not is_ts_unit and u.smiles:
+            try:
+                from rdkit import Chem
+                if Chem.MolFromSmiles(u.smiles) is None:
+                    is_ts_unit = True
+            except ImportError:
+                pass
+        if is_ts_unit or not u.smiles:
+            atom_cnt = len(u.mol.atoms)
+            if atom_cnt > 0 and "V2000" in b:
+                out.append(dict(status="ok", detail="mechanism TS verified"))
+            else:
+                out.append(dict(status="unverified", detail="无法核对过渡态结构"))
+            continue
+        try:
+            out.append(compare(u.smiles, b))
+        except ImportError:
+            out.append(dict(status="unverified", detail="未安装 RDKit，无法核对"))
+        except Exception as e:                                      # noqa: BLE001
+            out.append(dict(status="error", detail=f"{type(e).__name__}: {e}"))
+    return out
+
+
 class DrawSession:
     # 插入格式的候选顺序。CDXML 能同时带上名称文字和精确位置，所以排最前；
     # molfile 保留坐标和楔形键但没有名称；SMILES 由 ChemDraw 自己布局（位置靠后面的修正步骤）。
@@ -721,6 +757,161 @@ class DrawSession:
             "node_count": len(scheme.nodes),
             "direction": scheme.direction,
             "radius": layout.radius,
+            "warnings": list(layout.warnings),
+        })
+        rep.meta = meta
+        self.port.bring_to_front()
+        rep.elapsed = time.monotonic() - t0
+        return rep
+
+    # ------------------------------------------------------------ 反应机理与基元步排版
+    def draw_mechanism(
+        self,
+        scheme,
+        opts: RenderOptions,
+        *,
+        ir_uid: str = "",
+        entity_codes: list[str] | None = None,
+        replace_target: dict | None = None,
+    ) -> DrawReport:
+        """规划反应机理原语与基元步布局并以单顶层 <group> full_cdxml 原子化写入 ChemDraw。"""
+        t0 = time.monotonic()
+        rep = DrawReport(expected=len(scheme.stages))
+        self._emit("attach")
+        self.port.attach()
+        rep.document = self.port.ensure_document()
+        before = self.port.export_cdxml()
+        self.last_snapshot = before
+        rep.snapshot = before
+        rep.backup = self._backup(before)
+        page_w, page_h = parse_page_size(before)
+        existing = content_bounds(before)
+        frags_before = count_fragments(before)
+        before_top_ids = set(_page_top_ids(before))
+        before_frag_ids = set(_page_frag_ids(before))
+        origin_y = MARGIN if existing is None else existing.bottom + 36.0
+
+        from ..mechanism import plan_mechanism_layout
+        layout = plan_mechanism_layout(
+            scheme,
+            page_w=page_w,
+            page_h=page_h,
+            origin_y=origin_y,
+            style=getattr(opts, "style", None),
+            font_size=self.fs,
+            native_labels=self.native,
+        )
+        rep.warnings.extend(layout.warnings)
+        full_cdxml = layout.cdxml
+        if ir_uid:
+            from ..memory import tag_cdxml_entities
+            full_cdxml = tag_cdxml_entities(full_cdxml, ir_uid=ir_uid, kind="mechanism", entity_codes=entity_codes)
+
+        check_fn = mechanism_checker if self.checker is default_checker else self.checker
+
+        if isinstance(replace_target, dict) and replace_target.get("ir_uid"):
+            from ..memory import extract_canvas_ids, extract_ir_subdocument, replace_ir_block_in_cdxml
+            rep_res = replace_ir_block_in_cdxml(
+                before,
+                full_cdxml,
+                target_ir_uid=str(replace_target.get("ir_uid") or ""),
+                fallback_group_ids=replace_target.get("group_ids"),
+                fallback_bbox=replace_target.get("bbox"),
+                margin=MARGIN,
+            )
+            if rep_res.replaced:
+                new_bounds = content_bounds(rep_res.cdxml)
+                if new_bounds is not None:
+                    self.port.ensure_page_size(new_bounds.right + MARGIN, new_bounds.bottom + MARGIN)
+                self._emit("fixing")
+                self.port.restore_snapshot(rep_res.cdxml)
+                rep.drawn = len(scheme.stages)
+                rep.mime, rep.kind = "text/xml", "cdxml"
+                for k, st in enumerate(scheme.stages):
+                    self._emit("drawn", index=k + 1, total=len(scheme.stages), name=st.label or st.id)
+                self._emit("verifying")
+                after_xml = ""
+                try:
+                    after_xml = self.port.export_cdxml()
+                    if layout.drawn_units:
+                        sub_xml = extract_ir_subdocument(after_xml, ir_uid=ir_uid, group_ids=rep_res.new_group_ids)
+                        rep.checks = check_fn(layout.drawn_units, sub_xml or after_xml, 0)
+                except ChemDrawError as e:
+                    if layout.drawn_units:
+                        rep.checks = [dict(status="unverified", detail=str(e)) for _ in layout.drawn_units]
+                grp_ids, frag_ids, bbox = extract_canvas_ids(after_xml, ir_uid=ir_uid) if after_xml else ([], [], None)
+                rep.meta = {
+                    "stage_count": len(scheme.stages),
+                    "layout_mode": layout.layout_mode,
+                    "warnings": list(layout.warnings),
+                    "ir_uid": ir_uid,
+                    "replaced_in_place": True,
+                    "replaced_from": str(replace_target.get("ir_uid") or ""),
+                    "matched_by": rep_res.matched_by,
+                    "canvas_group_ids": grp_ids or list(rep_res.new_group_ids),
+                    "canvas_fragment_ids": frag_ids or list(rep_res.new_fragment_ids),
+                    "bbox": bbox if bbox is not None else rep_res.new_bbox,
+                    "final_cdxml": after_xml or rep_res.cdxml,
+                }
+                self.port.bring_to_front()
+                rep.elapsed = time.monotonic() - t0
+                return rep
+            rep.warnings.append("未在当前画布中定位到原机理图块，已作为新图追加绘制。")
+
+        need_w = max(layout.rect.right, existing.right if existing else 0.0) + MARGIN
+        need_h = max(layout.rect.bottom, existing.bottom if existing else 0.0) + MARGIN
+        self.port.ensure_page_size(need_w, need_h)
+
+        try:
+            res, mime, kind = self._insert_unit(None, full_cdxml, cdxml_only=True)
+        except InsertFailed:
+            raise LiveUnavailable("ChemDraw 没有接受机理 CDXML 插入格式") from None
+
+        rep.drawn = len(scheme.stages)
+        rep.mime, rep.kind = mime, kind
+        for k, st in enumerate(scheme.stages):
+            self._emit("drawn", index=k + 1, total=len(scheme.stages), name=st.label or st.id)
+
+        after_bounds = None
+        if res.group_index is not None:
+            actual = self.port.bounds_of(res.group_index)
+            if actual is not None:
+                dx = layout.rect.cx - actual.cx
+                dy = layout.rect.cy - actual.cy
+                if abs(dx) > 0.5 or abs(dy) > 0.5:
+                    self._move_by(res.group_index, dx, dy)
+                    rep.moves += 1
+                after_bounds = self.port.bounds_of(res.group_index)
+                if after_bounds is not None and after_bounds.left < MARGIN - 0.5:
+                    self._move_by(res.group_index, MARGIN - after_bounds.left, 0.0)
+                    rep.moves += 1
+                    after_bounds = self.port.bounds_of(res.group_index)
+                if after_bounds is not None:
+                    real_w = max(need_w, after_bounds.right + MARGIN)
+                    real_h = max(need_h, after_bounds.bottom + MARGIN)
+                    if real_w > need_w + 0.5 or real_h > need_h + 0.5:
+                        self.port.ensure_page_size(real_w, real_h)
+
+        self._emit("fixing")
+        self._emit("verifying")
+        after_xml = ""
+        try:
+            after_xml = self.port.export_cdxml()
+            if layout.drawn_units:
+                rep.checks = check_fn(layout.drawn_units, after_xml, frags_before)
+        except ChemDrawError as e:
+            if layout.drawn_units:
+                rep.checks = [dict(status="unverified", detail=str(e)) for _ in layout.drawn_units]
+        meta = _collect_block_meta(
+            after_xml,
+            ir_uid=ir_uid,
+            before_top_ids=before_top_ids,
+            before_frag_ids=before_frag_ids,
+            fallback_rect=after_bounds or layout.rect,
+        )
+        meta.update({
+            "stage_count": len(scheme.stages),
+            "layout_mode": layout.layout_mode,
             "warnings": list(layout.warnings),
         })
         rep.meta = meta

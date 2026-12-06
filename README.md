@@ -7,7 +7,7 @@
 
 | 部分 | 状态 |
 |---|---|
-| 规划（DeepSeek / 本地模型）、化学解析（本地词典 + PubChem 缓存 + RDKit）、排版、版面检查、位置修正、读回核对、面板逻辑 | 有 384 项自动测试 |
+| 规划（DeepSeek / 本地模型）、化学解析（本地词典 + PubChem 缓存 + RDKit）、排版、版面检查、位置修正、读回核对、面板逻辑 | 配有全量无头自动化单元测试套件 |
 | 与 ChemDraw 的对话（`driver/com_port.py`） | 已在 **ChemDraw 23.1.1 64-bit** 真实环境验证通过，带仿真假 COM 回归测试 |
 
 **已知教训**：第一份真实诊断报告显示，导出和所有插入都因为一行 `GetIDsOfNames(name)[0]` 失败——真实 pywin32 对单个名字返回
@@ -183,7 +183,7 @@ chemchat/
   selfcheck.py    把 CDXML 读回成分子，与 SMILES 比对
   ui/controller.py  面板逻辑（纯 Python，含 UndoEntry 多步 Undo/Redo、自然语言历史控制、会话记忆同步与输入历史）；ui/panel.py  Tk 视图
   diagnose.py     真实 ChemDraw 行为诊断
-tests/            384 项测试；fakecom.py 是假 ChemDraw
+tests/            无头自动化单元测试套件；fakecom.py 是假 ChemDraw
 ```
 
 ## 测试

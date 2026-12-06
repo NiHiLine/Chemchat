@@ -15,14 +15,16 @@ import pathlib
 import platform
 import re
 import sys
+import xml.etree.ElementTree as ET
 
 from .cdxml_read import content_bounds, count_fragments, fragment_centroids, parse_page_size
+from .driver.payload import strip_xml_header, unit_cdxml
 from .driver.port import ChemDrawError
 from .driver.session import DrawSession
 from .model import Atom2D, Bond2D, Mol2D
 from .placement import pack_grid
 from .prepare import Unit
-from .driver.payload import unit_cdxml
+from .style_apply import extract_xml_header
 
 PROBE_NAME = "ChemChat 诊断"
 
@@ -62,6 +64,93 @@ def make_cdxml_variants(cdxml: str, english_name: str = "Ethanol") -> list[tuple
     variants.append(("no_caption", no_caption))
 
     return variants
+
+
+def objecttag_probe_cdxml() -> str:
+    """生成用于检测 ChemDraw COM 插入-导出往返是否保留 <objecttag> 的最小探针 CDXML。"""
+    return (
+        '<?xml version="1.0" encoding="UTF-8" ?>\n'
+        '<!DOCTYPE CDXML SYSTEM "http://www.cambridgesoft.com/xml/cdxml.dtd" >\n'
+        '<CDXML CreationProgram="ChemChat" BondLength="14.40" LineWidth="0.60" BoldWidth="2.00" '
+        'MarginWidth="1.60" HashSpacing="2.50" LabelFont="3" LabelSize="10" LabelFace="96" '
+        'CaptionFont="3" CaptionSize="10">\n'
+        '<fonttable><font id="3" charset="iso-8859-1" name="Arial"/></fonttable>\n'
+        '<page id="1" BoundingBox="0 0 540.00 720.00" HeightPages="1" WidthPages="1">\n'
+        '<group id="2">'
+        '<objecttag id="10" TagType="Unknown" Name="ChemChat_Mech" Value="probe:group"/>'
+        '<fragment id="3" BoundingBox="65.00 62.00 79.40 78.00">'
+        '<objecttag id="11" TagType="Unknown" Name="ChemChat_Mech" Value="probe:fragment"/>'
+        '<n id="4" p="65.00 70.00"/>'
+        '<n id="5" p="79.40 70.00"/>'
+        '<b id="6" B="4" E="5" Order="1" Display="Dash">'
+        '<objecttag id="12" TagType="Unknown" Name="ChemChat_Mech" Value="probe:bond"/>'
+        '</b>'
+        '</fragment>'
+        '<t id="7" p="92.00 58.00" Justification="Left" InterpretChemically="no">'
+        '<s font="3" size="10" face="64">\u2021</s>'
+        '<objecttag id="13" TagType="Unknown" Name="ChemChat_Mech" Value="probe:text"/>'
+        '</t>'
+        '<graphic id="8" BoundingBox="50.00 50.00 90.00 90.00" GraphicType="Bracket" '
+        'BracketType="SquarePair" BracketLipSize="5.00">'
+        '<objecttag id="14" TagType="Unknown" Name="ChemChat_Mech" Value="probe:graphic"/>'
+        '</graphic>'
+        '</group>\n'
+        '</page>\n'
+        '</CDXML>\n'
+    )
+
+
+def probe_objecttag_roundtrip(
+    port,
+    *,
+    mime: str = "text/xml",
+    restore_snapshot_xml: str | None = None,
+) -> dict:
+    """往文档插入带 5 类 <objecttag> 的探针图块并导出核对保留率，随后尽量恢复原文档快照。"""
+    probe_xml = strip_xml_header(objecttag_probe_cdxml())
+    targets = {
+        "group": ("group", "probe:group"),
+        "fragment": ("fragment", "probe:fragment"),
+        "bond": ("b", "probe:bond"),
+        "text": ("t", "probe:text"),
+        "graphic": ("graphic", "probe:graphic"),
+    }
+    try:
+        port.insert(probe_xml, mime)
+        after = port.export_cdxml()
+        _, body = extract_xml_header(after)
+        root = ET.fromstring(body)
+        by_element: dict[str, bool] = {}
+        anywhere: dict[str, bool] = {}
+        all_ots = list(root.iter("objecttag"))
+        for key, (tag_name, tag_val) in targets.items():
+            by_element[key] = any(
+                ot.get("Name") == "ChemChat_Mech" and ot.get("Value") == tag_val
+                for el in root.iter(tag_name)
+                for ot in el.findall("objecttag")
+            )
+            anywhere[key] = any(
+                ot.get("Name") == "ChemChat_Mech" and ot.get("Value") == tag_val
+                for ot in all_ots
+            )
+        retained = sum(1 for v in by_element.values() if v)
+        retained_anywhere = sum(1 for v in anywhere.values() if v)
+        return {
+            "tested": True,
+            "ok": True,
+            "mime": mime,
+            "sent": len(targets),
+            "retained": retained,
+            "retained_anywhere": retained_anywhere,
+            "retention_rate": round(retained / len(targets), 3),
+            "by_element": by_element,
+        }
+    finally:
+        if restore_snapshot_xml is not None and mime == "text/xml" and hasattr(port, "restore_snapshot"):
+            try:
+                port.restore_snapshot(restore_snapshot_xml)
+            except Exception:                                      # noqa: BLE001
+                pass
 
 
 def _try(report: dict, key: str, fn):
@@ -144,6 +233,7 @@ def run_diagnosis(port_factory, *, confirm=lambda q: False, report_path=None) ->
     if not confirm("将在当前 ChemDraw 文档里插入一个很小的测试结构（乙醇，带标注文字）。之后需要你手动删除。"
                    "建议先在一个新建的空白文档里运行。继续吗？"):
         rep["insert"] = {"tested": False}
+        rep["objecttag_roundtrip"] = {"tested": False}
         rep["verdict"] = "not_tested"
         return _save(rep, report_path)
 
@@ -248,6 +338,19 @@ def run_diagnosis(port_factory, *, confirm=lambda q: False, report_path=None) ->
                         geo["off_page_error"] = str(e)
             except Exception as e:                                 # noqa: BLE001
                 geo["move_error"] = f"{type(e).__name__}: {e}"
+    if working and working[1] == "cdxml":
+        snap_before_ot: str | None = None
+        try:
+            snap_before_ot = port.export_cdxml()
+        except Exception:                                          # noqa: BLE001
+            snap_before_ot = None
+        _try(
+            rep,
+            "objecttag_roundtrip",
+            lambda: probe_objecttag_roundtrip(port, mime=working[0], restore_snapshot_xml=snap_before_ot),
+        )
+    else:
+        rep["objecttag_roundtrip"] = {"tested": False}
     if hasattr(port, "describe_com"):                              # 只有成员名：用来核对我们假设的 API 名字是否存在
         try:
             rep["com_members"] = port.describe_com()

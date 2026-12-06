@@ -17,6 +17,8 @@ class Atom2D:
     y: float
     h: int = 0             # 隐式+显式氢总数
     charge: int = 0
+    radical: int = 0       # 未成对电子数（0=闭壳层，1=自由基，2=卡宾/双自由基）
+    atom_map: int = 0      # SMILES 原子映射号（供机理局部键与电荷/偶极标注定位）
 
 
 @dataclass
@@ -25,6 +27,7 @@ class Bond2D:
     b: int
     order: int = 1
     stereo: str | None = None   # None | "wedge" | "hash"
+    partial: str = ""           # "" | "forming" | "breaking" | "partial"（虚线部分成键/断键）
 
 
 @dataclass

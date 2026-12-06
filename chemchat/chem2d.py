@@ -229,16 +229,18 @@ def _has_clash(mol, threshold: float = 0.50) -> bool:
 
 def depict_mol(mol: Chem.Mol, name: str = "", sub: str = "", align_backbone: bool = True, ref=None,
                bond_length: float = BOND_LEN, coord_map: dict | None = None,
-               check_clash: bool = False, fallback_on_distort: bool = True) -> Depiction:
+               check_clash: bool = False, fallback_on_distort: bool = True,
+               relaxed: bool = False) -> Depiction:
     """从 RDKit Mol 生成 2D 坐标与 Mol2D（支持外部传入 coord_map 固定母核朝向）。"""
     mol = Chem.Mol(mol)
     # 显式标出醛基氢原子（IUPAC/ACS 1996 规范：醛基端部显式画出 H，避免与羰基混淆）
-    try:
-        ald_matches = mol.GetSubstructMatches(Chem.MolFromSmarts("[CH1](=O)"))
-        if ald_matches:
-            mol = Chem.AddHs(mol, onlyOnAtoms=[m[0] for m in ald_matches])
-    except Exception:
-        pass
+    if not relaxed:
+        try:
+            ald_matches = mol.GetSubstructMatches(Chem.MolFromSmarts("[CH1](=O)"))
+            if ald_matches:
+                mol = Chem.AddHs(mol, onlyOnAtoms=[m[0] for m in ald_matches])
+        except Exception:
+            pass
 
     cmap = dict(coord_map) if coord_map else {}
     if not cmap and align_backbone:
@@ -275,8 +277,18 @@ def depict_mol(mol: Chem.Mol, name: str = "", sub: str = "", align_backbone: boo
             pass
     rd_copy = Chem.Mol(mol)                      # 带坐标的副本，供后续分子做 MCS 对齐
     conf = mol.GetConformer()
-    Chem.WedgeMolBonds(mol, conf)
-    Chem.Kekulize(mol, clearAromaticFlags=True)
+    if relaxed:
+        try:
+            Chem.WedgeMolBonds(mol, conf)
+        except Exception:
+            pass
+        try:
+            Chem.Kekulize(mol, clearAromaticFlags=True)
+        except Exception:
+            pass
+    else:
+        Chem.WedgeMolBonds(mol, conf)
+        Chem.Kekulize(mol, clearAromaticFlags=True)
 
     n = mol.GetNumAtoms()
     pos = []
@@ -292,7 +304,8 @@ def depict_mol(mol: Chem.Mol, name: str = "", sub: str = "", align_backbone: boo
     target_bl = float(bond_length) if bond_length and bond_length > 0 else BOND_LEN
     s = target_bl / (sum(lens) / len(lens)) if lens else target_bl / 1.5
     atoms = [Atom2D(z=a.GetAtomicNum(), symbol=a.GetSymbol(), x=pos[a.GetIdx()][0] * s,
-                    y=pos[a.GetIdx()][1] * s, h=a.GetTotalNumHs(), charge=a.GetFormalCharge())
+                    y=pos[a.GetIdx()][1] * s, h=a.GetTotalNumHs(), charge=a.GetFormalCharge(),
+                    radical=a.GetNumRadicalElectrons(), atom_map=a.GetAtomMapNum())
              for a in mol.GetAtoms()]
     bonds = []
     for b in mol.GetBonds():
@@ -314,4 +327,78 @@ def depict(smiles: str, name: str = "", sub: str = "", align_backbone: bool = Tr
         raise ValueError(f"invalid SMILES: {smiles}")
     return depict_mol(mol, name=name, sub=sub, align_backbone=align_backbone, ref=ref,
                       bond_length=bond_length, coord_map=coord_map)
+
+
+def depict_mechanism_smiles(
+    smiles: str,
+    *,
+    partial_bonds: list[tuple[int, int, str]] | None = None,
+    name: str = "",
+    sub: str = "",
+    bond_length: float = BOND_LEN,
+) -> Depiction:
+    """解析机理物种或过渡态 SMILES（支持五价碳等非标准价态与 atom_map 虚线部分键连接）。"""
+    if not partial_bonds:
+        mol = Chem.MolFromSmiles(smiles)
+        if mol is not None:
+            return depict_mol(
+                mol,
+                name=name,
+                sub=sub,
+                align_backbone=False,
+                bond_length=bond_length,
+                relaxed=False,
+            )
+
+    raw = Chem.MolFromSmiles(smiles, sanitize=False)
+    if raw is None:
+        raise ValueError(f"invalid mechanism SMILES: {smiles}")
+
+    rw = Chem.RWMol(raw)
+    amap = {a.GetAtomMapNum(): a.GetIdx() for a in rw.GetAtoms() if a.GetAtomMapNum() > 0}
+    partial_pairs: dict[tuple[int, int], str] = {}
+    for m1, m2, kind in (partial_bonds or []):
+        if m1 in amap and m2 in amap:
+            i1, i2 = amap[m1], amap[m2]
+            if i1 != i2:
+                if rw.GetBondBetweenAtoms(i1, i2) is None:
+                    rw.AddBond(i1, i2, Chem.BondType.SINGLE)
+                partial_pairs[(min(i1, i2), max(i1, i2))] = kind or "partial"
+
+    mol = rw.GetMol()
+    try:
+        mol.UpdatePropertyCache(strict=False)
+    except Exception:
+        pass
+    try:
+        Chem.SanitizeMol(
+            mol,
+            Chem.SanitizeFlags.SANITIZE_ALL ^ Chem.SanitizeFlags.SANITIZE_PROPERTIES,
+        )
+    except Exception:
+        try:
+            Chem.SanitizeMol(
+                mol,
+                Chem.SanitizeFlags.SANITIZE_FINDRADICALS
+                | Chem.SanitizeFlags.SANITIZE_SYMMRINGS
+                | Chem.SanitizeFlags.SANITIZE_SETCONJUGATION
+                | Chem.SanitizeFlags.SANITIZE_SETHYBRIDIZATION,
+            )
+        except Exception:
+            pass
+
+    dep = depict_mol(
+        mol,
+        name=name,
+        sub=sub,
+        align_backbone=False,
+        bond_length=bond_length,
+        relaxed=True,
+    )
+    if partial_pairs:
+        for b in dep.mol2d.bonds:
+            pk = partial_pairs.get((min(b.a, b.b), max(b.a, b.b)))
+            if pk:
+                b.partial = pk
+    return dep
 
