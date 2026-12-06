@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 
 from . import agent
 from .compounds import Compound, is_raw_smiles_label
-from .config import ConfidentialModeError, confidential_scope, get_api_base, is_confidential_mode
+from .config import ConfidentialModeError, confidential_scope, get_api_base, is_confidential_mode, is_local_url
 from .driver.com_port import ComPort
 from .driver.port import ChemDrawError, NotAvailable
 from .driver.session import DrawReport, DrawSession, LiveUnavailable, default_checker
@@ -53,6 +53,17 @@ from .io_bridge import (
     parse_structures,
 )
 from .log import get_logger
+from .memory import (
+    EntityRecord,
+    IRSnapshot,
+    MEMORY_BLOCK_START,
+    backfill_compounds_plan,
+    backfill_cycle_plan,
+    backfill_reaction_plan,
+    extract_canvas_ids,
+    strip_injected_context,
+    tag_cdxml_entities,
+)
 from .options import RenderOptions
 from .prepare import Unit, prepare_units
 from .styles import resolve_style, supported_style_names
@@ -84,13 +95,23 @@ def default_out_dir() -> str:
 
 class Runner:
     def __init__(self, cfg: dict, *, port_factory=None, plan_fn=agent.plan, prepare_fn=prepare_units,
-                 save_cfg=None, emit=None, checker=default_checker, chat_fn=None, open_file_fn=open_with_default_app):
+                 save_cfg=None, emit=None, checker=default_checker, chat_fn=None, open_file_fn=open_with_default_app,
+                 session_memory=None):
         self.cfg = cfg
         self._port_factory = port_factory or (lambda: ComPort())
         self._plan, self._prepare = plan_fn, prepare_fn
         self._save_cfg, self._emit_cb, self.checker = save_cfg, emit, checker
         self._chat_fn, self._open = chat_fn, open_file_fn
         self.last_snapshot: str | None = None
+        self.session_memory = session_memory
+        self.last_memory_update: dict | None = None
+
+    def _commit_memory_update(self, update: dict | None, rep=None) -> None:
+        self.last_memory_update = update
+        if rep is not None and isinstance(getattr(rep, "meta", None), dict):
+            rep.meta["memory_update"] = update
+        if self.session_memory is not None and update:
+            self.session_memory.apply_update(update)
 
     def _emit(self, kind: str, **info):
         if self._emit_cb:
@@ -183,6 +204,13 @@ class Runner:
 
     def _run_impl(self, request: str, api_key: str) -> RunResult:
         t0 = time.monotonic()
+        self.last_memory_update = None
+        raw_request = strip_injected_context(request)
+        if self.session_memory is not None and not self.session_memory.is_empty and MEMORY_BLOCK_START not in request:
+            is_local = is_local_url(get_api_base(self.cfg))
+            mem_ctx = self.session_memory.format_context(raw_request, compact=is_local)
+            if mem_ctx:
+                request = f"{mem_ctx}\n{request}"
         model = self.cfg.get("model") or agent.DEFAULT_MODEL
         try:
             self._emit("thinking")
@@ -258,6 +286,7 @@ class Runner:
                 return self._run_import(imp_ir, p, request, out_dir, t0)
 
         if p and (p.get("action") == "draw_catalytic_cycle" or p.get("draw_catalytic_cycle") or p.get("catalytic_cycle")):
+            p, target_snap = backfill_cycle_plan(p, self.session_memory, raw_request)
             try:
                 cycle_ir = cycle_from_plan(p)
             except IRValidationError as e:
@@ -270,7 +299,7 @@ class Runner:
                     compact_rows=bool(self.cfg.get("compact_rows", False)),
                     style=cycle_ir.style or self.cfg.get("style", "ACS 1996"),
                 )
-                return self._run_cycle(cycle_ir, p, base, out_dir, t0)
+                return self._run_cycle(cycle_ir, p, base, out_dir, t0, target_snapshot=target_snap, raw_request=raw_request)
 
         if p and (p.get("action") == "edit_canvas" or p.get("edit_canvas")):
             try:
@@ -306,12 +335,14 @@ class Runner:
         base = RenderOptions(native_labels=bool(self.cfg.get("native_labels", True)),
                              compact_rows=bool(self.cfg.get("compact_rows", False)),
                              style=self.cfg.get("style", "ACS 1996"))
-        opts = agent.options_from_plan(p, base, request=request)
+        opts = agent.options_from_plan(p, base, request=raw_request)
 
         # ---- 化学反应式排版支持（支持单步/多步 IR、严格未解析拦截、离线反应式文件降级与结构自检）----
         if p.get("reaction_steps") or p.get("reaction"):
-            return self._run_reaction(p, opts, out_dir, t0)
+            p, target_snap = backfill_reaction_plan(p, self.session_memory, raw_request)
+            return self._run_reaction(p, opts, out_dir, t0, target_snapshot=target_snap, raw_request=raw_request)
 
+        p = backfill_compounds_plan(p, self.session_memory)
         compounds = agent.compounds_from_plan(p)
         return self._draw_compounds(compounds, opts, out_dir, p, [], t0)
 
@@ -336,16 +367,37 @@ class Runner:
 
         self._emit("drawing", total=len(units))
         try:
-            return self._draw_live(units, opts, out_dir, p, warnings, errors, t0)
+            res = self._draw_live(units, opts, out_dir, p, warnings, errors, t0)
         except (LiveUnavailable, NotAvailable) as e:
             warnings.append(f"无法实时画进 ChemDraw（{e}），已改为生成文件再打开。运行 python -m chemchat.diagnose 可以查原因。")
-            return self._draw_file(units, opts, out_dir, p, warnings, errors, t0)
+            res = self._draw_file(units, opts, out_dir, p, warnings, errors, t0)
         except WedgedError as e:
             return RunResult(False, str(e), warnings=warnings, errors=errors, notes=p.get("notes", ""),
                              elapsed=time.monotonic() - t0)
         except ChemDrawError as e:
             return RunResult(False, str(e), warnings=warnings, errors=errors, notes=p.get("notes", ""),
                              elapsed=time.monotonic() - t0)
+        if res.ok:
+            frag_ids = (
+                list(res.report.meta.get("canvas_fragment_ids") or [])
+                if res.report is not None and isinstance(res.report.meta, dict)
+                else []
+            )
+            entities = [
+                EntityRecord(
+                    code=(u.mol.name or u.name or u.query or f"mol-{i+1}").strip(),
+                    name=(u.query or u.name or "").strip(),
+                    label=(u.mol.name or "").strip(),
+                    sublabel=(u.mol.sub or "").strip(),
+                    smiles=u.smiles,
+                    canvas_ids=[frag_ids[i]] if i < len(frag_ids) else [],
+                    kind="compound",
+                    placeholder=bool(u.is_placeholder),
+                )
+                for i, u in enumerate(units)
+            ]
+            self._commit_memory_update({"entities": entities}, res.report)
+        return res
 
     @staticmethod
     def _species_to_compound(sp: SpeciesIR) -> Compound:
@@ -366,7 +418,29 @@ class Runner:
             sp.label.strip(),
         )
 
-    def _run_reaction(self, p: dict, opts: RenderOptions, out_dir: str, t0: float) -> RunResult:
+    @staticmethod
+    def _resolved_species(sp: SpeciesIR, unit: Unit | None) -> SpeciesIR:
+        smi = unit.smiles if (unit is not None and not unit.is_placeholder and unit.smiles) else sp.smiles
+        return SpeciesIR(
+            name=sp.name,
+            smiles=smi,
+            label=sp.label,
+            sublabel=sp.sublabel,
+            placeholder=sp.placeholder,
+        )
+
+    def _run_reaction(
+        self,
+        p: dict,
+        opts: RenderOptions,
+        out_dir: str,
+        t0: float,
+        *,
+        target_snapshot: IRSnapshot | None = None,
+        raw_request: str = "",
+    ) -> RunResult:
+        from .ir import ReactionPathwayIR, ReactionStepIR
+
         try:
             pathway = pathway_from_plan(p)
             if pathway is None:
@@ -383,6 +457,8 @@ class Runner:
 
         errors: list[dict] = []
         all_resolved: list[Unit] = []
+        unit_to_sp: dict[int, SpeciesIR] = {}
+        resolved_steps: list[ReactionStepIR] = []
 
         if len(pathway.steps) == 1:
             st0 = pathway.steps[0]
@@ -393,6 +469,21 @@ class Runner:
             p_units, p_err = self._prepare(p_c, opts) if p_c else ([], [])
             errors = r_err + p_err
             all_resolved = r_units + p_units
+            if not errors:
+                for sp, u in zip(st0.reactants, r_units):
+                    unit_to_sp[id(u)] = sp
+                for sp, u in zip(st0.products, p_units):
+                    unit_to_sp[id(u)] = sp
+                resolved_steps.append(
+                    ReactionStepIR(
+                        reactants=[self._resolved_species(sp, u) for sp, u in zip(st0.reactants, r_units)],
+                        products=[self._resolved_species(sp, u) for sp, u in zip(st0.products, p_units)],
+                        reagents_above=list(st0.reagents_above),
+                        conditions_below=list(st0.conditions_below),
+                        yield_text=st0.yield_text,
+                        arrow_type=st0.arrow_type,
+                    )
+                )
             scheme = ReactionScheme(
                 reactants=r_units,
                 products=p_units,
@@ -420,14 +511,27 @@ class Runner:
             if not u_err and len(u_list) == len(unique_species):
                 for sp, unit in zip(unique_species, u_list):
                     resolved_map[self._species_key(sp)] = unit
+                    unit_to_sp[id(unit)] = sp
                     all_resolved.append(unit)
             step_specs: list[ReactionStepSpec] = []
             if not errors:
                 for st in pathway.steps:
+                    r_u = [resolved_map[self._species_key(s)] for s in st.reactants]
+                    p_u = [resolved_map[self._species_key(s)] for s in st.products]
                     step_specs.append(
                         ReactionStepSpec(
-                            reactants=[resolved_map[self._species_key(s)] for s in st.reactants],
-                            products=[resolved_map[self._species_key(s)] for s in st.products],
+                            reactants=r_u,
+                            products=p_u,
+                            reagents_above=list(st.reagents_above),
+                            conditions_below=list(st.conditions_below),
+                            yield_text=st.yield_text,
+                            arrow_type=st.arrow_type,
+                        )
+                    )
+                    resolved_steps.append(
+                        ReactionStepIR(
+                            reactants=[self._resolved_species(s, u) for s, u in zip(st.reactants, r_u)],
+                            products=[self._resolved_species(s, u) for s, u in zip(st.products, p_u)],
                             reagents_above=list(st.reagents_above),
                             conditions_below=list(st.conditions_below),
                             yield_text=st.yield_text,
@@ -449,15 +553,124 @@ class Runner:
 
         drawn_units = reaction_drawn_units(scheme)
         warnings = [f"“{u.name}”：{w}" for u in all_resolved for w in u.warnings]
+        ir_uid = (
+            target_snapshot.uid
+            if target_snapshot is not None
+            else (self.session_memory.peek_next_uid() if self.session_memory is not None else "ir-1")
+        )
+        entity_codes: list[str] = []
+        for u in drawn_units:
+            sp = unit_to_sp.get(id(u))
+            code = (sp.label.strip() if sp and sp.label.strip() else (u.name or u.query or "")).strip()
+            entity_codes.append(code)
+        replace_target = (
+            {
+                "ir_uid": target_snapshot.uid,
+                "group_ids": list(target_snapshot.canvas_group_ids),
+                "bbox": target_snapshot.bbox,
+            }
+            if target_snapshot is not None
+            else None
+        )
+
         self._emit("drawing", total=len(drawn_units) + len(pathway.steps))
+        file_meta: dict = {}
         try:
-            return self._draw_reaction_live(scheme, drawn_units, opts, out_dir, p, warnings, errors, t0)
+            res = self._draw_reaction_live(
+                scheme,
+                drawn_units,
+                opts,
+                out_dir,
+                p,
+                warnings,
+                errors,
+                t0,
+                ir_uid=ir_uid,
+                entity_codes=entity_codes,
+                replace_target=replace_target,
+            )
         except (LiveUnavailable, NotAvailable) as e:
             warnings.append(f"无法实时画进 ChemDraw（{e}），已改为生成反应式文件再打开。运行 python -m chemchat.diagnose 可以查原因。")
-            return self._draw_reaction_file(scheme, drawn_units, opts, out_dir, p, warnings, errors, t0)
+            res, file_meta = self._draw_reaction_file(
+                scheme,
+                drawn_units,
+                opts,
+                out_dir,
+                p,
+                warnings,
+                errors,
+                t0,
+                ir_uid=ir_uid,
+                entity_codes=entity_codes,
+                replace_target=replace_target,
+            )
         except (WedgedError, ChemDrawError) as e:
             return RunResult(False, str(e), warnings=warnings, errors=errors, notes=p.get("notes", ""),
                              elapsed=time.monotonic() - t0)
+
+        if res.ok:
+            rep_meta = (res.report.meta if res.report is not None and isinstance(res.report.meta, dict) else file_meta)
+            frag_ids = list(rep_meta.get("canvas_fragment_ids") or [])
+            grp_ids = list(rep_meta.get("canvas_group_ids") or [])
+            bbox = rep_meta.get("bbox")
+            entities: list[EntityRecord] = []
+            seen_codes: set[str] = set()
+            for idx, u in enumerate(drawn_units):
+                sp = unit_to_sp.get(id(u))
+                code = entity_codes[idx] or (sp.name if sp else "") or u.name or u.query or f"sp-{idx+1}"
+                fid = frag_ids[idx] if idx < len(frag_ids) else ""
+                seen_codes.add(code.lower())
+                entities.append(
+                    EntityRecord(
+                        code=code,
+                        name=(sp.name if sp else u.query) or u.name,
+                        label=(sp.label if sp else ""),
+                        sublabel=(sp.sublabel if sp else ""),
+                        smiles=u.smiles,
+                        canvas_ids=[fid] if fid else [],
+                        ir_uid=ir_uid,
+                        kind="species",
+                        placeholder=False,
+                    )
+                )
+            for st in resolved_steps:
+                for sp in st.reactants + st.products:
+                    code = (sp.label or sp.name).strip()
+                    if code and code.lower() not in seen_codes:
+                        seen_codes.add(code.lower())
+                        entities.append(
+                            EntityRecord(
+                                code=code,
+                                name=sp.name,
+                                label=sp.label,
+                                sublabel=sp.sublabel,
+                                smiles=sp.smiles,
+                                canvas_ids=[],
+                                ir_uid=ir_uid,
+                                kind="species",
+                                placeholder=bool(sp.placeholder),
+                            )
+                        )
+            clean_ir = ReactionPathwayIR(steps=resolved_steps, title=pathway.title)
+            snap_obj = IRSnapshot(
+                uid=ir_uid,
+                kind="reaction",
+                ir_dict=clean_ir.to_dict(),
+                canvas_group_ids=grp_ids,
+                canvas_fragment_ids=frag_ids,
+                bbox=tuple(bbox) if isinstance(bbox, (list, tuple)) and len(bbox) >= 4 else None,
+                summary=res.summary,
+                request=raw_request,
+            )
+            self._commit_memory_update(
+                {
+                    "ir_snapshot": snap_obj,
+                    "replaced_uid": target_snapshot.uid if target_snapshot is not None else "",
+                    "entities": entities,
+                },
+                res.report,
+            )
+        return res
 
     def _run_format_style(self, style_ir: StyleFormatIR, p: dict, out_dir: str, t0: float) -> RunResult:
         preset = resolve_style(style_ir.style)
@@ -755,6 +968,26 @@ class Runner:
             self._close_port(port)
 
         ops_applied = meta.get("operations_applied") or []
+        changed_ids = list(meta.get("changed_ids") or [])
+        edited_fragments: list[dict] = []
+        frag_idx = 0
+        for op in (edit_ir.operations or []):
+            if op.op == "replace_fragment":
+                new_id = changed_ids[frag_idx] if frag_idx < len(changed_ids) else ""
+                edited_fragments.append({
+                    "old_id": op.target_id,
+                    "new_id": new_id,
+                    "target_name": op.target_name,
+                    "new_smiles": op.new_smiles,
+                    "new_name": op.new_name,
+                    "new_label": op.new_label,
+                })
+                frag_idx += 1
+            elif op.op in ("update_text", "resize_arrow"):
+                frag_idx += 1
+        if edited_fragments:
+            self._commit_memory_update({"edited_fragments": edited_fragments}, rep)
+
         op_names = {
             "replace_fragment": "替换结构",
             "update_text": "更新文本",
@@ -864,15 +1097,35 @@ class Runner:
         warnings = list(built.warnings)
         self._emit("drawing", total=len(units))
         try:
-            return self._draw_scope_live(units, opts, scope_ir, out_dir, p, warnings, t0)
+            res = self._draw_scope_live(units, opts, scope_ir, out_dir, p, warnings, t0)
         except (LiveUnavailable, NotAvailable) as e:
             self.last_snapshot = None
             warnings.append(f"无法实时画进 ChemDraw（{e}），已改为生成底物拓展表文件再打开。")
-            return self._draw_scope_file(units, opts, scope_ir, out_dir, p, warnings, t0)
+            res = self._draw_scope_file(units, opts, scope_ir, out_dir, p, warnings, t0)
         except (WedgedError, ChemDrawError) as e:
             self.last_snapshot = None
             return RunResult(False, str(e), warnings=warnings, notes=p.get("notes", ""),
                              elapsed=time.monotonic() - t0)
+        if res.ok:
+            frag_ids = (
+                list(res.report.meta.get("canvas_fragment_ids") or [])
+                if res.report is not None and isinstance(res.report.meta, dict)
+                else []
+            )
+            entities = [
+                EntityRecord(
+                    code=(u.mol.name or u.name or u.query or f"scope-{i+1}").strip(),
+                    name=(u.query or u.name or "").strip(),
+                    label=(u.mol.name or "").strip(),
+                    sublabel=(u.mol.sub or "").strip(),
+                    smiles=u.smiles,
+                    canvas_ids=[frag_ids[i]] if i < len(frag_ids) else [],
+                    kind="scope",
+                )
+                for i, u in enumerate(units)
+            ]
+            self._commit_memory_update({"entities": entities}, res.report)
+        return res
 
     def _draw_scope_live(self, units, opts: RenderOptions, scope_ir: SubstrateScopeIR,
                          out_dir: str, p: dict, warnings: list, t0: float) -> RunResult:
@@ -967,7 +1220,21 @@ class Runner:
         return RunResult(rep.drawn > 0, summary, "live", rep.drawn, rep.expected, rep.checks_ok, checked, elapsed,
                          p.get("notes", ""), saved, warnings, errors, rep)
 
-    def _draw_reaction_live(self, scheme, units, opts, out_dir, p, warnings, errors, t0) -> RunResult:
+    def _draw_reaction_live(
+        self,
+        scheme,
+        units,
+        opts,
+        out_dir,
+        p,
+        warnings,
+        errors,
+        t0,
+        *,
+        ir_uid: str = "",
+        entity_codes: list[str] | None = None,
+        replace_target: dict | None = None,
+    ) -> RunResult:
         port = self._port_factory()
         try:
             fmt = self.cfg.get("insert_format")
@@ -976,7 +1243,13 @@ class Runner:
                                   on_event=lambda kind, info: self._emit(kind, **info),
                                   native_labels=opts.native_labels, checker=self.checker,
                                   backup_dir=str(pathlib.Path(out_dir) / "backups"))
-            rep = session.draw_reaction(scheme, opts)
+            rep = session.draw_reaction(
+                scheme,
+                opts,
+                ir_uid=ir_uid,
+                entity_codes=entity_codes,
+                replace_target=replace_target,
+            )
             self.last_snapshot = getattr(rep, "snapshot", None) or getattr(session, "last_snapshot", None)
             self._save_preferred_format(session, fmt)
             saved = self._save_copy(port, out_dir)
@@ -990,7 +1263,10 @@ class Runner:
         elapsed = time.monotonic() - t0
         rep.elapsed = elapsed
         total_rxn_items = rep.drawn
-        summary = f"反应方程式已成功绘制到 ChemDraw（共 {rep.drawn} 个单元）"
+        if isinstance(rep.meta, dict) and rep.meta.get("replaced_in_place"):
+            summary = f"反应方程式已原地更新到 ChemDraw（共 {rep.drawn} 个单元）"
+        else:
+            summary = f"反应方程式已成功绘制到 ChemDraw（共 {rep.drawn} 个单元）"
         if checked:
             summary += f" · 自检 {rep.checks_ok}/{checked}"
         return RunResult(rep.drawn > 0, summary, "live", rep.drawn, total_rxn_items,
@@ -1039,8 +1315,27 @@ class Runner:
         return RunResult(True, summary, "file", len(units), len(units), ok, checked, time.monotonic() - t0,
                          p.get("notes", ""), path, warnings, errors)
 
-    def _draw_reaction_file(self, scheme, units, opts, out_dir, p, warnings, errors, t0) -> RunResult:
+    def _draw_reaction_file(
+        self,
+        scheme,
+        units,
+        opts,
+        out_dir,
+        p,
+        warnings,
+        errors,
+        t0,
+        *,
+        ir_uid: str = "",
+        entity_codes: list[str] | None = None,
+        replace_target: dict | None = None,
+    ) -> tuple[RunResult, dict]:
         path, xml = write_reaction_file_mode(scheme, opts, out_dir)
+        if ir_uid:
+            xml = tag_cdxml_entities(xml, ir_uid=ir_uid, kind="reaction", entity_codes=entity_codes)
+            pathlib.Path(path).write_text(xml, encoding="utf-8")
+        if replace_target:
+            warnings.append("实时插入不可用，已生成修改后的反应式文件（无法原地替换原画布）。")
         opened = self._open_file_in_chemdraw(path)
         checks = self.checker(units, xml, 0)
         ok = sum(1 for c in checks if c.get("status") == "ok")
@@ -1051,10 +1346,31 @@ class Runner:
         steps, _, _ = plan_reaction_layout(scheme, style=getattr(opts, "style", None), native_labels=opts.native_labels)
         total_rxn_items = len(steps)
         summary = f"已生成反应式文件 · {total_rxn_items} 个单元" + (f" · 自检 {ok}/{checked}" if checked else "")
-        return RunResult(True, summary, "file", total_rxn_items, total_rxn_items, ok, checked,
-                         time.monotonic() - t0, p.get("notes", ""), path, warnings, errors)
+        grp_ids, frag_ids, bbox = extract_canvas_ids(xml, ir_uid=ir_uid)
+        file_meta = {
+            "ir_uid": ir_uid,
+            "replaced_in_place": False,
+            "canvas_group_ids": grp_ids,
+            "canvas_fragment_ids": frag_ids,
+            "bbox": bbox,
+        }
+        return (
+            RunResult(True, summary, "file", total_rxn_items, total_rxn_items, ok, checked,
+                      time.monotonic() - t0, p.get("notes", ""), path, warnings, errors),
+            file_meta,
+        )
 
-    def _run_cycle(self, cycle_ir: CatalyticCycleIR, p: dict, opts: RenderOptions, out_dir: str, t0: float) -> RunResult:
+    def _run_cycle(
+        self,
+        cycle_ir: CatalyticCycleIR,
+        p: dict,
+        opts: RenderOptions,
+        out_dir: str,
+        t0: float,
+        *,
+        target_snapshot: IRSnapshot | None = None,
+        raw_request: str = "",
+    ) -> RunResult:
         from .cycle import (
             CatalyticCycleScheme,
             CycleBranchSpec,
@@ -1062,6 +1378,7 @@ class Runner:
             CycleNodeSpec,
             cycle_drawn_units,
         )
+        from .ir import CycleBranchIR, CycleEdgeIR, CycleNodeIR
         from .model import Mol2D
 
         unique_species: list[SpeciesIR] = []
@@ -1118,32 +1435,58 @@ class Runner:
             return RunResult(False, msg, warnings=warnings, errors=errors, notes=p.get("notes", ""),
                              elapsed=time.monotonic() - t0)
 
-        node_specs = [
-            CycleNodeSpec(
-                unit=resolved_map[self._species_key(nd.species)],
-                outer_label=nd.label,
-                outer_sublabel=nd.sublabel,
+        unit_to_sp: dict[int, tuple[SpeciesIR, str]] = {}
+        resolved_nodes: list[CycleNodeIR] = []
+        node_specs: list[CycleNodeSpec] = []
+        for nd in cycle_ir.nodes:
+            u = resolved_map[self._species_key(nd.species)]
+            unit_to_sp[id(u)] = (nd.species, nd.label)
+            resolved_nodes.append(
+                CycleNodeIR(
+                    species=self._resolved_species(nd.species, u),
+                    label=nd.label,
+                    sublabel=nd.sublabel,
+                )
             )
-            for nd in cycle_ir.nodes
-        ]
+            node_specs.append(
+                CycleNodeSpec(
+                    unit=u,
+                    outer_label=nd.label,
+                    outer_sublabel=nd.sublabel,
+                )
+            )
+
+        resolved_edges: list[CycleEdgeIR] = []
         edge_specs: list[CycleEdgeSpec] = []
         for edge in cycle_ir.edges:
-            entering_specs = [
-                CycleBranchSpec(
-                    direction="in",
-                    units=[resolved_map[self._species_key(sp)] for sp in br.species],
-                    text=br.text,
+            entering_specs: list[CycleBranchSpec] = []
+            resolved_entering: list[CycleBranchIR] = []
+            for br in edge.entering:
+                br_units = [resolved_map[self._species_key(sp)] for sp in br.species]
+                for sp, u in zip(br.species, br_units):
+                    unit_to_sp.setdefault(id(u), (sp, ""))
+                entering_specs.append(CycleBranchSpec(direction="in", units=br_units, text=br.text))
+                resolved_entering.append(
+                    CycleBranchIR(
+                        direction="in",
+                        species=[self._resolved_species(sp, u) for sp, u in zip(br.species, br_units)],
+                        text=br.text,
+                    )
                 )
-                for br in edge.entering
-            ]
-            leaving_specs = [
-                CycleBranchSpec(
-                    direction="out",
-                    units=[resolved_map[self._species_key(sp)] for sp in br.species],
-                    text=br.text,
+            leaving_specs: list[CycleBranchSpec] = []
+            resolved_leaving: list[CycleBranchIR] = []
+            for br in edge.leaving:
+                br_units = [resolved_map[self._species_key(sp)] for sp in br.species]
+                for sp, u in zip(br.species, br_units):
+                    unit_to_sp.setdefault(id(u), (sp, ""))
+                leaving_specs.append(CycleBranchSpec(direction="out", units=br_units, text=br.text))
+                resolved_leaving.append(
+                    CycleBranchIR(
+                        direction="out",
+                        species=[self._resolved_species(sp, u) for sp, u in zip(br.species, br_units)],
+                        text=br.text,
+                    )
                 )
-                for br in edge.leaving
-            ]
             edge_specs.append(
                 CycleEdgeSpec(
                     label=edge.label,
@@ -1151,6 +1494,15 @@ class Runner:
                     arrow_type=edge.arrow_type,
                     entering=entering_specs,
                     leaving=leaving_specs,
+                )
+            )
+            resolved_edges.append(
+                CycleEdgeIR(
+                    label=edge.label,
+                    reagents=list(edge.reagents),
+                    arrow_type=edge.arrow_type,
+                    entering=resolved_entering,
+                    leaving=resolved_leaving,
                 )
             )
 
@@ -1166,20 +1518,148 @@ class Runner:
             for w in u.warnings:
                 warnings.append(f"“{u.name}”：{w}")
 
+        ir_uid = (
+            target_snapshot.uid
+            if target_snapshot is not None
+            else (self.session_memory.peek_next_uid() if self.session_memory is not None else "ir-1")
+        )
+        entity_codes: list[str] = []
+        for u in drawn_units:
+            sp, outer_lbl = unit_to_sp.get(id(u), (None, ""))
+            code = (outer_lbl or (sp.label if sp else "") or (sp.name if sp else "") or u.name or u.query).strip()
+            entity_codes.append(code)
+        replace_target = (
+            {
+                "ir_uid": target_snapshot.uid,
+                "group_ids": list(target_snapshot.canvas_group_ids),
+                "bbox": target_snapshot.bbox,
+            }
+            if target_snapshot is not None
+            else None
+        )
+
         self._emit("drawing", total=len(scheme.nodes))
+        file_meta: dict = {}
         try:
-            return self._draw_cycle_live(scheme, drawn_units, opts, out_dir, p, warnings, errors, t0)
+            res = self._draw_cycle_live(
+                scheme,
+                drawn_units,
+                opts,
+                out_dir,
+                p,
+                warnings,
+                errors,
+                t0,
+                ir_uid=ir_uid,
+                entity_codes=entity_codes,
+                replace_target=replace_target,
+            )
         except (LiveUnavailable, NotAvailable) as e:
             self.last_snapshot = None
             warnings.append(f"无法实时画进 ChemDraw（{e}），已改为生成催化循环文件再打开。")
-            return self._draw_cycle_file(scheme, drawn_units, opts, out_dir, p, warnings, errors, t0)
+            res, file_meta = self._draw_cycle_file(
+                scheme,
+                drawn_units,
+                opts,
+                out_dir,
+                p,
+                warnings,
+                errors,
+                t0,
+                ir_uid=ir_uid,
+                entity_codes=entity_codes,
+                replace_target=replace_target,
+            )
         except (WedgedError, ChemDrawError) as e:
             self.last_snapshot = None
             return RunResult(False, str(e), warnings=warnings, errors=errors, notes=p.get("notes", ""),
                              elapsed=time.monotonic() - t0)
 
-    def _draw_cycle_live(self, scheme, drawn_units, opts: RenderOptions, out_dir: str,
-                         p: dict, warnings: list, errors: list, t0: float) -> RunResult:
+        if res.ok:
+            rep_meta = (res.report.meta if res.report is not None and isinstance(res.report.meta, dict) else file_meta)
+            frag_ids = list(rep_meta.get("canvas_fragment_ids") or [])
+            grp_ids = list(rep_meta.get("canvas_group_ids") or [])
+            bbox = rep_meta.get("bbox")
+            entities: list[EntityRecord] = []
+            seen_codes: set[str] = set()
+            for idx, u in enumerate(drawn_units):
+                sp, outer_lbl = unit_to_sp.get(id(u), (None, ""))
+                code = entity_codes[idx] or f"node-{idx+1}"
+                fid = frag_ids[idx] if idx < len(frag_ids) else ""
+                seen_codes.add(code.lower())
+                entities.append(
+                    EntityRecord(
+                        code=code,
+                        name=(sp.name if sp else u.query) or u.name,
+                        label=outer_lbl or (sp.label if sp else ""),
+                        sublabel=(sp.sublabel if sp else ""),
+                        smiles=u.smiles,
+                        canvas_ids=[fid] if fid else [],
+                        ir_uid=ir_uid,
+                        kind="cycle_node",
+                        placeholder=False,
+                    )
+                )
+            for nd in resolved_nodes:
+                code = (nd.label or nd.species.label or nd.species.name).strip()
+                if code and code.lower() not in seen_codes:
+                    seen_codes.add(code.lower())
+                    entities.append(
+                        EntityRecord(
+                            code=code,
+                            name=nd.species.name,
+                            label=nd.label or nd.species.label,
+                            sublabel=nd.sublabel or nd.species.sublabel,
+                            smiles=nd.species.smiles,
+                            canvas_ids=[],
+                            ir_uid=ir_uid,
+                            kind="cycle_node",
+                            placeholder=bool(nd.species.placeholder),
+                        )
+                    )
+            clean_cycle = CatalyticCycleIR(
+                nodes=resolved_nodes,
+                edges=resolved_edges,
+                direction=cycle_ir.direction,
+                title=cycle_ir.title,
+                center_label=cycle_ir.center_label,
+                style=cycle_ir.style,
+            )
+            snap_obj = IRSnapshot(
+                uid=ir_uid,
+                kind="cycle",
+                ir_dict=clean_cycle.to_dict(),
+                canvas_group_ids=grp_ids,
+                canvas_fragment_ids=frag_ids,
+                bbox=tuple(bbox) if isinstance(bbox, (list, tuple)) and len(bbox) >= 4 else None,
+                summary=res.summary,
+                request=raw_request,
+            )
+            self._commit_memory_update(
+                {
+                    "ir_snapshot": snap_obj,
+                    "replaced_uid": target_snapshot.uid if target_snapshot is not None else "",
+                    "entities": entities,
+                },
+                res.report,
+            )
+        return res
+
+    def _draw_cycle_live(
+        self,
+        scheme,
+        drawn_units,
+        opts: RenderOptions,
+        out_dir: str,
+        p: dict,
+        warnings: list,
+        errors: list,
+        t0: float,
+        *,
+        ir_uid: str = "",
+        entity_codes: list[str] | None = None,
+        replace_target: dict | None = None,
+    ) -> RunResult:
         port = self._port_factory()
         try:
             fmt = self.cfg.get("insert_format")
@@ -1192,7 +1672,13 @@ class Runner:
                 checker=self.checker,
                 backup_dir=str(pathlib.Path(out_dir) / "backups"),
             )
-            rep = session.draw_cycle(scheme, opts)
+            rep = session.draw_cycle(
+                scheme,
+                opts,
+                ir_uid=ir_uid,
+                entity_codes=entity_codes,
+                replace_target=replace_target,
+            )
             self.last_snapshot = getattr(rep, "snapshot", None) or getattr(session, "last_snapshot", None)
             self._save_preferred_format(session, fmt)
             saved = self._save_copy(port, out_dir)
@@ -1207,7 +1693,10 @@ class Runner:
         elapsed = time.monotonic() - t0
         rep.elapsed = elapsed
         dir_text = "顺时针" if scheme.direction == "cw" else "逆时针"
-        summary = f"催化循环已成功绘制到 ChemDraw（{len(scheme.nodes)} 节点 · {dir_text}）"
+        if isinstance(rep.meta, dict) and rep.meta.get("replaced_in_place"):
+            summary = f"催化循环已原地更新到 ChemDraw（{len(scheme.nodes)} 节点 · {dir_text}）"
+        else:
+            summary = f"催化循环已成功绘制到 ChemDraw（{len(scheme.nodes)} 节点 · {dir_text}）"
         if checked:
             summary += f" · 自检 {rep.checks_ok}/{checked}"
         return RunResult(
@@ -1226,10 +1715,28 @@ class Runner:
             rep,
         )
 
-    def _draw_cycle_file(self, scheme, drawn_units, opts: RenderOptions, out_dir: str,
-                         p: dict, warnings: list, errors: list, t0: float) -> RunResult:
+    def _draw_cycle_file(
+        self,
+        scheme,
+        drawn_units,
+        opts: RenderOptions,
+        out_dir: str,
+        p: dict,
+        warnings: list,
+        errors: list,
+        t0: float,
+        *,
+        ir_uid: str = "",
+        entity_codes: list[str] | None = None,
+        replace_target: dict | None = None,
+    ) -> tuple[RunResult, dict]:
         from .cycle import plan_catalytic_cycle
         path, xml = write_cycle_file_mode(scheme, opts, out_dir)
+        if ir_uid:
+            xml = tag_cdxml_entities(xml, ir_uid=ir_uid, kind="cycle", entity_codes=entity_codes)
+            pathlib.Path(path).write_text(xml, encoding="utf-8")
+        if replace_target:
+            warnings.append("实时插入不可用，已生成修改后的催化循环文件（无法原地替换原画布）。")
         opened = self._open_file_in_chemdraw(path)
         checks = self.checker(drawn_units, xml, 0) if drawn_units else []
         ok = sum(1 for c in checks if c.get("status") == "ok")
@@ -1239,17 +1746,28 @@ class Runner:
         if not opened:
             warnings.append(f"请手动用 ChemDraw 打开：{path}")
         summary = f"已生成催化循环文件 · {len(scheme.nodes)} 节点" + (f" · 自检 {ok}/{checked}" if checked else "")
-        return RunResult(
-            True,
-            summary,
-            "file",
-            len(scheme.nodes),
-            len(scheme.nodes),
-            ok,
-            checked,
-            time.monotonic() - t0,
-            p.get("notes", ""),
-            path,
-            warnings,
-            errors,
+        grp_ids, frag_ids, bbox = extract_canvas_ids(xml, ir_uid=ir_uid)
+        file_meta = {
+            "ir_uid": ir_uid,
+            "replaced_in_place": False,
+            "canvas_group_ids": grp_ids,
+            "canvas_fragment_ids": frag_ids,
+            "bbox": bbox,
+        }
+        return (
+            RunResult(
+                True,
+                summary,
+                "file",
+                len(scheme.nodes),
+                len(scheme.nodes),
+                ok,
+                checked,
+                time.monotonic() - t0,
+                p.get("notes", ""),
+                path,
+                warnings,
+                errors,
+            ),
+            file_meta,
         )

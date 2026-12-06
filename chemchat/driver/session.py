@@ -25,6 +25,78 @@ from .worker import WedgedError
 MARGIN = 36.0
 
 
+def _page_top_ids(cdxml: str) -> list[str]:
+    import xml.etree.ElementTree as ET
+    from ..style_apply import extract_xml_header
+
+    _, body = extract_xml_header(cdxml or "")
+    if not body.strip():
+        return []
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError:
+        return []
+    page = root.find("page")
+    if page is None:
+        return []
+    return [str(c.get("id")) for c in page if c.tag in ("group", "fragment", "t", "arrow") and c.get("id")]
+
+
+def _page_frag_ids(cdxml: str) -> list[str]:
+    import xml.etree.ElementTree as ET
+    from ..selfcheck import top_fragments
+    from ..style_apply import extract_xml_header
+
+    _, body = extract_xml_header(cdxml or "")
+    if not body.strip():
+        return []
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError:
+        return []
+    return [str(f.get("id")) for f in top_fragments(root) if f.get("id")]
+
+
+def _bbox_tuple_from_rect(rect) -> tuple[float, float, float, float] | None:
+    if rect is None:
+        return None
+    return (round(rect.left, 2), round(rect.top, 2), round(rect.right, 2), round(rect.bottom, 2))
+
+
+def _collect_block_meta(
+    after_xml: str,
+    *,
+    ir_uid: str,
+    before_top_ids: set[str],
+    before_frag_ids: set[str],
+    fallback_rect,
+) -> dict:
+    grp_ids: list[str] = []
+    frag_ids: list[str] = []
+    bbox = None
+    if after_xml:
+        from ..memory import extract_canvas_ids, extract_ir_subdocument
+
+        grp_ids, frag_ids, bbox = extract_canvas_ids(after_xml, ir_uid=ir_uid)
+        if not grp_ids:
+            grp_ids = [i for i in _page_top_ids(after_xml) if i not in before_top_ids]
+        if not frag_ids:
+            frag_ids = [i for i in _page_frag_ids(after_xml) if i not in before_frag_ids]
+        if bbox is None and grp_ids:
+            sub = extract_ir_subdocument(after_xml, group_ids=grp_ids)
+            bbox = _bbox_tuple_from_rect(content_bounds(sub)) if sub else None
+    if bbox is None:
+        bbox = _bbox_tuple_from_rect(fallback_rect)
+    return {
+        "ir_uid": ir_uid,
+        "replaced_in_place": False,
+        "canvas_group_ids": grp_ids,
+        "canvas_fragment_ids": frag_ids,
+        "bbox": bbox,
+        "final_cdxml": after_xml,
+    }
+
+
 class LiveUnavailable(ChemDrawError):
     """实时插入走不通（所有格式都没有真正插入）。调用方应退回"生成文件再打开"。"""
 
@@ -195,6 +267,7 @@ class DrawSession:
         page_w, page_h = parse_page_size(before)
         existing = content_bounds(before)
         frags_before = count_fragments(before)
+        before_frag_ids = set(_page_frag_ids(before))
         origin_y = None if existing is None else existing.bottom + 36.0
         plan = plan_grid([u.mol for u in units], page_w=page_w, page_h=page_h, cols=opts.columns, margin=MARGIN,
                          origin_y=origin_y, font_size=self.fs, uniform_rows=not opts.compact_rows)
@@ -275,16 +348,28 @@ class DrawSession:
 
         # ---- 读回 ChemDraw 里的结构，与原始 SMILES 比对 ----
         self._emit("verifying")
+        after_xml = ""
         try:
-            rep.checks = self.checker(units, self.port.export_cdxml(), frags_before)
+            after_xml = self.port.export_cdxml()
+            rep.checks = self.checker(units, after_xml, frags_before)
         except ChemDrawError as e:
             rep.checks = [dict(status="unverified", detail=str(e)) for _ in units]
+        if after_xml:
+            rep.meta["canvas_fragment_ids"] = [i for i in _page_frag_ids(after_xml) if i not in before_frag_ids]
         self.port.bring_to_front()
         rep.elapsed = time.monotonic() - t0
         return rep
 
     # ------------------------------------------------------------ 化学反应式渐进式绘制
-    def draw_reaction(self, scheme, opts: RenderOptions) -> DrawReport:
+    def draw_reaction(
+        self,
+        scheme,
+        opts: RenderOptions,
+        *,
+        ir_uid: str = "",
+        entity_codes: list[str] | None = None,
+        replace_target: dict | None = None,
+    ) -> DrawReport:
         t0 = time.monotonic()
         rep = DrawReport(expected=0)
         self._emit("attach")
@@ -297,6 +382,8 @@ class DrawSession:
         page_w, page_h = parse_page_size(before)
         existing = content_bounds(before)
         frags_before = count_fragments(before)
+        before_top_ids = set(_page_top_ids(before))
+        before_frag_ids = set(_page_frag_ids(before))
         # 页面顶部规范定位，已有内容则在其下方 36pt，空文档则置顶 36pt (MARGIN)，杜绝上部留白
         origin_y = MARGIN if existing is None else existing.bottom + 36.0
 
@@ -305,7 +392,56 @@ class DrawSession:
             scheme, page_w=page_w, page_h=page_h, origin_y=origin_y,
             style=getattr(opts, "style", None), font_size=self.fs, native_labels=self.native
         )
+        if ir_uid:
+            from ..memory import tag_cdxml_entities
+            full_cdxml = tag_cdxml_entities(full_cdxml, ir_uid=ir_uid, kind="reaction", entity_codes=entity_codes)
         rep.expected = len(steps)
+
+        if isinstance(replace_target, dict) and replace_target.get("ir_uid"):
+            from ..memory import extract_canvas_ids, extract_ir_subdocument, replace_ir_block_in_cdxml
+            rep_res = replace_ir_block_in_cdxml(
+                before,
+                full_cdxml,
+                target_ir_uid=str(replace_target.get("ir_uid") or ""),
+                fallback_group_ids=replace_target.get("group_ids"),
+                fallback_bbox=replace_target.get("bbox"),
+                margin=MARGIN,
+            )
+            if rep_res.replaced:
+                new_bounds = content_bounds(rep_res.cdxml)
+                if new_bounds is not None:
+                    self.port.ensure_page_size(new_bounds.right + MARGIN, new_bounds.bottom + MARGIN)
+                self._emit("fixing")
+                self.port.restore_snapshot(rep_res.cdxml)
+                rep.drawn = len(steps)
+                rep.mime, rep.kind = "text/xml", "cdxml"
+                for k, step in enumerate(steps):
+                    self._emit("drawn", index=k + 1, total=len(steps), name=step.name)
+                self._emit("verifying")
+                rxn_units = reaction_drawn_units(scheme)
+                after_xml = ""
+                try:
+                    after_xml = self.port.export_cdxml()
+                    sub_xml = extract_ir_subdocument(after_xml, ir_uid=ir_uid, group_ids=rep_res.new_group_ids)
+                    rep.checks = self.checker(rxn_units, sub_xml or after_xml, 0)
+                except ChemDrawError as e:
+                    rep.checks = [dict(status="unverified", detail=str(e)) for _ in rxn_units]
+                grp_ids, frag_ids, bbox = extract_canvas_ids(after_xml, ir_uid=ir_uid) if after_xml else ([], [], None)
+                rep.meta = {
+                    "ir_uid": ir_uid,
+                    "replaced_in_place": True,
+                    "replaced_from": str(replace_target.get("ir_uid") or ""),
+                    "matched_by": rep_res.matched_by,
+                    "canvas_group_ids": grp_ids or list(rep_res.new_group_ids),
+                    "canvas_fragment_ids": frag_ids or list(rep_res.new_fragment_ids),
+                    "bbox": bbox if bbox is not None else rep_res.new_bbox,
+                    "final_cdxml": after_xml or rep_res.cdxml,
+                }
+                self.port.bring_to_front()
+                rep.elapsed = time.monotonic() - t0
+                return rep
+            rep.warnings.append("未在当前画布中定位到原反应图块，已作为新图追加绘制。")
+
         need_w = max(full_rect.right, existing.right if existing else 0.0) + MARGIN
         need_h = max(full_rect.bottom, existing.bottom if existing else 0.0) + MARGIN
         wp, hp = self.port.ensure_page_size(need_w, need_h)
@@ -319,6 +455,7 @@ class DrawSession:
         rep.mime, rep.kind = mime, kind
         for k, step in enumerate(steps):
             self._emit("drawn", index=k + 1, total=len(steps), name=step.name)
+        after_bounds = None
         if res.group_index is not None:
             actual = self.port.bounds_of(res.group_index)
             if actual is not None:
@@ -341,10 +478,19 @@ class DrawSession:
         self._emit("fixing")
         self._emit("verifying")
         rxn_units = reaction_drawn_units(scheme)
+        after_xml = ""
         try:
-            rep.checks = self.checker(rxn_units, self.port.export_cdxml(), frags_before)
+            after_xml = self.port.export_cdxml()
+            rep.checks = self.checker(rxn_units, after_xml, frags_before)
         except ChemDrawError as e:
             rep.checks = [dict(status="unverified", detail=str(e)) for _ in rxn_units]
+        rep.meta = _collect_block_meta(
+            after_xml,
+            ir_uid=ir_uid,
+            before_top_ids=before_top_ids,
+            before_frag_ids=before_frag_ids,
+            fallback_rect=after_bounds or full_rect,
+        )
         self.port.bring_to_front()
         rep.elapsed = time.monotonic() - t0
         return rep
@@ -369,6 +515,7 @@ class DrawSession:
         origin_y = MARGIN if existing is None else existing.bottom + 36.0
 
         from ..scope import build_scope_cdxml
+        before_frag_ids = set(_page_frag_ids(before))
         full_cdxml, plan = build_scope_cdxml(
             units,
             page_w=page_w,
@@ -414,16 +561,28 @@ class DrawSession:
 
         self._emit("fixing")
         self._emit("verifying")
+        after_xml = ""
         try:
-            rep.checks = self.checker(units, self.port.export_cdxml(), frags_before)
+            after_xml = self.port.export_cdxml()
+            rep.checks = self.checker(units, after_xml, frags_before)
         except ChemDrawError as e:
             rep.checks = [dict(status="unverified", detail=str(e)) for _ in units]
+        if after_xml:
+            rep.meta["canvas_fragment_ids"] = [i for i in _page_frag_ids(after_xml) if i not in before_frag_ids]
         self.port.bring_to_front()
         rep.elapsed = time.monotonic() - t0
         return rep
 
     # ------------------------------------------------------------ 催化循环单事务原子写入
-    def draw_cycle(self, scheme, opts: RenderOptions) -> DrawReport:
+    def draw_cycle(
+        self,
+        scheme,
+        opts: RenderOptions,
+        *,
+        ir_uid: str = "",
+        entity_codes: list[str] | None = None,
+        replace_target: dict | None = None,
+    ) -> DrawReport:
         """规划催化循环几何排版并以单顶层 <group> full_cdxml 原子化写入 ChemDraw。"""
         t0 = time.monotonic()
         rep = DrawReport(expected=len(scheme.nodes))
@@ -437,6 +596,8 @@ class DrawSession:
         page_w, page_h = parse_page_size(before)
         existing = content_bounds(before)
         frags_before = count_fragments(before)
+        before_top_ids = set(_page_top_ids(before))
+        before_frag_ids = set(_page_frag_ids(before))
         origin_y = MARGIN if existing is None else existing.bottom + 36.0
 
         from ..cycle import plan_catalytic_cycle
@@ -450,12 +611,67 @@ class DrawSession:
             native_labels=self.native,
         )
         rep.warnings.extend(layout.warnings)
+        full_cdxml = layout.cdxml
+        if ir_uid:
+            from ..memory import tag_cdxml_entities
+            full_cdxml = tag_cdxml_entities(full_cdxml, ir_uid=ir_uid, kind="cycle", entity_codes=entity_codes)
+
+        if isinstance(replace_target, dict) and replace_target.get("ir_uid"):
+            from ..memory import extract_canvas_ids, extract_ir_subdocument, replace_ir_block_in_cdxml
+            rep_res = replace_ir_block_in_cdxml(
+                before,
+                full_cdxml,
+                target_ir_uid=str(replace_target.get("ir_uid") or ""),
+                fallback_group_ids=replace_target.get("group_ids"),
+                fallback_bbox=replace_target.get("bbox"),
+                margin=MARGIN,
+            )
+            if rep_res.replaced:
+                new_bounds = content_bounds(rep_res.cdxml)
+                if new_bounds is not None:
+                    self.port.ensure_page_size(new_bounds.right + MARGIN, new_bounds.bottom + MARGIN)
+                self._emit("fixing")
+                self.port.restore_snapshot(rep_res.cdxml)
+                rep.drawn = len(scheme.nodes)
+                rep.mime, rep.kind = "text/xml", "cdxml"
+                for k, node in enumerate(scheme.nodes):
+                    self._emit("drawn", index=k + 1, total=len(scheme.nodes), name=node.unit.name or node.outer_label)
+                self._emit("verifying")
+                after_xml = ""
+                try:
+                    after_xml = self.port.export_cdxml()
+                    if layout.drawn_units:
+                        sub_xml = extract_ir_subdocument(after_xml, ir_uid=ir_uid, group_ids=rep_res.new_group_ids)
+                        rep.checks = self.checker(layout.drawn_units, sub_xml or after_xml, 0)
+                except ChemDrawError as e:
+                    if layout.drawn_units:
+                        rep.checks = [dict(status="unverified", detail=str(e)) for _ in layout.drawn_units]
+                grp_ids, frag_ids, bbox = extract_canvas_ids(after_xml, ir_uid=ir_uid) if after_xml else ([], [], None)
+                rep.meta = {
+                    "node_count": len(scheme.nodes),
+                    "direction": scheme.direction,
+                    "radius": layout.radius,
+                    "warnings": list(layout.warnings),
+                    "ir_uid": ir_uid,
+                    "replaced_in_place": True,
+                    "replaced_from": str(replace_target.get("ir_uid") or ""),
+                    "matched_by": rep_res.matched_by,
+                    "canvas_group_ids": grp_ids or list(rep_res.new_group_ids),
+                    "canvas_fragment_ids": frag_ids or list(rep_res.new_fragment_ids),
+                    "bbox": bbox if bbox is not None else rep_res.new_bbox,
+                    "final_cdxml": after_xml or rep_res.cdxml,
+                }
+                self.port.bring_to_front()
+                rep.elapsed = time.monotonic() - t0
+                return rep
+            rep.warnings.append("未在当前画布中定位到原催化循环图块，已作为新图追加绘制。")
+
         need_w = max(layout.rect.right, existing.right if existing else 0.0) + MARGIN
         need_h = max(layout.rect.bottom, existing.bottom if existing else 0.0) + MARGIN
         self.port.ensure_page_size(need_w, need_h)
 
         try:
-            res, mime, kind = self._insert_unit(None, layout.cdxml, cdxml_only=True)
+            res, mime, kind = self._insert_unit(None, full_cdxml, cdxml_only=True)
         except InsertFailed:
             raise LiveUnavailable("ChemDraw 没有接受催化循环 CDXML 插入格式") from None
 
@@ -464,6 +680,7 @@ class DrawSession:
         for k, node in enumerate(scheme.nodes):
             self._emit("drawn", index=k + 1, total=len(scheme.nodes), name=node.unit.name or node.outer_label)
 
+        after_bounds = None
         if res.group_index is not None:
             actual = self.port.bounds_of(res.group_index)
             if actual is not None:
@@ -485,17 +702,28 @@ class DrawSession:
 
         self._emit("fixing")
         self._emit("verifying")
-        if layout.drawn_units:
-            try:
-                rep.checks = self.checker(layout.drawn_units, self.port.export_cdxml(), frags_before)
-            except ChemDrawError as e:
+        after_xml = ""
+        try:
+            after_xml = self.port.export_cdxml()
+            if layout.drawn_units:
+                rep.checks = self.checker(layout.drawn_units, after_xml, frags_before)
+        except ChemDrawError as e:
+            if layout.drawn_units:
                 rep.checks = [dict(status="unverified", detail=str(e)) for _ in layout.drawn_units]
-        rep.meta = {
+        meta = _collect_block_meta(
+            after_xml,
+            ir_uid=ir_uid,
+            before_top_ids=before_top_ids,
+            before_frag_ids=before_frag_ids,
+            fallback_rect=after_bounds or layout.rect,
+        )
+        meta.update({
             "node_count": len(scheme.nodes),
             "direction": scheme.direction,
             "radius": layout.radius,
             "warnings": list(layout.warnings),
-        }
+        })
+        rep.meta = meta
         self.port.bring_to_front()
         rep.elapsed = time.monotonic() - t0
         return rep

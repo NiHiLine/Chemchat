@@ -1,0 +1,1658 @@
+"""会话化学记忆与 IR 级多轮增量编辑支持（ISSUE-012）。
+
+纯内存会话状态管理（不写盘、零公网请求，完全兼容 confidential_mode 与本地大模型紧凑协议）：
+  1. 化学实体账本（EntityRecord）：编号（1a / INT-2 / TS-1）↔ 名称/标签 ↔ SMILES ↔ 画布对象 ID；
+  2. 用户口头自定义缩写（AliasRecord）：如“Ar 统一指 4-MeOC6H4”，支持离线本地词典/缓存/RDKit 拼接解析；
+  3. 结构化 IR 快照（IRSnapshot）：记录最近生成的反应路线（ReactionPathwayIR）与催化循环（CatalyticCycleIR），
+     支持多轮对话参数回填与画布图块原子化原地替换；
+  4. 轻量版本化快照（version -> state），供 PanelController 20 步 Undo/Redo 栈同步回滚/重做。
+"""
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass, field
+import itertools
+import json
+import re
+import time
+import xml.etree.ElementTree as ET
+
+from .ir import (
+    CatalyticCycleIR,
+    CycleBranchIR,
+    CycleEdgeIR,
+    CycleNodeIR,
+    ReactionPathwayIR,
+    ReactionStepIR,
+    SpeciesIR,
+    pathway_from_plan,
+)
+from .model import Rect
+from .selfcheck import top_fragments
+from .style_apply import (
+    _ensure_font_in_table,
+    _shift_element,
+    element_bbox,
+    extract_xml_header,
+    max_numeric_id,
+    serialize_cdxml,
+)
+
+ENTITY_TAG_NAME = "ChemChat_Entity"
+
+MAX_ENTITIES = 64
+MAX_ALIASES = 32
+MAX_SNAPSHOTS = 12
+MAX_VERSIONS = 64
+
+DEFAULT_CONTEXT_BUDGET_CLOUD = 2600
+DEFAULT_CONTEXT_BUDGET_LOCAL = 1150
+
+MEMORY_BLOCK_START = "[会话记忆]"
+MEMORY_BLOCK_END = "[/会话记忆]"
+
+_MEMORY_BLOCK_RE = re.compile(r"\[会话记忆\][\s\S]*?\[/会话记忆\]\s*", re.DOTALL)
+_IR_UID_RE = re.compile(r"\bir-(\d+)\b", re.IGNORECASE)
+
+# 离线常见中文/芳基/官能团取代基（带 [*:1] 连接点，与 scope.SUBSTITUENTS 兼容）
+_ZH_AND_ARYL_SUBSTITUENTS: dict[str, str] = {
+    "4-meoc6h4": "[*:1]c1ccc(OC)cc1",
+    "p-meoc6h4": "[*:1]c1ccc(OC)cc1",
+    "4-methoxyphenyl": "[*:1]c1ccc(OC)cc1",
+    "p-methoxyphenyl": "[*:1]c1ccc(OC)cc1",
+    "对甲氧基苯基": "[*:1]c1ccc(OC)cc1",
+    "对甲氧苯基": "[*:1]c1ccc(OC)cc1",
+    "4-mec6h4": "[*:1]c1ccc(C)cc1",
+    "p-mec6h4": "[*:1]c1ccc(C)cc1",
+    "p-tolyl": "[*:1]c1ccc(C)cc1",
+    "4-methylphenyl": "[*:1]c1ccc(C)cc1",
+    "对甲基苯基": "[*:1]c1ccc(C)cc1",
+    "对甲苯基": "[*:1]c1ccc(C)cc1",
+    "4-fc6h4": "[*:1]c1ccc(F)cc1",
+    "p-fc6h4": "[*:1]c1ccc(F)cc1",
+    "4-fluorophenyl": "[*:1]c1ccc(F)cc1",
+    "对氟苯基": "[*:1]c1ccc(F)cc1",
+    "4-clc6h4": "[*:1]c1ccc(Cl)cc1",
+    "p-clc6h4": "[*:1]c1ccc(Cl)cc1",
+    "4-chlorophenyl": "[*:1]c1ccc(Cl)cc1",
+    "对氯苯基": "[*:1]c1ccc(Cl)cc1",
+    "4-brc6h4": "[*:1]c1ccc(Br)cc1",
+    "p-brc6h4": "[*:1]c1ccc(Br)cc1",
+    "4-bromophenyl": "[*:1]c1ccc(Br)cc1",
+    "对溴苯基": "[*:1]c1ccc(Br)cc1",
+    "4-cf3c6h4": "[*:1]c1ccc(C(F)(F)F)cc1",
+    "p-cf3c6h4": "[*:1]c1ccc(C(F)(F)F)cc1",
+    "4-(trifluoromethyl)phenyl": "[*:1]c1ccc(C(F)(F)F)cc1",
+    "对三氟甲基苯基": "[*:1]c1ccc(C(F)(F)F)cc1",
+    "4-no2c6h4": "[*:1]c1ccc([N+](=O)[O-])cc1",
+    "p-no2c6h4": "[*:1]c1ccc([N+](=O)[O-])cc1",
+    "4-nitrophenyl": "[*:1]c1ccc([N+](=O)[O-])cc1",
+    "对硝基苯基": "[*:1]c1ccc([N+](=O)[O-])cc1",
+    "3-meoc6h4": "[*:1]c1cccc(OC)c1",
+    "2-meoc6h4": "[*:1]c1ccccc1OC",
+    "c6h5": "[*:1]c1ccccc1",
+    "phenyl": "[*:1]c1ccccc1",
+    "苯基": "[*:1]c1ccccc1",
+    "benzyl": "[*:1]Cc1ccccc1",
+    "苄基": "[*:1]Cc1ccccc1",
+    "methyl": "[*:1]C",
+    "甲基": "[*:1]C",
+    "ethyl": "[*:1]CC",
+    "乙基": "[*:1]CC",
+    "isopropyl": "[*:1]C(C)C",
+    "异丙基": "[*:1]C(C)C",
+    "n-propyl": "[*:1]CCC",
+    "正丙基": "[*:1]CCC",
+    "n-butyl": "[*:1]CCCC",
+    "正丁基": "[*:1]CCCC",
+    "tert-butyl": "[*:1]C(C)(C)C",
+    "叔丁基": "[*:1]C(C)(C)C",
+    "cyclohexyl": "[*:1]C1CCCCC1",
+    "环己基": "[*:1]C1CCCCC1",
+    "methoxy": "[*:1]OC",
+    "甲氧基": "[*:1]OC",
+    "ethoxy": "[*:1]OCC",
+    "乙氧基": "[*:1]OCC",
+    "trifluoromethyl": "[*:1]C(F)(F)F",
+    "三氟甲基": "[*:1]C(F)(F)F",
+    "nitro": "[*:1][N+](=O)[O-]",
+    "硝基": "[*:1][N+](=O)[O-]",
+    "cyano": "[*:1]C#N",
+    "氰基": "[*:1]C#N",
+    "hydroxy": "[*:1]O",
+    "羟基": "[*:1]O",
+    "amino": "[*:1]N",
+    "氨基": "[*:1]N",
+    "acetyl": "[*:1]C(C)=O",
+    "乙酰基": "[*:1]C(C)=O",
+    "benzoyl": "[*:1]C(=O)c1ccccc1",
+    "苯甲酰基": "[*:1]C(=O)c1ccccc1",
+    "vinyl": "[*:1]C=C",
+    "乙烯基": "[*:1]C=C",
+    "allyl": "[*:1]CC=C",
+    "烯丙基": "[*:1]CC=C",
+    "2-naphthyl": "[*:1]c1ccc2ccccc2c1",
+    "2-萘基": "[*:1]c1ccc2ccccc2c1",
+    "1-naphthyl": "[*:1]c1cccc2ccccc12",
+    "1-萘基": "[*:1]c1cccc2ccccc12",
+    "2-pyridyl": "[*:1]c1ccccn1",
+    "2-吡啶基": "[*:1]c1ccccn1",
+}
+
+_FUNCTIONAL_GROUP_TAILS: dict[str, str] = {
+    "h": "[*:1][H]",
+    "f": "[*:1]F",
+    "cl": "[*:1]Cl",
+    "br": "[*:1]Br",
+    "i": "[*:1]I",
+    "oh": "[*:1]O",
+    "ho": "[*:1]O",
+    "ome": "[*:1]OC",
+    "meo": "[*:1]OC",
+    "oet": "[*:1]OCC",
+    "eto": "[*:1]OCC",
+    "nh2": "[*:1]N",
+    "h2n": "[*:1]N",
+    "nme2": "[*:1]N(C)C",
+    "me2n": "[*:1]N(C)C",
+    "cho": "[*:1]C=O",
+    "ohc": "[*:1]C=O",
+    "cn": "[*:1]C#N",
+    "nc": "[*:1]C#N",
+    "no2": "[*:1][N+](=O)[O-]",
+    "o2n": "[*:1][N+](=O)[O-]",
+    "co2h": "[*:1]C(=O)O",
+    "cooh": "[*:1]C(=O)O",
+    "hooc": "[*:1]C(=O)O",
+    "co2me": "[*:1]C(=O)OC",
+    "coome": "[*:1]C(=O)OC",
+    "co2et": "[*:1]C(=O)OCC",
+    "cooet": "[*:1]C(=O)OCC",
+    "me": "[*:1]C",
+    "et": "[*:1]CC",
+    "cf3": "[*:1]C(F)(F)F",
+    "b(oh)2": "[*:1]B(O)O",
+    "bpin": "[*:1]B1OC(C)(C)C(C)(C)O1",
+    "otf": "[*:1]OS(=O)(=O)C(F)(F)F",
+    "ots": "[*:1]OS(=O)(=O)c1ccc(C)cc1",
+    "oac": "[*:1]OC(C)=O",
+    "sh": "[*:1]S",
+    "sme": "[*:1]SC",
+    "ac": "[*:1]C(C)=O",
+    "ph": "[*:1]c1ccccc1",
+    "vinyl": "[*:1]C=C",
+}
+
+_RESERVED_ALIAS_SYMBOLS = frozenset({
+    "draw", "undo", "redo", "fix", "all", "use", "let", "set", "the", "and",
+    "for", "with", "from", "into", "to", "as", "is", "of", "in", "on", "by",
+})
+
+
+@dataclass
+class EntityRecord:
+    """会话中记住的单个化学实体（编号 ↔ 名称 ↔ SMILES ↔ 画布 ID）。"""
+
+    code: str
+    name: str = ""
+    label: str = ""
+    sublabel: str = ""
+    smiles: str = ""
+    canvas_ids: list[str] = field(default_factory=list)
+    ir_uid: str = ""
+    kind: str = "species"
+    placeholder: bool = False
+
+    def to_dict(self) -> dict:
+        return {
+            "code": self.code,
+            "name": self.name,
+            "label": self.label,
+            "sublabel": self.sublabel,
+            "smiles": self.smiles,
+            "canvas_ids": list(self.canvas_ids),
+            "ir_uid": self.ir_uid,
+            "kind": self.kind,
+            "placeholder": bool(self.placeholder),
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "EntityRecord":
+        return cls(
+            code=str(d.get("code") or "").strip(),
+            name=str(d.get("name") or "").strip(),
+            label=str(d.get("label") or "").strip(),
+            sublabel=str(d.get("sublabel") or "").strip(),
+            smiles=str(d.get("smiles") or "").strip(),
+            canvas_ids=[str(x).strip() for x in (d.get("canvas_ids") or []) if str(x).strip()],
+            ir_uid=str(d.get("ir_uid") or "").strip(),
+            kind=str(d.get("kind") or "species").strip(),
+            placeholder=bool(d.get("placeholder", False)),
+        )
+
+
+@dataclass
+class AliasRecord:
+    """用户口头自定义的会话缩写（如 Ar -> 4-MeOC6H4）。"""
+
+    symbol: str
+    target: str
+    smiles: str = ""
+    is_substituent: bool = False
+
+    def to_dict(self) -> dict:
+        return {
+            "symbol": self.symbol,
+            "target": self.target,
+            "smiles": self.smiles,
+            "is_substituent": bool(self.is_substituent),
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "AliasRecord":
+        return cls(
+            symbol=str(d.get("symbol") or "").strip(),
+            target=str(d.get("target") or "").strip(),
+            smiles=str(d.get("smiles") or "").strip(),
+            is_substituent=bool(d.get("is_substituent", False)),
+        )
+
+
+@dataclass
+class IRSnapshot:
+    """最近生成的结构化 IR 快照（供多轮增量编辑回填与画布原地替换）。"""
+
+    uid: str
+    kind: str  # "reaction" | "cycle"
+    ir_dict: dict
+    canvas_group_ids: list[str] = field(default_factory=list)
+    canvas_fragment_ids: list[str] = field(default_factory=list)
+    bbox: tuple[float, float, float, float] | None = None
+    summary: str = ""
+    request: str = ""
+    timestamp: float = field(default_factory=time.time)
+
+    def to_dict(self) -> dict:
+        return {
+            "uid": self.uid,
+            "kind": self.kind,
+            "ir_dict": copy.deepcopy(self.ir_dict),
+            "canvas_group_ids": list(self.canvas_group_ids),
+            "canvas_fragment_ids": list(self.canvas_fragment_ids),
+            "bbox": list(self.bbox) if self.bbox is not None else None,
+            "summary": self.summary,
+            "request": self.request,
+            "timestamp": self.timestamp,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "IRSnapshot":
+        raw_bb = d.get("bbox")
+        bb = tuple(float(v) for v in raw_bb[:4]) if isinstance(raw_bb, (list, tuple)) and len(raw_bb) >= 4 else None
+        return cls(
+            uid=str(d.get("uid") or "").strip(),
+            kind=str(d.get("kind") or "").strip(),
+            ir_dict=copy.deepcopy(d.get("ir_dict") or {}),
+            canvas_group_ids=[str(x).strip() for x in (d.get("canvas_group_ids") or []) if str(x).strip()],
+            canvas_fragment_ids=[str(x).strip() for x in (d.get("canvas_fragment_ids") or []) if str(x).strip()],
+            bbox=bb,  # type: ignore[arg-type]
+            summary=str(d.get("summary") or "").strip(),
+            request=str(d.get("request") or "").strip(),
+            timestamp=float(d.get("timestamp") or time.time()),
+        )
+
+
+@dataclass
+class IRReplaceResult:
+    """CDXML 文档内 IR 图块原子替换的结果。"""
+
+    replaced: bool
+    cdxml: str
+    matched_by: str = "none"  # "tag" | "group_id" | "bbox" | "none"
+    new_group_ids: list[str] = field(default_factory=list)
+    new_fragment_ids: list[str] = field(default_factory=list)
+    new_bbox: tuple[float, float, float, float] | None = None
+    warnings: list[str] = field(default_factory=list)
+
+
+# ------------------------------------------------------------ 本地离线缩写解析与 SMILES 拼接
+
+def _looks_like_smiles(text: str) -> bool:
+    s = (text or "").strip()
+    if not s or " " in s:
+        return False
+    if any(ch in s for ch in ("[", "]", "=", "#", "(", ")", "*", "@", "\\", "/")):
+        return True
+    if re.search(r"[a-z]\d", s):
+        return True
+    return False
+
+
+def resolve_alias_locally(target: str) -> tuple[str, bool]:
+    """纯本地离线解析缩写目标，返回 (smiles, is_substituent)。绝不发起任何公网请求。"""
+    raw = (target or "").strip()
+    if not raw:
+        return "", False
+
+    norm = re.sub(r"\s+", "", raw).lower()
+    if norm in _ZH_AND_ARYL_SUBSTITUENTS:
+        return _ZH_AND_ARYL_SUBSTITUENTS[norm], True
+
+    try:
+        from . import scope
+
+        sub_lower = {k.lower(): k for k in scope.SUBSTITUENTS}
+        if norm in sub_lower:
+            return scope.SUBSTITUENTS[sub_lower[norm]], True
+        if norm in scope._ALIASES:
+            canon = scope._ALIASES[norm]
+            if canon in scope.SUBSTITUENTS:
+                return scope.SUBSTITUENTS[canon], True
+        low_space = raw.strip().lower()
+        if low_space in sub_lower:
+            return scope.SUBSTITUENTS[sub_lower[low_space]], True
+        if low_space in scope._ALIASES:
+            canon = scope._ALIASES[low_space]
+            if canon in scope.SUBSTITUENTS:
+                return scope.SUBSTITUENTS[canon], True
+    except Exception:
+        pass
+
+    try:
+        from . import data, pubchem
+
+        ld = data.lookup_local_dict(raw)
+        if ld and ld.get("smiles"):
+            return str(ld["smiles"]).strip(), False
+        bi = data.lookup_builtin(raw)
+        if bi and bi.get("smiles"):
+            return str(bi["smiles"]).strip(), False
+        cached = pubchem.get_cached(raw, kind="name")
+        if cached and cached.get("smiles"):
+            return str(cached["smiles"]).strip(), False
+    except Exception:
+        pass
+
+    if _looks_like_smiles(raw):
+        try:
+            from rdkit import Chem
+
+            mol = Chem.MolFromSmiles(raw)
+            if mol is not None:
+                if "*" in raw:
+                    return raw, True
+                return Chem.MolToSmiles(mol, isomericSmiles=True), False
+        except Exception:
+            pass
+
+    return "", False
+
+
+def _join_substituent_smiles(lhs_smi: str, rhs_smi: str) -> str:
+    """将两个带 [*:1] 虚原子的取代基 SMILES 离线拼接为规范化分子 SMILES。"""
+    if not lhs_smi or not rhs_smi:
+        return ""
+    try:
+        from rdkit import Chem
+
+        if lhs_smi.strip() in ("[*:1][H]", "*[H]") or rhs_smi.strip() in ("[*:1][H]", "*[H]"):
+            other_smi = rhs_smi if lhs_smi.strip() in ("[*:1][H]", "*[H]") else lhs_smi
+            mol_other = Chem.MolFromSmiles(other_smi)
+            if mol_other is None:
+                return ""
+            rw = Chem.RWMol(mol_other)
+            for a in rw.GetAtoms():
+                if a.GetAtomicNum() == 0:
+                    a.SetAtomicNum(1)
+                    a.SetAtomMapNum(0)
+            mol = rw.GetMol()
+            Chem.SanitizeMol(mol)
+            mol = Chem.RemoveHs(mol)
+            return Chem.MolToSmiles(mol, isomericSmiles=True)
+
+        m1 = Chem.MolFromSmiles(lhs_smi)
+        m2 = Chem.MolFromSmiles(rhs_smi)
+        if m1 is None or m2 is None:
+            return ""
+        combo = Chem.CombineMols(m1, m2)
+        rw = Chem.RWMol(combo)
+        dummies = [a.GetIdx() for a in rw.GetAtoms() if a.GetAtomicNum() == 0]
+        if len(dummies) != 2:
+            return ""
+        n1_list = [n.GetIdx() for n in rw.GetAtomWithIdx(dummies[0]).GetNeighbors()]
+        n2_list = [n.GetIdx() for n in rw.GetAtomWithIdx(dummies[1]).GetNeighbors()]
+        if len(n1_list) != 1 or len(n2_list) != 1:
+            return ""
+        a1, a2 = n1_list[0], n2_list[0]
+        rw.AddBond(a1, a2, Chem.BondType.SINGLE)
+        for idx in sorted(dummies, reverse=True):
+            rw.RemoveAtom(idx)
+        mol = rw.GetMol()
+        Chem.SanitizeMol(mol)
+        mol = Chem.RemoveHs(mol)
+        return Chem.MolToSmiles(mol, isomericSmiles=True)
+    except Exception:
+        return ""
+
+
+def expand_formula_with_alias(text: str, alias: AliasRecord) -> str:
+    """用已记忆的缩写展开简写化学式（如 Ar-Br / MeO-Ar / Ar-B(OH)2），返回 SMILES 或空串。"""
+    s = (text or "").strip()
+    if not s or not alias.symbol or not alias.smiles:
+        return ""
+
+    sym = alias.symbol.strip()
+    if not alias.is_substituent or "*" not in alias.smiles:
+        if s.lower() == sym.lower():
+            return alias.smiles
+        return ""
+
+    esc = re.escape(sym)
+    # 1. Ar-Ar 同源偶联二聚体
+    if re.fullmatch(rf"{esc}-{esc}", s):
+        return _join_substituent_smiles(alias.smiles, alias.smiles)
+
+    # 2. 前缀形：Ar-Br, ArBr, Ar-B(OH)2, Ar-CO2Me
+    m_head = re.fullmatch(rf"{esc}(?:-)?([A-Za-z0-9()]+)", s)
+    if m_head:
+        tail_key = m_head.group(1).lower()
+        tail_smi = _FUNCTIONAL_GROUP_TAILS.get(tail_key)
+        if tail_smi:
+            return _join_substituent_smiles(alias.smiles, tail_smi)
+
+    # 3. 后缀形：HO-Ar, Br-Ar, O2N-Ar, B(OH)2-Ar
+    m_tail = re.fullmatch(rf"([A-Za-z0-9()]+)(?:-)?{esc}", s)
+    if m_tail:
+        head_key = m_tail.group(1).lower()
+        head_smi = _FUNCTIONAL_GROUP_TAILS.get(head_key)
+        if head_smi:
+            return _join_substituent_smiles(head_smi, alias.smiles)
+
+    return ""
+
+
+# ------------------------------------------------------------ 口头缩写声明解析
+
+_SCOPE_GUARD_RE = re.compile(r"(?:底物拓展|拓展表|substrate\s+scope|分别替换)", re.IGNORECASE)
+_EDIT_GUARD_RE = re.compile(r"(?:换成|改为|改成|替换成|替换为|撤销|重做)")
+
+_ZH_ALIAS_DECL_RE = re.compile(
+    r"^(?:请|帮我)?(?:这里|本轮|本次|以下|以后|后续|默认|先)?\s*"
+    r"(?:把\s*)?([A-Za-z][A-Za-z0-9'\-]{0,7})\s*"
+    r"(?:统一\s*(?:指代?|代表|表示|定义为|设为|视为)|指代|代表|表示|定义为|设为|视为|指)\s*"
+    r"(.+?)$"
+)
+_EN_ALIAS_DECL_RE = re.compile(
+    r"^(?:(?:let|define|set)\s+)?([A-Za-z][A-Za-z0-9'\-]{0,7})\s*"
+    r"(?:stands?\s+for|represents?|means?|=|\bas\b)\s*"
+    r"(.+?)$",
+    re.IGNORECASE,
+)
+_EQ_ALIAS_DECL_RE = re.compile(r"^([A-Za-z][A-Za-z0-9'\-]{0,7})\s*=\s*(.+?)$")
+_LEADING_SPLIT_RE = re.compile(r"\s*[，,]\s*")
+_ACTION_FOLLOWUP_RE = re.compile(
+    r"^(?:请|帮我|然后|再|画|绘制|生成|把|将|给|为|对|draw|make|generate|create|plot|sketch|edit)\b",
+    re.IGNORECASE,
+)
+
+
+def _valid_alias_symbol(sym: str) -> bool:
+    s = (sym or "").strip()
+    if not s or len(s) > 8:
+        return False
+    if s.lower() in _RESERVED_ALIAS_SYMBOLS:
+        return False
+    return bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9'\-]{0,7}", s))
+
+
+def _clean_alias_target(tgt: str) -> str:
+    t = (tgt or "").strip().strip("`'\"“”‘’")
+    t = re.sub(r"(?:吧|啊|呀|即可|就行了|就好)$", "", t).strip()
+    return t
+
+
+def _match_alias_clause(clause: str) -> tuple[str, str] | None:
+    c = (clause or "").strip()
+    if not c or _EDIT_GUARD_RE.search(c):
+        return None
+    m = _ZH_ALIAS_DECL_RE.match(c) or _EN_ALIAS_DECL_RE.match(c) or _EQ_ALIAS_DECL_RE.match(c)
+    if not m:
+        return None
+    sym = m.group(1).strip()
+    tgt = _clean_alias_target(m.group(2))
+    if not _valid_alias_symbol(sym) or not tgt:
+        return None
+    # 多值列表（如 R = Me, Et, Ph）属于底物拓展或列举，不当作单一缩写
+    if re.search(r"[,，、]", tgt):
+        return None
+    if any(w in tgt for w in ("画", "绘制", "生成", "draw ", "reaction", "cycle")):
+        return None
+    return sym, tgt
+
+
+def extract_alias_declarations(text: str) -> tuple[list[tuple[str, str]], str]:
+    """从用户输入中抽取口头自定义缩写声明，返回 ([(symbol, target), ...], 剩余请求文本)。"""
+    raw = (text or "").strip()
+    if not raw or _SCOPE_GUARD_RE.search(raw):
+        return [], raw
+
+    clauses = [c.strip() for c in re.split(r"[;；。\n]+", raw) if c and c.strip()]
+    decls: list[tuple[str, str]] = []
+    rem_clauses: list[str] = []
+
+    for clause in clauses:
+        matched = _match_alias_clause(clause)
+        if matched is not None:
+            decls.append(matched)
+            continue
+        # 支持单句“Ar 统一指 4-MeOC6H4，画 Ar-Br 反应”前缀声明 + 逗号后紧跟绘图指令
+        parts = _LEADING_SPLIT_RE.split(clause, maxsplit=1)
+        if len(parts) == 2:
+            head_match = _match_alias_clause(parts[0])
+            tail = parts[1].strip()
+            if head_match is not None and tail and _ACTION_FOLLOWUP_RE.match(tail):
+                decls.append(head_match)
+                rem_clauses.append(tail)
+                continue
+        rem_clauses.append(clause)
+
+    remainder = "；".join(rem_clauses).strip()
+    return decls, remainder
+
+
+# ------------------------------------------------------------ 上下文剥离与修订意图判定
+
+_NEW_DRAW_OVERRIDE_RE = re.compile(
+    r"(?:新画一个|另画一个|再画一个全新的|重新画一个全新的|draw\s+a\s+new|new\s+reaction|new\s+cycle)",
+    re.IGNORECASE,
+)
+_ANAPHORIC_CUE_RE = re.compile(
+    r"(?:刚才|刚刚|上一步|上一张|上一个|上面那个|原来|那张|这张|那个反应|这个反应|该反应|那个循环|这个循环|该循环|"
+    r"previous|last\s+reaction|last\s+cycle)",
+    re.IGNORECASE,
+)
+_STEP_CUE_RE = re.compile(r"(?:第\s*[一二三四五六七八九十\d]+\s*步|\bstep\s*\d+\b)", re.IGNORECASE)
+_CYCLE_EDIT_CUE_RE = re.compile(
+    r"(?:改[成为]?逆时针|改[成为]?顺时针|换[成为]?逆时针|换[成为]?顺时针|"
+    r"逆时针|顺时针|counterclockwise|clockwise|\bccw\b|\bcw\b|"
+    r"循环里|循环中|这个循环|那个循环)",
+    re.IGNORECASE,
+)
+_EDIT_VERB_RE = re.compile(
+    r"(?:加上|增加|补充|加个|加一个|改[成为]|换[成为]|替换为|去掉|删除|微调|调整|改成|换成)"
+)
+_ENTITY_REF_CUE_RE = re.compile(r"\b(?:INT-\d+|TS-\d+|\d+[a-z])\b")
+
+
+def strip_injected_context(text: str) -> str:
+    """剥离前置注入的 [会话记忆] 与 [ChemDraw 选区] 包装，恢复用户的原始意图文本。"""
+    s = (text or "").strip()
+    if not s:
+        return ""
+    s = _MEMORY_BLOCK_RE.sub("", s).strip()
+    marker = "用户要求："
+    if marker in s and s.lstrip().startswith("["):
+        s = s.split(marker, 1)[1].strip()
+    else:
+        s = re.sub(r"^\[(?:ChemDraw\s*选区|选中的结构)[^\]]*\]\s*", "", s).strip()
+    return s
+
+
+def detect_revision_intent(raw_text: str, memory: "SessionMemory | None" = None) -> bool:
+    """判断用户本轮请求是否在针对既有 IR 快照做增量微调。"""
+    s = strip_injected_context(raw_text)
+    if not s:
+        return False
+    if _IR_UID_RE.search(s):
+        return True
+    if _NEW_DRAW_OVERRIDE_RE.search(s) and not _ANAPHORIC_CUE_RE.search(s):
+        return False
+    if _STEP_CUE_RE.search(s) or _ANAPHORIC_CUE_RE.search(s):
+        return True
+    if memory is not None and memory.get_active_snapshot() is not None:
+        if _CYCLE_EDIT_CUE_RE.search(s) and _EDIT_VERB_RE.search(s):
+            return True
+        if _EDIT_VERB_RE.search(s) and (
+            _ENTITY_REF_CUE_RE.search(s)
+            or any(k in s for k in ("催化循环", "循环", "反应式", "反应", "步骤", "条件", "温度", "收率", "溶剂", "试剂"))
+        ):
+            return True
+    return False
+
+
+# ------------------------------------------------------------ 会话记忆核心账本
+
+class SessionMemory:
+    """单会话内存化学记忆（实体账本 + 口头缩写 + IR 快照 + 版本化回滚）。"""
+
+    def __init__(self) -> None:
+        self.entities: dict[str, EntityRecord] = {}
+        self.aliases: dict[str, AliasRecord] = {}
+        self.snapshots: list[IRSnapshot] = []
+        self.active_ir_uid: str | None = None
+        self._next_uid_seq: int = 1
+        self._version_seq: int = 0
+        self._current_version: int = 0
+        self._versions: dict[int, dict] = {0: self._export_state()}
+
+    @property
+    def is_empty(self) -> bool:
+        return not (self.entities or self.aliases or self.snapshots)
+
+    @property
+    def current_version(self) -> int:
+        return self._current_version
+
+    def peek_next_uid(self) -> str:
+        return f"ir-{self._next_uid_seq}"
+
+    def clone(self) -> "SessionMemory":
+        return copy.deepcopy(self)
+
+    def _export_state(self) -> dict:
+        return {
+            "entities": copy.deepcopy(self.entities),
+            "aliases": copy.deepcopy(self.aliases),
+            "snapshots": copy.deepcopy(self.snapshots),
+            "active_ir_uid": self.active_ir_uid,
+            "next_uid_seq": self._next_uid_seq,
+        }
+
+    def _commit_version(self) -> int:
+        self._version_seq += 1
+        vid = self._version_seq
+        self._versions[vid] = self._export_state()
+        self._current_version = vid
+        if len(self._versions) > MAX_VERSIONS:
+            for old_vid in sorted(k for k in self._versions if k != 0 and k != self._current_version):
+                if len(self._versions) <= MAX_VERSIONS:
+                    break
+                self._versions.pop(old_vid, None)
+        return vid
+
+    def restore_version(self, version: int | None) -> bool:
+        if version is None or version not in self._versions:
+            return False
+        st = self._versions[version]
+        self.entities = copy.deepcopy(st["entities"])
+        self.aliases = copy.deepcopy(st["aliases"])
+        self.snapshots = copy.deepcopy(st["snapshots"])
+        self.active_ir_uid = st["active_ir_uid"]
+        self._next_uid_seq = int(st["next_uid_seq"])
+        self._current_version = version
+        return True
+
+    # ---- 缩写管理 ----
+    def set_alias(self, symbol: str, target: str) -> AliasRecord:
+        sym = (symbol or "").strip()
+        tgt = (target or "").strip()
+        smi, is_sub = resolve_alias_locally(tgt)
+        rec = AliasRecord(symbol=sym, target=tgt, smiles=smi, is_substituent=is_sub)
+        key = sym.lower()
+        if key in self.aliases:
+            del self.aliases[key]
+        self.aliases[key] = rec
+        while len(self.aliases) > MAX_ALIASES:
+            oldest = next(iter(self.aliases))
+            del self.aliases[oldest]
+        self._commit_version()
+        return rec
+
+    def get_alias(self, symbol: str) -> AliasRecord | None:
+        return self.aliases.get((symbol or "").strip().lower())
+
+    # ---- 实体账本 ----
+    def upsert_entity(self, rec: EntityRecord, *, commit: bool = False) -> EntityRecord:
+        code = (rec.code or rec.label or rec.name or "").strip()
+        if not code:
+            return rec
+        norm_rec = EntityRecord(
+            code=code,
+            name=(rec.name or "").strip(),
+            label=(rec.label or "").strip(),
+            sublabel=(rec.sublabel or "").strip(),
+            smiles=(rec.smiles or "").strip(),
+            canvas_ids=[str(x).strip() for x in rec.canvas_ids if str(x).strip()],
+            ir_uid=(rec.ir_uid or "").strip(),
+            kind=(rec.kind or "species").strip(),
+            placeholder=bool(rec.placeholder),
+        )
+        key = code.lower()
+        if key in self.entities:
+            del self.entities[key]
+        self.entities[key] = norm_rec
+        while len(self.entities) > MAX_ENTITIES:
+            oldest = next(iter(self.entities))
+            del self.entities[oldest]
+        if commit:
+            self._commit_version()
+        return norm_rec
+
+    def lookup_entity(self, query: str) -> EntityRecord | None:
+        q = (query or "").strip().lower()
+        if not q:
+            return None
+        if q in self.entities:
+            return self.entities[q]
+        for rec in reversed(list(self.entities.values())):
+            if rec.label.strip().lower() == q or rec.name.strip().lower() == q:
+                return rec
+        return None
+
+    # ---- IR 快照 ----
+    def record_snapshot(
+        self,
+        snap: IRSnapshot,
+        *,
+        replaced_uid: str | None = None,
+        commit: bool = False,
+    ) -> IRSnapshot:
+        m = _IR_UID_RE.search(snap.uid)
+        if m:
+            self._next_uid_seq = max(self._next_uid_seq, int(m.group(1)) + 1)
+        elif not snap.uid:
+            snap.uid = self.peek_next_uid()
+            self._next_uid_seq += 1
+
+        target_uid = (replaced_uid or snap.uid).strip()
+        idx = next((i for i, s in enumerate(self.snapshots) if s.uid == snap.uid), None)
+        if idx is not None:
+            self.snapshots[idx] = snap
+        else:
+            if replaced_uid and target_uid != snap.uid:
+                old_idx = next((i for i, s in enumerate(self.snapshots) if s.uid == target_uid), None)
+                if old_idx is not None:
+                    self.snapshots[old_idx] = snap
+                else:
+                    self.snapshots.append(snap)
+            else:
+                self.snapshots.append(snap)
+
+        while len(self.snapshots) > MAX_SNAPSHOTS:
+            self.snapshots.pop(0)
+        self.active_ir_uid = snap.uid
+        if commit:
+            self._commit_version()
+        return snap
+
+    def get_snapshot(self, uid: str) -> IRSnapshot | None:
+        raw = (uid or "").strip().lstrip("#").lower()
+        if not raw:
+            return None
+        if raw.isdigit():
+            raw = f"ir-{raw}"
+        for s in reversed(self.snapshots):
+            if s.uid.lower() == raw:
+                return s
+        return None
+
+    def get_latest_snapshot(self, kind: str | None = None) -> IRSnapshot | None:
+        if kind is None and self.active_ir_uid:
+            act = self.get_snapshot(self.active_ir_uid)
+            if act is not None:
+                return act
+        for s in reversed(self.snapshots):
+            if kind is None or s.kind == kind:
+                return s
+        return None
+
+    def get_active_snapshot(self, kind: str | None = None) -> IRSnapshot | None:
+        if self.active_ir_uid:
+            act = self.get_snapshot(self.active_ir_uid)
+            if act is not None and (kind is None or act.kind == kind):
+                return act
+        return self.get_latest_snapshot(kind=kind)
+
+    # ---- 事务级记忆更新 ----
+    def apply_update(self, update: dict | None) -> int:
+        if not isinstance(update, dict) or not update:
+            return self._current_version
+
+        snap_raw = update.get("ir_snapshot")
+        replaced_uid = str(update.get("replaced_uid") or "").strip() or None
+        if isinstance(snap_raw, IRSnapshot):
+            self.record_snapshot(copy.deepcopy(snap_raw), replaced_uid=replaced_uid, commit=False)
+        elif isinstance(snap_raw, dict):
+            self.record_snapshot(IRSnapshot.from_dict(snap_raw), replaced_uid=replaced_uid, commit=False)
+
+        for item in update.get("entities") or []:
+            rec = item if isinstance(item, EntityRecord) else EntityRecord.from_dict(item)
+            self.upsert_entity(rec, commit=False)
+
+        for ef in update.get("edited_fragments") or []:
+            if not isinstance(ef, dict):
+                continue
+            old_id = str(ef.get("old_id") or "").strip()
+            new_id = str(ef.get("new_id") or "").strip()
+            target_name = str(ef.get("target_name") or "").strip().lower()
+            new_smi = str(ef.get("new_smiles") or "").strip()
+            new_name = str(ef.get("new_name") or "").strip()
+            new_label = str(ef.get("new_label") or "").strip()
+            matched_rec: EntityRecord | None = None
+            for rec in self.entities.values():
+                if old_id and old_id in rec.canvas_ids:
+                    matched_rec = rec
+                    break
+            if matched_rec is None and target_name:
+                matched_rec = self.lookup_entity(target_name)
+            if matched_rec is not None:
+                if old_id and old_id in matched_rec.canvas_ids and new_id:
+                    matched_rec.canvas_ids = [new_id if cid == old_id else cid for cid in matched_rec.canvas_ids]
+                elif new_id:
+                    matched_rec.canvas_ids = [new_id]
+                if new_smi:
+                    matched_rec.smiles = new_smi
+                if new_name:
+                    matched_rec.name = new_name
+                if new_label:
+                    matched_rec.label = new_label
+            elif new_name or new_label:
+                self.upsert_entity(
+                    EntityRecord(
+                        code=new_label or new_name,
+                        name=new_name or new_label,
+                        label=new_label,
+                        smiles=new_smi,
+                        canvas_ids=[new_id] if new_id else [],
+                    ),
+                    commit=False,
+                )
+
+        return self._commit_version()
+
+    # ---- 上下文注入格式化 ----
+    def _pick_snapshot_for_context(self, raw_text: str) -> IRSnapshot | None:
+        m = _IR_UID_RE.search(raw_text or "")
+        if m:
+            explicit = self.get_snapshot(f"ir-{m.group(1)}")
+            if explicit is not None:
+                return explicit
+        s = raw_text or ""
+        if _CYCLE_EDIT_CUE_RE.search(s) or "催化循环" in s:
+            cyc = self.get_active_snapshot("cycle") or self.get_latest_snapshot("cycle")
+            if cyc is not None:
+                return cyc
+        if _STEP_CUE_RE.search(s) or any(k in s for k in ("反应", "条件", "温度", "收率", "溶剂", "试剂")):
+            rxn = self.get_active_snapshot("reaction") or self.get_latest_snapshot("reaction")
+            if rxn is not None:
+                return rxn
+        return self.get_active_snapshot()
+
+    def format_context(
+        self,
+        raw_text: str = "",
+        *,
+        compact: bool = False,
+        max_chars: int | None = None,
+    ) -> str:
+        """格式化为紧凑的 [会话记忆]...[/会话记忆] 上下文块；严禁出现触发分子式开关的敏感词。"""
+        if self.is_empty:
+            return ""
+        budget = max_chars if max_chars is not None else (
+            DEFAULT_CONTEXT_BUDGET_LOCAL if compact else DEFAULT_CONTEXT_BUDGET_CLOUD
+        )
+        clean_req = strip_injected_context(raw_text)
+        lines: list[str] = []
+
+        if self.aliases:
+            alias_parts = []
+            for a in self.aliases.values():
+                if a.smiles and not compact:
+                    alias_parts.append(f"{a.symbol}={a.target}({a.smiles})")
+                else:
+                    alias_parts.append(f"{a.symbol}={a.target}")
+            lines.append("自定义缩写: " + "; ".join(alias_parts))
+
+        if self.entities:
+            req_low = clean_req.lower()
+            active = self.get_active_snapshot()
+            act_uid = active.uid if active is not None else ""
+            ordered = list(self.entities.values())
+            prioritized: list[EntityRecord] = []
+            others: list[EntityRecord] = []
+            for rec in reversed(ordered):
+                mentioned = bool(
+                    (rec.code and rec.code.lower() in req_low)
+                    or (rec.label and rec.label.lower() in req_low)
+                    or (rec.name and rec.name.lower() in req_low)
+                )
+                if mentioned or (act_uid and rec.ir_uid == act_uid):
+                    prioritized.append(rec)
+                else:
+                    others.append(rec)
+            ent_limit = 6 if compact else 14
+            picked = (prioritized + others)[:ent_limit]
+            ent_parts: list[str] = []
+            for rec in picked:
+                id_tag = f",#{rec.canvas_ids[0]}" if rec.canvas_ids else ""
+                name_tag = rec.name if (rec.name and rec.name.lower() != rec.code.lower()) else ""
+                meta = f"({name_tag}{id_tag})".replace("(,", "(") if (name_tag or id_tag) else ""
+                if rec.smiles and len(rec.smiles) <= (44 if compact else 80):
+                    ent_parts.append(f"{rec.code}{meta}={rec.smiles}")
+                else:
+                    ent_parts.append(f"{rec.code}{meta}")
+            lines.append("实体账本: " + "; ".join(ent_parts))
+
+        if detect_revision_intent(clean_req, self):
+            snap = self._pick_snapshot_for_context(clean_req)
+            if snap is not None:
+                ir_json = json.dumps(snap.ir_dict, ensure_ascii=False, separators=(",", ":"))
+                overhead = len(MEMORY_BLOCK_START) + len(MEMORY_BLOCK_END) + sum(len(x) + 1 for x in lines) + 90
+                avail_ir = max(120, budget - overhead)
+                if len(ir_json) > avail_ir:
+                    ir_json = _compact_ir_json_for_budget(snap, avail_ir)
+                tool_hint = "draw" if snap.kind == "reaction" else "draw_catalytic_cycle"
+                lines.append(f"最近IR[{snap.uid}|{snap.kind}]: {ir_json}")
+                lines.append(f'增量修改要求: 调{tool_hint}并填revision_of="{snap.uid}"，在上面IR基础上改动并提交完整数组。')
+
+        if not lines:
+            return ""
+        inner = "\n".join(lines)
+        block = f"{MEMORY_BLOCK_START}\n{inner}\n{MEMORY_BLOCK_END}"
+        if len(block) > budget:
+            keep = max(40, budget - len(MEMORY_BLOCK_START) - len(MEMORY_BLOCK_END) - 5)
+            block = f"{MEMORY_BLOCK_START}\n{inner[:keep]}…\n{MEMORY_BLOCK_END}"
+        return block
+
+
+def _compact_ir_json_for_budget(snap: IRSnapshot, avail: int) -> str:
+    """在本地模型紧凑上下文预算内尽量保留 IR 骨架（保留步骤/节点与关键字段）。"""
+    d = copy.deepcopy(snap.ir_dict)
+    if snap.kind == "reaction" and isinstance(d.get("steps"), list):
+        for st in d["steps"]:
+            for key in ("reactants", "products"):
+                for sp in st.get(key) or []:
+                    if isinstance(sp, dict) and len(str(sp.get("smiles") or "")) > 24:
+                        sp.pop("smiles", None)
+    elif snap.kind == "cycle" and isinstance(d.get("nodes"), list):
+        for nd in d["nodes"]:
+            sp = nd.get("species")
+            if isinstance(sp, dict) and len(str(sp.get("smiles") or "")) > 24:
+                sp.pop("smiles", None)
+    s = json.dumps(d, ensure_ascii=False, separators=(",", ":"))
+    if len(s) <= avail:
+        return s
+    return s[: max(32, avail - 1)] + "…"
+
+
+# ------------------------------------------------------------ IR 回填与缩写展开
+
+_ADDITIVE_CUE_RE = re.compile(r"(?:加上|增加|补充|加个|加一个|额外加|\badd\b)", re.IGNORECASE)
+_REPLACE_COND_CUE_RE = re.compile(r"(?:条件[改为换成]+|温度[改为换成]+|溶剂[改为换成]+|把.+?[改为换成])")
+_CLEAR_COND_CUE_RE = re.compile(r"(?:去掉条件|删除条件|清空条件)")
+_CLEAR_YIELD_CUE_RE = re.compile(r"(?:去掉收率|删除收率|不写收率)")
+_ARROW_CUE_RE = re.compile(r"(?:箭头|可逆|单向|逆合成|共振|虚线)")
+_TEMP_TOKEN_RE = re.compile(r"(?:^\s*(?:rt|r\.t\.|room\s*temp(?:erature)?|常温|室温|加热|回流|reflux|heat(?:ing)?|[Δ△])\s*$|\d+\s*°\s*C)", re.IGNORECASE)
+_HEAT_TOKEN_RE = re.compile(r"(?:加热|回流|reflux|heat(?:ing)?|[Δ△]|°\s*C)", re.IGNORECASE)
+_AMBIENT_TEMP_RE = re.compile(r"^(?:rt|r\.t\.|room\s*temp(?:erature)?|常温|室温)$", re.IGNORECASE)
+_METALS_IN_NAME_RE = re.compile(r"\b(?:Pd|Ni|Cu|Rh|Ru|Ir|Pt|Au|Fe|Co|Mn|Ti|Zr|Cr|Mo|W|Zn)\b")
+
+
+def _species_match_keys(sp: SpeciesIR) -> list[str]:
+    keys: list[str] = []
+    for raw in (sp.label, sp.name):
+        s = (raw or "").strip().lower()
+        if s and s not in keys:
+            keys.append(s)
+    return keys
+
+
+def expand_species_with_aliases(sp: SpeciesIR, memory: SessionMemory | None) -> SpeciesIR:
+    """用会话实体账本和自定义缩写离线补全单个 SpeciesIR 的 SMILES/名称。"""
+    if memory is None:
+        return sp
+    out = SpeciesIR(
+        name=sp.name,
+        smiles=sp.smiles,
+        label=sp.label,
+        sublabel=sp.sublabel,
+        placeholder=sp.placeholder,
+    )
+    if not out.smiles and not out.placeholder:
+        for cand in (out.label, out.name):
+            if not cand:
+                continue
+            ent = memory.lookup_entity(cand)
+            if ent is not None and ent.smiles:
+                out.smiles = ent.smiles
+                if ent.name and (not out.name or out.name.lower() == ent.code.lower()):
+                    if not out.label and ent.code.lower() != ent.name.lower():
+                        out.label = ent.code
+                    out.name = ent.name
+                break
+
+    if not out.smiles and not out.placeholder:
+        for query in (out.name, out.label):
+            if not query:
+                continue
+            for alias in memory.aliases.values():
+                smi = expand_formula_with_alias(query, alias)
+                if smi:
+                    out.smiles = smi
+                    if not out.name:
+                        out.name = query
+                    break
+            if out.smiles:
+                break
+    return out
+
+
+def _conflicts_with_new_cond(old_item: str, new_items: list[str]) -> bool:
+    ol = old_item.strip().lower()
+    if any(ol == n.strip().lower() for n in new_items):
+        return True
+    has_new_temp = any(_TEMP_TOKEN_RE.search(n) or _HEAT_TOKEN_RE.search(n) for n in new_items)
+    if has_new_temp and (_AMBIENT_TEMP_RE.match(old_item.strip()) or _TEMP_TOKEN_RE.search(old_item)):
+        return True
+    return False
+
+
+def _merge_conditions(prev_conds: list[str], new_conds: list[str], raw_request: str) -> list[str]:
+    if not new_conds:
+        return [] if _CLEAR_COND_CUE_RE.search(raw_request or "") else list(prev_conds)
+    if not prev_conds:
+        return list(new_conds)
+    if _ADDITIVE_CUE_RE.search(raw_request or "") and not _REPLACE_COND_CUE_RE.search(raw_request or ""):
+        kept_prev = [c for c in prev_conds if not _conflicts_with_new_cond(c, new_conds)]
+        merged = list(kept_prev)
+        seen = {c.strip().lower() for c in merged}
+        for c in new_conds:
+            if c.strip().lower() not in seen:
+                merged.append(c)
+                seen.add(c.strip().lower())
+        return merged
+    return list(new_conds)
+
+
+def _infer_target_snapshot(
+    memory: SessionMemory | None,
+    explicit_uid: str,
+    kind: str,
+    raw_request: str,
+) -> IRSnapshot | None:
+    if memory is None:
+        return None
+    if explicit_uid:
+        snap = memory.get_snapshot(explicit_uid)
+        if snap is not None and snap.kind == kind:
+            return snap
+        return None
+    if not detect_revision_intent(raw_request, memory):
+        return None
+    return memory.get_active_snapshot(kind) or memory.get_latest_snapshot(kind)
+
+
+def backfill_reaction_plan(
+    plan: dict,
+    memory: SessionMemory | None,
+    raw_request: str = "",
+) -> tuple[dict, IRSnapshot | None]:
+    """基于最近反应 IR 快照与会话缩写，补全增量编辑返回的 reaction_steps（返回新 plan, 目标快照）。"""
+    if not isinstance(plan, dict):
+        return plan, None
+    out = dict(plan)
+    new_ir = pathway_from_plan(out)
+    if new_ir is None:
+        return out, None
+
+    explicit_uid = str(out.get("revision_of") or "").strip()
+    target_snap = _infer_target_snapshot(memory, explicit_uid, "reaction", raw_request)
+
+    if target_snap is not None:
+        base_ir = ReactionPathwayIR.from_dict(target_snap.ir_dict)
+        if not new_ir.title and base_ir.title:
+            new_ir.title = base_ir.title
+
+        base_species_map: dict[str, SpeciesIR] = {}
+        for bst in base_ir.steps:
+            for bsp in bst.reactants + bst.products:
+                for k in _species_match_keys(bsp):
+                    base_species_map.setdefault(k, bsp)
+
+        req = raw_request or ""
+        for idx, st in enumerate(new_ir.steps):
+            prev_st = base_ir.steps[idx] if idx < len(base_ir.steps) else None
+            for role_attr in ("reactants", "products"):
+                sp_list = getattr(st, role_attr)
+                prev_list = getattr(prev_st, role_attr) if prev_st is not None else []
+                updated_list: list[SpeciesIR] = []
+                for s_idx, sp in enumerate(sp_list):
+                    cand = SpeciesIR(
+                        name=sp.name,
+                        smiles=sp.smiles,
+                        label=sp.label,
+                        sublabel=sp.sublabel,
+                        placeholder=sp.placeholder,
+                    )
+                    matched_base: SpeciesIR | None = None
+                    for k in _species_match_keys(cand):
+                        if k in base_species_map:
+                            matched_base = base_species_map[k]
+                            break
+                    if matched_base is None and s_idx < len(prev_list):
+                        p_sp = prev_list[s_idx]
+                        if _species_match_keys(cand) and any(
+                            k in _species_match_keys(p_sp) for k in _species_match_keys(cand)
+                        ):
+                            matched_base = p_sp
+                    if matched_base is not None:
+                        if not cand.smiles and matched_base.smiles and not cand.placeholder:
+                            cand.smiles = matched_base.smiles
+                        if not cand.label and matched_base.label:
+                            cand.label = matched_base.label
+                        if not cand.sublabel and matched_base.sublabel:
+                            cand.sublabel = matched_base.sublabel
+                    cand = expand_species_with_aliases(cand, memory)
+                    updated_list.append(cand)
+                setattr(st, role_attr, updated_list)
+
+            if prev_st is not None:
+                if not st.reagents_above and prev_st.reagents_above and not _CLEAR_COND_CUE_RE.search(req):
+                    st.reagents_above = list(prev_st.reagents_above)
+                st.conditions_below = _merge_conditions(prev_st.conditions_below, st.conditions_below, req)
+                if not st.yield_text and prev_st.yield_text and not _CLEAR_YIELD_CUE_RE.search(req):
+                    st.yield_text = prev_st.yield_text
+                if st.arrow_type == "single" and prev_st.arrow_type != "single" and not _ARROW_CUE_RE.search(req):
+                    st.arrow_type = prev_st.arrow_type
+
+        out["revision_of"] = target_snap.uid
+        out["reaction_steps"] = [s.to_dict() for s in new_ir.steps]
+        out.pop("reaction", None)
+        if new_ir.title:
+            out["title"] = new_ir.title
+        return out, target_snap
+
+    # 非修订模式：仍展开别名/实体 SMILES
+    for st in new_ir.steps:
+        st.reactants = [expand_species_with_aliases(sp, memory) for sp in st.reactants]
+        st.products = [expand_species_with_aliases(sp, memory) for sp in st.products]
+    if out.get("reaction_steps"):
+        out["reaction_steps"] = [s.to_dict() for s in new_ir.steps]
+    elif out.get("reaction"):
+        out["reaction_steps"] = [s.to_dict() for s in new_ir.steps]
+        out.pop("reaction", None)
+    return out, None
+
+
+def _expand_branch_species(br: CycleBranchIR, memory: SessionMemory | None) -> CycleBranchIR:
+    return CycleBranchIR(
+        direction=br.direction,
+        species=[expand_species_with_aliases(sp, memory) for sp in br.species],
+        text=br.text,
+    )
+
+
+def backfill_cycle_plan(
+    plan: dict,
+    memory: SessionMemory | None,
+    raw_request: str = "",
+) -> tuple[dict, IRSnapshot | None]:
+    """基于最近催化循环 IR 快照与会话缩写，补全增量编辑返回的催化循环参数。"""
+    if not isinstance(plan, dict):
+        return plan, None
+    out = copy.deepcopy(plan)
+    if isinstance(out.get("draw_catalytic_cycle"), dict):
+        key = "draw_catalytic_cycle"
+        raw_cyc = out[key]
+    elif isinstance(out.get("catalytic_cycle"), dict):
+        key = "catalytic_cycle"
+        raw_cyc = out[key]
+    else:
+        key = ""
+        raw_cyc = out
+
+    try:
+        new_ir = CatalyticCycleIR.from_dict(raw_cyc)
+    except Exception:
+        return out, None
+
+    explicit_uid = str(raw_cyc.get("revision_of") or out.get("revision_of") or "").strip()
+    target_snap = _infer_target_snapshot(memory, explicit_uid, "cycle", raw_request)
+
+    if target_snap is not None:
+        base_ir = CatalyticCycleIR.from_dict(target_snap.ir_dict)
+        if not new_ir.title and base_ir.title:
+            new_ir.title = base_ir.title
+        if not new_ir.center_label and base_ir.center_label:
+            new_ir.center_label = base_ir.center_label
+        if not new_ir.style and base_ir.style:
+            new_ir.style = base_ir.style
+
+        if len(new_ir.nodes) == len(base_ir.nodes):
+            new_nodes: list[CycleNodeIR] = []
+            for nd, bnd in zip(new_ir.nodes, base_ir.nodes):
+                sp = SpeciesIR(
+                    name=nd.species.name,
+                    smiles=nd.species.smiles,
+                    label=nd.species.label,
+                    sublabel=nd.species.sublabel,
+                    placeholder=nd.species.placeholder,
+                )
+                same_name = sp.name.strip().lower() == bnd.species.name.strip().lower()
+                if same_name and not sp.smiles and bnd.species.smiles and not sp.placeholder:
+                    sp.smiles = bnd.species.smiles
+                sp = expand_species_with_aliases(sp, memory)
+                outer_lbl = nd.label or bnd.label
+                old_metals = set(_METALS_IN_NAME_RE.findall(bnd.species.name))
+                new_metals = set(_METALS_IN_NAME_RE.findall(sp.name))
+                metal_changed = bool(old_metals and new_metals and old_metals != new_metals)
+                outer_sub = nd.sublabel
+                if not outer_sub and bnd.sublabel and not metal_changed:
+                    outer_sub = bnd.sublabel
+                new_nodes.append(CycleNodeIR(species=sp, label=outer_lbl, sublabel=outer_sub))
+            new_ir.nodes = new_nodes
+        else:
+            for nd in new_ir.nodes:
+                nd.species = expand_species_with_aliases(nd.species, memory)
+
+        if len(new_ir.edges) == len(base_ir.edges):
+            req = raw_request or ""
+            new_edges: list[CycleEdgeIR] = []
+            for ed, bed in zip(new_ir.edges, base_ir.edges):
+                entering = [_expand_branch_species(b, memory) for b in ed.entering] or copy.deepcopy(bed.entering)
+                leaving = [_expand_branch_species(b, memory) for b in ed.leaving] or copy.deepcopy(bed.leaving)
+                arrow_t = bed.arrow_type if (ed.arrow_type == "single" and bed.arrow_type != "single" and not _ARROW_CUE_RE.search(req)) else ed.arrow_type
+                new_edges.append(
+                    CycleEdgeIR(
+                        label=ed.label or bed.label,
+                        reagents=list(ed.reagents) if ed.reagents else list(bed.reagents),
+                        arrow_type=arrow_t,
+                        entering=entering,
+                        leaving=leaving,
+                    )
+                )
+            new_ir.edges = new_edges
+        else:
+            for ed in new_ir.edges:
+                ed.entering = [_expand_branch_species(b, memory) for b in ed.entering]
+                ed.leaving = [_expand_branch_species(b, memory) for b in ed.leaving]
+
+        new_ir.revision_of = target_snap.uid
+        ir_dict = new_ir.to_dict()
+        if key:
+            out[key] = ir_dict
+            out["revision_of"] = target_snap.uid
+        else:
+            out.update(ir_dict)
+        return out, target_snap
+
+    for nd in new_ir.nodes:
+        nd.species = expand_species_with_aliases(nd.species, memory)
+    for ed in new_ir.edges:
+        ed.entering = [_expand_branch_species(b, memory) for b in ed.entering]
+        ed.leaving = [_expand_branch_species(b, memory) for b in ed.leaving]
+    ir_dict = new_ir.to_dict()
+    if key:
+        out[key] = ir_dict
+    else:
+        out.update(ir_dict)
+    return out, None
+
+
+def backfill_compounds_plan(plan: dict, memory: SessionMemory | None) -> dict:
+    """为普通化合物列表画图展开自定义缩写与实体账本中已知的 SMILES。"""
+    if not isinstance(plan, dict) or memory is None or memory.is_empty:
+        return plan
+    comps = plan.get("compounds")
+    if not isinstance(comps, list):
+        return plan
+    out = dict(plan)
+    new_comps: list[dict] = []
+    for item in comps:
+        if not isinstance(item, dict):
+            new_comps.append(item)
+            continue
+        sp = SpeciesIR.from_dict(item)
+        sp2 = expand_species_with_aliases(sp, memory)
+        d = dict(item)
+        if sp2.smiles and not d.get("smiles"):
+            d["smiles"] = sp2.smiles
+        if sp2.name and not d.get("name"):
+            d["name"] = sp2.name
+        if sp2.label and not d.get("label"):
+            d["label"] = sp2.label
+        new_comps.append(d)
+    out["compounds"] = new_comps
+    return out
+
+
+# ------------------------------------------------------------ CDXML <objecttag> 标记与图块原子替换
+
+def _parse_entity_tag_value(val: str | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for part in (val or "").split(";"):
+        if ":" in part:
+            k, v = part.split(":", 1)
+            out[k.strip().lower()] = v.strip()
+    return out
+
+
+def _remove_entity_tags(el: ET.Element) -> None:
+    for ot in list(el.findall("objecttag")):
+        if ot.get("Name") == ENTITY_TAG_NAME:
+            el.remove(ot)
+
+
+def tag_cdxml_entities(
+    cdxml: str,
+    *,
+    ir_uid: str,
+    kind: str,
+    entity_codes: list[str] | None = None,
+) -> str:
+    """为反应式/催化循环 CDXML 的顶层 <group> 与 <fragment> 写入 ChemChat_Entity <objecttag>。"""
+    if not cdxml or not ir_uid:
+        return cdxml
+    header, body = extract_xml_header(cdxml)
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError:
+        return cdxml
+    page = root.find("page")
+    if page is None:
+        return cdxml
+
+    next_id = itertools.count(max_numeric_id(root) + 1)
+    top_groups = [c for c in page if c.tag == "group"]
+    for grp in top_groups:
+        _remove_entity_tags(grp)
+        ET.SubElement(
+            grp,
+            "objecttag",
+            {
+                "id": str(next(next_id)),
+                "TagType": "Unknown",
+                "Name": ENTITY_TAG_NAME,
+                "Value": f"ir:{ir_uid};kind:{kind}",
+            },
+        )
+
+    if entity_codes:
+        frags = top_fragments(page)
+        for frag, code in zip(frags, entity_codes):
+            c = (code or "").strip()
+            if not c:
+                continue
+            _remove_entity_tags(frag)
+            ET.SubElement(
+                frag,
+                "objecttag",
+                {
+                    "id": str(next(next_id)),
+                    "TagType": "Unknown",
+                    "Name": ENTITY_TAG_NAME,
+                    "Value": f"ir:{ir_uid};entity:{c}",
+                },
+            )
+
+    return serialize_cdxml(root, header=header, ensure_header=bool(header))
+
+
+def extract_canvas_ids(
+    cdxml: str,
+    *,
+    ir_uid: str = "",
+) -> tuple[list[str], list[str], tuple[float, float, float, float] | None]:
+    """从 CDXML 中提取顶层 group ID、fragment ID 与联合包围盒。"""
+    if not cdxml or not cdxml.strip():
+        return [], [], None
+    _, body = extract_xml_header(cdxml)
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError:
+        return [], [], None
+    page = root.find("page")
+    if page is None:
+        return [], [], None
+
+    target_uid = (ir_uid or "").strip().lower()
+    grp_ids: list[str] = []
+    frag_ids: list[str] = []
+    bbox: Rect | None = None
+
+    for ch in page:
+        if ch.tag not in ("group", "fragment", "t", "arrow"):
+            continue
+        if target_uid:
+            has_match = any(
+                ot.get("Name") == ENTITY_TAG_NAME
+                and _parse_entity_tag_value(ot.get("Value")).get("ir", "").lower() == target_uid
+                for ot in ch.iter("objecttag")
+            )
+            if not has_match:
+                continue
+        if ch.tag == "group" and ch.get("id"):
+            grp_ids.append(str(ch.get("id")))
+        bb = element_bbox(ch)
+        if bb is not None:
+            bbox = bb if bbox is None else bbox.union(bb)
+        for frag in top_fragments(ch) if ch.tag != "fragment" else [ch]:
+            if frag.get("id"):
+                frag_ids.append(str(frag.get("id")))
+
+    bb_tuple = (round(bbox.left, 2), round(bbox.top, 2), round(bbox.right, 2), round(bbox.bottom, 2)) if bbox else None
+    return grp_ids, frag_ids, bb_tuple
+
+
+def extract_ir_subdocument(
+    cdxml: str,
+    *,
+    ir_uid: str = "",
+    group_ids: list[str] | None = None,
+) -> str | None:
+    """从整文档 CDXML 中切出目标 IR 图块子文档，供 default_checker 以 offset=0 单独核对。"""
+    if not cdxml or not cdxml.strip():
+        return None
+    _, body = extract_xml_header(cdxml)
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError:
+        return None
+    page = root.find("page")
+    if page is None:
+        return None
+
+    target_uid = (ir_uid or "").strip().lower()
+    gid_set = {str(g) for g in (group_ids or []) if str(g).strip()}
+    picked: list[ET.Element] = []
+
+    for ch in page:
+        if target_uid and any(
+            ot.get("Name") == ENTITY_TAG_NAME
+            and _parse_entity_tag_value(ot.get("Value")).get("ir", "").lower() == target_uid
+            for ot in ch.iter("objecttag")
+        ):
+            picked.append(copy.deepcopy(ch))
+        elif gid_set and ch.get("id") in gid_set:
+            picked.append(copy.deepcopy(ch))
+
+    if not picked:
+        return None
+
+    sub_root = ET.Element("CDXML", dict(root.attrib))
+    ft = root.find("fonttable")
+    if ft is not None:
+        sub_root.append(copy.deepcopy(ft))
+    sub_page = ET.SubElement(sub_root, "page", dict(page.attrib))
+    for el in picked:
+        sub_page.append(el)
+    return ET.tostring(sub_root, encoding="unicode")
+
+
+def _bbox_close(a: Rect | None, b_tuple: tuple[float, float, float, float]) -> bool:
+    if a is None:
+        return False
+    b = Rect(b_tuple[0], b_tuple[1], b_tuple[2], b_tuple[3])
+    if (
+        abs(a.left - b.left) <= 8.0
+        and abs(a.top - b.top) <= 8.0
+        and abs(a.right - b.right) <= 8.0
+        and abs(a.bottom - b.bottom) <= 8.0
+    ):
+        return True
+    dist = ((a.cx - b.cx) ** 2 + (a.cy - b.cy) ** 2) ** 0.5
+    if dist <= 10.0 and b.width > 1.0 and b.height > 1.0:
+        wr = a.width / b.width
+        hr = a.height / b.height
+        return 0.8 <= wr <= 1.25 and 0.8 <= hr <= 1.25
+    return False
+
+
+def replace_ir_block_in_cdxml(
+    doc_cdxml: str,
+    new_block_cdxml: str,
+    *,
+    target_ir_uid: str,
+    fallback_group_ids: list[str] | None = None,
+    fallback_bbox: tuple[float, float, float, float] | None = None,
+    margin: float = 36.0,
+) -> IRReplaceResult:
+    """在完整文档 CDXML 中原子替换指定 IR 对应的画布图块（3 层定位回退、零破坏非目标对象）。"""
+    header, doc_body = extract_xml_header(doc_cdxml or "")
+    _, new_body = extract_xml_header(new_block_cdxml or "")
+    if not doc_body.strip() or not new_body.strip():
+        return IRReplaceResult(replaced=False, cdxml=doc_cdxml, warnings=["空文档无法原地替换。"])
+    try:
+        doc_root = ET.fromstring(doc_body)
+        new_root = ET.fromstring(new_body)
+    except ET.ParseError as e:
+        return IRReplaceResult(replaced=False, cdxml=doc_cdxml, warnings=[f"CDXML 解析失败：{e}"])
+
+    doc_page = doc_root.find("page")
+    new_page = new_root.find("page")
+    if doc_page is None or new_page is None:
+        return IRReplaceResult(replaced=False, cdxml=doc_cdxml, warnings=["缺少 <page> 节点。"])
+
+    drawable_tags = ("group", "fragment", "t", "arrow", "graphic", "curve")
+    doc_children = [c for c in doc_page if c.tag in drawable_tags]
+    new_children = [copy.deepcopy(c) for c in new_page if c.tag in drawable_tags]
+    if not new_children:
+        return IRReplaceResult(replaced=False, cdxml=doc_cdxml, warnings=["新 IR 未生成可替换图块。"])
+
+    target_uid = (target_ir_uid or "").strip().lower()
+    matched_old: list[ET.Element] = []
+    matched_by = "none"
+
+    # Tier 1: ChemChat_Entity <objecttag>
+    if target_uid:
+        for ch in doc_children:
+            if any(
+                ot.get("Name") == ENTITY_TAG_NAME
+                and _parse_entity_tag_value(ot.get("Value")).get("ir", "").lower() == target_uid
+                for ot in ch.iter("objecttag")
+            ):
+                matched_old.append(ch)
+        if matched_old:
+            matched_by = "tag"
+
+    # Tier 2: fallback_group_ids
+    gid_set = {str(g).strip() for g in (fallback_group_ids or []) if str(g).strip()}
+    if not matched_old and gid_set:
+        for ch in doc_children:
+            if ch.get("id") in gid_set or any(sub.get("id") in gid_set for sub in ch.iter()):
+                matched_old.append(ch)
+        if matched_old:
+            matched_by = "group_id"
+
+    # Tier 3: fallback_bbox
+    if not matched_old and fallback_bbox is not None:
+        for ch in doc_children:
+            if ch.tag == "group" and _bbox_close(element_bbox(ch), fallback_bbox):
+                matched_old.append(ch)
+                break
+        if matched_old:
+            matched_by = "bbox"
+
+    if not matched_old:
+        return IRReplaceResult(replaced=False, cdxml=doc_cdxml, matched_by="none")
+
+    old_bbox: Rect | None = None
+    for ch in matched_old:
+        bb = element_bbox(ch)
+        if bb is not None:
+            old_bbox = bb if old_bbox is None else old_bbox.union(bb)
+
+    new_bbox: Rect | None = None
+    for ch in new_children:
+        bb = element_bbox(ch)
+        if bb is not None:
+            new_bbox = bb if new_bbox is None else new_bbox.union(bb)
+
+    if old_bbox is not None and new_bbox is not None:
+        dx = old_bbox.cx - new_bbox.cx
+        dy = old_bbox.top - new_bbox.top
+        if new_bbox.left + dx < margin:
+            dx = margin - new_bbox.left
+        for ch in new_children:
+            _shift_element(ch, dx, dy)
+        new_bbox = new_bbox.moved(dx, dy)
+
+    # 字体映射（保留原有字体并确保新字体 ID 合法）
+    next_id_box = [max_numeric_id(doc_root) + 1]
+    font_map: dict[str, str] = {}
+    new_ft = new_root.find("fonttable")
+    if new_ft is not None:
+        for f in new_ft.findall("font"):
+            old_fid = f.get("id")
+            fname = f.get("name") or "Arial"
+            if old_fid:
+                font_map[old_fid] = _ensure_font_in_table(doc_root, fname, next_id_box)
+    if font_map:
+        for ch in new_children:
+            for s in ch.iter("s"):
+                of = s.get("font")
+                if of in font_map:
+                    s.set("font", font_map[of])
+
+    # ID 重映射（严格从文档 max_id + 1 递增）
+    id_map: dict[str, str] = {}
+    for ch in new_children:
+        for el in ch.iter():
+            old_eid = el.get("id")
+            if old_eid:
+                new_eid = str(next_id_box[0])
+                next_id_box[0] += 1
+                id_map[old_eid] = new_eid
+                el.set("id", new_eid)
+
+    for ch in new_children:
+        for el in ch.iter():
+            if el.tag == "b":
+                for ep in ("B", "E"):
+                    ev = el.get(ep)
+                    if ev in id_map:
+                        el.set(ep, id_map[ev])
+            elif el.tag == "graphic":
+                sup = el.get("SupersededBy")
+                if sup in id_map:
+                    el.set("SupersededBy", id_map[sup])
+
+    # 在原位置原子替换旧节点
+    page_list = list(doc_page)
+    insert_idx = page_list.index(matched_old[0])
+    for old_el in matched_old:
+        doc_page.remove(old_el)
+    for offset, new_el in enumerate(new_children):
+        doc_page.insert(insert_idx + offset, new_el)
+
+    new_group_ids = [str(el.get("id")) for el in new_children if el.tag == "group" and el.get("id")]
+    new_frag_ids: list[str] = []
+    for el in new_children:
+        for frag in top_fragments(el) if el.tag != "fragment" else [el]:
+            if frag.get("id"):
+                new_frag_ids.append(str(frag.get("id")))
+
+    bb_tuple = (
+        (round(new_bbox.left, 2), round(new_bbox.top, 2), round(new_bbox.right, 2), round(new_bbox.bottom, 2))
+        if new_bbox is not None
+        else None
+    )
+    out_cdxml = serialize_cdxml(doc_root, header=header, ensure_header=True)
+    return IRReplaceResult(
+        replaced=True,
+        cdxml=out_cdxml,
+        matched_by=matched_by,
+        new_group_ids=new_group_ids,
+        new_fragment_ids=new_frag_ids,
+        new_bbox=bb_tuple,
+    )
