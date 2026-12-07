@@ -386,6 +386,17 @@ def _scale_fragment_tree(
             if sub_rect is not None:
                 extra_rects.append(sub_rect)
 
+    # 机理片段内嵌的原生电荷/自由基 <graphic GraphicType="Symbol"> 同步以同一质心缩放
+    for gr in frag.findall("graphic"):
+        gbb = _floats(gr.get("BoundingBox"), 4)
+        if gbb:
+            old_gx, old_gy = gbb[0], gbb[1]
+            new_gx = cx + (old_gx - cx) * scale
+            new_gy = cy + (old_gy - cy) * scale
+            vx, vy = gbb[2] - gbb[0], gbb[3] - gbb[1]
+            gr.set("BoundingBox", f"{_fmt(new_gx)} {_fmt(new_gy)} {_fmt(new_gx + vx)} {_fmt(new_gy + vy)}")
+            extra_rects.append(Rect(new_gx - 4.5, new_gy - 4.5, new_gx + 4.5, new_gy + 4.5))
+
     bbox: Rect | None = None
     if pts:
         xs = [x for x, _ in pts]

@@ -10,6 +10,7 @@
   · 能读到对象的外框吗；Move 是否生效、方向是否与预期一致
 报告里没有任何你的文档内容。把报告发给开发者，就能把适配器调准。"""
 from __future__ import annotations
+import html
 import json
 import pathlib
 import platform
@@ -18,7 +19,7 @@ import sys
 import xml.etree.ElementTree as ET
 
 from .cdxml_read import content_bounds, count_fragments, fragment_centroids, parse_page_size
-from .driver.payload import strip_xml_header, unit_cdxml
+from .driver.payload import escape_non_ascii_xml, strip_xml_header, unit_cdxml
 from .driver.port import ChemDrawError
 from .driver.session import DrawSession
 from .model import Atom2D, Bond2D, Mol2D
@@ -56,7 +57,8 @@ def make_cdxml_variants(cdxml: str, english_name: str = "Ethanol") -> list[tuple
     variants.append(("no_decl_no_doctype", no_decl))
 
     # 5. ascii_caption: 纯英文字符，避免任何 CJK 编码问题
-    ascii_xml = re.sub(r'>ChemChat 诊断<', f'>{english_name}<', cdxml)
+    ascii_xml = cdxml.replace(f'>{PROBE_NAME}<', f'>{english_name}<')
+    ascii_xml = ascii_xml.replace(f'>{escape_non_ascii_xml(PROBE_NAME)}<', f'>{english_name}<')
     variants.append(("ascii_caption", ascii_xml))
 
     # 6. no_caption: 纯结构，不带 <t> 文本
@@ -312,7 +314,7 @@ def run_diagnosis(port_factory, *, confirm=lambda q: False, report_path=None) ->
         geo["group_created"] = gi is not None
         try:
             after = port.export_cdxml()
-            geo["caption_in_export"] = PROBE_NAME in after
+            geo["caption_in_export"] = PROBE_NAME in html.unescape(after)
             cents = fragment_centroids(after)[frags_before:]
             if cents:
                 c = placed.cell

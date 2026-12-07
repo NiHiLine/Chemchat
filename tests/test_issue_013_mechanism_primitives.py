@@ -249,7 +249,7 @@ class TestMechanismPrimitivesAndLayouts(unittest.TestCase):
         self.assertEqual(len(dash_bonds), 2)
         self.assertTrue(all(b.get("IgnoreWarnings") == "yes" for b in dash_bonds))
 
-        # 验证各原语符号均严格匹配 richtext.mech_symbol_runs() 且带 ChemChat_Mech 标签
+        # 验证各非原生符号均严格匹配 richtext.mech_symbol_runs() 且带 ChemChat_Mech 标签
         tagged_texts = {}
         for t in root.iter("t"):
             for ot in t.findall("objecttag"):
@@ -259,16 +259,55 @@ class TestMechanismPrimitivesAndLayouts(unittest.TestCase):
 
         self.assertIn("ts_mark", tagged_texts)
         self.assertEqual(tagged_texts["ts_mark"][0], mech_symbol_runs("ts", base_face=FACE_PLAIN))
-        self.assertIn("radical", tagged_texts)
-        self.assertEqual(tagged_texts["radical"][0], mech_symbol_runs("radical", base_face=FACE_PLAIN))
-        self.assertIn("charge:plus_circle", tagged_texts)
-        self.assertEqual(tagged_texts["charge:plus_circle"][0], mech_symbol_runs("plus_circle"))
-        self.assertIn("charge:minus_circle", tagged_texts)
-        self.assertEqual(tagged_texts["charge:minus_circle"][0], mech_symbol_runs("minus_circle"))
         self.assertIn("delta:delta_plus", tagged_texts)
         self.assertEqual(tagged_texts["delta:delta_plus"][0], mech_symbol_runs("delta_plus"))
         self.assertIn("delta:delta_minus", tagged_texts)
         self.assertEqual(tagged_texts["delta:delta_minus"][0], mech_symbol_runs("delta_minus"))
+
+        # 验证原子绑定 ⊕ / ⊖ / • 使用 ChemDraw 原生 <graphic GraphicType="Symbol"> + <represent>，
+        # 同时 <n> 保留 Charge="±1" / Radical="Doublet"
+        nodes_by_id = {n.get("id"): n for n in root.iter("n") if n.get("id")}
+        sym_graphics = {}
+        for g in root.iter("graphic"):
+            if g.get("GraphicType") == "Symbol":
+                stype = g.get("SymbolType")
+                rep = g.find("represent")
+                self.assertIsNotNone(rep)
+                sym_graphics.setdefault(stype, []).append((g, rep))
+        self.assertIn("CirclePlus", sym_graphics)
+        self.assertIn("CircleMinus", sym_graphics)
+        self.assertIn("Electron", sym_graphics)
+        self.assertEqual(sym_graphics["CirclePlus"][0][1].get("attribute"), "Charge")
+        self.assertEqual(nodes_by_id[sym_graphics["CirclePlus"][0][1].get("object")].get("Charge"), "1")
+        self.assertEqual(sym_graphics["CircleMinus"][0][1].get("attribute"), "Charge")
+        self.assertEqual(nodes_by_id[sym_graphics["CircleMinus"][0][1].get("object")].get("Charge"), "-1")
+        self.assertEqual(sym_graphics["Electron"][0][1].get("attribute"), "Radical")
+        self.assertEqual(nodes_by_id[sym_graphics["Electron"][0][1].get("object")].get("Radical"), "Doublet")
+
+        # 验证中性物种/未绑定标注回退到 <t> 时仍严格复用 richtext.mech_symbol_runs()
+        u_neut = _mech_unit("C", "Methane")
+        neut_scheme = MechanismScheme(
+            stages=[
+                MechStageSpec(
+                    id="fb",
+                    kind="species",
+                    units=[u_neut],
+                    annotations=[
+                        MechAnnotationSpec(symbol="plus_circle", atom_map=0),
+                        MechAnnotationSpec(symbol="radical", atom_map=0),
+                    ],
+                )
+            ]
+        )
+        neut_root = ET.fromstring(extract_xml_header(plan_mechanism_layout(neut_scheme).cdxml)[1])
+        neut_texts = {
+            ot.get("Value"): [(s.text or "", int(s.get("face") or "0")) for s in t.findall("s")]
+            for t in neut_root.iter("t")
+            for ot in t.findall("objecttag")
+            if ot.get("Name") == MECH_TAG_NAME
+        }
+        self.assertEqual(neut_texts["charge:plus_circle"], mech_symbol_runs("plus_circle"))
+        self.assertEqual(neut_texts["radical"], mech_symbol_runs("radical"))
 
         for style_name in ("ACS 1996", "RSC", "Wiley"):
             assert_valid_layout_cdxml(self, res.cdxml, style=style_name, expected_tags=(MECH_TAG_NAME,))
@@ -421,10 +460,17 @@ class TestMechanismPrimitivesAndLayouts(unittest.TestCase):
                 deltas_s1.append(tx)
             if any(v == "charge:minus_circle" for v in ots):
                 minus_circles.append(tx)
+        for g in root.iter("graphic"):
+            if g.get("GraphicType") == "Symbol" and g.get("SymbolType") == "CircleMinus":
+                ots = [ot.get("Value") or "" for ot in g.findall("objecttag") if ot.get("Name") == MECH_TAG_NAME]
+                if any(v == "charge:minus_circle" for v in ots) and g.get("BoundingBox"):
+                    minus_circles.append(float(g.get("BoundingBox").split()[0]))
 
-        # δ+ 和 δ- 必须精确落到 "+" 右侧的 CH3Br 上，而不是堆积在左侧 OH- 上
+        # δ+ 和 δ- 必须精确落到 "+" 右侧的 CH3Br 上，且与 "+" 保持充足水平留白（>= 6pt）
         self.assertEqual(len(deltas_s1), 2)
-        self.assertTrue(all(x > s1_plus_x for x in deltas_s1), (deltas_s1, s1_plus_x))
+        self.assertTrue(all(x > s1_plus_x + 6.0 for x in deltas_s1), (deltas_s1, s1_plus_x))
+        # OH- 的原生 CircleMinus 也在 "+" 左侧且不挤占 "+"
+        self.assertLess(minus_circles[0], s1_plus_x - 6.0)
         # Stage 1 (OH-) + Stage 2 (Br-) 各有 1 个 ⊖，CH3OH 不得出现重复 ⊖
         self.assertEqual(len(minus_circles), 2, minus_circles)
         assert_valid_layout_cdxml(self, res.cdxml, style="ACS 1996", expected_tags=(MECH_TAG_NAME,))
@@ -510,10 +556,12 @@ class TestMechanismPrimitivesAndLayouts(unittest.TestCase):
         # 1. style_apply 两轮应用于 RSC 应保持幂等且方括号完整
         r1 = apply_style_to_cdxml(stripped_xml, "RSC")
         r2 = apply_style_to_cdxml(r1.cdxml, "RSC")
-        b1 = [g.get("BoundingBox") for g in ET.fromstring(extract_xml_header(r1.cdxml)[1]).iter("graphic")]
-        b2 = [g.get("BoundingBox") for g in ET.fromstring(extract_xml_header(r2.cdxml)[1]).iter("graphic")]
-        self.assertEqual(len(b1), 2)
-        self.assertEqual(b1, b2)
+        g1 = list(ET.fromstring(extract_xml_header(r1.cdxml)[1]).iter("graphic"))
+        g2 = list(ET.fromstring(extract_xml_header(r2.cdxml)[1]).iter("graphic"))
+        brackets1 = [g.get("BoundingBox") for g in g1 if g.get("GraphicType") == "Bracket"]
+        self.assertEqual(len(brackets1), 2)
+        self.assertEqual(len(g1), 5)
+        self.assertEqual([g.get("BoundingBox") for g in g1], [g.get("BoundingBox") for g in g2])
 
         # 2. linter 对去掉 Value 的 TS 机理依然零误报，但仍能捕获同画布无标签五价碳
         self.assertEqual(lint_cdxml(r2.cdxml).issues, [])
@@ -535,6 +583,98 @@ class TestMechanismPrimitivesAndLayouts(unittest.TestCase):
         v_issues = [i for i in rep.issues if i.rule == "valence"]
         self.assertEqual(len(v_issues), 1)
         self.assertEqual(v_issues[0].element_ids, ["9502"])
+
+    def test_strip_xml_header_escapes_non_ascii_to_numeric_entities(self):
+        from chemchat.driver.payload import strip_xml_header
+
+        u_rad = _mech_unit("[CH3]", "CH3•")
+        u_res1 = _mech_unit("CC(=O)[O-]", "")
+        u_res2 = _mech_unit("CC([O-])=O", "")
+        scheme = MechanismScheme(
+            stages=[
+                MechStageSpec(id="r", kind="species", units=[u_rad], label="CH3•", sublabel="甲基自由基"),
+                MechStageSpec(id="res", kind="resonance", units=[u_res1, u_res2], label="CH3COO⁻ ↔ CH3C(O⁻)=O"),
+            ],
+            arrows=[MechArrowSpec(from_stage="r", to_stage="res", reagents_above=["δ+ / −1"])],
+        )
+        raw_xml = plan_mechanism_layout(scheme, style="ACS 1996").cdxml
+        com_xml = strip_xml_header(raw_xml)
+        self.assertTrue(com_xml.isascii())
+        self.assertIn("&#8226;", com_xml)
+        self.assertIn("&#8596;", com_xml)
+        roundtrip_text = "".join(ET.fromstring(com_xml).itertext())
+        self.assertIn("•", roundtrip_text)
+        self.assertIn("↔", roundtrip_text)
+        self.assertIn("甲基自由基", roundtrip_text)
+
+    def test_mechanism_checker_passes_atom_mapped_charged_and_radical_species(self):
+        from chemchat.driver.session import mechanism_checker
+        from chemchat.mechanism import mechanism_drawn_units
+
+        # 1. SN2 含 atom_map 物种 + 离子 + TS
+        u1a = _mech_unit("[OH-:1]", "OH-")
+        u1b = _mech_unit("[CH3:2][Br:3]", "CH3Br")
+        u_ts = _mech_unit("[OH-:1].[CH3:2][Br:3]", "TS", partial_bonds=[(1, 2, "forming"), (2, 3, "breaking")])
+        u2a = _mech_unit("[CH3:2][OH:1]", "CH3OH")
+        u2b = _mech_unit("[Br-:3]", "Br-")
+        sn2 = MechanismScheme(
+            stages=[
+                MechStageSpec(id="s1", kind="species", units=[u1a, u1b]),
+                MechStageSpec(id="ts1", kind="ts", units=[u_ts], bracket_charge="-"),
+                MechStageSpec(id="s2", kind="species", units=[u2a, u2b]),
+            ],
+            arrows=[MechArrowSpec("s1", "ts1"), MechArrowSpec("ts1", "s2")],
+        )
+        sn2_xml = plan_mechanism_layout(sn2, style="RSC").cdxml
+        sn2_checks = mechanism_checker(mechanism_drawn_units(sn2), sn2_xml, 0)
+        self.assertEqual([c["status"] for c in sn2_checks], ["ok"] * 5, sn2_checks)
+
+        # 2. CH3• + 乙酸根共振对
+        u_rad = _mech_unit("[CH3]", "Methyl radical")
+        u_r1 = _mech_unit("CC(=O)[O-]", "Acetate 1")
+        u_r2 = _mech_unit("CC([O-])=O", "Acetate 2")
+        rad_res = MechanismScheme(
+            stages=[
+                MechStageSpec(id="rad", kind="species", units=[u_rad]),
+                MechStageSpec(id="res", kind="resonance", units=[u_r1, u_r2], bracket_charge="-"),
+            ],
+            arrows=[MechArrowSpec("rad", "res")],
+        )
+        rr_xml = plan_mechanism_layout(rad_res, style="RSC").cdxml
+        rr_checks = mechanism_checker(mechanism_drawn_units(rad_res), rr_xml, 0)
+        self.assertEqual([c["status"] for c in rr_checks], ["ok"] * 3, rr_checks)
+
+    def test_native_symbol_does_not_overlap_multichar_atom_label(self):
+        from chemchat.mechanism import _atom_label_box, _boxes_overlap
+        from chemchat.labels import compute_labels
+
+        u_ts = _mech_unit(
+            "[OH-:1].[CH3:2][Br:3]",
+            "TS",
+            partial_bonds=[(1, 2, "forming"), (2, 3, "breaking")],
+        )
+        res = plan_mechanism_layout(
+            MechanismScheme(stages=[MechStageSpec(id="ts1", kind="ts", units=[u_ts], bracket_charge="-")]),
+            style="ACS 1996",
+        )
+        root = ET.fromstring(extract_xml_header(res.cdxml)[1])
+        nodes_by_id = {n.get("id"): n for n in root.iter("n") if n.get("id")}
+        oh_g = next(
+            g for g in root.iter("graphic")
+            if g.get("GraphicType") == "Symbol" and g.get("SymbolType") == "CircleMinus"
+            and nodes_by_id[g.find("represent").get("object")].get("Element") == "8"
+        )
+        gbb = [float(v) for v in oh_g.get("BoundingBox").split()[:2]]
+        ox, oy = gbb[0], gbb[1]
+        o_node = nodes_by_id[oh_g.find("represent").get("object")]
+        ax, ay = [float(v) for v in o_node.get("p").split()[:2]]
+        # 校验 O 原子的 CircleMinus 中心位于 OH 标签向右延伸区之外（不叠压 "OH" 字母）
+        labels = compute_labels(u_ts.mol, 10.0)
+        o_idx = next(i for i, a in enumerate(u_ts.mol.atoms) if a.z == 8)
+        from chemchat.model import Rect
+        lbl_box = _atom_label_box(ax, ay, u_ts.mol.atoms[o_idx], True, labels.get(o_idx), 10.0)
+        self.assertIsNotNone(lbl_box)
+        self.assertFalse(_boxes_overlap(Rect(ox - 4.2, oy - 4.2, ox + 4.2, oy + 4.2), lbl_box, pad=1.5), (ox, oy, lbl_box))
 
 
 class TestMechanismEndToEndAndCompatibility(unittest.TestCase):

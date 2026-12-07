@@ -32,11 +32,14 @@ def top_fragments(root):
     return out
 
 
+_RADICAL_MAP = {"Singlet": 1, "Doublet": 2, "Triplet": 3}
+
+
 def cdxml_to_molblocks(xml: str) -> list[str]:
     root = ET.fromstring(xml)
     blocks = []
     for frag in top_fragments(root):
-        idx, atoms, charges = {}, [], []
+        idx, atoms, charges, radicals = {}, [], [], []
         for n in frag.findall("n"):
             if n.find("fragment") is not None:
                 raise ValueError("含缩写基团（Nickname），无法读回核对")
@@ -47,6 +50,7 @@ def cdxml_to_molblocks(xml: str) -> list[str]:
             idx[n.get("id")] = len(atoms) + 1
             atoms.append((x / _SCALE, -y / _SCALE, _SYMBOLS[z - 1]))      # y 翻回向上
             charges.append(int(n.get("Charge", "0")))
+            radicals.append(_RADICAL_MAP.get((n.get("Radical") or "").strip(), 0))
         bonds = []
         for b in frag.findall("b"):
             a_id, b_id = b.get("B"), b.get("E")
@@ -68,6 +72,10 @@ def cdxml_to_molblocks(xml: str) -> list[str]:
         for k in range(0, len(chg), 8):
             part = chg[k:k + 8]
             lines.append(f"M  CHG{len(part):3d}" + "".join(f" {i:3d} {c:3d}" for i, c in part))
+        rad_list = [(i + 1, r) for i, r in enumerate(radicals) if r]
+        for k in range(0, len(rad_list), 8):
+            part = rad_list[k:k + 8]
+            lines.append(f"M  RAD{len(part):3d}" + "".join(f" {i:3d} {r:3d}" for i, r in part))
         lines.append("M  END")
         blocks.append("\n".join(lines) + "\n")
     return blocks

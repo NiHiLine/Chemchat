@@ -11,6 +11,7 @@
 from __future__ import annotations
 import datetime
 import pathlib
+import re
 import time
 from dataclasses import dataclass, field
 
@@ -147,8 +148,24 @@ def default_checker(units: list[Unit], cdxml: str, frags_before: int) -> list[di
     return out
 
 
+def _strip_atom_maps(smiles: str) -> str:
+    """移除机理原子映射编号（如 [CH3:2][Br:3] -> CBr），用于与无映射读回结构等价比对。"""
+    if not smiles:
+        return ""
+    try:
+        from rdkit import Chem
+        mol = Chem.MolFromSmiles(smiles)
+        if mol is not None:
+            for a in mol.GetAtoms():
+                a.SetAtomMapNum(0)
+            return Chem.MolToSmiles(mol)
+    except ImportError:
+        pass
+    return re.sub(r":\d+(?=\])", "", smiles)
+
+
 def mechanism_checker(units: list[Unit], cdxml: str, frags_before: int) -> list[dict]:
-    """机理专用自检：对含虚线部分键/五价过渡态的片段核对非空读回，其余走标准 SMILES 核对。"""
+    """机理专用自检：对含虚线部分键/五价过渡态的片段核对非空读回，其余去除原子映射后走标准 SMILES 核对。"""
     from ..selfcheck import cdxml_to_molblocks, compare
 
     try:
@@ -175,7 +192,7 @@ def mechanism_checker(units: list[Unit], cdxml: str, frags_before: int) -> list[
                 out.append(dict(status="unverified", detail="无法核对过渡态结构"))
             continue
         try:
-            out.append(compare(u.smiles, b))
+            out.append(compare(_strip_atom_maps(u.smiles), b))
         except ImportError:
             out.append(dict(status="unverified", detail="未安装 RDKit，无法核对"))
         except Exception as e:                                      # noqa: BLE001

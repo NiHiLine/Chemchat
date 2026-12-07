@@ -30,6 +30,7 @@ from .reactions import (
     _wrap_cdxml,
 )
 from .richtext import FACE_PLAIN, mech_symbol_runs, runs_to_cdxml
+from .selfcheck import _SYMBOLS
 from .styles import StylePreset, get_style
 from .tidy import text_width
 
@@ -129,6 +130,62 @@ def _mech_symbol_el(
         f'<t id="{tid}" p="{_fmt(x)} {_fmt(y)}" Justification="{just}" '
         f'WordWrapWidth="{_wrap_width(plain, fs)}" InterpretChemically="no">'
         f"{inner}{tag}</t>"
+    )
+
+
+def _symbol_graphic_el(
+    gid: int,
+    cx: float,
+    cy: float,
+    symbol_type: str,
+    radius: float,
+    attr: str,
+    target_atom_id: int,
+    ids,
+    *,
+    tag_value: str,
+) -> str:
+    """生成 ChemDraw 原生 <graphic GraphicType="Symbol"> + <represent>（用于电荷圆圈与自由基电子点）。"""
+    tag = _mech_tag(next(ids), tag_value)
+    return (
+        f'<graphic id="{gid}" BoundingBox="{_fmt(cx)} {_fmt(cy)} {_fmt(cx - radius)} {_fmt(cy)}" '
+        f'IgnoreWarnings="yes" GraphicType="Symbol" SymbolType="{symbol_type}">'
+        f'<represent attribute="{attr}" object="{target_atom_id}"/>'
+        f"{tag}</graphic>"
+    )
+
+
+def _atom_label_box(
+    ax: float,
+    ay: float,
+    a: Atom2D,
+    has_nbr: bool,
+    label_info: tuple[str, str, float] | None,
+    fs: float,
+) -> Rect | None:
+    if not needs_label(a, has_nbr):
+        return None
+    if label_info is not None:
+        text, just, _ = label_info
+    else:
+        sym = _SYMBOLS[a.z - 1] if 1 <= a.z <= len(_SYMBOLS) else "X"
+        text = f"{sym}H{a.h}" if a.h > 1 else (f"{sym}H" if a.h == 1 else sym)
+        just = "Left"
+    w = max(fs * 0.65, text_width(text, fs))
+    h = fs * 0.95
+    if just == "Right":
+        return Rect(ax + 3.6 - w, ay - h * 0.55, ax + 3.6, ay + h * 0.45)
+    if just == "Center":
+        return Rect(ax - w / 2.0, ay - h * 0.55, ax + w / 2.0, ay + h * 0.45)
+    return Rect(ax - 3.6, ay - h * 0.55, ax - 3.6 + w, ay + h * 0.45)
+
+
+def _boxes_overlap(a: Rect, b: Rect, pad: float = 2.2) -> bool:
+    return not (
+        a.right <= b.left - pad
+        or b.right + pad <= a.left
+        or a.bottom <= b.top - pad
+        or b.bottom + pad <= a.top
     )
 
 
@@ -348,6 +405,10 @@ def _mech_fragment(
         overlays_i = per_atom.get(i, ())
         has_circled_charge = any(sym in ("plus_circle", "minus_circle") for sym, _ in overlays_i)
         has_radical_ov = any(sym == "radical" for sym, _ in overlays_i)
+        use_native_charge_sym = (abs(a.charge) == 1) and (
+            (a.charge > 0 and any(sym == "plus_circle" for sym, _ in overlays_i))
+            or (a.charge < 0 and any(sym == "minus_circle" for sym, _ in overlays_i))
+        )
 
         attrs = f'id="{atom_id[i]}" p="{_fmt(ax)} {_fmt(ay)}"'
         if a.z != 6:
@@ -355,29 +416,20 @@ def _mech_fragment(
 
         node_tags: list[str] = []
         bare_carbon_charged = (a.z == 6 and has_nbrs[i] and a.charge != 0)
-        if a.charge and not (bare_carbon_charged and has_circled_charge):
+        if a.charge and not (bare_carbon_charged and has_circled_charge and not use_native_charge_sym):
             attrs += f' Charge="{a.charge}"'
-        if is_ts or has_partial or has_radical_ov or bare_carbon_charged:
+        if a.radical > 0:
+            rad_name = "Triplet" if a.radical >= 2 else "Doublet"
+            attrs += f' Radical="{rad_name}"'
+        if is_ts or has_partial or has_radical_ov or bare_carbon_charged or (a.charge != 0 and has_circled_charge):
             attrs += ' IgnoreWarnings="yes"'
         if bare_carbon_charged and has_circled_charge:
             node_tags.append(_mech_tag(next(ids), f"charge_host:{a.charge:+d}"))
         if has_radical_ov:
             node_tags.append(_mech_tag(next(ids), f"radical_atom:{max(1, a.radical)}"))
 
-        # 当使用圆圈电荷 ⊕/⊖ 时，显式写出不含 +/- 的原子文本，避免 ChemDraw 叠绘双重 +/-
-        if has_circled_charge and i in labels and not (bare_carbon_charged):
-            text, just, pdx = labels[i]
-            attrs += f' NumHydrogens="{a.h}"'
-            runs_xml = f'<s font="{FONT_ID}" size="{fs}" face="96">{escape(text)}</s>'
-            tag_xml = "".join(node_tags)
-            parts.append(
-                f'<n {attrs}><t id="{next(ids)}" p="{_fmt(ax + pdx)} {_fmt(ay + fs * 0.36)}" '
-                f'LabelJustification="{just}" LabelAlignment="{just}">{runs_xml}</t>{tag_xml}</n>'
-            )
-            continue
-
         if native_labels:
-            if needs_label(a, has_nbrs[i]) and not bare_carbon_charged:
+            if needs_label(a, has_nbrs[i]):
                 attrs += f' NumHydrogens="{a.h}"'
             if node_tags:
                 parts.append(f'<n {attrs}>{"".join(node_tags)}</n>')
@@ -395,7 +447,7 @@ def _mech_fragment(
         text, just, pdx = labels[i]
         attrs += f' NumHydrogens="{a.h}"'
         runs_xml = f'<s font="{FONT_ID}" size="{fs}" face="96">{escape(text)}</s>'
-        if a.charge and not has_circled_charge:
+        if a.charge and not (has_circled_charge and use_native_charge_sym):
             sign = (str(abs(a.charge)) if abs(a.charge) > 1 else "") + ("+" if a.charge > 0 else "-")
             runs_xml += f'<s font="{FONT_ID}" size="{fs}" face="64">{sign}</s>'
         parts.append(
@@ -414,18 +466,16 @@ def _mech_fragment(
             disp = {"wedge": ' Display="WedgeBegin"', "hash": ' Display="WedgedHashBegin"'}.get(b.stereo, "")
             parts.append(f'<b id="{next(ids)}" B="{atom_id[b.a]}" E="{atom_id[b.b]}" Order="{b.order}"{disp}/>')
 
-    if frag_tag:
-        parts.append(frag_tag)
-    parts.append("</fragment>")
-
+    frag_graphics: list[str] = []
     overlay_xmls: list[str] = []
     combined_rect = frag_bbox
 
-    # 发射原子级原语叠加符号（⊕ / ⊖ / δ+ / δ- / •）
+    # 发射原子级原语叠加符号（⊕ / ⊖ / • 优先采用 ChemDraw 原生 <graphic GraphicType="Symbol">，δ± 与非绑定符号使用 <t>）
     for idx, ovs in per_atom.items():
         a = mol.atoms[idx]
         ax, ay = a.x + dx, a.y + dy
         ux, uy = _open_direction(mol, idx, ovs[0][1])
+        lbl_box = _atom_label_box(ax, ay, a, has_nbrs[idx], labels.get(idx), fs)
         m = len(ovs)
         for k, (sym, pos_hint) in enumerate(ovs):
             if pos_hint != "auto":
@@ -435,6 +485,42 @@ def _mech_fragment(
                 dux, duy = _rotate_vec(ux, uy, spread)
             else:
                 dux, duy = ux, uy
+
+            native_spec: tuple[str, float, str, str] | None = None
+            if sym == "plus_circle" and a.charge == 1:
+                native_spec = ("CirclePlus", 5.8 * (fs / 10.0), "Charge", "charge:plus_circle")
+            elif sym == "minus_circle" and a.charge == -1:
+                native_spec = ("CircleMinus", 5.8 * (fs / 10.0), "Charge", "charge:minus_circle")
+            elif sym == "radical" and a.radical > 0:
+                native_spec = ("Electron", 9.0 * (fs / 10.0), "Radical", "radical")
+
+            if native_spec is not None:
+                stype, sym_r, rep_attr, tag_val = native_spec
+                dist = max(8.5, fs * 0.85) if stype == "Electron" else max(9.5, fs * 0.95)
+                ox = ax + dux * dist
+                oy = ay + duy * dist
+                if lbl_box is not None:
+                    for _ in range(6):
+                        sbox = Rect(ox - 4.2, oy - 4.2, ox + 4.2, oy + 4.2)
+                        if not _boxes_overlap(sbox, lbl_box, pad=2.2):
+                            break
+                        ox += dux * 2.5
+                        oy += duy * 2.5
+                frag_graphics.append(
+                    _symbol_graphic_el(
+                        next(ids),
+                        ox,
+                        oy,
+                        stype,
+                        sym_r,
+                        rep_attr,
+                        atom_id[idx],
+                        ids,
+                        tag_value=tag_val,
+                    )
+                )
+                combined_rect = combined_rect.union(Rect(ox - 4.5, oy - 4.5, ox + 4.5, oy + 4.5))
+                continue
 
             if sym in ("delta_plus", "delta_minus"):
                 dist = max(13.5, fs * 1.35)
@@ -449,13 +535,16 @@ def _mech_fragment(
                 dist = max(11.5, fs * 1.15)
                 tag_val = f"annot:{sym}"
 
-            # 若原子带显式标签且在水平偏右方向，适度外扩避免遮挡字母
-            if needs_label(a, has_nbrs[idx]) and abs(dux) > 0.35:
-                dist += 3.0
-
             ox = ax + dux * dist
             oy = ay + duy * dist + fs * 0.32
             ov_fs = max(7.5, fs - 1.0) if sym in ("delta_plus", "delta_minus") else fs
+            if lbl_box is not None:
+                for _ in range(6):
+                    sbox = _symbol_box(ox, oy, sym, ov_fs, just="Center")
+                    if not _boxes_overlap(sbox, lbl_box, pad=2.2):
+                        break
+                    ox += dux * 2.5
+                    oy += duy * 2.5
             overlay_xmls.append(
                 _mech_symbol_el(
                     next(ids),
@@ -469,6 +558,11 @@ def _mech_fragment(
                 )
             )
             combined_rect = combined_rect.union(_symbol_box(ox, oy, sym, ov_fs, just="Center"))
+
+    parts.extend(frag_graphics)
+    if frag_tag:
+        parts.append(frag_tag)
+    parts.append("</fragment>")
 
     # 未绑定 atom_map 的阶段级原语符号放置在分子右上角
     for k, an in enumerate(unmapped):
@@ -521,11 +615,11 @@ def _measure_stage(stage: MechStageSpec, fs: float) -> _StageMetrics:
     unit_rects = [_unit_struct_rect(u) for u in stage.units]
     if kind == "resonance" and len(stage.units) >= 2:
         res_arrow_len = 36.0
-        res_gap = 14.0 if has_overlays else 10.0
+        res_gap = 12.0 if has_overlays else 10.0
         inner_w = sum(r.width for r in unit_rects) + (len(unit_rects) - 1) * (res_arrow_len + 2 * res_gap)
         inner_h = max((r.height for r in unit_rects), default=20.0)
     elif kind == "species" and len(stage.units) >= 2:
-        plus_slot = 34.0 if has_overlays else 26.0
+        plus_slot = 28.0 if has_overlays else 26.0
         inner_w = sum(r.width for r in unit_rects) + (len(unit_rects) - 1) * plus_slot
         inner_h = max((r.height for r in unit_rects), default=20.0)
     else:
@@ -533,7 +627,7 @@ def _measure_stage(stage: MechStageSpec, fs: float) -> _StageMetrics:
         inner_w = sum(r.width for r in unit_rects) + max(0, len(unit_rects) - 1) * item_gap
         inner_h = max((r.height for r in unit_rects), default=20.0)
 
-    extra_pad_x = 24.0 if has_overlays else 4.0
+    extra_pad_x = (24.0 * max(1, len(stage.units))) if has_overlays else 4.0
     extra_pad_y = 14.0 if has_overlays else 2.0
 
     content_w = max(32.0, inner_w + extra_pad_x)
@@ -638,25 +732,51 @@ def _emit_stage(
     )
     unit_rects = [_unit_struct_rect(u) for u in stage.units]
     res_arrow_len = 36.0
-    res_gap = 14.0 if has_overlays else 10.0
-    plus_slot = 34.0 if has_overlays else 26.0
+    res_gap = 12.0 if has_overlays else 10.0
+    sep_pad = 10.0
+    plus_w = 8.0
+    plus_slot = 2.0 * sep_pad + plus_w
     item_gap = 14.0
 
-    if kind == "resonance" and len(stage.units) >= 2:
-        inner_w = sum(r.width for r in unit_rects) + (len(unit_rects) - 1) * (res_arrow_len + 2 * res_gap)
-    elif kind == "species" and len(stage.units) >= 2:
-        inner_w = sum(r.width for r in unit_rects) + (len(unit_rects) - 1) * plus_slot
+    # 预先精确测量多物种各单元含外伸原语（如左侧 δ+、右侧 ⊖）后的局部包围盒，确保 "+" 与 "↔" 两侧留白对称
+    unit_boxes: list[Rect] = []
+    if len(stage.units) >= 2:
+        for sp_idx, (u, ur) in enumerate(zip(stage.units, unit_rects)):
+            if u.is_placeholder or not u.mol.atoms:
+                unit_boxes.append(ur)
+            else:
+                _, _, lbox, _ = _mech_fragment(
+                    u.mol,
+                    0.0,
+                    0.0,
+                    itertools.count(1),
+                    fs,
+                    native_labels,
+                    species_index=sp_idx,
+                    is_ts=is_ts,
+                    show_formal_charges=stage.show_formal_charges,
+                    show_radicals=stage.show_radicals,
+                    extra_annotations=routed_annots.get(sp_idx, []),
+                )
+                unit_boxes.append(lbox)
     else:
-        inner_w = sum(r.width for r in unit_rects) + max(0, len(unit_rects) - 1) * item_gap
+        unit_boxes = list(unit_rects)
+
+    if kind == "resonance" and len(stage.units) >= 2:
+        inner_w = sum(b.width for b in unit_boxes) + (len(stage.units) - 1) * (res_arrow_len + 2 * res_gap)
+    elif kind == "species" and len(stage.units) >= 2:
+        inner_w = sum(b.width for b in unit_boxes) + (len(stage.units) - 1) * plus_slot
+    else:
+        inner_w = sum(b.width for b in unit_boxes) + max(0, len(stage.units) - 1) * item_gap
 
     cur_x = content_cx - inner_w / 2.0
     inner_parts: list[str] = []
     inner_bbox: Rect | None = None
     atom_coords: dict[int, tuple[float, float]] = {}
 
-    for sp_idx, (u, ur) in enumerate(zip(stage.units, unit_rects)):
-        u_cx = cur_x + ur.width / 2.0
+    for sp_idx, (u, ur, ub) in enumerate(zip(stage.units, unit_rects, unit_boxes)):
         if u.is_placeholder or not u.mol.atoms:
+            u_cx = cur_x + ur.width / 2.0
             disp = f"[{_format_chem_label(u.name) or 'Species'}]"
             t_xml = _rich_text_el(
                 next(ids),
@@ -674,7 +794,10 @@ def _emit_stage(
             inner_bbox = ubox if inner_bbox is None else inner_bbox.union(ubox)
             cur_x += ur.width
         else:
-            dx = u_cx - ur.cx
+            if len(stage.units) >= 2:
+                dx = cur_x - ub.left
+            else:
+                dx = (cur_x + ur.width / 2.0) - ur.cx
             dy = yc - ur.cy
             frag_xml, ov_xmls, cbox, amap_xy = _mech_fragment(
                 u.mol,
@@ -694,7 +817,7 @@ def _emit_stage(
             inner_bbox = cbox if inner_bbox is None else inner_bbox.union(cbox)
             for mk, xy in amap_xy.items():
                 atom_coords[mk] = xy
-            cur_x = max(cur_x + ur.width, cbox.right + 4.0)
+            cur_x = max(cur_x + ub.width, cbox.right)
 
         if sp_idx < len(stage.units) - 1:
             if kind == "resonance":
@@ -708,7 +831,7 @@ def _emit_stage(
                 inner_bbox = abox if inner_bbox is None else inner_bbox.union(abox)
                 cur_x = ax1 + res_gap
             elif kind == "species":
-                plus_cx = cur_x + plus_slot / 2.0
+                plus_cx = cur_x + sep_pad + plus_w / 2.0
                 inner_parts.append(_text_el(next(ids), plus_cx, yc + 3.0, "+", fs + 2, face=1))
                 pbox = Rect(plus_cx - 4.0, yc - 5.0, plus_cx + 4.0, yc + 5.0)
                 inner_bbox = pbox if inner_bbox is None else inner_bbox.union(pbox)
