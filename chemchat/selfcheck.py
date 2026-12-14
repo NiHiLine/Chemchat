@@ -33,12 +33,29 @@ def top_fragments(root):
 
 
 _RADICAL_MAP = {"Singlet": 1, "Doublet": 2, "Triplet": 3}
+_RADICAL_SYM_MAP = {"RadicalSinglet": 1, "RadicalDoublet": 2, "RadicalTriplet": 3}
 
 
 def cdxml_to_molblocks(xml: str) -> list[str]:
     root = ET.fromstring(xml)
     blocks = []
     for frag in top_fragments(root):
+        rep_radicals: dict[str, int] = {}
+        for g in frag.findall("graphic"):
+            if (g.get("GraphicType") or "").strip() != "Symbol":
+                continue
+            stype = (g.get("SymbolType") or "").strip()
+            rep = g.find("represent")
+            if rep is None or (rep.get("attribute") or "").strip() != "Radical":
+                continue
+            oid = (rep.get("object") or "").strip()
+            if not oid:
+                continue
+            if stype in _RADICAL_SYM_MAP:
+                rep_radicals[oid] = _RADICAL_SYM_MAP[stype]
+            elif stype == "Electron":
+                rep_radicals[oid] = 3 if rep_radicals.get(oid, 0) >= 2 else 2
+
         idx, atoms, charges, radicals = {}, [], [], []
         for n in frag.findall("n"):
             if n.find("fragment") is not None:
@@ -47,10 +64,14 @@ def cdxml_to_molblocks(xml: str) -> list[str]:
             z = int(n.get("Element", "6"))
             if z < 1 or z > len(_SYMBOLS):
                 raise ValueError(f"unsupported element number {z}")
-            idx[n.get("id")] = len(atoms) + 1
+            nid = n.get("id")
+            idx[nid] = len(atoms) + 1
             atoms.append((x / _SCALE, -y / _SCALE, _SYMBOLS[z - 1]))      # y 翻回向上
             charges.append(int(n.get("Charge", "0")))
-            radicals.append(_RADICAL_MAP.get((n.get("Radical") or "").strip(), 0))
+            rad = _RADICAL_MAP.get((n.get("Radical") or "").strip(), 0)
+            if not rad and nid:
+                rad = rep_radicals.get(nid, 0)
+            radicals.append(rad)
         bonds = []
         for b in frag.findall("b"):
             a_id, b_id = b.get("B"), b.get("E")

@@ -1811,6 +1811,7 @@ class Runner:
             MechArrowSpec,
             MechanismScheme,
             MechStageSpec,
+            align_resonance_units,
             mechanism_drawn_units,
         )
         from .model import Mol2D
@@ -1832,11 +1833,13 @@ class Runner:
         seen_std: set[tuple[str, str, bool, str]] = set()
         for st in mech_ir.stages:
             merge_ts = _should_merge_ts_stage(st)
+            is_res_stage = (st.kind == "resonance")
             for sp_idx, sp in enumerate(st.species):
                 if _is_placeholder_sp(sp):
                     continue
                 has_pbs = merge_ts or any(pb.species_index == sp_idx for pb in st.partial_bonds)
-                needs_ts_depict = bool(sp.smiles and (has_pbs or ":" in sp.smiles))
+                is_res_with_smiles = bool(is_res_stage and sp.smiles)
+                needs_ts_depict = bool(sp.smiles and (has_pbs or ":" in sp.smiles or is_res_with_smiles))
                 if not needs_ts_depict and sp.smiles and not sp.placeholder:
                     try:
                         from rdkit import Chem
@@ -1987,7 +1990,8 @@ class Runner:
                         if pb.species_index == sp_idx
                     ]
                     has_map_smiles = bool(sp.smiles and ":" in sp.smiles)
-                    use_mech_depict = bool(pbs_for_sp or has_map_smiles)
+                    is_res_with_smiles = bool(st.kind == "resonance" and sp.smiles)
+                    use_mech_depict = bool(pbs_for_sp or has_map_smiles or is_res_with_smiles)
                     if not use_mech_depict and sp.smiles and not sp.placeholder:
                         try:
                             from rdkit import Chem
@@ -2055,6 +2059,13 @@ class Runner:
                     st_units.append(u)
                     st_resolved_sps.append(self._resolved_species(sp, u))
                     unit_to_sp[id(u)] = (st_resolved_sps[-1], st.label)
+
+                if st.kind == "resonance" and len(st_units) >= 2:
+                    aligned_units = align_resonance_units(st_units)
+                    for old_u, new_u in zip(st_units, aligned_units):
+                        if id(new_u) != id(old_u) and id(old_u) in unit_to_sp:
+                            unit_to_sp[id(new_u)] = unit_to_sp[id(old_u)]
+                    st_units = aligned_units
 
                 st_ann_ir = list(st.annotations)
                 st_pb_ir = list(st.partial_bonds)
