@@ -36,6 +36,18 @@ _RADICAL_MAP = {"Singlet": 1, "Doublet": 2, "Triplet": 3}
 _RADICAL_SYM_MAP = {"RadicalSinglet": 1, "RadicalDoublet": 2, "RadicalTriplet": 3}
 
 
+def _parse_molblock_bond_order(order_raw: str | None) -> int:
+    raw = (order_raw or "1").strip().lower()
+    if raw in ("1.5", "aromatic"):
+        return 4
+    try:
+        val = int(float(raw))
+        return val if val in (1, 2, 3, 4) else 1
+    except ValueError:
+        # 非数字零价键（如 hydrogen / dative / ionic / threecenter）读回为 1 以保持 V2000 连通拓扑
+        return 1
+
+
 def cdxml_to_molblocks(xml: str) -> list[str]:
     root = ET.fromstring(xml)
     blocks = []
@@ -80,8 +92,7 @@ def cdxml_to_molblocks(xml: str) -> list[str]:
             flag, swap = _WEDGE.get(b.get("Display", ""), (0, False))
             if swap:                                                       # WedgeEnd：窄端在 E，MolBlock 要求窄端在前
                 a_id, b_id = b_id, a_id
-            order = b.get("Order", "1")
-            o = 4 if order == "1.5" else int(float(order))
+            o = _parse_molblock_bond_order(b.get("Order"))
             bonds.append((idx[a_id], idx[b_id], o, flag))
         lines = ["", "  chemchat selfcheck", "",
                  f"{len(atoms):3d}{len(bonds):3d}  0  0  1  0  0  0  0  0999 V2000"]
@@ -198,8 +209,7 @@ def _frag_to_core(frag: ET.Element) -> tuple[str, dict[int, str], list[str]]:
         flag, swap = _WEDGE.get(b.get("Display", ""), (0, False))
         if swap:
             a_id, b_id = b_id, a_id
-        order = b.get("Order", "1")
-        o = 4 if order == "1.5" else int(float(order))
+        o = _parse_molblock_bond_order(b.get("Order"))
         bonds.append((idx[a_id], idx[b_id], o, flag))
 
     lines = [

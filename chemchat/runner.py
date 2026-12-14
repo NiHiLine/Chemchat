@@ -5,6 +5,7 @@
 from __future__ import annotations
 import datetime
 import pathlib
+import re
 import time
 from dataclasses import dataclass, field
 
@@ -1828,10 +1829,120 @@ class Runner:
                 return False
             return sum(1 for sp in st.species if not _is_placeholder_sp(sp)) >= 2
 
+        def _is_neutral_organic_part(smi: str) -> bool:
+            try:
+                from rdkit import Chem
+
+                m = Chem.MolFromSmiles(smi)
+                if m is None:
+                    return False
+                has_c = any(a.GetAtomicNum() == 6 for a in m.GetAtoms())
+                chg = sum(a.GetFormalCharge() for a in m.GetAtoms())
+                return has_c and chg == 0
+            except ImportError:
+                return bool(re.search(r"[Cc]", smi)) and not bool(re.search(r"[+-]\d*(?=\])", smi))
+
+        def _split_dot_species_parts(st: MechStageIR, sp: SpeciesIR) -> list[str] | None:
+            if st.kind != "species" or st.partial_bonds or _is_placeholder_sp(sp):
+                return None
+            raw_smi = (sp.smiles or "").strip()
+            if "." not in raw_smi:
+                return None
+            parts = [seg.strip() for seg in raw_smi.split(".") if seg.strip()]
+            if len(parts) < 2:
+                return None
+            try:
+                from rdkit import Chem
+
+                if any(Chem.MolFromSmiles(seg) is None for seg in parts):
+                    return None
+            except ImportError:
+                pass
+            has_atom_map = bool(re.search(r":\d+\]", raw_smi))
+            lbl_candidates = (sp.name or "", sp.label or "", st.label or "", st.sublabel or "")
+            has_plus_sep = any(re.search(r"\s\+\s", txt) for txt in lbl_candidates if txt)
+            has_neutral_org_single = len(st.species) == 1 and any(_is_neutral_organic_part(seg) for seg in parts)
+            if has_atom_map or has_plus_sep or has_neutral_org_single:
+                return parts
+            return None
+
+        effective_stages: list[MechStageIR] = []
+        for st in mech_ir.stages:
+            if st.kind != "species" or st.partial_bonds:
+                effective_stages.append(st)
+                continue
+            expanded_species: list[SpeciesIR] = []
+            old_to_new_indices: dict[int, list[int]] = {}
+            did_split = False
+            for sp_idx, sp in enumerate(st.species):
+                parts = _split_dot_species_parts(st, sp)
+                if not parts:
+                    old_to_new_indices[sp_idx] = [len(expanded_species)]
+                    expanded_species.append(sp)
+                    continue
+                did_split = True
+                raw_names: list[str] = []
+                for cand_txt in (sp.name, sp.label):
+                    cand_parts = [x.strip() for x in re.split(r"\s+\+\s+", (cand_txt or "").strip()) if x.strip()]
+                    if len(cand_parts) == len(parts):
+                        raw_names = cand_parts
+                        break
+                new_idxs: list[int] = []
+                for j, part_smi in enumerate(parts):
+                    part_name = raw_names[j] if raw_names else (f"{sp.name} ({j + 1})" if sp.name else "")
+                    new_idxs.append(len(expanded_species))
+                    expanded_species.append(
+                        SpeciesIR(
+                            name=part_name,
+                            smiles=part_smi,
+                            label="",
+                            sublabel="",
+                            placeholder=False,
+                        )
+                    )
+                old_to_new_indices[sp_idx] = new_idxs
+            if not did_split:
+                effective_stages.append(st)
+                continue
+            new_annotations: list[MechAnnotationIR] = []
+            for an in st.annotations:
+                target_idx: int | None = None
+                if an.atom_map > 0:
+                    am_pat = re.compile(rf":{an.atom_map}\]")
+                    for e_idx, esp in enumerate(expanded_species):
+                        if am_pat.search(esp.smiles or ""):
+                            target_idx = e_idx
+                            break
+                if target_idx is None:
+                    mapped = old_to_new_indices.get(an.species_index)
+                    target_idx = mapped[0] if mapped else 0
+                new_annotations.append(
+                    MechAnnotationIR(
+                        symbol=an.symbol,
+                        atom_map=an.atom_map,
+                        species_index=target_idx,
+                        position=an.position,
+                    )
+                )
+            effective_stages.append(
+                MechStageIR(
+                    id=st.id,
+                    kind=st.kind,
+                    species=expanded_species,
+                    label=st.label,
+                    sublabel=st.sublabel,
+                    partial_bonds=list(st.partial_bonds),
+                    annotations=new_annotations,
+                    bracket_charge=st.bracket_charge,
+                    show_formal_charges=st.show_formal_charges,
+                    show_radicals=st.show_radicals,
+                )
+            )
+
         # 收集所有普通物种，先批量离线/本地准备
         standard_items: list[tuple[SpeciesIR, tuple[str, str, bool, str]]] = []
         seen_std: set[tuple[str, str, bool, str]] = set()
-        for st in mech_ir.stages:
+        for st in effective_stages:
             merge_ts = _should_merge_ts_stage(st)
             is_res_stage = (st.kind == "resonance")
             for sp_idx, sp in enumerate(st.species):
@@ -1875,7 +1986,7 @@ class Runner:
         stage_specs: list[MechStageSpec] = []
         unit_to_sp: dict[int, tuple[SpeciesIR, str]] = {}
 
-        for st in mech_ir.stages:
+        for st in effective_stages:
             st_units: list[Unit] = []
             st_resolved_sps: list[SpeciesIR] = []
             if _should_merge_ts_stage(st):

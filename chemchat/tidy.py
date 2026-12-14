@@ -37,11 +37,17 @@ def rotate(points, angle: float):
     return [(cx + (x - cx) * c - (y - cy) * s, cy + (x - cx) * s + (y - cy) * c) for x, y in points]
 
 
-def label_half_width(a) -> float:
-    """估算（杂）原子标签的半宽（pt），用于包围盒与片段间距。a 需有 z/symbol/h/charge。"""
-    if a.z == 6 and not a.charge:
+def label_half_width(a, has_nbr: bool = True) -> float:
+    """估算（杂）原子标签的半宽（pt），用于包围盒与片段间距。a 需有 z/symbol/h/charge（可选 radical）。"""
+    rad = getattr(a, "radical", 0) or 0
+    if a.z == 6 and not a.charge and not rad and has_nbr:
         return 8.0
-    chars = len(a.symbol) + ((len(str(a.h)) + 1) if a.h > 1 else (1 if a.h == 1 else 0)) + (1 if a.charge else 0)
+    chars = (
+        len(a.symbol)
+        + ((len(str(a.h)) + 1) if a.h > 1 else (1 if a.h == 1 else 0))
+        + (1 if a.charge else 0)
+        + (1 if rad else 0)
+    )
     return max(8.0, 3.6 * chars + 3.0)
 
 
@@ -129,8 +135,9 @@ def separate_fragments(atoms, bonds, gap: float = 18.0) -> int:
     # 3. 常规水平排开
     info = []
     for c in comps:
-        x0 = min(atoms[i].x - label_half_width(atoms[i]) for i in c)
-        x1 = max(atoms[i].x + label_half_width(atoms[i]) for i in c)
+        has_nbr = len(c) > 1
+        x0 = min(atoms[i].x - label_half_width(atoms[i], has_nbr=has_nbr) for i in c)
+        x1 = max(atoms[i].x + label_half_width(atoms[i], has_nbr=has_nbr) for i in c)
         y0, y1 = min(atoms[i].y for i in c), max(atoms[i].y for i in c)
         info.append(dict(idx=c, x0=x0, x1=x1, cy=(y0 + y1) / 2, q=sum(atoms[i].charge for i in c)))
     pos = sorted((f for f in info if f["q"] > 0), key=lambda f: -len(f["idx"]))

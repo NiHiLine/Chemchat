@@ -34,10 +34,12 @@ from .model import Rect
 from .selfcheck import top_fragments
 from .style_apply import (
     _ensure_font_in_table,
+    _fmt,
     _shift_element,
     element_bbox,
     extract_xml_header,
     max_numeric_id,
+    parse_floats,
     serialize_cdxml,
 )
 
@@ -1611,6 +1613,95 @@ def _bbox_close(a: Rect | None, b_tuple: tuple[float, float, float, float]) -> b
     return False
 
 
+def _parse_pos_float(val: str | None) -> float | None:
+    if not val:
+        return None
+    try:
+        f = float(val.strip())
+        return f if f > 0.1 else None
+    except ValueError:
+        return None
+
+
+def _scale_element(el: ET.Element, cx: float, cy: float, scale: float) -> None:
+    """以 (cx, cy) 为中心按 scale 等比缩放元素内所有坐标，同时保持字号与符号半径不变。"""
+    if abs(scale - 1.0) < 1e-4:
+        return
+    parent_map = {child: parent for parent in el.iter() for child in parent}
+    node_deltas: dict[ET.Element, tuple[float, float]] = {}
+    for sub in el.iter():
+        if sub.tag == "n":
+            p = parse_floats(sub.get("p"), 2)
+            if p:
+                nx = cx + (p[0] - cx) * scale
+                ny = cy + (p[1] - cy) * scale
+                sub.set("p", f"{_fmt(nx)} {_fmt(ny)}")
+                node_deltas[sub] = (nx - p[0], ny - p[1])
+            continue
+        parent = parent_map.get(sub)
+        if sub.tag == "t" and parent is not None and parent.tag == "n" and parent in node_deltas:
+            dx_a, dy_a = node_deltas[parent]
+            p = parse_floats(sub.get("p"), 2)
+            if p:
+                sub.set("p", f"{_fmt(p[0] + dx_a)} {_fmt(p[1] + dy_a)}")
+            bb = parse_floats(sub.get("BoundingBox"), 4)
+            if bb:
+                sub.set(
+                    "BoundingBox",
+                    f"{_fmt(bb[0] + dx_a)} {_fmt(bb[1] + dy_a)} {_fmt(bb[2] + dx_a)} {_fmt(bb[3] + dy_a)}",
+                )
+            continue
+        if sub.tag == "graphic" and (sub.get("GraphicType") or "").strip() == "Symbol":
+            gbb = parse_floats(sub.get("BoundingBox"), 4)
+            if gbb:
+                new_gx = cx + (gbb[0] - cx) * scale
+                new_gy = cy + (gbb[1] - cy) * scale
+                vx, vy = gbb[2] - gbb[0], gbb[3] - gbb[1]
+                sub.set(
+                    "BoundingBox",
+                    f"{_fmt(new_gx)} {_fmt(new_gy)} {_fmt(new_gx + vx)} {_fmt(new_gy + vy)}",
+                )
+            continue
+        p = parse_floats(sub.get("p"), 2)
+        if p:
+            nx = cx + (p[0] - cx) * scale
+            ny = cy + (p[1] - cy) * scale
+            sub.set("p", f"{_fmt(nx)} {_fmt(ny)}")
+            if sub.tag == "t":
+                dx_t, dy_t = nx - p[0], ny - p[1]
+                bb = parse_floats(sub.get("BoundingBox"), 4)
+                if bb:
+                    sub.set(
+                        "BoundingBox",
+                        f"{_fmt(bb[0] + dx_t)} {_fmt(bb[1] + dy_t)} {_fmt(bb[2] + dx_t)} {_fmt(bb[3] + dy_t)}",
+                    )
+                continue
+        bb = parse_floats(sub.get("BoundingBox"), 4)
+        if bb and sub.tag != "page":
+            sub.set(
+                "BoundingBox",
+                f"{_fmt(cx + (bb[0] - cx) * scale)} {_fmt(cy + (bb[1] - cy) * scale)} "
+                f"{_fmt(cx + (bb[2] - cx) * scale)} {_fmt(cy + (bb[3] - cy) * scale)}",
+            )
+        if sub.tag == "arrow":
+            for attr in ("Head3D", "Tail3D", "Center3D", "MajorAxisEnd3D", "MinorAxisEnd3D"):
+                coords = parse_floats(sub.get(attr), 2)
+                if coords:
+                    rest = (sub.get(attr) or "").split()[2:]
+                    tail = (" " + " ".join(rest)) if rest else ""
+                    nx = cx + (coords[0] - cx) * scale
+                    ny = cy + (coords[1] - cy) * scale
+                    sub.set(attr, f"{_fmt(nx)} {_fmt(ny)}{tail}")
+        elif sub.tag == "curve":
+            cpts = parse_floats(sub.get("CurvePoints"), 4)
+            if cpts and len(cpts) % 2 == 0:
+                scaled_pts: list[str] = []
+                for k in range(0, len(cpts), 2):
+                    scaled_pts.append(_fmt(cx + (cpts[k] - cx) * scale))
+                    scaled_pts.append(_fmt(cy + (cpts[k + 1] - cy) * scale))
+                sub.set("CurvePoints", " ".join(scaled_pts))
+
+
 def replace_ir_block_in_cdxml(
     doc_cdxml: str,
     new_block_cdxml: str,
@@ -1691,6 +1782,25 @@ def replace_ir_block_in_cdxml(
         if bb is not None:
             new_bbox = bb if new_bbox is None else new_bbox.union(bb)
 
+    doc_bl = _parse_pos_float(doc_root.get("BondLength"))
+    new_bl = _parse_pos_float(new_root.get("BondLength"))
+    if (
+        doc_bl is not None
+        and new_bl is not None
+        and new_bbox is not None
+        and abs(doc_bl / new_bl - 1.0) > 1e-3
+    ):
+        scale = doc_bl / new_bl
+        if 0.25 <= scale <= 4.0:
+            scx, scy = new_bbox.cx, new_bbox.cy
+            for ch in new_children:
+                _scale_element(ch, scx, scy, scale)
+            new_bbox = None
+            for ch in new_children:
+                bb = element_bbox(ch)
+                if bb is not None:
+                    new_bbox = bb if new_bbox is None else new_bbox.union(bb)
+
     if old_bbox is not None and new_bbox is not None:
         dx = old_bbox.cx - new_bbox.cx
         dy = old_bbox.top - new_bbox.top
@@ -1739,6 +1849,10 @@ def replace_ir_block_in_cdxml(
                 sup = el.get("SupersededBy")
                 if sup in id_map:
                     el.set("SupersededBy", id_map[sup])
+            elif el.tag == "represent":
+                obj = el.get("object")
+                if obj in id_map:
+                    el.set("object", id_map[obj])
 
     # 在原位置原子替换旧节点
     page_list = list(doc_page)

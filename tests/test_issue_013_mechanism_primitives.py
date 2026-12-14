@@ -744,7 +744,7 @@ class TestMechanismPrimitivesAndLayouts(unittest.TestCase):
     def test_isolated_carbon_radical_explicit_label_tight_electron_and_selfcheck(self):
         import math
         from chemchat.driver.session import mechanism_checker
-        from chemchat.mechanism import _boxes_overlap, mechanism_drawn_units
+        from chemchat.mechanism import _boxes_overlap, _dist_to_rect, mechanism_drawn_units
         from chemchat.model import Rect
 
         u_rad = _mech_unit("[CH3]", "Methyl radical")
@@ -775,10 +775,14 @@ class TestMechanismPrimitivesAndLayouts(unittest.TestCase):
         self.assertEqual(rep.get("object"), c_node.get("id"))
 
         ax, ay = [float(v) for v in c_node.get("p").split()[:2]]
-        ox, oy = [float(v) for v in el_g.get("BoundingBox").split()[:2]]
-        self.assertLessEqual(math.hypot(ox - ax, oy - ay), 15.0, (ax, ay, ox, oy))
+        el_bb = [float(v) for v in el_g.get("BoundingBox").split()[:4]]
+        ox, oy = el_bb[0], el_bb[1]
+        self.assertGreaterEqual(el_bb[0] - el_bb[2], 6.0, el_bb)
+        self.assertGreater(ox, ax + 13.0, (ax, ay, ox, oy))
+        self.assertLess(oy, ay - 7.0, (ax, ay, ox, oy))
         ch3_actual = Rect(ax - 3.9, ay - 4.7, ax + 15.0, ay + 4.5)
-        self.assertFalse(_boxes_overlap(Rect(ox - 1.5, oy - 1.5, ox + 1.5, oy + 1.5), ch3_actual, pad=1.5))
+        self.assertLessEqual(_dist_to_rect(ox, oy, ch3_actual), 6.5, (ax, ay, ox, oy, ch3_actual))
+        self.assertFalse(_boxes_overlap(Rect(ox - 1.8, oy - 1.8, ox + 1.8, oy + 1.8), ch3_actual, pad=1.5))
 
         units = mechanism_drawn_units(scheme)
         checks = mechanism_checker(units, res.cdxml, 0)
@@ -852,6 +856,251 @@ class TestMechanismPrimitivesAndLayouts(unittest.TestCase):
         self.assertLessEqual(math.hypot(bgx - bax, bgy - bay), 14.5, (bax, bay, bgx, bgy))
         br_actual = Rect(bax - 3.4, bay - 4.5, bax + 6.7, bay + 4.0)
         self.assertFalse(_boxes_overlap(Rect(bgx - 2.7, bgy - 2.7, bgx + 2.7, bgy + 2.7), br_actual, pad=1.5))
+
+    def test_branched_continuation_stays_horizontal_on_same_lane(self):
+        u_sub = _mech_unit("CC(C)(C)Br", "t-BuBr")
+        u_ts1 = _mech_unit("[C+:1](C)(C)C.[Br-:2]", "TS-1", partial_bonds=[(1, 2, "breaking")])
+        u_int1 = _mech_unit("C[C+](C)C", "t-Bu+")
+        u_int2 = _mech_unit("CC(C)(C)[OH2+]", "t-BuOH2+")
+        u_p1 = _mech_unit("CC(C)(C)O", "t-BuOH")
+        u_p2 = _mech_unit("CC(=C)C", "Isobutene")
+        scheme = MechanismScheme(
+            stages=[
+                MechStageSpec(id="s1", kind="species", units=[u_sub], label="S1"),
+                MechStageSpec(id="ts1", kind="ts", units=[u_ts1], label="TS-1"),
+                MechStageSpec(id="int1", kind="species", units=[u_int1], label="INT-1"),
+                MechStageSpec(id="int2", kind="species", units=[u_int2], label="INT-2"),
+                MechStageSpec(id="p1", kind="species", units=[u_p1], label="P1"),
+                MechStageSpec(id="p2", kind="species", units=[u_p2], label="P2"),
+            ],
+            arrows=[
+                MechArrowSpec(from_stage="s1", to_stage="ts1", reagents_above=["H2O/EtOH"], conditions_below=["50 °C"]),
+                MechArrowSpec(from_stage="ts1", to_stage="int1"),
+                MechArrowSpec(from_stage="int1", to_stage="int2", reagents_above=["H2O"], conditions_below=["50 °C"], branch="upper"),
+                MechArrowSpec(from_stage="int2", to_stage="p1", reagents_above=["−H+"], conditions_below=["H2O, 50 °C"], branch="upper"),
+                MechArrowSpec(from_stage="int1", to_stage="p2", reagents_above=["H2O"], conditions_below=["−H+, E1"], branch="lower"),
+            ],
+            layout="branched",
+        )
+        res = plan_mechanism_layout(scheme, style="ACS 1996")
+        self.assertEqual(res.layout_mode, "branched")
+        from chemchat.mechanism import _assign_columns, _assign_lanes
+        col_m = _assign_columns(scheme.stages, scheme.arrows)
+        lane_m = _assign_lanes(scheme.stages, scheme.arrows, col_m)
+        self.assertEqual(lane_m["int2"], -1.0)
+        self.assertEqual(lane_m["p1"], -1.0)
+        root = ET.fromstring(extract_xml_header(res.cdxml)[1])
+        int2_cx = res.stage_boxes["int2"].cx
+        p1_cx = res.stage_boxes["p1"].cx
+        horiz_cont_arrows = [
+            ar for ar in root.iter("arrow")
+            if float(ar.get("Tail3D").split()[0]) > int2_cx and float(ar.get("Head3D").split()[0]) < p1_cx
+            and abs(float(ar.get("Head3D").split()[1]) - float(ar.get("Tail3D").split()[1])) <= 0.5
+        ]
+        self.assertEqual(len(horiz_cont_arrows), 1)
+        frags = list(root.iter("fragment"))
+        int2_box = res.stage_boxes["int2"]
+        p1_box = res.stage_boxes["p1"]
+
+        def _closest_frag(box):
+            return min(
+                frags,
+                key=lambda f: (
+                    (sum(float(n.get("p").split()[0]) for n in f.findall("n")) / len(f.findall("n")) - box.cx) ** 2
+                    + (sum(float(n.get("p").split()[1]) for n in f.findall("n")) / len(f.findall("n")) - box.cy) ** 2
+                ),
+            )
+
+        int2_frag = _closest_frag(int2_box)
+        p1_frag = _closest_frag(p1_box)
+        int2_y_vals = [float(n.get("p").split()[1]) for n in int2_frag.findall("n")]
+        p1_y_vals = [float(n.get("p").split()[1]) for n in p1_frag.findall("n")]
+        self.assertAlmostEqual((min(int2_y_vals) + max(int2_y_vals)) / 2.0, (min(p1_y_vals) + max(p1_y_vals)) / 2.0, delta=0.5)
+        assert_valid_layout_cdxml(self, res.cdxml, style="ACS 1996", expected_tags=(MECH_TAG_NAME,))
+
+    def test_diagonal_branch_arrow_condition_text_zero_intersection_with_shaft(self):
+        from chemchat.labels import seg_hits
+        from chemchat.tidy import text_width
+
+        u_int1 = _mech_unit("C[C+](C)C", "t-Bu+")
+        u_int2 = _mech_unit("CC(C)(C)[OH2+]", "t-BuOH2+")
+        u_p1 = _mech_unit("CC(C)(C)O", "t-BuOH")
+        u_p2 = _mech_unit("CC(=C)C", "Isobutene")
+        scheme = MechanismScheme(
+            stages=[
+                MechStageSpec(id="int1", kind="species", units=[u_int1], label="INT-1"),
+                MechStageSpec(id="int2", kind="species", units=[u_int2], label="INT-2"),
+                MechStageSpec(id="p1", kind="species", units=[u_p1], label="P1"),
+                MechStageSpec(id="p2", kind="species", units=[u_p2], label="P2"),
+            ],
+            arrows=[
+                MechArrowSpec(from_stage="int1", to_stage="int2", reagents_above=["H2O"], conditions_below=["H2O, 50 °C"], branch="upper"),
+                MechArrowSpec(from_stage="int2", to_stage="p1", reagents_above=["−H+"], conditions_below=["H2O, 50 °C"], branch="upper"),
+                MechArrowSpec(from_stage="int1", to_stage="p2", reagents_above=["H2O"], conditions_below=["−H+, E1"], branch="lower"),
+            ],
+            layout="branched",
+        )
+        for style_name in ("ACS 1996", "RSC", "Wiley"):
+            res = plan_mechanism_layout(scheme, style=style_name)
+            root = ET.fromstring(extract_xml_header(res.cdxml)[1])
+            diag_arrows = []
+            for ar in root.iter("arrow"):
+                tx, ty = [float(v) for v in ar.get("Tail3D").split()[:2]]
+                hx, hy = [float(v) for v in ar.get("Head3D").split()[:2]]
+                if abs(hy - ty) > 2.0:
+                    diag_arrows.append((tx, ty, hx, hy))
+            self.assertEqual(len(diag_arrows), 2)
+
+            cond_texts = []
+            stage_labels = {"INT-1", "INT-2", "P1", "P2"}
+            for t in root.iter("t"):
+                if any(ot.get("Name") == MECH_TAG_NAME for ot in t.findall("objecttag")):
+                    continue
+                txt = "".join(t.itertext()).strip()
+                if not txt or txt in stage_labels:
+                    continue
+                px, py = [float(v) for v in t.get("p").split()[:2]]
+                cfs = max(float(s.get("size") or 9.0) for s in t.findall("s"))
+                lw = text_width(txt, cfs)
+                just = (t.get("Justification") or "Center").strip()
+                if just == "Right":
+                    rect = (px - lw, px, py - cfs, py + 2.0)
+                elif just == "Left":
+                    rect = (px, px + lw, py - cfs, py + 2.0)
+                else:
+                    rect = (px - lw / 2.0, px + lw / 2.0, py - cfs, py + 2.0)
+                cond_texts.append((txt, px, py, just, rect))
+
+            self.assertGreaterEqual(len(cond_texts), 4)
+            for tx, ty, hx, hy in diag_arrows:
+                for txt, _, _, just, (x0, x1, y0, y1) in cond_texts:
+                    padded = (x0 - 1.5, x1 + 1.5, y0 - 1.5, y1 + 1.5)
+                    self.assertFalse(
+                        seg_hits((tx, ty), (hx, hy), padded),
+                        f"{style_name}: diagonal arrow {(tx, ty)}->{(hx, hy)} hits '{txt}' ({just}) rect={padded}",
+                    )
+            assert_valid_layout_cdxml(self, res.cdxml, style=style_name, expected_tags=(MECH_TAG_NAME,))
+
+    def test_untitled_methyl_radical_arrow_clearance_from_ch3_right_edge(self):
+        u_rad = _mech_unit("[CH3]", "CH3")
+        u_r1 = _mech_unit("CC(=O)[O-]", "Acetate 1")
+        u_r2 = _mech_unit("CC([O-])=O", "Acetate 2")
+        scheme = MechanismScheme(
+            stages=[
+                MechStageSpec(id="rad", kind="species", units=[u_rad], label="", sublabel=""),
+                MechStageSpec(id="res", kind="resonance", units=[u_r1, u_r2], bracket_charge="-"),
+            ],
+            arrows=[MechArrowSpec(from_stage="rad", to_stage="res")],
+        )
+        for style_name in ("ACS 1996", "RSC"):
+            res = plan_mechanism_layout(scheme, style=style_name, native_labels=True)
+            root = ET.fromstring(extract_xml_header(res.cdxml)[1])
+            rad_frag = next(
+                f for f in root.iter("fragment")
+                if any(ot.get("Name") == MECH_TAG_NAME and ot.get("Value") == "radical_fragment" for ot in f.findall("objecttag"))
+            )
+            c_node = rad_frag.find("n")
+            ax = float(c_node.get("p").split()[0])
+            ch3_right_actual = ax + 15.0
+            rxn_arrow = next(
+                ar for ar in root.iter("arrow")
+                if not any(ot.get("Name") == MECH_TAG_NAME and ot.get("Value") == "resonance_arrow" for ot in ar.findall("objecttag"))
+            )
+            tail_x = float(rxn_arrow.get("Tail3D").split()[0])
+            self.assertGreaterEqual(tail_x - ch3_right_actual, 8.0, (style_name, ax, ch3_right_actual, tail_x))
+            assert_valid_layout_cdxml(self, res.cdxml, style=style_name, expected_tags=(MECH_TAG_NAME,))
+
+    def test_ts_zero_valence_partial_bond_bare_tbu_cation_and_4coord_ts_delta_clearance(self):
+        import math
+        from chemchat.driver.session import mechanism_checker
+        from chemchat.labels import seg_hits
+        from chemchat.mechanism import mechanism_drawn_units
+        from chemchat.tidy import text_width
+
+        # 1. TS 虚线部分键使用零共价价态 Order="hydrogen"，selfcheck 与 linter 均通过
+        u_sn2_ts = _mech_unit(
+            "[OH-:1].[CH3:2][Br:3]",
+            "SN2 TS",
+            partial_bonds=[(1, 2, "forming"), (2, 3, "breaking")],
+        )
+        sn2_sc = MechanismScheme(stages=[MechStageSpec(id="ts1", kind="ts", units=[u_sn2_ts], bracket_charge="-")])
+        sn2_xml = plan_mechanism_layout(sn2_sc, style="ACS 1996", native_labels=True).cdxml
+        sn2_root = ET.fromstring(extract_xml_header(sn2_xml)[1])
+        dash_bonds = [b for b in sn2_root.iter("b") if b.get("Display") == "Dash"]
+        self.assertEqual(len(dash_bonds), 2)
+        self.assertTrue(all(b.get("Order") in ("hydrogen", "dative", "ionic") for b in dash_bonds))
+        self.assertTrue(all(b.get("IgnoreWarnings") == "yes" for b in dash_bonds))
+        self.assertEqual([c["status"] for c in mechanism_checker(mechanism_drawn_units(sn2_sc), sn2_xml, 0)], ["ok"])
+        assert_valid_layout_cdxml(self, sn2_xml, style="ACS 1996", expected_tags=(MECH_TAG_NAME,))
+
+        # 2. 裸 t-Bu+ 碳正离子不返回虚拟 C 标签框，CirclePlus 紧密贴合碳中心 (<= 10.0pt)
+        u_tbu_cat = _mech_unit("C[C+](C)C", "t-Bu+")
+        cat_sc = MechanismScheme(stages=[MechStageSpec(id="cat", kind="species", units=[u_tbu_cat])])
+        cat_xml = plan_mechanism_layout(cat_sc, style="ACS 1996", native_labels=True).cdxml
+        cat_root = ET.fromstring(extract_xml_header(cat_xml)[1])
+        cat_c = next(n for n in cat_root.iter("n") if n.get("Charge") == "1")
+        self.assertIsNone(cat_c.find("t"))
+        cat_cp = next(
+            g for g in cat_root.iter("graphic")
+            if g.get("GraphicType") == "Symbol" and g.get("SymbolType") == "CirclePlus"
+        )
+        self.assertEqual(cat_cp.find("represent").get("object"), cat_c.get("id"))
+        cx, cy = [float(v) for v in cat_c.get("p").split()[:2]]
+        gx, gy = [float(v) for v in cat_cp.get("BoundingBox").split()[:2]]
+        self.assertLessEqual(math.hypot(gx - cx, gy - cy), 10.0, (cx, cy, gx, gy))
+
+        # 3. 4 配位 t-Bu---Br TS 中心碳的 δ+ 沿空隙中分线摆放，不压任何邻键（单 δ+ 与 ⊕+δ+ 双场景）
+        u_tbu_ts = _mech_unit(
+            "[C+:1](C)(C)C.[Br-:2]",
+            "t-BuBr TS",
+            partial_bonds=[(1, 2, "breaking")],
+        )
+        for show_chg in (False, True):
+            ts_sc = MechanismScheme(
+                stages=[
+                    MechStageSpec(
+                        id="ts1",
+                        kind="ts",
+                        units=[u_tbu_ts],
+                        show_formal_charges=show_chg,
+                        annotations=[
+                            MechAnnotationSpec(symbol="delta_plus", atom_map=1),
+                            MechAnnotationSpec(symbol="delta_minus", atom_map=2),
+                        ],
+                    )
+                ]
+            )
+            ts_xml = plan_mechanism_layout(ts_sc, style="ACS 1996", native_labels=True).cdxml
+            ts_root = ET.fromstring(extract_xml_header(ts_xml)[1])
+            ts_frag = next(f for f in ts_root.iter("fragment"))
+            nodes_by_id = {n.get("id"): n for n in ts_frag.findall("n") if n.get("id")}
+            deg = {nid: 0 for nid in nodes_by_id}
+            nbr_ids = {nid: [] for nid in nodes_by_id}
+            for b in ts_frag.findall("b"):
+                ba, be = b.get("B"), b.get("E")
+                if ba in deg and be in deg:
+                    deg[ba] += 1
+                    deg[be] += 1
+                    nbr_ids[ba].append(be)
+                    nbr_ids[be].append(ba)
+            center_id = max(deg, key=lambda nid: deg[nid])
+            self.assertEqual(deg[center_id], 4)
+            tcx, tcy = [float(v) for v in nodes_by_id[center_id].get("p").split()[:2]]
+            delta_p = next(
+                t for t in ts_root.iter("t")
+                if any(ot.get("Name") == MECH_TAG_NAME and ot.get("Value") == "delta:delta_plus" for ot in t.findall("objecttag"))
+            )
+            dx, dy = [float(v) for v in delta_p.get("p").split()[:2]]
+            d_ang = math.degrees(math.atan2(dy - tcy, dx - tcx))
+            dw = text_width("δ+", 9.0)
+            d_rect = (dx - dw / 2.0, dx + dw / 2.0, dy - 9.0, dy + 2.0)
+            for nbid in nbr_ids[center_id]:
+                nbx, nby = [float(v) for v in nodes_by_id[nbid].get("p").split()[:2]]
+                b_ang = math.degrees(math.atan2(nby - tcy, nbx - tcx))
+                diff = abs((d_ang - b_ang + 180.0) % 360.0 - 180.0)
+                self.assertGreaterEqual(diff, 28.0, (show_chg, d_ang, b_ang, diff))
+                self.assertFalse(seg_hits((tcx, tcy), (nbx, nby), d_rect), (show_chg, (tcx, tcy), (nbx, nby), d_rect))
+            assert_valid_layout_cdxml(self, ts_xml, style="ACS 1996", expected_tags=(MECH_TAG_NAME,))
 
 
 class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
@@ -1148,6 +1397,187 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
         self.assertTrue(all(pb.get("species_index", 0) == 0 for pb in ts_stage["partial_bonds"]))
         self.assertTrue(all(an.get("species_index", 0) == 0 for an in ts_stage["annotations"]))
         assert_valid_layout_cdxml(self, exported, style="ACS 1996", expected_tags=(MECH_TAG_NAME,))
+
+    def test_replace_ir_block_remaps_represent_and_scales_mismatched_bond_length(self):
+        import math
+        from chemchat.memory import replace_ir_block_in_cdxml, tag_cdxml_entities
+        from chemchat.style_apply import element_bbox, parse_floats
+
+        u_bystander = Unit(chain(4, "Bystander"), smiles="CCCC")
+        from chemchat.driver.payload import unit_cdxml
+        from chemchat.placement import pack_grid
+
+        bystander_xml = unit_cdxml(pack_grid([u_bystander.mol], 1, page_w=540, page_h=720).placed[0])
+        app = FakeApp(preload_cdxml=bystander_xml)
+
+        init_plan = self._make_mech_plan(title="SN2 v1")
+        with tempfile.TemporaryDirectory() as td:
+            runner = Runner(
+                {"out_dir": td, "confidential_mode": True, "style": "ACS 1996"},
+                port_factory=lambda: make_fake_port(app),
+                plan_fn=lambda req, k, m, **kw: {"text": "", "plan": init_plan},
+            )
+            r1 = runner.run("画 SN2", "")
+            self.assertTrue(r1.ok)
+
+        doc_cdxml = app.docs[0]._export()
+        doc_root_orig = ET.fromstring(extract_xml_header(doc_cdxml)[1])
+        self.assertAlmostEqual(float(doc_root_orig.get("BondLength")), 14.4, delta=0.05)
+
+        def _rsc_unit(smi: str, nm: str, *, partial_bonds=None) -> Unit:
+            dep = depict_mechanism_smiles(smi, partial_bonds=partial_bonds, name=nm, bond_length=18.0)
+            return Unit(dep.mol2d, smiles=smi, source="test", query=nm)
+
+        u_rad = _rsc_unit("[CH3]", "Methyl radical")
+        u_cat = _rsc_unit("C[C+](C)C", "t-Bu+")
+        u_ts = _rsc_unit("[OH-:1].[CH3:2][Br:3]", "TS", partial_bonds=[(1, 2, "forming"), (2, 3, "breaking")])
+        rsc_scheme = MechanismScheme(
+            stages=[
+                MechStageSpec(id="s1", kind="species", units=[u_rad, u_cat], label="Rad + Cat"),
+                MechStageSpec(id="ts1", kind="ts", units=[u_ts], label="TS-1", bracket_charge="-"),
+            ],
+            arrows=[MechArrowSpec(from_stage="s1", to_stage="ts1")],
+        )
+        rsc_block = tag_cdxml_entities(
+            plan_mechanism_layout(rsc_scheme, style="RSC", native_labels=True).cdxml,
+            ir_uid="ir-1",
+            kind="mechanism",
+        )
+        rsc_root = ET.fromstring(extract_xml_header(rsc_block)[1])
+        self.assertAlmostEqual(float(rsc_root.get("BondLength")), 18.0, delta=0.05)
+
+        rep = replace_ir_block_in_cdxml(doc_cdxml, rsc_block, target_ir_uid="ir-1")
+        self.assertTrue(rep.replaced)
+        out_root = ET.fromstring(extract_xml_header(rep.cdxml)[1])
+        out_page = out_root.find("page")
+        top_groups = [c for c in out_page if c.tag == "group"]
+        self.assertEqual(len(top_groups), 2)
+
+        def _cov_bond_lens(el: ET.Element) -> list[float]:
+            pos = {n.get("id"): parse_floats(n.get("p"), 2) for n in el.iter("n") if n.get("id")}
+            lens = []
+            for b in el.iter("b"):
+                if b.get("Display") == "Dash":
+                    continue
+                pa, pb = pos.get(b.get("B") or ""), pos.get(b.get("E") or "")
+                if pa and pb:
+                    lens.append(math.hypot(pb[0] - pa[0], pb[1] - pa[1]))
+            return lens
+
+        bystander_grp, replaced_grp = top_groups[0], top_groups[1]
+        for bl in _cov_bond_lens(bystander_grp):
+            self.assertAlmostEqual(bl, 14.4, delta=0.1)
+        rep_lens = _cov_bond_lens(replaced_grp)
+        self.assertTrue(rep_lens)
+        for bl in rep_lens:
+            self.assertAlmostEqual(bl, 14.4, delta=0.25)
+
+        # 字号保持不变（未随坐标 0.8x 缩小）
+        for s in replaced_grp.iter("s"):
+            sz = float(s.get("size") or "10")
+            self.assertGreaterEqual(sz, 9.0)
+
+        # 所有 <represent object="..."/> 必须指向替换后同一 fragment 内的真实 <n id="..."/>
+        node_ids_in_grp = {n.get("id") for n in replaced_grp.iter("n") if n.get("id")}
+        reps_in_grp = list(replaced_grp.iter("represent"))
+        self.assertGreaterEqual(len(reps_in_grp), 3)
+        for frag in replaced_grp.iter("fragment"):
+            f_nodes = {n.get("id") for n in frag.findall("n") if n.get("id")}
+            for r_el in frag.iter("represent"):
+                self.assertIn(r_el.get("object"), f_nodes)
+        self.assertTrue(all(r_el.get("object") in node_ids_in_grp for r_el in reps_in_grp))
+        self.assertIsNotNone(element_bbox(replaced_grp))
+
+    def test_runner_auto_splits_dot_separated_species_stage_with_plus_and_annotations(self):
+        # 1. 单条 dot 分隔反应物/产物物种应自动拆分为多 Unit 并绘制 "+" 号及正确路由 δ+/δ-
+        app = FakeApp()
+        dot_plan = {
+            "action": "draw_mechanism",
+            "draw_mechanism": {
+                "stages": [
+                    {
+                        "id": "s1",
+                        "kind": "species",
+                        "label": "Reactants",
+                        "species": [{"name": "OH- + CH3Br", "smiles": "[OH-:1].[CH3:2][Br:3]"}],
+                        "annotations": [
+                            {"symbol": "delta_minus", "atom_map": 1, "species_index": 0},
+                            {"symbol": "delta_plus", "atom_map": 2, "species_index": 0},
+                            {"symbol": "delta_minus", "atom_map": 3, "species_index": 0},
+                        ],
+                    },
+                    {
+                        "id": "ts1",
+                        "kind": "ts",
+                        "label": "TS-1",
+                        "bracket_charge": "-",
+                        "species": [{"name": "SN2 TS", "smiles": "[OH-:1].[CH3:2][Br:3]"}],
+                        "partial_bonds": [[1, 2, "forming"], [2, 3, "breaking"]],
+                    },
+                    {
+                        "id": "s2",
+                        "kind": "species",
+                        "label": "Products",
+                        "species": [{"name": "CH3OH + Br-", "smiles": "[CH3:2][OH:1].[Br-:3]"}],
+                    },
+                ],
+                "arrows": [
+                    {"from_stage": "s1", "to_stage": "ts1"},
+                    {"from_stage": "ts1", "to_stage": "s2"},
+                ],
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            runner = Runner(
+                {"out_dir": td, "confidential_mode": True},
+                port_factory=lambda: make_fake_port(app),
+                plan_fn=lambda req, k, m, **kw: {"text": "", "plan": dot_plan},
+            )
+            res = runner.run("画 SN2 机理", "")
+            self.assertTrue(res.ok, res.summary)
+            self.assertEqual(res.checked, 5)
+            self.assertEqual(res.checks_ok, 5)
+
+        exported = app.docs[0]._export()
+        root = ET.fromstring(extract_xml_header(exported)[1])
+        self.assertEqual(len(list(root.iter("fragment"))), 5)
+        plus_texts = [t for t in root.iter("t") if "".join(t.itertext()).strip() == "+"]
+        self.assertEqual(len(plus_texts), 2)
+        delta_tags = [
+            ot for t in root.iter("t")
+            for ot in t.findall("objecttag")
+            if ot.get("Name") == MECH_TAG_NAME and (ot.get("Value") or "").startswith("delta:")
+        ]
+        self.assertEqual(len(delta_tags), 3)
+        assert_valid_layout_cdxml(self, exported, style="ACS 1996", expected_tags=(MECH_TAG_NAME,))
+
+        # 2. 防误拆守卫：无机盐 [Na+].[OH-] 与有机盐离子对 CC(=O)[O-].[Na+] 不得被拆出 "+" 号
+        for salt_name, salt_smi in (("NaOH", "[Na+].[OH-]"), ("NaOAc", "CC(=O)[O-].[Na+]")):
+            app_s = FakeApp()
+            salt_plan = {
+                "action": "draw_mechanism",
+                "draw_mechanism": {
+                    "stages": [
+                        {
+                            "id": "s1",
+                            "kind": "species",
+                            "label": salt_name,
+                            "species": [{"name": salt_name, "smiles": salt_smi}],
+                        }
+                    ]
+                },
+            }
+            with tempfile.TemporaryDirectory() as td:
+                runner_s = Runner(
+                    {"out_dir": td, "confidential_mode": True},
+                    port_factory=lambda: make_fake_port(app_s),
+                    plan_fn=lambda req, k, m, **kw: {"text": "", "plan": salt_plan},
+                )
+                rs = runner_s.run(f"画 {salt_name}", "")
+                self.assertTrue(rs.ok, rs.summary)
+            s_root = ET.fromstring(extract_xml_header(app_s.docs[0]._export())[1])
+            self.assertEqual(len(list(s_root.iter("fragment"))), 1)
+            self.assertEqual([t for t in s_root.iter("t") if "".join(t.itertext()).strip() == "+"], [])
 
     def test_resonance_runner_aligns_skeleton_and_differentiates_contributors(self):
         import math

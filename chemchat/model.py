@@ -42,11 +42,16 @@ class Mol2D:
         """包围盒；x 方向按（杂）原子标签的估算宽度外扩，y 方向固定外扩 8pt。"""
         pad = 8.0
         import math
-        valid = [a for a in self.atoms if not (math.isnan(a.x) or math.isnan(a.y))]
+        valid = [(i, a) for i, a in enumerate(self.atoms) if not (math.isnan(a.x) or math.isnan(a.y))]
         if not valid:
             return (-12.0, -pad, 12.0, pad)
-        return (min(a.x - label_half_width(a) for a in valid), min(a.y for a in valid) - pad,
-                max(a.x + label_half_width(a) for a in valid), max(a.y for a in valid) + pad)
+        bonded = {idx for b in self.bonds for idx in (b.a, b.b)}
+        return (
+            min(a.x - label_half_width(a, has_nbr=(i in bonded)) for i, a in valid),
+            min(a.y for _, a in valid) - pad,
+            max(a.x + label_half_width(a, has_nbr=(i in bonded)) for i, a in valid),
+            max(a.y for _, a in valid) + pad,
+        )
 
 
 @dataclass

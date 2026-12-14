@@ -3,7 +3,7 @@
 提供：
   - 过渡态自适应方括号 `[ ... ]‡`（CDXML `<graphic GraphicType="Bracket" BracketType="SquarePair">`）
   - 共振结构 `[ A ↔ B ]`（多贡献式 + 共振双箭头 + 自适应方括号）
-  - 虚线部分成键 / 断键（`<b Order="1" Display="Dash">` + `ChemChat_Mech` 标签）
+  - 虚线部分成键 / 断键（`<b Order="hydrogen" Display="Dash">` + `ChemChat_Mech` 标签）
   - 形式电荷圆圈 `⊕`/`⊖`、偶极 `δ+`/`δ-`、自由基点 `•`、过渡态角标 `‡`（统一复用 `chemchat.richtext` 原语）
   - 线性自动折行与分支多步基元机理拓扑排版（单顶层 `<group>` 原子化 `full_cdxml` 输出）
   - 全原语统一挂载 `<objecttag Name="ChemChat_Mech" Value="..."/>`，供 `linter.py` 与 `style_apply.py` 精准豁免
@@ -198,6 +198,9 @@ def _atom_label_box(
 ) -> Rect | None:
     if not needs_label(a, has_nbr):
         return None
+    if a.z == 6 and has_nbr and a.charge != 0:
+        # 已成键带电荷裸碳（如 t-Bu+、Et+）不渲染文字标签，返回 None 避免将 ⊕/⊖ 外推过远触发 ChemDraw 断联警告
+        return None
     sym = a.symbol or (_SYMBOLS[a.z - 1] if 1 <= a.z <= len(_SYMBOLS) else "X")
     h = fs * 0.95
     half = fs * 0.36
@@ -353,6 +356,64 @@ def _rotate_vec(ux: float, uy: float, deg: float) -> tuple[float, float]:
     return (ux * c - uy * s, ux * s + uy * c)
 
 
+def _angular_gap_bisectors(nbr_dirs: list[tuple[float, float]]) -> list[tuple[float, float, float]]:
+    """扫描原子所有邻居键方向之间的角度空隙，按角跨度从大到小返回 (span, ux, uy)。"""
+    if not nbr_dirs:
+        return []
+    angles = sorted(math.atan2(ny, nx) for nx, ny in nbr_dirs)
+    gaps: list[tuple[float, float, float]] = []
+    n = len(angles)
+    for i in range(n):
+        a0 = angles[i]
+        a1 = angles[i + 1] if i + 1 < n else (angles[0] + 2.0 * math.pi)
+        span = a1 - a0
+        if span < 1e-4:
+            continue
+        mid = a0 + span / 2.0
+        gaps.append((span, math.cos(mid), math.sin(mid)))
+    gaps.sort(key=lambda g: (-round(g[0], 3), 0 if g[2] <= 0.15 else 1, -g[1]))
+    return gaps
+
+
+def _pick_gap_dirs(
+    nbr_dirs: list[tuple[float, float]],
+    count: int,
+    used_dirs: list[tuple[float, float]] | tuple[tuple[float, float], ...] = (),
+) -> list[tuple[float, float]]:
+    """从邻居键角空隙中选取 count 个互不挤压且避开已有方向的单位外推方向。"""
+    gaps = _angular_gap_bisectors(nbr_dirs)
+    if not gaps:
+        return [(0.78, -0.62)] * count
+    picked: list[tuple[float, float]] = []
+    taken = list(used_dirs)
+    for _, gx, gy in gaps:
+        if all(gx * tx + gy * ty < 0.72 for tx, ty in taken):
+            picked.append((gx, gy))
+            taken.append((gx, gy))
+            if len(picked) >= count:
+                return picked
+    widest_span, _, _ = gaps[0]
+    widest_mid = math.atan2(gaps[0][2], gaps[0][1])
+    sub_k = 1
+    while len(picked) < count and sub_k <= 6:
+        step = widest_span / (2.0 * (sub_k + 1))
+        for sign in (1.0, -1.0):
+            ang = widest_mid + sign * sub_k * step
+            cand = (math.cos(ang), math.sin(ang))
+            if all(cand[0] * tx + cand[1] * ty < 0.85 for tx, ty in taken):
+                picked.append(cand)
+                taken.append(cand)
+                if len(picked) >= count:
+                    return picked
+        sub_k += 1
+    idx = 0
+    while len(picked) < count:
+        _, gx, gy = gaps[idx % len(gaps)]
+        picked.append((gx, gy))
+        idx += 1
+    return picked
+
+
 def _overlay_directions(
     mol: Mol2D,
     idx: int,
@@ -361,7 +422,7 @@ def _overlay_directions(
     lbl_box: Rect | None,
     fs: float,
 ) -> list[tuple[float, float]]:
-    """为同一原子的叠加原语分配外推方向，防止 δ± 与 ⊕/⊖/• 旋转后压低进入水平标签带。"""
+    """为同一原子的叠加原语分配外推方向，防止 δ± 与 ⊕/⊖/• 旋转后压低进入水平标签带或压到邻键。"""
     ux, uy = _open_direction(mol, idx, ovs[0][1])
     a = mol.atoms[idx]
     nbr_dirs: list[tuple[float, float]] = []
@@ -392,13 +453,23 @@ def _overlay_directions(
             d_idx = 1 - c_idx
             dirs: list[tuple[float, float]] = [(0.0, 0.0), (0.0, 0.0)]
             if not has_nbr:
-                wide_iso_charge = (
-                    ovs[c_idx][0] in ("plus_circle", "minus_circle")
+                wide_iso = (
+                    ovs[c_idx][0] in ("plus_circle", "minus_circle", "radical")
                     and lbl_box is not None
                     and lbl_box.width > fs * 1.3
                 )
-                dirs[c_idx] = (0.82, -0.57) if wide_iso_charge else (0.78, -0.62)
+                if wide_iso and ovs[c_idx][0] == "radical":
+                    dirs[c_idx] = (0.88, -0.475)
+                elif wide_iso:
+                    dirs[c_idx] = (0.82, -0.57)
+                else:
+                    dirs[c_idx] = (0.78, -0.62)
                 dirs[d_idx] = (0.0, -1.0)
+                return dirs
+            if len(nbr_dirs) >= 3:
+                gap_dirs = _pick_gap_dirs(nbr_dirs, 2)
+                dirs[d_idx] = gap_dirs[0]
+                dirs[c_idx] = gap_dirs[1]
                 return dirs
             pref_c = (0.78, -0.62) if ux >= -0.2 else (-0.78, -0.62)
             c_dir = pref_c if _dir_clear(*pref_c) else _lift_from_horiz(ux, uy, 0.62)
@@ -422,19 +493,38 @@ def _overlay_directions(
                     d_dir = cand
                     break
             if d_dir is None:
-                d_dir = _rotate_vec(c_dir[0], c_dir[1], -50.0 if ux >= 0 else 50.0)
+                g_fb = _pick_gap_dirs(nbr_dirs, 1, used_dirs=[c_dir])
+                d_dir = g_fb[0] if g_fb else _rotate_vec(c_dir[0], c_dir[1], -50.0 if ux >= 0 else 50.0)
             dirs[c_idx] = c_dir
             dirs[d_idx] = d_dir
             return dirs
+
+    auto_dir_map: dict[int, tuple[float, float]] = {}
+    if len(nbr_dirs) >= 3:
+        explicit_dirs = [_open_direction(mol, idx, ph) for _, ph in ovs if ph != "auto"]
+        auto_indices = [k for k, (_, ph) in enumerate(ovs) if ph == "auto"]
+        if auto_indices:
+            auto_order = sorted(auto_indices, key=lambda k: (0 if ovs[k][0] in delta_syms else 1, k))
+            gap_dirs = _pick_gap_dirs(nbr_dirs, len(auto_order), used_dirs=explicit_dirs)
+            auto_dir_map = {k: d for k, d in zip(auto_order, gap_dirs)}
 
     out: list[tuple[float, float]] = []
     m = len(ovs)
     for k, (sym, pos_hint) in enumerate(ovs):
         if pos_hint != "auto":
             dux, duy = _open_direction(mol, idx, pos_hint)
+        elif k in auto_dir_map:
+            dux, duy = auto_dir_map[k]
         elif m > 1:
             spread = (k - (m - 1) / 2.0) * 38.0
             dux, duy = _rotate_vec(ux, uy, spread)
+        elif (
+            not has_nbr
+            and sym == "radical"
+            and lbl_box is not None
+            and lbl_box.width > fs * 1.3
+        ):
+            dux, duy = (0.88, -0.475)
         elif (
             not has_nbr
             and sym in ("plus_circle", "minus_circle")
@@ -445,10 +535,13 @@ def _overlay_directions(
         else:
             dux, duy = ux, uy
         if pos_hint == "auto" and has_nbr and sym in charge_syms and lbl_box is not None:
+            lifted = None
             if lbl_box.width > fs * 1.1 and abs(duy) < 0.72:
-                dux, duy = _lift_from_horiz(dux, duy, 0.72)
+                lifted = _lift_from_horiz(dux, duy, 0.72)
             elif lbl_box.width > fs * 0.9 and abs(duy) < 0.55:
-                dux, duy = _lift_from_horiz(dux, duy, 0.62)
+                lifted = _lift_from_horiz(dux, duy, 0.62)
+            if lifted is not None and (len(nbr_dirs) <= 2 or _dir_clear(*lifted)):
+                dux, duy = lifted
         out.append((dux, duy))
     return out
 
@@ -523,6 +616,13 @@ def _mech_fragment(
     labels = compute_labels(mol, fs)
     x0, y0, x1, y1 = mol.bbox()
     frag_bbox = Rect(x0 + dx, y0 + dy, x1 + dx, y1 + dy)
+    atom_label_boxes: dict[int, Rect | None] = {}
+    for i, a in enumerate(mol.atoms):
+        ax, ay = a.x + dx, a.y + dy
+        lb = _atom_label_box(ax, ay, a, has_nbrs[i], labels.get(i), fs, native_labels=native_labels)
+        atom_label_boxes[i] = lb
+        if lb is not None:
+            frag_bbox = frag_bbox.union(lb)
     has_partial = any(b.partial for b in mol.bonds)
 
     frag_tag = ""
@@ -626,7 +726,7 @@ def _mech_fragment(
             pb_tag = _mech_tag(next(ids), f"partial_bond:{b.partial}")
             parts.append(
                 f'<b id="{next(ids)}" B="{atom_id[b.a]}" E="{atom_id[b.b]}" '
-                f'Order="1" Display="Dash" IgnoreWarnings="yes">{pb_tag}</b>'
+                f'Order="hydrogen" Display="Dash" IgnoreWarnings="yes">{pb_tag}</b>'
             )
         else:
             disp = {"wedge": ' Display="WedgeBegin"', "hash": ' Display="WedgedHashBegin"'}.get(b.stereo, "")
@@ -640,7 +740,7 @@ def _mech_fragment(
     for idx, ovs in per_atom.items():
         a = mol.atoms[idx]
         ax, ay = a.x + dx, a.y + dy
-        lbl_box = _atom_label_box(ax, ay, a, has_nbrs[idx], labels.get(idx), fs, native_labels=native_labels)
+        lbl_box = atom_label_boxes[idx]
         ov_dirs = _overlay_directions(mol, idx, ovs, has_nbrs[idx], lbl_box, fs)
         placed_atom_boxes: list[Rect] = []
         for (sym, _), (dux, duy) in zip(ovs, ov_dirs):
@@ -650,15 +750,18 @@ def _mech_fragment(
             elif sym == "minus_circle" and a.charge == -1:
                 native_spec = ("CircleMinus", 5.8 * (fs / 10.0), "Charge", "charge:minus_circle")
             elif sym == "radical" and a.radical > 0:
-                native_spec = ("Electron", 4.5 * (fs / 10.0), "Radical", "radical")
+                native_spec = ("Electron", 6.5 * (fs / 10.0), "Radical", "radical")
 
             if native_spec is not None:
                 stype, sym_r, rep_attr, tag_val = native_spec
                 scale = fs / 10.0
                 is_electron = (stype == "Electron")
-                dist = max(8.5 * scale, fs * 0.85) if is_electron else max(9.5 * scale, fs * 0.95)
-                clear_lbl = (3.6 if is_electron else 5.5) * scale
-                sym_half = (2.0 if is_electron else 3.4) * scale
+                if lbl_box is None:
+                    dist = (7.5 if is_electron else 8.0) * scale
+                else:
+                    dist = max(8.5 * scale, fs * 0.85) if is_electron else max(9.5 * scale, fs * 0.95)
+                clear_lbl = (3.8 if is_electron else 5.5) * scale
+                sym_half = (2.6 if is_electron else 3.4) * scale
                 step = 0.5 * scale
                 ox = ax + dux * dist
                 oy = ay + duy * dist
@@ -683,7 +786,7 @@ def _mech_fragment(
                         tag_value=tag_val,
                     )
                 )
-                placed_r = (2.2 if is_electron else 4.2) * scale
+                placed_r = (2.8 if is_electron else 4.2) * scale
                 placed_box = Rect(ox - placed_r, oy - placed_r, ox + placed_r, oy + placed_r)
                 placed_atom_boxes.append(placed_box)
                 combined_rect = combined_rect.union(placed_box)
@@ -1199,30 +1302,46 @@ def _emit_arrow_with_conditions(
                 rect = rect.union(Rect(mx - lw / 2.0, ly - cfs, mx + lw / 2.0, ly + 2.0))
         return parts, rect
 
-    # 斜向分支箭头：沿法线外侧偏移摆放条件文字，防止压到箭身
+    # 斜向分支箭头：根据法向水平分量选用外侧对齐，确保宽文本向箭身外侧延伸且零交叉
     dx, dy = x1 - x0, y1 - y0
     length = max(1.0, math.hypot(dx, dy))
     nx, ny = dy / length, -dx / length
     if ny > 0:
         nx, ny = -nx, -ny
+    gap_perp = aspec.shaft_pad + 6.0
+
+    def _place_diag_line(line_txt: str, sx: float, sy: float, is_above: bool, stack_idx: int) -> None:
+        nonlocal rect
+        lw = max(8.0, text_width(line_txt, cfs))
+        if sx < -0.15:
+            just = "Right"
+        elif sx > 0.15:
+            just = "Left"
+        else:
+            just = "Center"
+        eff_gap = (gap_perp + (lw / 2.0) * abs(sx)) if just == "Center" else gap_perp
+        lx = mx + sx * eff_gap
+        ay_n = my + sy * eff_gap
+        if is_above:
+            ly = ay_n - 2.0 - stack_idx * aspec.line_h
+        else:
+            ly = ay_n + cfs + stack_idx * aspec.line_h
+        parts.append(_condition_text_el(next(ids), lx, ly, line_txt, cfs, just=just))
+        if just == "Right":
+            tbox = Rect(lx - lw, ly - cfs, lx, ly + 2.0)
+        elif just == "Left":
+            tbox = Rect(lx, ly - cfs, lx + lw, ly + 2.0)
+        else:
+            tbox = Rect(lx - lw / 2.0, ly - cfs, lx + lw / 2.0, ly + 2.0)
+        rect = rect.union(tbox)
 
     if aspec.above_lines:
         n_ab = len(aspec.above_lines)
         for li, line_txt in enumerate(aspec.above_lines):
-            dist = aspec.shaft_pad + 10.0 + (n_ab - 1 - li) * aspec.line_h
-            lx = mx + nx * dist
-            ly = my + ny * dist
-            parts.append(_condition_text_el(next(ids), lx, ly, line_txt, cfs))
-            lw = text_width(line_txt, cfs)
-            rect = rect.union(Rect(lx - lw / 2.0, ly - cfs, lx + lw / 2.0, ly + 2.0))
+            _place_diag_line(line_txt, nx, ny, True, n_ab - 1 - li)
     if aspec.below_lines:
         for li, line_txt in enumerate(aspec.below_lines):
-            dist = aspec.shaft_pad + 14.0 + li * aspec.line_h
-            lx = mx - nx * dist
-            ly = my - ny * dist
-            parts.append(_condition_text_el(next(ids), lx, ly, line_txt, cfs))
-            lw = text_width(line_txt, cfs)
-            rect = rect.union(Rect(lx - lw / 2.0, ly - cfs, lx + lw / 2.0, ly + 2.0))
+            _place_diag_line(line_txt, -nx, -ny, False, li)
     return parts, rect
 
 
@@ -1281,9 +1400,9 @@ def _assign_lanes(
             tgt = outs[0].to_stage
             if tgt not in lane:
                 br = outs[0].branch
-                if br in ("upper", "top", "up"):
+                if br in ("upper", "top", "up") and base_lane == 0.0:
                     lane[tgt] = base_lane - 1.0
-                elif br in ("lower", "bottom", "down"):
+                elif br in ("lower", "bottom", "down") and base_lane == 0.0:
                     lane[tgt] = base_lane + 1.0
                 else:
                     lane[tgt] = base_lane
@@ -1713,6 +1832,9 @@ def plan_mechanism_layout(
     }
 
     arrow_specs_map: dict[tuple[str, str], tuple[MechArrowSpec, _ArrowSpec]] = {}
+    base_ar_len = min(scheme.arrow_len, 54.0) if mode == "branched" else scheme.arrow_len
+    ar_margin = 16.0 if mode == "branched" else 22.0
+    min_ar_len = 46.0 if mode == "branched" else 52.0
     for ar in scheme.arrows:
         aspec = _prepare_arrow_conditions(
             ar.reagents_above,
@@ -1720,15 +1842,15 @@ def plan_mechanism_layout(
             ar.yield_text,
             normalize_arrow_type(ar.arrow_type),
             fs,
-            scheme.arrow_len,
+            base_ar_len,
             max_cond_width=110.0,
-            arrow_margin=22.0,
-            min_arrow_len=52.0,
+            arrow_margin=ar_margin,
+            min_arrow_len=min_ar_len,
         )
         arrow_specs_map[(ar.from_stage, ar.to_stage)] = (ar, aspec)
 
     stage_centers: dict[str, tuple[float, float]] = {}
-    arrow_pad = 10.0
+    arrow_pad = 8.0 if mode == "branched" else 10.0
     gap = max(8.0, scheme.gap)
     usable_w = max(240.0, page_w - 2.0 * MARGIN)
 
@@ -1821,11 +1943,11 @@ def plan_mechanism_layout(
 
         inter_gaps: dict[int, float] = {}
         for c in range(max_col):
-            max_ar = scheme.arrow_len
+            max_ar = min(scheme.arrow_len, 54.0)
             for ar, aspec in arrow_specs_map.values():
                 if col_map.get(ar.from_stage, 0) <= c < col_map.get(ar.to_stage, 0):
                     max_ar = max(max_ar, aspec.eff_arrow_len)
-            inter_gaps[c] = max_ar + 2.0 * arrow_pad + max(6.0, gap - 8.0)
+            inter_gaps[c] = max_ar + 2.0 * arrow_pad
 
         total_w = sum(col_widths.values()) + sum(inter_gaps.values())
         start_x = max(MARGIN, (page_w - total_w) / 2.0)
@@ -1844,7 +1966,7 @@ def plan_mechanism_layout(
             lane_bot[ln] = max((metrics_map[sid].bot_span for sid in ln_stages), default=28.0)
 
         title_h = (fs + 16.0) if scheme.title else 0.0
-        lane_gap = 32.0
+        lane_gap = 20.0
         lane_yc: dict[float, float] = {}
         for i, ln in enumerate(distinct_lanes):
             if i == 0:
