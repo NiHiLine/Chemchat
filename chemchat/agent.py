@@ -297,7 +297,7 @@ TOOLS = [
                  "properties": {
                      "id": {"type": "string", "description": "阶段唯一标识，如 s1, ts1, int1"},
                      "kind": {"type": "string", "enum": ["species", "ts", "resonance"], "description": "阶段类型：species(普通物种/中间体), ts(过渡态[…]‡), resonance(共振杂化[A↔B])"},
-                     "species": {"type": "array", "items": _ITEM, "description": "本阶段包含的物种结构数组（resonance 至少 2 项；过渡态可用带 :1/:2 原子映射号的 SMILES）"},
+                     "species": {"type": "array", "items": _ITEM, "description": "本阶段包含的物种结构数组（resonance 至少 2 项；过渡态有 partial_bonds 时建议单条目用点号拼接完整多组分映射 SMILES，如 [OH-:1].[CH3:2][Br:3]）"},
                      "label": {"type": "string", "description": "阶段下方标题（如 TS-1, INT-1）"},
                      "sublabel": {"type": "string", "description": "副标签"},
                      "partial_bonds": {
@@ -387,7 +387,7 @@ SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用�
    - 当用户要求原地修改当前画布或选区中的某个部分（如“把选中的结构换成萘”“把反应条件里的 20 °C 改成 80 °C”“把箭头拉长 30%”），必须调用 edit_canvas 工具（不要用 draw 重新画整张图）。若上下文中有 `[ChemDraw 选区: ...]` 提供的 `fragment#ID`、`text#ID`、`arrow#ID`，优先把对应 ID 填入 `target_id`；替换结构时可先 lookup_compound/check_smiles 再填 `new_smiles` 与 `new_name`。若上下文没有 `[ChemDraw 选区: ...]` 且用户未指明具体要改哪一个对象（如只说“把结构换成萘”），请将 `target_id`/`target_name`/`target_smiles`/`target_text` 全部留空，由程序自动列出候选对象向用户确认，严禁自行猜测目标。
    - 当用户用自然语言要求撤销/撤回/回退 N 步、重做 N 步或查看操作历史时，调用 history_control 工具。
 16. 会话记忆与多轮增量修改：若输入前缀包含 `[会话记忆]...[/会话记忆]`，必须遵守其中的 `自定义缩写`，复用 `实体账本` 中已有编号（如 1a / INT-2 / TS-1）的名称与 SMILES；当用户要求基于最近绘制的反应路线、催化循环或反应机理做微调（如修改某一步条件、替换金属与方向、增删过渡态）时，调用对应原工具（`draw`、`draw_catalytic_cycle` 或 `draw_mechanism`），填上 `revision_of`（如 `"ir-1"`）并在该快照基础上给出更新后的完整数组。
-17. 基元机理与原语排版：当用户要求绘制带过渡态方括号 `[ ... ]‡`、共振贡献式 `[ A ↔ B ]`、虚线部分成键/断键、形式电荷圆圈 `⊕`/`⊖`、偶极 `δ+`/`δ-`、自由基点 `•`、或线性/分支多步基元机理时，调用 `draw_mechanism` 工具；过渡态断成键请使用 SMILES 原子映射号（如 `[OH-:1].[CH3:2][Br:3]` 配 `partial_bonds=[{a_map:1, b_map:2, kind:"forming"}, {a_map:2, b_map:3, kind:"breaking"}]`），禁止猜测原子序号。
+17. 基元机理与原语排版：当用户要求绘制带过渡态方括号 `[ ... ]‡`、共振贡献式 `[ A ↔ B ]`、虚线部分成键/断键、形式电荷圆圈 `⊕`/`⊖`、偶极 `δ+`/`δ-`、自由基点 `•`、或线性/分支多步基元机理时，调用 `draw_mechanism` 工具；过渡态断成键请用点号拼接放入同一 species 条目并标注 SMILES 原子映射号（如 `[OH-:1].[CH3:2][Br:3]` 配 `partial_bonds=[{a_map:1, b_map:2, kind:"forming"}, {a_map:2, b_map:3, kind:"breaking"}]`），禁止猜测原子序号。
 18. 需要时先 lookup_compound 确认，然后调用一次 draw、format_style、generate_scope、lint_chemistry、annotate_properties、import_structures、export_structures、draw_catalytic_cycle、draw_mechanism、edit_canvas 或 history_control 提交，不要做别的。回复用纯文本。"""
 
 LOCAL_SYSTEM = """你是 ChemChat，直接把用户需求转换成 ChemDraw 工具调用，一次做对：

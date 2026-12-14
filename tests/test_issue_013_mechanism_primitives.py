@@ -676,6 +676,71 @@ class TestMechanismPrimitivesAndLayouts(unittest.TestCase):
         self.assertIsNotNone(lbl_box)
         self.assertFalse(_boxes_overlap(Rect(ox - 4.2, oy - 4.2, ox + 4.2, oy + 4.2), lbl_box, pad=1.5), (ox, oy, lbl_box))
 
+    def test_isolated_oh_with_delta_and_circle_minus_no_label_overlap(self):
+        import math
+        from chemchat.labels import compute_labels
+        from chemchat.mechanism import _atom_label_box, _boxes_overlap, _symbol_box
+        from chemchat.model import Rect
+        from chemchat.tidy import text_width
+
+        u_oh = _mech_unit("[OH-:1]", "OH-")
+        scheme = MechanismScheme(
+            stages=[
+                MechStageSpec(
+                    id="s1",
+                    kind="species",
+                    units=[u_oh],
+                    annotations=[MechAnnotationSpec(symbol="delta_minus", atom_map=1)],
+                    show_formal_charges=True,
+                )
+            ]
+        )
+        res = plan_mechanism_layout(scheme, style="ACS 1996", native_labels=True)
+        root = ET.fromstring(extract_xml_header(res.cdxml)[1])
+        nodes_by_id = {n.get("id"): n for n in root.iter("n") if n.get("id")}
+        oh_node = next(n for n in root.iter("n") if n.get("Element") == "8")
+        ax, ay = [float(v) for v in oh_node.get("p").split()[:2]]
+
+        cm_g = next(
+            g for g in root.iter("graphic")
+            if g.get("GraphicType") == "Symbol"
+            and g.get("SymbolType") == "CircleMinus"
+            and nodes_by_id[g.find("represent").get("object")].get("Element") == "8"
+        )
+        ox, oy = [float(v) for v in cm_g.get("BoundingBox").split()[:2]]
+
+        delta_t = next(
+            t for t in root.iter("t")
+            if any(
+                ot.get("Name") == MECH_TAG_NAME and ot.get("Value") == "delta:delta_minus"
+                for ot in t.findall("objecttag")
+            )
+        )
+        tx, ty = [float(v) for v in delta_t.get("p").split()[:2]]
+
+        labels = compute_labels(u_oh.mol, 10.0)
+        lbl_box = _atom_label_box(ax, ay, u_oh.mol.atoms[0], False, labels.get(0), 10.0, native_labels=True)
+        self.assertIsNotNone(lbl_box)
+        self.assertGreater(lbl_box.right, ax + text_width("OH", 10.0), lbl_box)
+
+        # ChemDraw 23.1.1 实测对孤立 [OH-] 渲染为左对齐 "OH"（相对原子中心约 [-3.9..+11.2, -4.7..+4.0]）
+        oh_actual = Rect(ax - 3.9, ay - 4.7, ax + 11.2, ay + 4.0)
+        dx_gap = max(oh_actual.left - ox, 0.0, ox - oh_actual.right)
+        dy_gap = max(oh_actual.top - oy, 0.0, oy - oh_actual.bottom)
+        center_clearance = math.hypot(dx_gap, dy_gap)
+        self.assertGreaterEqual(center_clearance, 2.5, (ox, oy, oh_actual, center_clearance))
+        self.assertGreaterEqual(ox - oh_actual.right, 3.0, (ox, oh_actual))
+        self.assertGreaterEqual(oh_actual.top - oy, 3.0, (oy, oh_actual))
+        self.assertFalse(_boxes_overlap(Rect(ox - 2.7, oy - 2.7, ox + 2.7, oy + 2.7), oh_actual, pad=2.5))
+        self.assertFalse(
+            _boxes_overlap(
+                Rect(ox - 4.2, oy - 4.2, ox + 4.2, oy + 4.2),
+                _symbol_box(tx, ty, "delta_minus", 9.0, just="Center"),
+                pad=1.5,
+            )
+        )
+        assert_valid_layout_cdxml(self, res.cdxml, style="ACS 1996", expected_tags=(MECH_TAG_NAME,))
+
 
 class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
     def _make_mech_plan(self, *, title: str = "SN2"):
@@ -872,6 +937,105 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
                 json.dumps(seen_payloads[0]["compact_tools"], ensure_ascii=False)
             )
             self.assertLess(compact_chars, 15000)
+
+    def test_runner_merges_split_ts_species_and_preserves_partial_bonds_and_annotations(self):
+        app = FakeApp()
+        split_ts_plan = {
+            "action": "draw_mechanism",
+            "draw_mechanism": {
+                "stages": [
+                    {
+                        "id": "s1",
+                        "kind": "species",
+                        "label": "Reactants",
+                        "species": [
+                            {"name": "hydroxide", "smiles": "[OH-:1]"},
+                            {"name": "bromomethane", "smiles": "[CH3:2][Br:3]"},
+                        ],
+                        "annotations": [
+                            {"symbol": "delta_minus", "atom_map": 1, "species_index": 0},
+                            {"symbol": "delta_plus", "atom_map": 2, "species_index": 1},
+                            {"symbol": "delta_minus", "atom_map": 3, "species_index": 1},
+                        ],
+                    },
+                    {
+                        "id": "ts1",
+                        "kind": "ts",
+                        "label": "TS",
+                        "bracket_charge": "-",
+                        "species": [
+                            {"name": "hydroxide", "smiles": "[OH-:1]"},
+                            {"name": "bromomethane", "smiles": "[CH3:2][Br:3]"},
+                        ],
+                        "partial_bonds": [[1, 2, "forming"], [2, 3, "breaking"]],
+                        "annotations": [
+                            {"symbol": "delta_minus", "atom_map": 1, "species_index": 0},
+                            {"symbol": "delta_plus", "atom_map": 2, "species_index": 1},
+                            {"symbol": "delta_minus", "atom_map": 3, "species_index": 1},
+                        ],
+                    },
+                    {
+                        "id": "s2",
+                        "kind": "species",
+                        "label": "Products",
+                        "species": [
+                            {"name": "methanol", "smiles": "[CH3:2][OH:1]"},
+                            {"name": "bromide", "smiles": "[Br-:3]"},
+                        ],
+                    },
+                ],
+                "arrows": [
+                    {"from_stage": "s1", "to_stage": "ts1", "reagents_above": ["backside attack"]},
+                    {"from_stage": "ts1", "to_stage": "s2", "reagents_above": ["C-Br cleavage"]},
+                ],
+                "layout": "linear",
+            },
+            "notes": "SN2 split TS test",
+        }
+        mem = SessionMemory()
+        with tempfile.TemporaryDirectory() as td:
+            runner = Runner(
+                {"out_dir": td, "confidential_mode": True},
+                port_factory=lambda: make_fake_port(app),
+                plan_fn=lambda req, k, m, **kw: {"text": "", "plan": split_ts_plan},
+                session_memory=mem,
+            )
+            res = runner.run("画 SN2 机理", "")
+            self.assertTrue(res.ok, res.summary)
+            self.assertEqual(res.checked, 5)
+            self.assertEqual(res.checks_ok, 5)
+
+        exported = app.docs[0]._export()
+        root = ET.fromstring(extract_xml_header(exported)[1])
+        dash_bonds = [b for b in root.iter("b") if b.get("Display") == "Dash"]
+        self.assertEqual(len(dash_bonds), 2)
+        self.assertTrue(all(b.get("IgnoreWarnings") == "yes" for b in dash_bonds))
+
+        ts_frags = [
+            f for f in root.iter("fragment")
+            if any(
+                ot.get("Name") == MECH_TAG_NAME and ot.get("Value") == "ts_fragment"
+                for ot in f.findall("objecttag")
+            )
+        ]
+        self.assertEqual(len(ts_frags), 1)
+        self.assertEqual(len(ts_frags[0].findall("n")), 3)
+        self.assertEqual(len([b for b in ts_frags[0].findall("b") if b.get("Display") == "Dash"]), 2)
+
+        delta_tags = [
+            ot for t in root.iter("t")
+            for ot in t.findall("objecttag")
+            if ot.get("Name") == MECH_TAG_NAME and (ot.get("Value") or "").startswith("delta:")
+        ]
+        self.assertEqual(len(delta_tags), 6)
+
+        snap = mem.get_active_snapshot("mechanism")
+        self.assertIsNotNone(snap)
+        ts_stage = snap.ir_dict["stages"][1]
+        self.assertEqual(len(ts_stage["species"]), 1)
+        self.assertTrue(all(pb.get("species_index", 0) == 0 for pb in ts_stage["partial_bonds"]))
+        self.assertTrue(all(an.get("species_index", 0) == 0 for an in ts_stage["annotations"]))
+        assert_valid_layout_cdxml(self, exported, style="ACS 1996", expected_tags=(MECH_TAG_NAME,))
 
 
 if __name__ == "__main__":

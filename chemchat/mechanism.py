@@ -162,17 +162,32 @@ def _atom_label_box(
     has_nbr: bool,
     label_info: tuple[str, str, float] | None,
     fs: float,
+    *,
+    native_labels: bool = True,
 ) -> Rect | None:
     if not needs_label(a, has_nbr):
         return None
+    sym = a.symbol or (_SYMBOLS[a.z - 1] if 1 <= a.z <= len(_SYMBOLS) else "X")
+    h = fs * 0.95
+    if native_labels and not has_nbr:
+        # ChemDraw 原生标签对孤立多字符杂原子（如 OH-、NH2-、SH-、CH3•、Br-）按左对齐横向展开
+        txt = f"{sym}H{a.h}" if a.h > 1 else (f"{sym}H" if a.h == 1 else sym)
+        return Rect(ax - 3.6, ay - h * 0.55, ax + text_width(txt, fs) + 1.5, ay + h * 0.45)
+
     if label_info is not None:
         text, just, _ = label_info
     else:
-        sym = _SYMBOLS[a.z - 1] if 1 <= a.z <= len(_SYMBOLS) else "X"
         text = f"{sym}H{a.h}" if a.h > 1 else (f"{sym}H" if a.h == 1 else sym)
         just = "Left"
+
+    if native_labels and len(text) >= 2:
+        w_nat = text_width(text, fs)
+        if just == "Right":
+            return Rect(ax - w_nat - 1.5, ay - h * 0.55, ax + 3.6, ay + h * 0.45)
+        if just == "Left":
+            return Rect(ax - 3.6, ay - h * 0.55, ax + w_nat + 1.5, ay + h * 0.45)
+
     w = max(fs * 0.65, text_width(text, fs))
-    h = fs * 0.95
     if just == "Right":
         return Rect(ax + 3.6 - w, ay - h * 0.55, ax + 3.6, ay + h * 0.45)
     if just == "Center":
@@ -309,6 +324,97 @@ def _rotate_vec(ux: float, uy: float, deg: float) -> tuple[float, float]:
     rad = math.radians(deg)
     c, s = math.cos(rad), math.sin(rad)
     return (ux * c - uy * s, ux * s + uy * c)
+
+
+def _overlay_directions(
+    mol: Mol2D,
+    idx: int,
+    ovs: list[tuple[str, str]],
+    has_nbr: bool,
+    lbl_box: Rect | None,
+    fs: float,
+) -> list[tuple[float, float]]:
+    """为同一原子的叠加原语分配外推方向，防止 δ± 与 ⊕/⊖/• 旋转后压低进入水平标签带。"""
+    ux, uy = _open_direction(mol, idx, ovs[0][1])
+    a = mol.atoms[idx]
+    nbr_dirs: list[tuple[float, float]] = []
+    for b in mol.bonds:
+        if b.a == idx or b.b == idx:
+            nb = mol.atoms[b.b if b.a == idx else b.a]
+            dx_nb, dy_nb = nb.x - a.x, nb.y - a.y
+            d_nb = math.hypot(dx_nb, dy_nb)
+            if d_nb > 1e-4:
+                nbr_dirs.append((dx_nb / d_nb, dy_nb / d_nb))
+
+    def _dir_clear(vx: float, vy: float) -> bool:
+        return all(vx * nx + vy * ny < 0.45 for nx, ny in nbr_dirs)
+
+    def _lift_from_horiz(vx: float, vy: float, min_abs_y: float = 0.62) -> tuple[float, float]:
+        if abs(vy) >= min_abs_y:
+            return (vx, vy)
+        ny = -min_abs_y if vy <= 0.15 else min_abs_y
+        nx = (1.0 if vx >= 0 else -1.0) * math.sqrt(max(0.01, 1.0 - ny * ny))
+        return (nx, ny)
+
+    charge_syms = {"plus_circle", "minus_circle", "radical"}
+    delta_syms = {"delta_plus", "delta_minus"}
+    if len(ovs) == 2 and all(ph == "auto" for _, ph in ovs):
+        s0, s1 = ovs[0][0], ovs[1][0]
+        if (s0 in charge_syms and s1 in delta_syms) or (s1 in charge_syms and s0 in delta_syms):
+            c_idx = 0 if s0 in charge_syms else 1
+            d_idx = 1 - c_idx
+            dirs: list[tuple[float, float]] = [(0.0, 0.0), (0.0, 0.0)]
+            if not has_nbr:
+                dirs[c_idx] = (0.78, -0.62)
+                dirs[d_idx] = (0.0, -1.0)
+                return dirs
+            pref_c = (0.78, -0.62) if ux >= -0.2 else (-0.78, -0.62)
+            c_dir = pref_c if _dir_clear(*pref_c) else _lift_from_horiz(ux, uy, 0.62)
+            if uy > 0.15:
+                cands = [
+                    (0.45 if ux >= 0 else -0.45, 0.89),
+                    (0.0, 1.0),
+                    (0.0, -1.0),
+                    (-0.55 if ux >= 0 else 0.55, -0.835),
+                ]
+            else:
+                cands = [
+                    (0.0, -1.0),
+                    (-0.55 if ux >= 0 else 0.55, -0.835),
+                    (0.0, 1.0),
+                    (0.45 if ux >= 0 else -0.45, 0.89),
+                ]
+            d_dir = None
+            for cand in cands:
+                if _dir_clear(*cand) and (cand[0] * c_dir[0] + cand[1] * c_dir[1]) < 0.55:
+                    d_dir = cand
+                    break
+            if d_dir is None:
+                d_dir = _rotate_vec(c_dir[0], c_dir[1], -50.0 if ux >= 0 else 50.0)
+            dirs[c_idx] = c_dir
+            dirs[d_idx] = d_dir
+            return dirs
+
+    out: list[tuple[float, float]] = []
+    m = len(ovs)
+    for k, (sym, pos_hint) in enumerate(ovs):
+        if pos_hint != "auto":
+            dux, duy = _open_direction(mol, idx, pos_hint)
+        elif m > 1:
+            spread = (k - (m - 1) / 2.0) * 38.0
+            dux, duy = _rotate_vec(ux, uy, spread)
+        else:
+            dux, duy = ux, uy
+        if (
+            pos_hint == "auto"
+            and sym in charge_syms
+            and lbl_box is not None
+            and lbl_box.width > fs * 0.9
+            and abs(duy) < 0.55
+        ):
+            dux, duy = _lift_from_horiz(dux, duy, 0.62)
+        out.append((dux, duy))
+    return out
 
 
 def _collect_atom_overlays(
@@ -474,18 +580,10 @@ def _mech_fragment(
     for idx, ovs in per_atom.items():
         a = mol.atoms[idx]
         ax, ay = a.x + dx, a.y + dy
-        ux, uy = _open_direction(mol, idx, ovs[0][1])
-        lbl_box = _atom_label_box(ax, ay, a, has_nbrs[idx], labels.get(idx), fs)
-        m = len(ovs)
-        for k, (sym, pos_hint) in enumerate(ovs):
-            if pos_hint != "auto":
-                dux, duy = _open_direction(mol, idx, pos_hint)
-            elif m > 1:
-                spread = (k - (m - 1) / 2.0) * 38.0
-                dux, duy = _rotate_vec(ux, uy, spread)
-            else:
-                dux, duy = ux, uy
-
+        lbl_box = _atom_label_box(ax, ay, a, has_nbrs[idx], labels.get(idx), fs, native_labels=native_labels)
+        ov_dirs = _overlay_directions(mol, idx, ovs, has_nbrs[idx], lbl_box, fs)
+        placed_atom_boxes: list[Rect] = []
+        for (sym, _), (dux, duy) in zip(ovs, ov_dirs):
             native_spec: tuple[str, float, str, str] | None = None
             if sym == "plus_circle" and a.charge == 1:
                 native_spec = ("CirclePlus", 5.8 * (fs / 10.0), "Charge", "charge:plus_circle")
@@ -499,13 +597,14 @@ def _mech_fragment(
                 dist = max(8.5, fs * 0.85) if stype == "Electron" else max(9.5, fs * 0.95)
                 ox = ax + dux * dist
                 oy = ay + duy * dist
-                if lbl_box is not None:
-                    for _ in range(6):
-                        sbox = Rect(ox - 4.2, oy - 4.2, ox + 4.2, oy + 4.2)
-                        if not _boxes_overlap(sbox, lbl_box, pad=2.2):
-                            break
-                        ox += dux * 2.5
-                        oy += duy * 2.5
+                for _ in range(12):
+                    sbox = Rect(ox - 4.2, oy - 4.2, ox + 4.2, oy + 4.2)
+                    hit_lbl = lbl_box is not None and _boxes_overlap(sbox, lbl_box, pad=2.2)
+                    hit_prev = any(_boxes_overlap(sbox, pb, pad=1.5) for pb in placed_atom_boxes)
+                    if not hit_lbl and not hit_prev:
+                        break
+                    ox += dux * 2.5
+                    oy += duy * 2.5
                 frag_graphics.append(
                     _symbol_graphic_el(
                         next(ids),
@@ -519,7 +618,9 @@ def _mech_fragment(
                         tag_value=tag_val,
                     )
                 )
-                combined_rect = combined_rect.union(Rect(ox - 4.5, oy - 4.5, ox + 4.5, oy + 4.5))
+                placed_box = Rect(ox - 4.5, oy - 4.5, ox + 4.5, oy + 4.5)
+                placed_atom_boxes.append(placed_box)
+                combined_rect = combined_rect.union(placed_box)
                 continue
 
             if sym in ("delta_plus", "delta_minus"):
@@ -538,13 +639,14 @@ def _mech_fragment(
             ox = ax + dux * dist
             oy = ay + duy * dist + fs * 0.32
             ov_fs = max(7.5, fs - 1.0) if sym in ("delta_plus", "delta_minus") else fs
-            if lbl_box is not None:
-                for _ in range(6):
-                    sbox = _symbol_box(ox, oy, sym, ov_fs, just="Center")
-                    if not _boxes_overlap(sbox, lbl_box, pad=2.2):
-                        break
-                    ox += dux * 2.5
-                    oy += duy * 2.5
+            for _ in range(12):
+                sbox = _symbol_box(ox, oy, sym, ov_fs, just="Center")
+                hit_lbl = lbl_box is not None and _boxes_overlap(sbox, lbl_box, pad=2.2)
+                hit_prev = any(_boxes_overlap(sbox, pb, pad=1.5) for pb in placed_atom_boxes)
+                if not hit_lbl and not hit_prev:
+                    break
+                ox += dux * 2.5
+                oy += duy * 2.5
             overlay_xmls.append(
                 _mech_symbol_el(
                     next(ids),
@@ -557,7 +659,9 @@ def _mech_fragment(
                     just="Center",
                 )
             )
-            combined_rect = combined_rect.union(_symbol_box(ox, oy, sym, ov_fs, just="Center"))
+            placed_box = _symbol_box(ox, oy, sym, ov_fs, just="Center")
+            placed_atom_boxes.append(placed_box)
+            combined_rect = combined_rect.union(placed_box)
 
     parts.extend(frag_graphics)
     if frag_tag:
