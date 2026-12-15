@@ -66,6 +66,20 @@ def _is_mech_partial_bond(b: ET.Element) -> bool:
     return bool(vals) and all(not v for v in vals) and (b.get("Display") or "").strip() == "Dash"
 
 
+def _is_mech_partial_graphic(el: ET.Element) -> bool:
+    if el.tag != "graphic":
+        return False
+    if _has_mech_tag(el, ("partial_bond",)):
+        return True
+    vals = _mech_tag_values(el)
+    return (
+        bool(vals)
+        and all(not v for v in vals)
+        and (el.get("GraphicType") or "").strip() == "Line"
+        and (el.get("LineType") or "").strip() == "Dashed"
+    )
+
+
 def _is_mech_bracket_mark(el: ET.Element) -> bool:
     if el.tag != "t":
         return False
@@ -74,7 +88,7 @@ def _is_mech_bracket_mark(el: ET.Element) -> bool:
     vals = _mech_tag_values(el)
     if vals and all(not v for v in vals):
         txt = "".join(el.itertext()).strip()
-        return txt in ("‡", "+", "-", "2+", "2-") and (el.get("Justification") or "").strip() == "Left"
+        return txt in ("‡", "+", "-", "\u2212", "2+", "2-", "2\u2212") and (el.get("Justification") or "").strip() == "Left"
     return False
 
 
@@ -386,16 +400,24 @@ def _scale_fragment_tree(
             if sub_rect is not None:
                 extra_rects.append(sub_rect)
 
-    # 机理片段内嵌的原生电荷/自由基 <graphic GraphicType="Symbol"> 同步以同一质心缩放
+    # 机理片段内嵌的原生电荷/自由基 <graphic GraphicType="Symbol"> 或其他内嵌 <graphic> 同步以同一质心缩放
     for gr in frag.findall("graphic"):
         gbb = _floats(gr.get("BoundingBox"), 4)
         if gbb:
-            old_gx, old_gy = gbb[0], gbb[1]
-            new_gx = cx + (old_gx - cx) * scale
-            new_gy = cy + (old_gy - cy) * scale
-            vx, vy = gbb[2] - gbb[0], gbb[3] - gbb[1]
-            gr.set("BoundingBox", f"{_fmt(new_gx)} {_fmt(new_gy)} {_fmt(new_gx + vx)} {_fmt(new_gy + vy)}")
-            extra_rects.append(Rect(new_gx - 4.5, new_gy - 4.5, new_gx + 4.5, new_gy + 4.5))
+            if (gr.get("GraphicType") or "").strip() == "Symbol":
+                old_gx, old_gy = gbb[0], gbb[1]
+                new_gx = cx + (old_gx - cx) * scale
+                new_gy = cy + (old_gy - cy) * scale
+                vx, vy = gbb[2] - gbb[0], gbb[3] - gbb[1]
+                gr.set("BoundingBox", f"{_fmt(new_gx)} {_fmt(new_gy)} {_fmt(new_gx + vx)} {_fmt(new_gy + vy)}")
+                extra_rects.append(Rect(new_gx - 4.5, new_gy - 4.5, new_gx + 4.5, new_gy + 4.5))
+            else:
+                nx0 = cx + (gbb[0] - cx) * scale
+                ny0 = cy + (gbb[1] - cy) * scale
+                nx1 = cx + (gbb[2] - cx) * scale
+                ny1 = cy + (gbb[3] - cy) * scale
+                gr.set("BoundingBox", f"{_fmt(nx0)} {_fmt(ny0)} {_fmt(nx1)} {_fmt(ny1)}")
+                extra_rects.append(Rect(min(nx0, nx1), min(ny0, ny1), max(nx0, nx1), max(ny0, ny1)))
 
     bbox: Rect | None = None
     if pts:
@@ -415,8 +437,9 @@ def _style_fragment(
     preset: StylePreset,
     *,
     is_selection_mode: bool,
-) -> tuple[bool, Rect | None, Rect | None]:
-    """对单个 <fragment> 应用质心锚定键长缩放与键参数，返回 (是否有效, 缩放前外框, 缩放后外框)。"""
+    fallback_doc_bl: float | None = None,
+) -> tuple[bool, Rect | None, Rect | None, float]:
+    """对单个 <fragment> 应用质心锚定键长缩放与键参数，返回 (是否有效, 缩放前外框, 缩放后外框, 应用的缩放倍率)。"""
     nodes = frag.findall("n")
     pos: dict[str, tuple[float, float]] = {}
     for n in nodes:
@@ -428,28 +451,29 @@ def _style_fragment(
     old_bbox = _element_bbox(frag) if nodes else None
     new_bbox = old_bbox
     non_partial_lengths: list[float] = []
-    all_lengths: list[float] = []
     bonds = frag.findall("b")
     for b in bonds:
         pa = pos.get(b.get("B") or "")
         pb = pos.get(b.get("E") or "")
         if pa and pb:
             d = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
-            if d > 0.1:
-                all_lengths.append(d)
-                if not _is_mech_partial_bond(b):
-                    non_partial_lengths.append(d)
+            if d > 0.1 and not _is_mech_partial_bond(b):
+                non_partial_lengths.append(d)
 
-    lengths = non_partial_lengths or all_lengths
-    if lengths and pos:
-        cur_len = statistics.median(lengths)
-        scale = preset.bond_length / cur_len
-        if abs(scale - 1.0) > 1e-4:
-            cx = sum(x for x, _ in pos.values()) / len(pos)
-            cy = sum(y for _, y in pos.values()) / len(pos)
-            scaled = _scale_fragment_tree(frag, cx, cy, scale)
-            if scaled is not None:
-                new_bbox = scaled
+    scale = 1.0
+    if non_partial_lengths and pos:
+        scale = preset.bond_length / statistics.median(non_partial_lengths)
+    elif not is_selection_mode and fallback_doc_bl is not None and fallback_doc_bl > 0.1 and len(pos) >= 2:
+        scale = preset.bond_length / fallback_doc_bl
+
+    applied_scale = 1.0
+    if abs(scale - 1.0) > 1e-4 and pos:
+        cx = sum(x for x, _ in pos.values()) / len(pos)
+        cy = sum(y for _, y in pos.values()) / len(pos)
+        scaled = _scale_fragment_tree(frag, cx, cy, scale)
+        if scaled is not None:
+            new_bbox = scaled
+        applied_scale = scale
 
     for b in bonds:
         if is_selection_mode:
@@ -470,7 +494,7 @@ def _style_fragment(
             if b.get("MarginWidth") is not None:
                 b.set("MarginWidth", _fmt_num(preset.margin_width))
 
-    return bool(nodes), old_bbox, new_bbox
+    return bool(nodes), old_bbox, new_bbox, applied_scale
 
 
 def _style_text_element(
@@ -795,6 +819,12 @@ def apply_style_to_cdxml(
     font_id = _ensure_font_in_table(root, preset.font_name, next_id_box)
 
     try:
+        orig_doc_bl = float(root.get("BondLength") or 0.0)
+    except ValueError:
+        orig_doc_bl = 0.0
+    fallback_doc_bl = orig_doc_bl if orig_doc_bl > 0.1 else None
+
+    try:
         base_caption_size = float(root.get("CaptionSize") or 10.0)
     except ValueError:
         base_caption_size = 10.0
@@ -843,39 +873,50 @@ def apply_style_to_cdxml(
         pre_pts = [
             pt for n in frag.findall("n") if (pt := _floats(n.get("p"), 2)) is not None
         ]
-        pre_lens = []
-        pre_pos = {n.get("id"): _floats(n.get("p"), 2) for n in frag.findall("n") if n.get("id")}
-        for b in frag.findall("b"):
-            if _is_mech_partial_bond(b):
-                continue
-            pa = pre_pos.get(b.get("B") or "")
-            pb = pre_pos.get(b.get("E") or "")
-            if pa and pb:
-                d = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
-                if d > 0.1:
-                    pre_lens.append(d)
-        ok, old_bb, new_bb = _style_fragment(frag, preset, is_selection_mode=is_selection_mode)
+        ok, old_bb, new_bb, applied_scale = _style_fragment(
+            frag,
+            preset,
+            is_selection_mode=is_selection_mode,
+            fallback_doc_bl=fallback_doc_bl,
+        )
         if ok:
             fragments_styled += 1
             if old_bb is not None and new_bb is not None:
                 scaled_frags[frag] = (old_bb, new_bb)
-            if p is not None and p.tag == "group" and _has_mech_tag(p) and pre_pts and pre_lens:
-                scale = preset.bond_length / statistics.median(pre_lens)
-                if abs(scale - 1.0) > 1e-4:
-                    mech_groups_scaled.add(p)
-                    cx = sum(pt[0] for pt in pre_pts) / len(pre_pts)
-                    cy = sum(pt[1] for pt in pre_pts) / len(pre_pts)
-                    for sib in p:
-                        if sib not in scaled_overlays and _is_mech_overlay_text(sib):
-                            tp = _floats(sib.get("p"), 2)
-                            if tp and (
+            if p is not None and p.tag == "group" and _has_mech_tag(p) and pre_pts and abs(applied_scale - 1.0) > 1e-4:
+                scale = applied_scale
+                mech_groups_scaled.add(p)
+                cx = sum(pt[0] for pt in pre_pts) / len(pre_pts)
+                cy = sum(pt[1] for pt in pre_pts) / len(pre_pts)
+                for sib in p:
+                    if sib not in scaled_overlays and _is_mech_overlay_text(sib):
+                        tp = _floats(sib.get("p"), 2)
+                        if tp and (
+                            old_bb is None
+                            or (
+                                (old_bb.left - 24.0) <= tp[0] <= (old_bb.right + 24.0)
+                                and (old_bb.top - 24.0) <= tp[1] <= (old_bb.bottom + 24.0)
+                            )
+                        ):
+                            _shift_element(sib, (tp[0] - cx) * (scale - 1.0), (tp[1] - cy) * (scale - 1.0))
+                            scaled_overlays.add(sib)
+                    elif sib not in scaled_overlays and _is_mech_partial_graphic(sib):
+                        gbb = _floats(sib.get("BoundingBox"), 4)
+                        if gbb:
+                            gmx = (gbb[0] + gbb[2]) / 2.0
+                            gmy = (gbb[1] + gbb[3]) / 2.0
+                            if (
                                 old_bb is None
                                 or (
-                                    (old_bb.left - 24.0) <= tp[0] <= (old_bb.right + 24.0)
-                                    and (old_bb.top - 24.0) <= tp[1] <= (old_bb.bottom + 24.0)
+                                    (old_bb.left - 24.0) <= gmx <= (old_bb.right + 24.0)
+                                    and (old_bb.top - 24.0) <= gmy <= (old_bb.bottom + 24.0)
                                 )
                             ):
-                                _shift_element(sib, (tp[0] - cx) * (scale - 1.0), (tp[1] - cy) * (scale - 1.0))
+                                nx0 = cx + (gbb[0] - cx) * scale
+                                ny0 = cy + (gbb[1] - cy) * scale
+                                nx1 = cx + (gbb[2] - cx) * scale
+                                ny1 = cy + (gbb[3] - cy) * scale
+                                sib.set("BoundingBox", f"{_fmt(nx0)} {_fmt(ny0)} {_fmt(nx1)} {_fmt(ny1)}")
                                 scaled_overlays.add(sib)
 
     for grp in root.iter("group"):
@@ -889,7 +930,7 @@ def apply_style_to_cdxml(
                 continue
             content_bb: Rect | None = None
             for sib in grp:
-                if sib.tag in ("fragment", "arrow") or _is_mech_overlay_text(sib):
+                if sib.tag in ("fragment", "arrow") or _is_mech_overlay_text(sib) or _is_mech_partial_graphic(sib):
                     pre_bb = pre_mech_bboxes.get(sib)
                     if pre_bb is None:
                         continue
@@ -902,9 +943,9 @@ def apply_style_to_cdxml(
                             content_bb = cur_bb if content_bb is None else content_bb.union(cur_bb)
             if content_bb is None:
                 continue
-            bx0 = content_bb.left - 12.0
+            bx0 = content_bb.left - 10.0
             by0 = content_bb.top - 9.0
-            bx1 = content_bb.right + 12.0
+            bx1 = content_bb.right + 10.0
             by1 = content_bb.bottom + 9.0
             if by1 - by0 < 36.0:
                 my = (by0 + by1) / 2.0

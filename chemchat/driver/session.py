@@ -15,7 +15,7 @@ import re
 import time
 from dataclasses import dataclass, field
 
-from ..cdxml_read import content_bounds, count_fragments, fragment_centroids, parse_page_size
+from ..cdxml_read import content_bounds, count_fragments, fragment_centroids, parse_doc_bond_length, parse_page_size
 from ..log import get_logger
 from ..options import RenderOptions
 from ..placement import choose_cols, compute_moves, fatal, find_violations, pack_rects, plan_grid
@@ -812,13 +812,15 @@ class DrawSession:
         rep.snapshot = before
         rep.backup = self._backup(before)
         page_w, page_h = parse_page_size(before)
+        doc_bl = parse_doc_bond_length(before)
+        is_replace = isinstance(replace_target, dict) and bool(replace_target.get("ir_uid"))
         existing = content_bounds(before)
         frags_before = count_fragments(before)
         before_top_ids = set(_page_top_ids(before))
         before_frag_ids = set(_page_frag_ids(before))
         origin_y = MARGIN if existing is None else existing.bottom + 36.0
 
-        from ..mechanism import plan_mechanism_layout
+        from ..mechanism import plan_mechanism_layout, snap_origin_y_away_from_page_break
         layout = plan_mechanism_layout(
             scheme,
             page_w=page_w,
@@ -827,6 +829,8 @@ class DrawSession:
             style=getattr(opts, "style", None),
             font_size=self.fs,
             native_labels=self.native,
+            doc_bond_length=doc_bl,
+            snap_page_break=not is_replace,
         )
         rep.warnings.extend(layout.warnings)
         full_cdxml = layout.cdxml
@@ -903,8 +907,11 @@ class DrawSession:
         if res.group_index is not None:
             actual = self.port.bounds_of(res.group_index)
             if actual is not None:
-                dx = layout.rect.cx - actual.cx
-                dy = layout.rect.cy - actual.cy
+                target_cx = layout.rect.cx
+                if actual.width <= page_w - 2.0 * MARGIN and target_cx + actual.width / 2.0 > page_w - MARGIN:
+                    target_cx = page_w / 2.0
+                dx = target_cx - actual.cx
+                dy = layout.rect.top - actual.top
                 if abs(dx) > 0.5 or abs(dy) > 0.5:
                     self._move_by(res.group_index, dx, dy)
                     rep.moves += 1
@@ -913,6 +920,14 @@ class DrawSession:
                     self._move_by(res.group_index, MARGIN - after_bounds.left, 0.0)
                     rep.moves += 1
                     after_bounds = self.port.bounds_of(res.group_index)
+                if not is_replace and after_bounds is not None:
+                    snapped_y = snap_origin_y_away_from_page_break(
+                        after_bounds.top, after_bounds.height, page_h, MARGIN
+                    )
+                    if snapped_y > after_bounds.top + 0.5:
+                        self._move_by(res.group_index, 0.0, snapped_y - after_bounds.top)
+                        rep.moves += 1
+                        after_bounds = self.port.bounds_of(res.group_index)
                 if after_bounds is not None:
                     real_w = max(need_w, after_bounds.right + MARGIN)
                     real_h = max(need_h, after_bounds.bottom + MARGIN)

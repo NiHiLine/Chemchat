@@ -93,7 +93,7 @@ _ZERO_ORDER_DISPLAYS = frozenset({"Dative", "Ionic", "Hydrogen"})
 
 # 常见基团与元素标准写法词典（用于大小写拼写纠错）
 _GROUP_LABELS: tuple[str, ...] = (
-    "COOH", "HOOC", "CH3", "H3C", "CH2", "CH",
+    "COOH", "HOOC", "CH4", "CH3", "H3C", "CH2", "H2C", "CH", "HC",
     "OMe", "MeO", "OEt", "EtO", "OPr", "PrO", "OBu", "BuO",
     "OiPr", "iPrO", "OtBu", "tBuO", "OPh", "PhO", "OBn", "BnO",
     "OH", "HO", "NH2", "H2N", "NH", "NH3", "NH4",
@@ -190,6 +190,10 @@ def _in_mech_ts_scope(el: ET.Element, parent_map: dict[ET.Element, ET.Element] |
     if el.tag == "fragment" and _has_mech_tag(el) and all(not v for v in _mech_tags(el)):
         if (
             any((b.get("Display") or "").strip() == "Dash" for b in el.findall("b"))
+            or any(
+                (g.get("GraphicType") or "").strip() == "Line" and (g.get("LineType") or "").strip() == "Dashed"
+                for g in el.findall("graphic")
+            )
             or any((n.get("IgnoreWarnings") or "").strip() == "yes" for n in el.findall("n"))
             or len(el.findall("n")) == 1
         ):

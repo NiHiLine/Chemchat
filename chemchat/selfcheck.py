@@ -83,6 +83,17 @@ def cdxml_to_molblocks(xml: str) -> list[str]:
             rad = _RADICAL_MAP.get((n.get("Radical") or "").strip(), 0)
             if not rad and nid:
                 rad = rep_radicals.get(nid, 0)
+            if not rad:
+                for ot in n.findall("objecttag"):
+                    if ot.get("Name") == "ChemChat_Mech":
+                        val = (ot.get("Value") or "").strip()
+                        if val.startswith("radical_atom:"):
+                            try:
+                                rnum = int(val.split(":", 1)[1] or "1")
+                            except ValueError:
+                                rnum = 1
+                            rad = 3 if rnum >= 2 else 2
+                            break
             radicals.append(rad)
         bonds = []
         for b in frag.findall("b"):
