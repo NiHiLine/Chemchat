@@ -5,6 +5,7 @@
 from __future__ import annotations
 import datetime
 import pathlib
+import re
 import time
 from dataclasses import dataclass, field
 
@@ -13,12 +14,13 @@ from .compounds import Compound, is_raw_smiles_label
 from .config import ConfidentialModeError, confidential_scope, get_api_base, is_confidential_mode, is_local_url
 from .driver.com_port import ComPort
 from .driver.port import ChemDrawError, NotAvailable
-from .driver.session import DrawReport, DrawSession, LiveUnavailable, default_checker
+from .driver.session import DrawReport, DrawSession, LiveUnavailable, default_checker, mechanism_checker
 from .driver.worker import WedgedError
 from .filemode import (
     open_with_default_app,
     write_cycle_file_mode,
     write_file_mode,
+    write_mechanism_file_mode,
     write_reaction_file_mode,
     write_scope_file_mode,
 )
@@ -30,6 +32,7 @@ from .ir import (
     IRValidationError,
     ImportIR,
     LinterIR,
+    MechanismIR,
     PropertiesIR,
     SpeciesIR,
     StyleFormatIR,
@@ -40,6 +43,7 @@ from .ir import (
     history_control_from_plan,
     import_from_plan,
     lint_from_plan,
+    mechanism_from_plan,
     pathway_from_plan,
     properties_from_plan,
     scope_from_plan,
@@ -59,6 +63,7 @@ from .memory import (
     MEMORY_BLOCK_START,
     backfill_compounds_plan,
     backfill_cycle_plan,
+    backfill_mechanism_plan,
     backfill_reaction_plan,
     extract_canvas_ids,
     strip_injected_context,
@@ -66,7 +71,7 @@ from .memory import (
 )
 from .options import RenderOptions
 from .prepare import Unit, prepare_units
-from .styles import resolve_style, supported_style_names
+from .styles import get_style, resolve_style, supported_style_names
 
 _LOG = get_logger(__name__)
 
@@ -300,6 +305,22 @@ class Runner:
                     style=cycle_ir.style or self.cfg.get("style", "ACS 1996"),
                 )
                 return self._run_cycle(cycle_ir, p, base, out_dir, t0, target_snapshot=target_snap, raw_request=raw_request)
+
+        if p and (p.get("action") == "draw_mechanism" or p.get("draw_mechanism") or p.get("mechanism")):
+            p, target_snap = backfill_mechanism_plan(p, self.session_memory, raw_request)
+            try:
+                mech_ir = mechanism_from_plan(p)
+            except IRValidationError as e:
+                self.last_snapshot = None
+                return RunResult(False, f"机理参数无效：{e}", notes=p.get("notes", ""),
+                                 elapsed=time.monotonic() - t0)
+            if mech_ir is not None:
+                base = RenderOptions(
+                    native_labels=bool(self.cfg.get("native_labels", True)),
+                    compact_rows=bool(self.cfg.get("compact_rows", False)),
+                    style=mech_ir.style or self.cfg.get("style", "ACS 1996"),
+                )
+                return self._run_mechanism(mech_ir, p, base, out_dir, t0, target_snapshot=target_snap, raw_request=raw_request)
 
         if p and (p.get("action") == "edit_canvas" or p.get("edit_canvas")):
             try:
@@ -1761,6 +1782,713 @@ class Runner:
                 "file",
                 len(scheme.nodes),
                 len(scheme.nodes),
+                ok,
+                checked,
+                time.monotonic() - t0,
+                p.get("notes", ""),
+                path,
+                warnings,
+                errors,
+            ),
+            file_meta,
+        )
+
+    # ------------------------------------------------------------ 反应机理与基元步排版
+    def _run_mechanism(
+        self,
+        mech_ir: MechanismIR,
+        p: dict,
+        opts: RenderOptions,
+        out_dir: str,
+        t0: float,
+        *,
+        target_snapshot: IRSnapshot | None = None,
+        raw_request: str = "",
+    ) -> RunResult:
+        from .chem2d import depict_mechanism_smiles
+        from .ir import MechAnnotationIR, MechStageIR, PartialBondIR
+        from .mechanism import (
+            MechAnnotationSpec,
+            MechArrowSpec,
+            MechanismScheme,
+            MechStageSpec,
+            align_resonance_units,
+            mechanism_drawn_units,
+        )
+        from .model import Mol2D
+
+        preset = get_style(getattr(opts, "style", None))
+        warnings: list[str] = []
+        errors: list[dict] = []
+
+        def _is_placeholder_sp(sp: SpeciesIR) -> bool:
+            return bool(sp.placeholder and not sp.smiles)
+
+        def _should_merge_ts_stage(st: MechStageIR) -> bool:
+            if st.kind != "ts" or not st.partial_bonds:
+                return False
+            return sum(1 for sp in st.species if not _is_placeholder_sp(sp)) >= 2
+
+        def _is_neutral_organic_part(smi: str) -> bool:
+            try:
+                from rdkit import Chem
+
+                m = Chem.MolFromSmiles(smi)
+                if m is None:
+                    return False
+                has_c = any(a.GetAtomicNum() == 6 for a in m.GetAtoms())
+                chg = sum(a.GetFormalCharge() for a in m.GetAtoms())
+                return has_c and chg == 0
+            except ImportError:
+                return bool(re.search(r"[Cc]", smi)) and not bool(re.search(r"[+-]\d*(?=\])", smi))
+
+        def _split_dot_species_parts(st: MechStageIR, sp: SpeciesIR) -> list[str] | None:
+            if st.kind != "species" or st.partial_bonds or _is_placeholder_sp(sp):
+                return None
+            raw_smi = (sp.smiles or "").strip()
+            if "." not in raw_smi:
+                return None
+            parts = [seg.strip() for seg in raw_smi.split(".") if seg.strip()]
+            if len(parts) < 2:
+                return None
+            try:
+                from rdkit import Chem
+
+                if any(Chem.MolFromSmiles(seg) is None for seg in parts):
+                    return None
+            except ImportError:
+                pass
+            has_atom_map = bool(re.search(r":\d+\]", raw_smi))
+            lbl_candidates = (sp.name or "", sp.label or "", st.label or "", st.sublabel or "")
+            has_plus_sep = any(re.search(r"\s\+\s", txt) for txt in lbl_candidates if txt)
+            has_neutral_org_single = len(st.species) == 1 and any(_is_neutral_organic_part(seg) for seg in parts)
+            if has_atom_map or has_plus_sep or has_neutral_org_single:
+                return parts
+            return None
+
+        effective_stages: list[MechStageIR] = []
+        for st in mech_ir.stages:
+            if st.kind != "species" or st.partial_bonds:
+                effective_stages.append(st)
+                continue
+            expanded_species: list[SpeciesIR] = []
+            old_to_new_indices: dict[int, list[int]] = {}
+            did_split = False
+            for sp_idx, sp in enumerate(st.species):
+                parts = _split_dot_species_parts(st, sp)
+                if not parts:
+                    old_to_new_indices[sp_idx] = [len(expanded_species)]
+                    expanded_species.append(sp)
+                    continue
+                did_split = True
+                raw_names: list[str] = []
+                for cand_txt in (sp.name, sp.label):
+                    cand_parts = [x.strip() for x in re.split(r"\s+\+\s+", (cand_txt or "").strip()) if x.strip()]
+                    if len(cand_parts) == len(parts):
+                        raw_names = cand_parts
+                        break
+                new_idxs: list[int] = []
+                for j, part_smi in enumerate(parts):
+                    part_name = raw_names[j] if raw_names else (f"{sp.name} ({j + 1})" if sp.name else "")
+                    new_idxs.append(len(expanded_species))
+                    expanded_species.append(
+                        SpeciesIR(
+                            name=part_name,
+                            smiles=part_smi,
+                            label="",
+                            sublabel="",
+                            placeholder=False,
+                        )
+                    )
+                old_to_new_indices[sp_idx] = new_idxs
+            if not did_split:
+                effective_stages.append(st)
+                continue
+            new_annotations: list[MechAnnotationIR] = []
+            for an in st.annotations:
+                target_idx: int | None = None
+                if an.atom_map > 0:
+                    am_pat = re.compile(rf":{an.atom_map}\]")
+                    for e_idx, esp in enumerate(expanded_species):
+                        if am_pat.search(esp.smiles or ""):
+                            target_idx = e_idx
+                            break
+                if target_idx is None:
+                    mapped = old_to_new_indices.get(an.species_index)
+                    target_idx = mapped[0] if mapped else 0
+                new_annotations.append(
+                    MechAnnotationIR(
+                        symbol=an.symbol,
+                        atom_map=an.atom_map,
+                        species_index=target_idx,
+                        position=an.position,
+                    )
+                )
+            effective_stages.append(
+                MechStageIR(
+                    id=st.id,
+                    kind=st.kind,
+                    species=expanded_species,
+                    label=st.label,
+                    sublabel=st.sublabel,
+                    partial_bonds=list(st.partial_bonds),
+                    annotations=new_annotations,
+                    bracket_charge=st.bracket_charge,
+                    show_formal_charges=st.show_formal_charges,
+                    show_radicals=st.show_radicals,
+                )
+            )
+
+        # 收集所有普通物种，先批量离线/本地准备
+        standard_items: list[tuple[SpeciesIR, tuple[str, str, bool, str]]] = []
+        seen_std: set[tuple[str, str, bool, str]] = set()
+        for st in effective_stages:
+            merge_ts = _should_merge_ts_stage(st)
+            is_res_stage = (st.kind == "resonance")
+            for sp_idx, sp in enumerate(st.species):
+                if _is_placeholder_sp(sp):
+                    continue
+                has_pbs = merge_ts or any(pb.species_index == sp_idx for pb in st.partial_bonds)
+                is_res_with_smiles = bool(is_res_stage and sp.smiles)
+                needs_ts_depict = bool(sp.smiles and (has_pbs or ":" in sp.smiles or is_res_with_smiles))
+                if not needs_ts_depict and sp.smiles and not sp.placeholder:
+                    try:
+                        from rdkit import Chem
+                        if Chem.MolFromSmiles(sp.smiles) is None:
+                            needs_ts_depict = True
+                    except ImportError:
+                        pass
+                if not needs_ts_depict:
+                    k = self._species_key(sp)
+                    if k not in seen_std:
+                        seen_std.add(k)
+                        standard_items.append((sp, k))
+
+        resolved_std: dict[tuple[str, str, bool, str], Unit] = {}
+        if standard_items:
+            std_units, std_errs = self._prepare([self._species_to_compound(sp) for sp, _ in standard_items], opts)
+            if std_errs:
+                for er in std_errs:
+                    warnings.append(f"物种“{er.get('name', '?')}”解析失败：{er.get('error', '')}")
+                errors.extend(std_errs)
+            if len(std_units) == len(standard_items):
+                for (_, k), u in zip(standard_items, std_units):
+                    resolved_std[k] = u
+            else:
+                for sp, k in standard_items:
+                    if sp.name:
+                        for u in std_units:
+                            if u.query == sp.name:
+                                resolved_std[k] = u
+                                break
+
+        resolved_stages: list[MechStageIR] = []
+        stage_specs: list[MechStageSpec] = []
+        unit_to_sp: dict[int, tuple[SpeciesIR, str]] = {}
+
+        for st in effective_stages:
+            st_units: list[Unit] = []
+            st_resolved_sps: list[SpeciesIR] = []
+            if _should_merge_ts_stage(st):
+                merged_smiles_parts: list[str] = []
+                merged_name_parts: list[str] = []
+                merged_sub = st.sublabel or ""
+                placeholder_items: list[tuple[int, SpeciesIR]] = []
+                old_to_new_idx: dict[int, int] = {}
+
+                for sp_idx, sp in enumerate(st.species):
+                    if _is_placeholder_sp(sp):
+                        placeholder_items.append((sp_idx, sp))
+                        continue
+                    sp_smiles = sp.smiles.strip()
+                    if not sp_smiles:
+                        u_std = resolved_std.get(self._species_key(sp))
+                        if u_std is None or u_std.is_placeholder or not u_std.smiles:
+                            self.last_snapshot = None
+                            return RunResult(
+                                False,
+                                f"机理物种“{sp.name or sp.label or '?'}”解析失败，请提供准确名称或 SMILES。",
+                                warnings=warnings,
+                                errors=errors,
+                                notes=p.get("notes", ""),
+                                elapsed=time.monotonic() - t0,
+                            )
+                        sp_smiles = u_std.smiles.strip()
+                    merged_smiles_parts.append(sp_smiles)
+                    old_to_new_idx[sp_idx] = 0
+                    part_lbl = (sp.label or sp.name or "").strip()
+                    if part_lbl and not is_raw_smiles_label(part_lbl):
+                        merged_name_parts.append(part_lbl)
+                    if not merged_sub and sp.sublabel:
+                        merged_sub = sp.sublabel
+
+                merged_smiles = ".".join(merged_smiles_parts)
+                all_pbs = [(pb.a_map, pb.b_map, pb.kind) for pb in st.partial_bonds]
+                merged_name = st.label or " + ".join(merged_name_parts) or "TS"
+                disp_name = merged_name if merged_name and not is_raw_smiles_label(merged_name) else ""
+                try:
+                    dep = depict_mechanism_smiles(
+                        merged_smiles,
+                        partial_bonds=all_pbs,
+                        name=disp_name,
+                        sub=merged_sub,
+                        bond_length=preset.bond_length,
+                    )
+                except Exception as e:
+                    errors.append({"name": merged_name or merged_smiles, "error": str(e)})
+                    self.last_snapshot = None
+                    return RunResult(
+                        False,
+                        f"机理物种“{merged_name or '?'}”解析失败：{e}",
+                        warnings=warnings,
+                        errors=errors,
+                        notes=p.get("notes", ""),
+                        elapsed=time.monotonic() - t0,
+                    )
+
+                merged_sp = SpeciesIR(
+                    name=merged_name,
+                    smiles=merged_smiles,
+                    label=st.label or "",
+                    sublabel=merged_sub,
+                    placeholder=False,
+                )
+                u_ts = Unit(
+                    dep.mol2d,
+                    merged_smiles,
+                    "mechanism",
+                    "",
+                    None,
+                    [],
+                    is_placeholder=False,
+                    query=merged_name,
+                )
+                st_units.append(u_ts)
+                st_resolved_sps.append(merged_sp)
+                unit_to_sp[id(u_ts)] = (merged_sp, st.label)
+
+                for ph_old_idx, ph_sp in placeholder_items:
+                    lbl = ph_sp.label or ph_sp.name or "Species"
+                    u_ph = Unit(Mol2D([], [], name=lbl), "", "placeholder", "", None, [], is_placeholder=True, query=ph_sp.name)
+                    old_to_new_idx[ph_old_idx] = len(st_units)
+                    st_units.append(u_ph)
+                    st_resolved_sps.append(ph_sp)
+                    unit_to_sp[id(u_ph)] = (ph_sp, st.label)
+
+                st_ann_ir = [
+                    MechAnnotationIR(
+                        symbol=an.symbol,
+                        atom_map=an.atom_map,
+                        species_index=0 if len(st_units) == 1 else old_to_new_idx.get(an.species_index, 0),
+                        position=an.position,
+                    )
+                    for an in st.annotations
+                ]
+                st_pb_ir = [
+                    PartialBondIR(
+                        a_map=pb.a_map,
+                        b_map=pb.b_map,
+                        kind=pb.kind,
+                        species_index=0,
+                    )
+                    for pb in st.partial_bonds
+                ]
+            else:
+                for sp_idx, sp in enumerate(st.species):
+                    pbs_for_sp = [
+                        (pb.a_map, pb.b_map, pb.kind)
+                        for pb in st.partial_bonds
+                        if pb.species_index == sp_idx
+                    ]
+                    has_map_smiles = bool(sp.smiles and ":" in sp.smiles)
+                    is_res_with_smiles = bool(st.kind == "resonance" and sp.smiles)
+                    use_mech_depict = bool(pbs_for_sp or has_map_smiles or is_res_with_smiles)
+                    if not use_mech_depict and sp.smiles and not sp.placeholder:
+                        try:
+                            from rdkit import Chem
+                            if Chem.MolFromSmiles(sp.smiles) is None:
+                                use_mech_depict = True
+                        except ImportError:
+                            pass
+
+                    if sp.placeholder and not sp.smiles:
+                        lbl = sp.label or sp.name or "Species"
+                        u = Unit(Mol2D([], [], name=lbl), "", "placeholder", "", None, [], is_placeholder=True, query=sp.name)
+                        st_units.append(u)
+                        st_resolved_sps.append(sp)
+                        unit_to_sp[id(u)] = (sp, st.label)
+                        continue
+
+                    if use_mech_depict and sp.smiles:
+                        try:
+                            disp_name = sp.label or sp.name
+                            dep = depict_mechanism_smiles(
+                                sp.smiles,
+                                partial_bonds=pbs_for_sp,
+                                name=disp_name if disp_name and not is_raw_smiles_label(disp_name) else "",
+                                sub=sp.sublabel,
+                                bond_length=preset.bond_length,
+                            )
+                            u = Unit(
+                                dep.mol2d,
+                                sp.smiles,
+                                "mechanism",
+                                "",
+                                None,
+                                [],
+                                is_placeholder=False,
+                                query=sp.name or disp_name,
+                            )
+                            st_units.append(u)
+                            st_resolved_sps.append(sp)
+                            unit_to_sp[id(u)] = (sp, st.label)
+                            continue
+                        except Exception as e:
+                            errors.append({"name": sp.name or sp.label or sp.smiles, "error": str(e)})
+                            self.last_snapshot = None
+                            return RunResult(
+                                False,
+                                f"机理物种“{sp.name or sp.label or '?'}”解析失败：{e}",
+                                warnings=warnings,
+                                errors=errors,
+                                notes=p.get("notes", ""),
+                                elapsed=time.monotonic() - t0,
+                            )
+
+                    k = self._species_key(sp)
+                    u = resolved_std.get(k)
+                    if u is None:
+                        self.last_snapshot = None
+                        return RunResult(
+                            False,
+                            f"机理物种“{sp.name or sp.label or '?'}”解析失败，请提供准确名称或 SMILES。",
+                            warnings=warnings,
+                            errors=errors,
+                            notes=p.get("notes", ""),
+                            elapsed=time.monotonic() - t0,
+                        )
+                    st_units.append(u)
+                    st_resolved_sps.append(self._resolved_species(sp, u))
+                    unit_to_sp[id(u)] = (st_resolved_sps[-1], st.label)
+
+                if st.kind == "resonance" and len(st_units) >= 2:
+                    aligned_units = align_resonance_units(st_units)
+                    for old_u, new_u in zip(st_units, aligned_units):
+                        if id(new_u) != id(old_u) and id(old_u) in unit_to_sp:
+                            unit_to_sp[id(new_u)] = unit_to_sp[id(old_u)]
+                    st_units = aligned_units
+
+                st_ann_ir = list(st.annotations)
+                st_pb_ir = list(st.partial_bonds)
+
+            ann_specs = [
+                MechAnnotationSpec(
+                    symbol=an.symbol,
+                    atom_map=an.atom_map,
+                    species_index=an.species_index,
+                    position=an.position,
+                )
+                for an in st_ann_ir
+            ]
+            stage_specs.append(
+                MechStageSpec(
+                    id=st.id,
+                    kind=st.kind,
+                    units=st_units,
+                    label=st.label,
+                    sublabel=st.sublabel,
+                    annotations=ann_specs,
+                    bracket_charge=st.bracket_charge,
+                    show_formal_charges=st.show_formal_charges,
+                    show_radicals=st.show_radicals,
+                )
+            )
+            resolved_stages.append(
+                MechStageIR(
+                    id=st.id,
+                    kind=st.kind,
+                    species=st_resolved_sps,
+                    label=st.label,
+                    sublabel=st.sublabel,
+                    partial_bonds=st_pb_ir,
+                    annotations=st_ann_ir,
+                    bracket_charge=st.bracket_charge,
+                    show_formal_charges=st.show_formal_charges,
+                    show_radicals=st.show_radicals,
+                )
+            )
+
+        arrow_specs = [
+            MechArrowSpec(
+                from_stage=ar.from_stage,
+                to_stage=ar.to_stage,
+                arrow_type=ar.arrow_type,
+                reagents_above=list(ar.reagents_above),
+                conditions_below=list(ar.conditions_below),
+                yield_text=ar.yield_text,
+                branch=ar.branch,
+            )
+            for ar in mech_ir.arrows
+        ]
+        scheme = MechanismScheme(
+            stages=stage_specs,
+            arrows=arrow_specs,
+            layout=mech_ir.layout,
+            title=mech_ir.title,
+        )
+        drawn_units = mechanism_drawn_units(scheme)
+
+        ir_uid = (
+            target_snapshot.uid
+            if target_snapshot is not None
+            else (self.session_memory.peek_next_uid() if self.session_memory is not None else "ir-1")
+        )
+        entity_codes: list[str] = []
+        for u in drawn_units:
+            sp, st_lbl = unit_to_sp.get(id(u), (None, ""))
+            code = (st_lbl or (sp.label if sp else "") or (sp.name if sp else "") or u.name or u.query).strip()
+            entity_codes.append(code)
+        replace_target = (
+            {
+                "ir_uid": target_snapshot.uid,
+                "group_ids": list(target_snapshot.canvas_group_ids),
+                "bbox": target_snapshot.bbox,
+            }
+            if target_snapshot is not None
+            else None
+        )
+
+        self._emit("drawing", total=len(scheme.stages))
+        file_meta: dict = {}
+        try:
+            res = self._draw_mechanism_live(
+                scheme,
+                drawn_units,
+                opts,
+                out_dir,
+                p,
+                warnings,
+                errors,
+                t0,
+                ir_uid=ir_uid,
+                entity_codes=entity_codes,
+                replace_target=replace_target,
+            )
+        except (LiveUnavailable, NotAvailable) as e:
+            self.last_snapshot = None
+            warnings.append(f"无法实时画进 ChemDraw（{e}），已改为生成机理文件再打开。")
+            res, file_meta = self._draw_mechanism_file(
+                scheme,
+                drawn_units,
+                opts,
+                out_dir,
+                p,
+                warnings,
+                errors,
+                t0,
+                ir_uid=ir_uid,
+                entity_codes=entity_codes,
+                replace_target=replace_target,
+            )
+        except (WedgedError, ChemDrawError) as e:
+            self.last_snapshot = None
+            return RunResult(
+                False,
+                str(e),
+                warnings=warnings,
+                errors=errors,
+                notes=p.get("notes", ""),
+                elapsed=time.monotonic() - t0,
+            )
+
+        if res.ok:
+            rep_meta = (res.report.meta if res.report is not None and isinstance(res.report.meta, dict) else file_meta)
+            frag_ids = list(rep_meta.get("canvas_fragment_ids") or [])
+            grp_ids = list(rep_meta.get("canvas_group_ids") or [])
+            bbox = rep_meta.get("bbox")
+            entities: list[EntityRecord] = []
+            seen_codes: set[str] = set()
+            for idx, u in enumerate(drawn_units):
+                sp, st_lbl = unit_to_sp.get(id(u), (None, ""))
+                code = entity_codes[idx] or f"stage-{idx + 1}"
+                fid = frag_ids[idx] if idx < len(frag_ids) else ""
+                seen_codes.add(code.lower())
+                entities.append(
+                    EntityRecord(
+                        code=code,
+                        name=(sp.name if sp else u.query) or u.name,
+                        label=st_lbl or (sp.label if sp else ""),
+                        sublabel=(sp.sublabel if sp else ""),
+                        smiles=u.smiles,
+                        canvas_ids=[fid] if fid else [],
+                        ir_uid=ir_uid,
+                        kind="mechanism_stage",
+                        placeholder=False,
+                    )
+                )
+            for st in resolved_stages:
+                for sp in st.species:
+                    code = (st.label or sp.label or sp.name).strip()
+                    if code and code.lower() not in seen_codes:
+                        seen_codes.add(code.lower())
+                        entities.append(
+                            EntityRecord(
+                                code=code,
+                                name=sp.name,
+                                label=st.label or sp.label,
+                                sublabel=st.sublabel or sp.sublabel,
+                                smiles=sp.smiles,
+                                canvas_ids=[],
+                                ir_uid=ir_uid,
+                                kind="mechanism_stage",
+                                placeholder=bool(sp.placeholder),
+                            )
+                        )
+            clean_mech = MechanismIR(
+                stages=resolved_stages,
+                arrows=list(mech_ir.arrows),
+                layout=mech_ir.layout,
+                title=mech_ir.title,
+                style=mech_ir.style,
+            )
+            snap_obj = IRSnapshot(
+                uid=ir_uid,
+                kind="mechanism",
+                ir_dict=clean_mech.to_dict(),
+                canvas_group_ids=grp_ids,
+                canvas_fragment_ids=frag_ids,
+                bbox=tuple(bbox) if isinstance(bbox, (list, tuple)) and len(bbox) >= 4 else None,
+                summary=res.summary,
+                request=raw_request,
+            )
+            self._commit_memory_update(
+                {
+                    "ir_snapshot": snap_obj,
+                    "replaced_uid": target_snapshot.uid if target_snapshot is not None else "",
+                    "entities": entities,
+                },
+                res.report,
+            )
+        return res
+
+    def _draw_mechanism_live(
+        self,
+        scheme,
+        drawn_units,
+        opts: RenderOptions,
+        out_dir: str,
+        p: dict,
+        warnings: list,
+        errors: list,
+        t0: float,
+        *,
+        ir_uid: str = "",
+        entity_codes: list[str] | None = None,
+        replace_target: dict | None = None,
+    ) -> RunResult:
+        port = self._port_factory()
+        try:
+            fmt = self.cfg.get("insert_format")
+            preferred = self._preferred_cdxml_format()
+            session = DrawSession(
+                port,
+                preferred=preferred,
+                on_event=lambda kind, info: self._emit(kind, **info),
+                native_labels=opts.native_labels,
+                checker=self.checker,
+                backup_dir=str(pathlib.Path(out_dir) / "backups"),
+            )
+            rep = session.draw_mechanism(
+                scheme,
+                opts,
+                ir_uid=ir_uid,
+                entity_codes=entity_codes,
+                replace_target=replace_target,
+            )
+            self.last_snapshot = getattr(rep, "snapshot", None) or getattr(session, "last_snapshot", None)
+            self._save_preferred_format(session, fmt)
+            saved = self._save_copy(port, out_dir)
+        finally:
+            self._close_port(port)
+
+        warnings = warnings + rep.warnings
+        bad = [(u.name, c) for u, c in zip(drawn_units, rep.checks) if c.get("status") not in ("ok", "unverified")]
+        for name, c in bad:
+            warnings.append(f"“{name}”自检未通过：{c.get('detail') or c.get('status')}")
+        checked = sum(1 for c in rep.checks if c.get("status") != "unverified")
+        elapsed = time.monotonic() - t0
+        rep.elapsed = elapsed
+        mode_txt = "分支" if (isinstance(rep.meta, dict) and rep.meta.get("layout_mode") == "branched") else "线性"
+        if isinstance(rep.meta, dict) and rep.meta.get("replaced_in_place"):
+            summary = f"反应机理已原地更新到 ChemDraw（{len(scheme.stages)} 阶段 · {mode_txt}）"
+        else:
+            summary = f"反应机理已成功绘制到 ChemDraw（{len(scheme.stages)} 阶段 · {mode_txt}）"
+        if checked:
+            summary += f" · 自检 {rep.checks_ok}/{checked}"
+        return RunResult(
+            rep.drawn > 0,
+            summary,
+            "live",
+            rep.drawn,
+            rep.expected,
+            rep.checks_ok,
+            checked,
+            elapsed,
+            p.get("notes", ""),
+            saved,
+            warnings,
+            errors,
+            rep,
+        )
+
+    def _draw_mechanism_file(
+        self,
+        scheme,
+        drawn_units,
+        opts: RenderOptions,
+        out_dir: str,
+        p: dict,
+        warnings: list,
+        errors: list,
+        t0: float,
+        *,
+        ir_uid: str = "",
+        entity_codes: list[str] | None = None,
+        replace_target: dict | None = None,
+    ) -> tuple[RunResult, dict]:
+        from .mechanism import plan_mechanism_layout
+
+        path, xml = write_mechanism_file_mode(scheme, opts, out_dir)
+        if ir_uid:
+            xml = tag_cdxml_entities(xml, ir_uid=ir_uid, kind="mechanism", entity_codes=entity_codes)
+            pathlib.Path(path).write_text(xml, encoding="utf-8")
+        if replace_target:
+            warnings.append("实时插入不可用，已生成修改后的机理文件（无法原地替换原画布）。")
+        opened = self._open_file_in_chemdraw(path)
+        check_fn = mechanism_checker if self.checker is default_checker else self.checker
+        checks = check_fn(drawn_units, xml, 0) if drawn_units else []
+        ok = sum(1 for c in checks if c.get("status") == "ok")
+        checked = sum(1 for c in checks if c.get("status") != "unverified")
+        layout = plan_mechanism_layout(scheme, style=getattr(opts, "style", None), native_labels=opts.native_labels)
+        warnings = warnings + layout.warnings
+        if not opened:
+            warnings.append(f"请手动用 ChemDraw 打开：{path}")
+        summary = f"已生成反应机理文件 · {len(scheme.stages)} 阶段" + (f" · 自检 {ok}/{checked}" if checked else "")
+        grp_ids, frag_ids, bbox = extract_canvas_ids(xml, ir_uid=ir_uid)
+        file_meta = {
+            "ir_uid": ir_uid,
+            "replaced_in_place": False,
+            "canvas_group_ids": grp_ids,
+            "canvas_fragment_ids": frag_ids,
+            "bbox": bbox,
+        }
+        return (
+            RunResult(
+                True,
+                summary,
+                "file",
+                len(scheme.stages),
+                len(scheme.stages),
                 ok,
                 checked,
                 time.monotonic() - t0,

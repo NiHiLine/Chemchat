@@ -167,6 +167,66 @@ class Report(unittest.TestCase):
         if "text_capabilities" in rep:
             self.assertIsInstance(rep["text_capabilities"], list)
 
+    def test_objecttag_roundtrip_100_percent_on_fakeapp(self):
+        from chemchat.diagnose import objecttag_probe_cdxml
+
+        probe = objecttag_probe_cdxml()
+        self.assertNotIn("BracketLipSize", probe)
+        self.assertIn('TagType="String"', probe)
+        self.assertIn('Visible="no"', probe)
+        rep = diag(FakeApp())
+        ot = rep["objecttag_roundtrip"]
+        self.assertTrue(ot["tested"])
+        self.assertTrue(ot["ok"])
+        self.assertTrue(ot["insert_ok"])
+        self.assertEqual(ot["sent"], 5)
+        self.assertEqual(ot["retained"], 5)
+        self.assertEqual(ot["retained_name_only"], 5)
+        self.assertEqual(ot["retention_rate"], 1.0)
+        self.assertEqual(
+            ot["by_element"],
+            {"group": True, "fragment": True, "bond": True, "text": True, "graphic": True},
+        )
+        self.assertEqual(
+            ot["by_element_name_only"],
+            {"group": True, "fragment": True, "bond": True, "text": True, "graphic": True},
+        )
+
+    def test_objecttag_roundtrip_partial_retention_reported(self):
+        import xml.etree.ElementTree as ET
+        from chemchat.diagnose import probe_objecttag_roundtrip
+
+        app = FakeApp()
+        port = factory(app)()
+        port.attach()
+        port.ensure_document()
+        orig_export = port.export_cdxml
+
+        def stripped_export() -> str:
+            xml = orig_export()
+            root = ET.fromstring(xml)
+            for tag_name in ("b", "graphic"):
+                for el in root.iter(tag_name):
+                    for ot in list(el.findall("objecttag")):
+                        el.remove(ot)
+            return ET.tostring(root, encoding="unicode")
+
+        port.export_cdxml = stripped_export
+        res = probe_objecttag_roundtrip(port, mime="text/xml", restore_snapshot_xml=None)
+        self.assertTrue(res["tested"])
+        self.assertEqual(res["sent"], 5)
+        self.assertEqual(res["retained"], 3)
+        self.assertAlmostEqual(res["retention_rate"], 0.6, places=3)
+        self.assertFalse(res["by_element"]["bond"])
+        self.assertFalse(res["by_element"]["graphic"])
+        self.assertTrue(res["by_element"]["group"])
+
+    def test_objecttag_roundtrip_skipped_when_declined_or_molfile(self):
+        rep_declined = diag(FakeApp(), confirm=False)
+        self.assertFalse(rep_declined["objecttag_roundtrip"]["tested"])
+        rep_mol = diag(FakeApp(supported_mimes=("chemical/x-mdl-molfile",)))
+        self.assertFalse(rep_mol["objecttag_roundtrip"]["tested"])
+
 
 if __name__ == "__main__":
     unittest.main()

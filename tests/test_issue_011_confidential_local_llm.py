@@ -373,8 +373,9 @@ class TestLocalLLMDeepAdaptation(unittest.TestCase):
         self.assertEqual(rem4, "请提供更具体的化合物名称。")
 
     def test_plan_multi_step_json_fallback_and_tools_400_retry(self):
-        # 12 个 TOOLS 护栏校验（0 新增 Tool）
-        self.assertEqual(len(agent.TOOLS), 12)
+        # TOOLS 总数护栏校验（≤ 15，ISSUE-013 引入 draw_mechanism 后为 13）
+        self.assertEqual(len(agent.TOOLS), 13)
+        self.assertLessEqual(len(agent.TOOLS), 15)
 
         # 模拟不支持 tools 参数的本地 vLLM/LM Studio：第一次 HTTP 400 -> 自动去掉 tools 重试，随后用 JSON 块完成两轮工具循环
         sent_bodies: list[dict] = []
@@ -455,10 +456,10 @@ class TestLocalLLMDeepAdaptation(unittest.TestCase):
         compact_tools = agent._tools_openai(compact=True)
         full_chars = len(agent.SYSTEM) + len(json.dumps(full_tools, ensure_ascii=False))
         compact_chars = len(agent.LOCAL_SYSTEM) + len(json.dumps(compact_tools, ensure_ascii=False))
-        self.assertLess(compact_chars, 9500)
+        self.assertLess(compact_chars, 15000)
         self.assertLess(compact_chars * 2, full_chars)
 
-        # 全部 12 个工具名及顶层参数键完整保留，且 reaction_steps 内层物种保留 name/smiles/label
+        # 全部工具名及顶层参数键完整保留，且 reaction_steps 内层物种保留 name/smiles/label
         self.assertEqual([t["function"]["name"] for t in compact_tools], [t["function"]["name"] for t in full_tools])
         for full_t, comp_t in zip(full_tools, compact_tools):
             self.assertEqual(

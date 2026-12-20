@@ -229,16 +229,18 @@ def _has_clash(mol, threshold: float = 0.50) -> bool:
 
 def depict_mol(mol: Chem.Mol, name: str = "", sub: str = "", align_backbone: bool = True, ref=None,
                bond_length: float = BOND_LEN, coord_map: dict | None = None,
-               check_clash: bool = False, fallback_on_distort: bool = True) -> Depiction:
+               check_clash: bool = False, fallback_on_distort: bool = True,
+               relaxed: bool = False) -> Depiction:
     """从 RDKit Mol 生成 2D 坐标与 Mol2D（支持外部传入 coord_map 固定母核朝向）。"""
     mol = Chem.Mol(mol)
     # 显式标出醛基氢原子（IUPAC/ACS 1996 规范：醛基端部显式画出 H，避免与羰基混淆）
-    try:
-        ald_matches = mol.GetSubstructMatches(Chem.MolFromSmarts("[CH1](=O)"))
-        if ald_matches:
-            mol = Chem.AddHs(mol, onlyOnAtoms=[m[0] for m in ald_matches])
-    except Exception:
-        pass
+    if not relaxed:
+        try:
+            ald_matches = mol.GetSubstructMatches(Chem.MolFromSmarts("[CH1](=O)"))
+            if ald_matches:
+                mol = Chem.AddHs(mol, onlyOnAtoms=[m[0] for m in ald_matches])
+        except Exception:
+            pass
 
     cmap = dict(coord_map) if coord_map else {}
     if not cmap and align_backbone:
@@ -275,8 +277,18 @@ def depict_mol(mol: Chem.Mol, name: str = "", sub: str = "", align_backbone: boo
             pass
     rd_copy = Chem.Mol(mol)                      # 带坐标的副本，供后续分子做 MCS 对齐
     conf = mol.GetConformer()
-    Chem.WedgeMolBonds(mol, conf)
-    Chem.Kekulize(mol, clearAromaticFlags=True)
+    if relaxed:
+        try:
+            Chem.WedgeMolBonds(mol, conf)
+        except Exception:
+            pass
+        try:
+            Chem.Kekulize(mol, clearAromaticFlags=True)
+        except Exception:
+            pass
+    else:
+        Chem.WedgeMolBonds(mol, conf)
+        Chem.Kekulize(mol, clearAromaticFlags=True)
 
     n = mol.GetNumAtoms()
     pos = []
@@ -292,7 +304,8 @@ def depict_mol(mol: Chem.Mol, name: str = "", sub: str = "", align_backbone: boo
     target_bl = float(bond_length) if bond_length and bond_length > 0 else BOND_LEN
     s = target_bl / (sum(lens) / len(lens)) if lens else target_bl / 1.5
     atoms = [Atom2D(z=a.GetAtomicNum(), symbol=a.GetSymbol(), x=pos[a.GetIdx()][0] * s,
-                    y=pos[a.GetIdx()][1] * s, h=a.GetTotalNumHs(), charge=a.GetFormalCharge())
+                    y=pos[a.GetIdx()][1] * s, h=a.GetTotalNumHs(), charge=a.GetFormalCharge(),
+                    radical=a.GetNumRadicalElectrons(), atom_map=a.GetAtomMapNum())
              for a in mol.GetAtoms()]
     bonds = []
     for b in mol.GetBonds():
@@ -314,4 +327,269 @@ def depict(smiles: str, name: str = "", sub: str = "", align_backbone: bool = Tr
         raise ValueError(f"invalid SMILES: {smiles}")
     return depict_mol(mol, name=name, sub=sub, align_backbone=align_backbone, ref=ref,
                       bond_length=bond_length, coord_map=coord_map)
+
+
+def _enforce_sn2_collinear_geometry(mol2d: Mol2D, target_bl: float) -> None:
+    """将非环 SN2 过渡态中心强约束为 180° 水平共线（亲核试剂在左、中心在中间、离去基在右）。"""
+    n_atoms = len(mol2d.atoms)
+    if n_atoms < 3:
+        return
+
+    partial_inc: list[list[tuple[int, str]]] = [[] for _ in range(n_atoms)]
+    for b in mol2d.bonds:
+        if b.partial:
+            partial_inc[b.a].append((b.b, b.partial))
+            partial_inc[b.b].append((b.a, b.partial))
+
+    # 寻找同时连有 1 条 forming 与 1 条 breaking 部分键的中心原子（排除同型双形成如 Diels-Alder）
+    candidate: tuple[int, int, int] | None = None
+    for idx in range(n_atoms):
+        inc = partial_inc[idx]
+        if len(inc) != 2:
+            continue
+        (n1, k1), (n2, k2) = inc
+        if k1 == k2 and k1 in ("forming", "breaking"):
+            continue
+        if k1 == "forming" or k2 == "breaking":
+            nuc_idx, lg_idx = n1, n2
+        elif k2 == "forming" or k1 == "breaking":
+            nuc_idx, lg_idx = n2, n1
+        elif mol2d.atoms[idx].z == 6:
+            m1, m2 = mol2d.atoms[n1].atom_map, mol2d.atoms[n2].atom_map
+            if m1 > 0 and m2 > 0 and m1 != m2:
+                nuc_idx, lg_idx = (n1, n2) if m1 < m2 else (n2, n1)
+            else:
+                nuc_idx, lg_idx = (n1, n2) if n1 < n2 else (n2, n1)
+        else:
+            continue
+        candidate = (idx, nuc_idx, lg_idx)
+        break
+
+    if candidate is None:
+        return
+    c_idx, nuc_idx, lg_idx = candidate
+
+    # 仅处理非环桥接过渡态：去除这两条部分键后，亲核/中心/离去三端所属连通分量必须两两不相交
+    cov_adj: list[list[int]] = [[] for _ in range(n_atoms)]
+    cov_order: dict[tuple[int, int], int] = {}
+    for b in mol2d.bonds:
+        if b.partial:
+            continue
+        cov_adj[b.a].append(b.b)
+        cov_adj[b.b].append(b.a)
+        cov_order[(min(b.a, b.b), max(b.a, b.b))] = b.order
+
+    def _bfs(start: int, blocked: set[int] | None = None) -> set[int]:
+        seen = {start}
+        stack = [start]
+        while stack:
+            cur = stack.pop()
+            for nb in cov_adj[cur]:
+                if (blocked and nb in blocked) or nb in seen:
+                    continue
+                seen.add(nb)
+                stack.append(nb)
+        return seen
+
+    comp_c = _bfs(c_idx)
+    comp_nuc = _bfs(nuc_idx)
+    comp_lg = _bfs(lg_idx)
+    if (comp_c & comp_nuc) or (comp_c & comp_lg) or (comp_nuc & comp_lg):
+        return
+
+    def _shift(indices: set[int], dx: float, dy: float) -> None:
+        for i in indices:
+            mol2d.atoms[i].x += dx
+            mol2d.atoms[i].y += dy
+
+    def _rotate_around(indices: set[int], cx: float, cy: float, delta: float) -> None:
+        if abs(delta) < 1e-6:
+            return
+        ca, sa = math.cos(delta), math.sin(delta)
+        for i in indices:
+            dx = mol2d.atoms[i].x - cx
+            dy = mol2d.atoms[i].y - cy
+            mol2d.atoms[i].x = cx + dx * ca - dy * sa
+            mol2d.atoms[i].y = cy + dx * sa + dy * ca
+
+    # 1. 将中心原子放到 (0, 0)，并沿垂直方向展开中心上的非部分键取代基
+    _shift(comp_c, -mol2d.atoms[c_idx].x, -mol2d.atoms[c_idx].y)
+    c_nbrs = [nb for nb in cov_adj[c_idx] if nb in comp_c]
+    if c_nbrs:
+        branches: list[set[int]] = []
+        visited_br: set[int] = set()
+        for nb in c_nbrs:
+            if nb in visited_br:
+                continue
+            br = _bfs(nb, blocked={c_idx})
+            visited_br.update(br)
+            branches.append(br)
+        if len(branches) == 1:
+            tgt_angles = [-math.pi / 2.0]
+        elif len(branches) == 2:
+            tgt_angles = [-math.pi / 2.0, math.pi / 2.0]
+        else:
+            tgt_angles = [-math.pi / 2.0, 0.35 * math.pi, 0.65 * math.pi]
+            extra_idx = 0
+            while len(tgt_angles) < len(branches):
+                ang = -0.35 * math.pi if extra_idx % 2 == 0 else -0.65 * math.pi
+                tgt_angles.append(ang)
+                extra_idx += 1
+        for br, tgt_ang in zip(branches, tgt_angles):
+            br_nbrs = [nb for nb in c_nbrs if nb in br]
+            bx = sum(mol2d.atoms[nb].x for nb in br_nbrs)
+            by = sum(mol2d.atoms[nb].y for nb in br_nbrs)
+            if math.hypot(bx, by) > 1e-4:
+                _rotate_around(br, 0.0, 0.0, tgt_ang - math.atan2(by, bx))
+
+    # 2. 确定部分键长度，为居中 CH3 与左右 HO/Br 预留清晰虚线净空
+    c_atom = mol2d.atoms[c_idx]
+    has_center_label = c_atom.z == 6 and c_atom.h > 0 and not c_nbrs
+    pb_len = max(1.45 * target_bl, 25.5) if has_center_label else max(1.45 * target_bl, 21.0)
+
+    # 3. 亲核试剂置于左侧 (-pb_len, 0)，离去基置于右侧 (+pb_len, 0)
+    def _place_side(comp: set[int], anchor_idx: int, target_x: float, outward_left: bool) -> None:
+        _shift(comp, target_x - mol2d.atoms[anchor_idx].x, -mol2d.atoms[anchor_idx].y)
+        nbrs = [nb for nb in cov_adj[anchor_idx] if nb in comp]
+        if not nbrs:
+            return
+        vx = sum(mol2d.atoms[nb].x - target_x for nb in nbrs)
+        vy = sum(mol2d.atoms[nb].y for nb in nbrs)
+        if math.hypot(vx, vy) <= 1e-4:
+            return
+        cur_ang = math.atan2(vy, vx)
+        is_linear = (
+            len(nbrs) == 1
+            and (
+                cov_order.get((min(anchor_idx, nbrs[0]), max(anchor_idx, nbrs[0])), 1) >= 3
+                or (mol2d.atoms[anchor_idx].z == 6 and len(cov_adj[nbrs[0]]) <= 2)
+            )
+        )
+        straight_ang = math.pi if outward_left else 0.0
+        if len(nbrs) >= 2 or is_linear:
+            _rotate_around(comp, target_x, 0.0, straight_ang - cur_ang)
+            return
+
+        pref_ang = (-5.0 * math.pi / 6.0) if outward_left else (-math.pi / 6.0)
+        _rotate_around(comp, target_x, 0.0, pref_ang - cur_ang)
+        intrudes = (
+            max(mol2d.atoms[i].x for i in comp) > target_x + 2.0
+            if outward_left
+            else min(mol2d.atoms[i].x for i in comp) < target_x - 2.0
+        )
+        if intrudes:
+            _rotate_around(comp, target_x, 0.0, straight_ang - pref_ang)
+
+    _place_side(comp_nuc, nuc_idx, -pb_len, outward_left=True)
+    _place_side(comp_lg, lg_idx, pb_len, outward_left=False)
+
+
+def depict_mechanism_smiles(
+    smiles: str,
+    *,
+    partial_bonds: list[tuple[int, int, str]] | None = None,
+    name: str = "",
+    sub: str = "",
+    bond_length: float = BOND_LEN,
+) -> Depiction:
+    """解析机理物种或过渡态 SMILES（支持五价碳等非标准价态与 atom_map 虚线部分键连接）。"""
+    if not partial_bonds:
+        mol = Chem.MolFromSmiles(smiles)
+        if mol is not None:
+            return depict_mol(
+                mol,
+                name=name,
+                sub=sub,
+                align_backbone=False,
+                bond_length=bond_length,
+                relaxed=False,
+            )
+
+    raw = Chem.MolFromSmiles(smiles, sanitize=False)
+    if raw is None:
+        raise ValueError(f"invalid mechanism SMILES: {smiles}")
+
+    rw = Chem.RWMol(raw)
+    amap = {a.GetAtomMapNum(): a.GetIdx() for a in rw.GetAtoms() if a.GetAtomMapNum() > 0}
+    partial_pairs: dict[tuple[int, int], str] = {}
+    for m1, m2, kind in (partial_bonds or []):
+        if m1 in amap and m2 in amap:
+            i1, i2 = amap[m1], amap[m2]
+            if i1 != i2:
+                partial_pairs[(min(i1, i2), max(i1, i2))] = kind or "partial"
+
+    orig_radicals = [a.GetNumRadicalElectrons() for a in raw.GetAtoms()]
+    try:
+        m_raw = Chem.Mol(raw)
+        m_raw.UpdatePropertyCache(strict=False)
+        Chem.SanitizeMol(m_raw, Chem.SanitizeFlags.SANITIZE_FINDRADICALS)
+        rad_raw = [a.GetNumRadicalElectrons() for a in m_raw.GetAtoms()]
+    except Exception:
+        rad_raw = list(orig_radicals)
+
+    try:
+        rw_nopb = Chem.RWMol(raw)
+        for i1, i2 in partial_pairs:
+            if rw_nopb.GetBondBetweenAtoms(i1, i2) is not None:
+                rw_nopb.RemoveBond(i1, i2)
+        m_nopb = rw_nopb.GetMol()
+        m_nopb.UpdatePropertyCache(strict=False)
+        Chem.SanitizeMol(m_nopb, Chem.SanitizeFlags.SANITIZE_FINDRADICALS)
+        rad_nopb = [a.GetNumRadicalElectrons() for a in m_nopb.GetAtoms()]
+    except Exception:
+        rad_nopb = list(rad_raw)
+
+    orig_radicals = [min(r1, r2) for r1, r2 in zip(rad_raw, rad_nopb)]
+
+    for i1, i2 in partial_pairs:
+        if rw.GetBondBetweenAtoms(i1, i2) is None:
+            rw.AddBond(i1, i2, Chem.BondType.SINGLE)
+
+    mol = rw.GetMol()
+    try:
+        mol.UpdatePropertyCache(strict=False)
+    except Exception:
+        pass
+    try:
+        Chem.SanitizeMol(
+            mol,
+            Chem.SanitizeFlags.SANITIZE_ALL ^ Chem.SanitizeFlags.SANITIZE_PROPERTIES,
+        )
+    except Exception:
+        try:
+            Chem.SanitizeMol(
+                mol,
+                Chem.SanitizeFlags.SANITIZE_FINDRADICALS
+                | Chem.SanitizeFlags.SANITIZE_SYMMRINGS
+                | Chem.SanitizeFlags.SANITIZE_SETCONJUGATION
+                | Chem.SanitizeFlags.SANITIZE_SETHYBRIDIZATION,
+            )
+        except Exception:
+            pass
+
+    for idx, rad in enumerate(orig_radicals):
+        try:
+            mol.GetAtomWithIdx(idx).SetNumRadicalElectrons(rad)
+        except Exception:
+            pass
+
+    dep = depict_mol(
+        mol,
+        name=name,
+        sub=sub,
+        align_backbone=False,
+        bond_length=bond_length,
+        relaxed=True,
+    )
+    for idx, rad in enumerate(orig_radicals):
+        if idx < len(dep.mol2d.atoms):
+            dep.mol2d.atoms[idx].radical = rad
+    if partial_pairs:
+        for b in dep.mol2d.bonds:
+            pk = partial_pairs.get((min(b.a, b.b), max(b.a, b.b)))
+            if pk:
+                b.partial = pk
+        target_bl = float(bond_length) if bond_length and bond_length > 0 else BOND_LEN
+        _enforce_sn2_collinear_geometry(dep.mol2d, target_bl)
+    return dep
 

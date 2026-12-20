@@ -115,6 +115,74 @@ class Basics(unittest.TestCase):
         self.assertEqual(app.docs[0].NumPagesHigh, 2)
         self.assertEqual(app.docs[0].NumPagesWide, 1)
 
+    def test_restore_snapshot_syncs_doc_settings_before_put_and_reverses_on_undo(self):
+        app = FakeApp()
+        doc = app.docs[0]
+        events: list[tuple[str, object]] = []
+
+        class _MockSettings:
+            def __init__(self):
+                self._vals: dict[str, object] = {}
+
+            def __setattr__(self, name, value):
+                if name.startswith("_"):
+                    super().__setattr__(name, value)
+                    return
+                if name == "HashSpacing":
+                    raise AttributeError("simulated read-only property")
+                self._vals[name] = value
+                events.append(("set", (name, value)))
+
+            def __getattr__(self, name):
+                if name in self._vals:
+                    return self._vals[name]
+                raise AttributeError(name)
+
+        doc.Settings = _MockSettings()
+        orig_put = doc.Objects._put
+
+        def _spy_put(mime, data):
+            events.append(("put", doc.Settings.BondLength))
+            return orig_put(mime, data)
+
+        doc.Objects._put = _spy_put
+        p = port(app)
+
+        rsc_xml = (
+            '<?xml version="1.0" encoding="UTF-8" ?>\n'
+            '<!DOCTYPE CDXML SYSTEM "http://www.cambridgesoft.com/xml/cdxml.dtd" >\n'
+            '<CDXML BondLength="18" LineWidth="0.7" BoldWidth="2.4" BondSpacing="18" '
+            'HashSpacing="2.7" MarginWidth="1.6" LabelFont="3" LabelSize="10" '
+            'CaptionFont="3" CaptionSize="10">'
+            '<fonttable><font id="3" charset="iso-8859-1" name="Arial"/></fonttable>'
+            '<page id="1" BoundingBox="0 0 540 720">'
+            '<fragment id="2"><n id="3" p="50.00 50.00"/><n id="4" p="68.00 50.00"/>'
+            '<b id="5" B="3" E="4" Order="1"/></fragment>'
+            '</page></CDXML>'
+        )
+        acs_xml = rsc_xml.replace('BondLength="18"', 'BondLength="14.4"').replace('LineWidth="0.7"', 'LineWidth="0.6"')
+
+        p.restore_snapshot(rsc_xml)
+        self.assertAlmostEqual(doc.Settings.BondLength, 18.0, places=4)
+        self.assertAlmostEqual(doc.Settings.LineWidth, 0.7, places=4)
+        self.assertAlmostEqual(doc.Settings.BoldWidth, 2.4, places=4)
+        self.assertAlmostEqual(doc.Settings.BondSpacing, 18.0, places=4)
+        self.assertAlmostEqual(doc.Settings.MarginWidth, 1.6, places=4)
+        self.assertAlmostEqual(doc.Settings.LabelSize, 10.0, places=4)
+        self.assertAlmostEqual(doc.Settings.CaptionSize, 10.0, places=4)
+        self.assertEqual(doc.Settings.LabelFont, "Arial")
+        self.assertEqual(doc.Settings.CaptionFont, "Arial")
+        # BondLength=18.0 必须在 data_put 之前写入
+        put_events = [ev for ev in events if ev[0] == "put"]
+        self.assertEqual(put_events, [("put", 18.0)])
+
+        # Undo 写回 ACS 14.4 快照时，doc.Settings.BondLength 同步恢复为 14.4
+        p.restore_snapshot(acs_xml)
+        self.assertAlmostEqual(doc.Settings.BondLength, 14.4, places=4)
+        self.assertAlmostEqual(doc.Settings.LineWidth, 0.6, places=4)
+        put_events = [ev for ev in events if ev[0] == "put"]
+        self.assertEqual(put_events[-1], ("put", 14.4))
+
 
 class RealPywin32Shape(unittest.TestCase):
     """回归：真实 ChemDraw 上导出和所有插入都报 "'int' object is not subscriptable"——

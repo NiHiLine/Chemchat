@@ -19,6 +19,21 @@ def _floats(s: str | None, n: int):
         return None
 
 
+def parse_doc_bond_length(cdxml: str) -> float | None:
+    """读取文档根节点声明的 BondLength（pt）；读取不到或非法时返回 None。"""
+    if not cdxml or not cdxml.strip():
+        return None
+    try:
+        root = ET.fromstring(cdxml)
+        raw = root.get("BondLength")
+        if not raw:
+            return None
+        val = float(raw)
+        return val if val > 0.1 else None
+    except (ET.ParseError, ValueError):
+        return None
+
+
 def parse_page_size(cdxml: str, default=DEFAULT_PAGE) -> tuple[float, float]:
     """单页的可用大小 (宽, 高)。取第一个 <page> 的 BoundingBox，再除以页数（海报分页时 BoundingBox 是整个海报）。"""
     try:
@@ -47,7 +62,7 @@ def content_bounds(cdxml: str) -> Rect | None:
         if el.tag in ("fragment", "group", "t", "arrow", "graphic", "curve"):
             bb = _floats(el.get("BoundingBox"), 4)
             if bb:
-                pts.append(Rect(bb[0], bb[1], bb[2], bb[3]))
+                pts.append(Rect(min(bb[0], bb[2]), min(bb[1], bb[3]), max(bb[0], bb[2]), max(bb[1], bb[3])))
                 continue
         if el.tag in ("n", "t"):
             p = _floats(el.get("p"), 2)

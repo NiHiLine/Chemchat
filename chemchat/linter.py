@@ -93,7 +93,7 @@ _ZERO_ORDER_DISPLAYS = frozenset({"Dative", "Ionic", "Hydrogen"})
 
 # 常见基团与元素标准写法词典（用于大小写拼写纠错）
 _GROUP_LABELS: tuple[str, ...] = (
-    "COOH", "HOOC", "CH3", "H3C", "CH2", "CH",
+    "COOH", "HOOC", "CH4", "CH3", "H3C", "CH2", "H2C", "CH", "HC",
     "OMe", "MeO", "OEt", "EtO", "OPr", "PrO", "OBu", "BuO",
     "OiPr", "iPrO", "OtBu", "tBuO", "OPh", "PhO", "OBn", "BnO",
     "OH", "HO", "NH2", "H2N", "NH", "NH3", "NH4",
@@ -157,6 +157,55 @@ _RIGHT_FACING_TO_LEFT: dict[str, str] = {
 _LEFT_FACING_TO_RIGHT: dict[str, str] = {v: k for k, v in _RIGHT_FACING_TO_LEFT.items()}
 
 _CHARGE_SUFFIX_RE = re.compile(r"^(?P<core>.+?)(?P<charge>(?:\^?[+-]?\d*[+-])|(?:\d*[+-]))$")
+MECH_TAG_NAME = "ChemChat_Mech"
+
+
+def _mech_tags(el: ET.Element) -> list[str]:
+    return [
+        (ot.get("Value") or "").strip()
+        for ot in el.findall("objecttag")
+        if ot.get("Name") == MECH_TAG_NAME
+    ]
+
+
+def _has_mech_tag(el: ET.Element, prefixes: tuple[str, ...] | None = None) -> bool:
+    vals = _mech_tags(el)
+    if not vals:
+        return False
+    if not prefixes:
+        return True
+    return any(any(v == p or v.startswith(f"{p}:") for p in prefixes) for v in vals)
+
+
+def _is_mech_partial_bond(b: ET.Element) -> bool:
+    if _has_mech_tag(b, ("partial_bond",)):
+        return True
+    vals = _mech_tags(b)
+    return bool(vals) and all(not v for v in vals) and (b.get("Display") or "").strip() == "Dash"
+
+
+def _in_mech_ts_scope(el: ET.Element, parent_map: dict[ET.Element, ET.Element] | None) -> bool:
+    if _has_mech_tag(el, ("ts_fragment", "ts_group", "ts_bracket", "radical_fragment")):
+        return True
+    if el.tag == "fragment" and _has_mech_tag(el) and all(not v for v in _mech_tags(el)):
+        if (
+            any((b.get("Display") or "").strip() == "Dash" for b in el.findall("b"))
+            or any(
+                (g.get("GraphicType") or "").strip() == "Line" and (g.get("LineType") or "").strip() == "Dashed"
+                for g in el.findall("graphic")
+            )
+            or any((n.get("IgnoreWarnings") or "").strip() == "yes" for n in el.findall("n"))
+            or len(el.findall("n")) == 1
+        ):
+            return True
+    if parent_map is None:
+        return False
+    cur = parent_map.get(el)
+    while cur is not None:
+        if _has_mech_tag(cur, ("ts_group", "ts_fragment")):
+            return True
+        cur = parent_map.get(cur)
+    return False
 
 
 @dataclass
@@ -276,9 +325,10 @@ def _check_valence(
     frags: list[ET.Element],
     targets: set[ET.Element],
     issues: list[LintIssue],
+    parent_map: dict[ET.Element, ET.Element] | None = None,
 ) -> None:
     for frag in frags:
-        if frag not in targets:
+        if frag not in targets or _in_mech_ts_scope(frag, parent_map):
             continue
         nodes = frag.findall("n")
         node_by_id: dict[str, ET.Element] = {}
@@ -295,6 +345,7 @@ def _check_valence(
 
         covalent_sum: dict[str, float] = {nid: 0.0 for nid in node_by_id}
         degree: dict[str, int] = {nid: 0 for nid in node_by_id}
+        partial_bond_nodes: set[str] = set()
         for b in frag.findall("b"):
             bid_a = b.get("B") or ""
             bid_b = b.get("E") or ""
@@ -302,6 +353,10 @@ def _check_valence(
                 continue
             degree[bid_a] += 1
             degree[bid_b] += 1
+            if _is_mech_partial_bond(b):
+                partial_bond_nodes.add(bid_a)
+                partial_bond_nodes.add(bid_b)
+                continue
             za = z_by_id[bid_a]
             zb = z_by_id[bid_b]
             # 连向金属原子的配位键不计入配体共价价态
@@ -313,6 +368,8 @@ def _check_valence(
 
         for nid, n in node_by_id.items():
             if n not in targets or not _is_standard_element_node(n):
+                continue
+            if _has_mech_tag(n) or nid in partial_bond_nodes:
                 continue
             z = z_by_id[nid]
             # 过渡金属 / 镧系 / 锕系 / 金属白名单不查价态
@@ -405,17 +462,22 @@ def _check_topology(
     targets: set[ET.Element],
     close_tol: float,
     issues: list[LintIssue],
+    parent_map: dict[ET.Element, ET.Element] | None = None,
 ) -> None:
     unlabeled_c_endpoints: list[tuple[str, str, ET.Element, tuple[float, float], int]] = []
     bonded_pairs: set[frozenset[str]] = set()
     close_pair_ids: set[frozenset[str]] = set()
+    exempt_topo_nodes: set[str] = set()
 
     for frag in frags:
-        if frag not in targets:
+        if frag not in targets or _in_mech_ts_scope(frag, parent_map):
             continue
         frag_id = frag.get("id") or ""
         nodes = frag.findall("n")
         node_by_id = {n.get("id"): n for n in nodes if n.get("id")}
+        for nid, n in node_by_id.items():
+            if _has_mech_tag(n):
+                exempt_topo_nodes.add(nid)
         adj: dict[str, list[str]] = {nid: [] for nid in node_by_id}
         bond_lengths: list[float] = []
 
@@ -441,6 +503,9 @@ def _check_topology(
                     )
                 )
                 continue
+            if _is_mech_partial_bond(b):
+                exempt_topo_nodes.add(a_id)
+                exempt_topo_nodes.add(b_id)
             adj[a_id].append(b_id)
             adj[b_id].append(a_id)
             bonded_pairs.add(frozenset((a_id, b_id)))
@@ -456,7 +521,17 @@ def _check_topology(
                 continue
             deg = len(adj[nid])
             pos = _node_pos(n)
-            if deg == 0 and _is_unlabeled_neutral_carbon(n):
+            try:
+                nh_val = int(n.get("NumHydrogens") or "0")
+            except ValueError:
+                nh_val = 0
+            if (
+                deg == 0
+                and _is_unlabeled_neutral_carbon(n)
+                and nid not in exempt_topo_nodes
+                and not n.get("Radical")
+                and nh_val == 0
+            ):
                 issues.append(
                     LintIssue(
                         rule="topology",
@@ -469,12 +544,16 @@ def _check_topology(
                         fix_data={"node_id": nid},
                     )
                 )
-            elif deg >= 1 and pos is not None and _is_unlabeled_neutral_carbon(n):
+            elif deg >= 1 and pos is not None and _is_unlabeled_neutral_carbon(n) and nid not in exempt_topo_nodes:
                 unlabeled_c_endpoints.append((frag_id, nid, n, pos, deg))
 
         # 同片段内未闭合环检测（两端点 degree == 1，距离在 0.8~1.2 倍中位键长，图上路径 4~6）
         med_len = statistics.median(bond_lengths) if bond_lengths else 14.4
-        deg1_ids = [nid for nid, nbrs in adj.items() if len(nbrs) == 1 and nid in node_by_id]
+        deg1_ids = [
+            nid
+            for nid, nbrs in adj.items()
+            if len(nbrs) == 1 and nid in node_by_id and nid not in exempt_topo_nodes
+        ]
         for i in range(len(deg1_ids)):
             id_a = deg1_ids[i]
             pa = _node_pos(node_by_id[id_a])
@@ -546,9 +625,10 @@ def _check_labels(
     frags: list[ET.Element],
     targets: set[ET.Element],
     issues: list[LintIssue],
+    parent_map: dict[ET.Element, ET.Element] | None = None,
 ) -> None:
     for frag in frags:
-        if frag not in targets:
+        if frag not in targets or _in_mech_ts_scope(frag, parent_map):
             continue
         nodes = frag.findall("n")
         node_by_id = {n.get("id"): n for n in nodes if n.get("id")}
@@ -561,7 +641,7 @@ def _check_labels(
                 neighbors[b_id].append(a_id)
 
         for nid, n in node_by_id.items():
-            if n not in targets:
+            if n not in targets or _has_mech_tag(n):
                 continue
             if _detect_site_label(n) is not None:
                 continue
@@ -720,10 +800,11 @@ def _check_overlaps(
     frags: list[ET.Element],
     targets: set[ET.Element],
     issues: list[LintIssue],
+    parent_map: dict[ET.Element, ET.Element] | None = None,
 ) -> None:
     bonds_info: list[tuple[str, str, str, tuple[float, float], tuple[float, float]]] = []
     for frag in frags:
-        if frag not in targets:
+        if frag not in targets or _in_mech_ts_scope(frag, parent_map):
             continue
         pos_map: dict[str, tuple[float, float]] = {}
         for n in frag.findall("n"):
@@ -732,7 +813,7 @@ def _check_overlaps(
             if nid and p:
                 pos_map[nid] = p
         for b in frag.findall("b"):
-            if b not in targets:
+            if b not in targets or _is_mech_partial_bond(b):
                 continue
             bid = b.get("id") or ""
             a_id = b.get("B") or ""
@@ -765,11 +846,11 @@ def _check_overlaps(
                 )
 
     # 2. 非原子标签文本压键
-    parent_map = {child: parent for parent in root.iter() for child in parent}
+    pmap = parent_map if parent_map is not None else {child: parent for parent in root.iter() for child in parent}
     for t in root.iter("t"):
-        if t not in targets:
+        if t not in targets or _has_mech_tag(t):
             continue
-        parent = parent_map.get(t)
+        parent = pmap.get(t)
         if parent is not None and parent.tag == "n":
             continue
         tbox = _estimate_text_bbox(t)
@@ -821,16 +902,17 @@ def lint_cdxml(
 
     active_rules = set(rules or ("valence", "topology", "label", "overlap"))
     frags = top_fragments(root)
+    parent_map = {child: parent for parent in root.iter() for child in parent}
     issues: list[LintIssue] = []
 
     if "valence" in active_rules:
-        _check_valence(frags, targets, issues)
+        _check_valence(frags, targets, issues, parent_map=parent_map)
     if "topology" in active_rules:
-        _check_topology(frags, targets, close_tol, issues)
+        _check_topology(frags, targets, close_tol, issues, parent_map=parent_map)
     if "label" in active_rules:
-        _check_labels(frags, targets, issues)
+        _check_labels(frags, targets, issues, parent_map=parent_map)
     if "overlap" in active_rules:
-        _check_overlaps(root, frags, targets, issues)
+        _check_overlaps(root, frags, targets, issues, parent_map=parent_map)
 
     return LintReport(cdxml=cdxml, issues=issues, scope_applied=scope_applied)
 

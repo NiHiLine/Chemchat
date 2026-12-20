@@ -175,7 +175,7 @@ def _format_chem_label(name: str) -> str:
     return _replace_greek_prefixes(name.strip(), include_gamma=True)
 
 
-def _condition_text_el(tid: int, x: float, y: float, text: str, fs: float) -> str:
+def _condition_text_el(tid: int, x: float, y: float, text: str, fs: float, just: str = "Center") -> str:
     """生成带化学式下标与 ACS 斜体构型的条件文本 XML（条件文本化学式沿用 face=96）。"""
     return _rich_text_el(
         tid,
@@ -184,6 +184,7 @@ def _condition_text_el(tid: int, x: float, y: float, text: str, fs: float) -> st
         text,
         fs,
         base_face=0,
+        just=just,
         formulas=True,
         italics=True,
         formula_mode="formula",

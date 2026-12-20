@@ -39,6 +39,78 @@ _XML_HEADER_RE = re.compile(
 )
 
 _DRAWABLE_TAGS = frozenset({"group", "fragment", "n", "b", "t", "arrow", "graphic", "curve"})
+MECH_TAG_NAME = "ChemChat_Mech"
+
+
+def _mech_tag_values(el: ET.Element) -> list[str]:
+    return [
+        (ot.get("Value") or "").strip()
+        for ot in el.findall("objecttag")
+        if ot.get("Name") == MECH_TAG_NAME
+    ]
+
+
+def _has_mech_tag(el: ET.Element, prefixes: tuple[str, ...] | None = None) -> bool:
+    vals = _mech_tag_values(el)
+    if not vals:
+        return False
+    if not prefixes:
+        return True
+    return any(any(v == p or v.startswith(f"{p}:") for p in prefixes) for v in vals)
+
+
+def _is_mech_partial_bond(b: ET.Element) -> bool:
+    if _has_mech_tag(b, ("partial_bond",)):
+        return True
+    vals = _mech_tag_values(b)
+    return bool(vals) and all(not v for v in vals) and (b.get("Display") or "").strip() == "Dash"
+
+
+def _is_mech_partial_graphic(el: ET.Element) -> bool:
+    if el.tag != "graphic":
+        return False
+    if _has_mech_tag(el, ("partial_bond",)):
+        return True
+    vals = _mech_tag_values(el)
+    return (
+        bool(vals)
+        and all(not v for v in vals)
+        and (el.get("GraphicType") or "").strip() == "Line"
+        and (el.get("LineType") or "").strip() == "Dashed"
+    )
+
+
+def _is_mech_bracket_mark(el: ET.Element) -> bool:
+    if el.tag != "t":
+        return False
+    if _has_mech_tag(el, ("ts_mark", "bracket_charge")):
+        return True
+    vals = _mech_tag_values(el)
+    if vals and all(not v for v in vals):
+        txt = "".join(el.itertext()).strip()
+        return txt in ("‡", "+", "-", "\u2212", "2+", "2-", "2\u2212") and (el.get("Justification") or "").strip() == "Left"
+    return False
+
+
+def _is_mech_bracket(el: ET.Element) -> bool:
+    if el.tag != "graphic":
+        return False
+    if _has_mech_tag(el, ("ts_bracket", "resonance_bracket")):
+        return True
+    return _has_mech_tag(el) and (el.get("GraphicType") or "").strip() == "Bracket"
+
+
+def _is_mech_overlay_text(el: ET.Element) -> bool:
+    return el.tag == "t" and _has_mech_tag(el) and not _is_mech_bracket_mark(el)
+
+
+def _in_mech_block(el: ET.Element, parent_map: dict[ET.Element, ET.Element]) -> bool:
+    cur = el
+    while cur is not None:
+        if _has_mech_tag(cur):
+            return True
+        cur = parent_map.get(cur)
+    return False
 
 # 向后兼容别名（供 patcher.py 等外部调用方复用统一富文本引擎）
 _formula_body_to_runs = formula_body_to_runs
@@ -205,6 +277,17 @@ def element_bbox(el: ET.Element) -> Rect | None:
 _element_bbox = element_bbox
 
 
+def _children_bbox(container: ET.Element) -> Rect | None:
+    """汇总容器直接子可绘制元素的外接矩形，不受容器自身旧 BoundingBox 缓存干扰。"""
+    box: Rect | None = None
+    for ch in container:
+        if ch.tag in _DRAWABLE_TAGS:
+            cb = _element_bbox(ch)
+            if cb is not None:
+                box = cb if box is None else box.union(cb)
+    return box
+
+
 def _collect_targets_by_geometry(root: ET.Element, selection_cdxml: str) -> set[ET.Element]:
     """当选区 CDXML 被 ChemDraw 重新编号时，按几何坐标回退匹配原文档节点。"""
     _, sel_body = extract_xml_header(selection_cdxml)
@@ -328,6 +411,25 @@ def _scale_fragment_tree(
             if sub_rect is not None:
                 extra_rects.append(sub_rect)
 
+    # 机理片段内嵌的原生电荷/自由基 <graphic GraphicType="Symbol"> 或其他内嵌 <graphic> 同步以同一质心缩放
+    for gr in frag.findall("graphic"):
+        gbb = _floats(gr.get("BoundingBox"), 4)
+        if gbb:
+            if (gr.get("GraphicType") or "").strip() == "Symbol":
+                old_gx, old_gy = gbb[0], gbb[1]
+                new_gx = cx + (old_gx - cx) * scale
+                new_gy = cy + (old_gy - cy) * scale
+                vx, vy = gbb[2] - gbb[0], gbb[3] - gbb[1]
+                gr.set("BoundingBox", f"{_fmt(new_gx)} {_fmt(new_gy)} {_fmt(new_gx + vx)} {_fmt(new_gy + vy)}")
+                extra_rects.append(Rect(new_gx - 4.5, new_gy - 4.5, new_gx + 4.5, new_gy + 4.5))
+            else:
+                nx0 = cx + (gbb[0] - cx) * scale
+                ny0 = cy + (gbb[1] - cy) * scale
+                nx1 = cx + (gbb[2] - cx) * scale
+                ny1 = cy + (gbb[3] - cy) * scale
+                gr.set("BoundingBox", f"{_fmt(nx0)} {_fmt(ny0)} {_fmt(nx1)} {_fmt(ny1)}")
+                extra_rects.append(Rect(min(nx0, nx1), min(ny0, ny1), max(nx0, nx1), max(ny0, ny1)))
+
     bbox: Rect | None = None
     if pts:
         xs = [x for x, _ in pts]
@@ -341,44 +443,8 @@ def _scale_fragment_tree(
     return bbox
 
 
-def _style_fragment(
-    frag: ET.Element,
-    preset: StylePreset,
-    *,
-    is_selection_mode: bool,
-) -> tuple[bool, Rect | None, Rect | None]:
-    """对单个 <fragment> 应用质心锚定键长缩放与键参数，返回 (是否有效, 缩放前外框, 缩放后外框)。"""
-    nodes = frag.findall("n")
-    pos: dict[str, tuple[float, float]] = {}
-    for n in nodes:
-        nid = n.get("id")
-        p = _floats(n.get("p"), 2)
-        if nid and p:
-            pos[nid] = (p[0], p[1])
-
-    old_bbox = _element_bbox(frag) if nodes else None
-    new_bbox = old_bbox
-    lengths: list[float] = []
-    bonds = frag.findall("b")
-    for b in bonds:
-        pa = pos.get(b.get("B") or "")
-        pb = pos.get(b.get("E") or "")
-        if pa and pb:
-            d = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
-            if d > 0.1:
-                lengths.append(d)
-
-    if lengths and pos:
-        cur_len = statistics.median(lengths)
-        scale = preset.bond_length / cur_len
-        if abs(scale - 1.0) > 1e-4:
-            cx = sum(x for x, _ in pos.values()) / len(pos)
-            cy = sum(y for _, y in pos.values()) / len(pos)
-            scaled = _scale_fragment_tree(frag, cx, cy, scale)
-            if scaled is not None:
-                new_bbox = scaled
-
-    for b in bonds:
+def _update_bond_styles(frag: ET.Element, preset: StylePreset, *, is_selection_mode: bool) -> None:
+    for b in frag.findall("b"):
         if is_selection_mode:
             b.set("LineWidth", _fmt_num(preset.line_width))
             b.set("BoldWidth", _fmt_num(preset.bold_width))
@@ -397,7 +463,343 @@ def _style_fragment(
             if b.get("MarginWidth") is not None:
                 b.set("MarginWidth", _fmt_num(preset.margin_width))
 
-    return bool(nodes), old_bbox, new_bbox
+
+def _group_covalent_bond_lengths(grp: ET.Element) -> list[float]:
+    """收集机理组内所有非部分键共价 <b> 的键长列表。"""
+    lens: list[float] = []
+    for frag in grp.iter("fragment"):
+        pos: dict[str, tuple[float, float]] = {}
+        for n in frag.findall("n"):
+            nid = n.get("id")
+            p = _floats(n.get("p"), 2)
+            if nid and p:
+                pos[nid] = (p[0], p[1])
+        for b in frag.findall("b"):
+            if _is_mech_partial_bond(b):
+                continue
+            pa = pos.get(b.get("B") or "")
+            pb = pos.get(b.get("E") or "")
+            if pa and pb:
+                d = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
+                if d > 0.1:
+                    lens.append(d)
+    return lens
+
+
+def _scale_mechanism_group(
+    grp: ET.Element,
+    ax0: float,
+    ay0: float,
+    scale: float,
+    preset: StylePreset,
+    *,
+    is_selection_mode: bool = False,
+    handled_frags: set[ET.Element] | None = None,
+) -> int:
+    """以 (ax0, ay0) 为锚点对机理组内全部子元素执行一致等比缩放，同时保持字框宽度与符号半径不变。"""
+    do_scale = abs(scale - 1.0) > 1.5e-3
+    orig_grp_bb = _element_bbox(grp) if grp.get("BoundingBox") is not None else None
+    fragments_styled = 0
+
+    for child in grp:
+        if child.tag == "fragment":
+            if do_scale:
+                _scale_fragment_tree(child, ax0, ay0, scale)
+            for sub_frag in child.iter("fragment"):
+                _update_bond_styles(sub_frag, preset, is_selection_mode=is_selection_mode)
+                if handled_frags is not None:
+                    handled_frags.add(sub_frag)
+            if child.findall("n"):
+                fragments_styled += 1
+        elif child.tag == "t":
+            if do_scale:
+                tp = _floats(child.get("p"), 2)
+                tbb = _floats(child.get("BoundingBox"), 4)
+                if tp:
+                    new_px = ax0 + (tp[0] - ax0) * scale
+                    new_py = ay0 + (tp[1] - ay0) * scale
+                    dx_t = new_px - tp[0]
+                    dy_t = new_py - tp[1]
+                    child.set("p", f"{_fmt(new_px)} {_fmt(new_py)}")
+                    if tbb:
+                        child.set(
+                            "BoundingBox",
+                            f"{_fmt(tbb[0] + dx_t)} {_fmt(tbb[1] + dy_t)} {_fmt(tbb[2] + dx_t)} {_fmt(tbb[3] + dy_t)}",
+                        )
+                elif tbb:
+                    tcx = (tbb[0] + tbb[2]) / 2.0
+                    tcy = (tbb[1] + tbb[3]) / 2.0
+                    dx_t = (ax0 + (tcx - ax0) * scale) - tcx
+                    dy_t = (ay0 + (tcy - ay0) * scale) - tcy
+                    child.set(
+                        "BoundingBox",
+                        f"{_fmt(tbb[0] + dx_t)} {_fmt(tbb[1] + dy_t)} {_fmt(tbb[2] + dx_t)} {_fmt(tbb[3] + dy_t)}",
+                    )
+        elif child.tag == "graphic":
+            if do_scale:
+                gbb = _floats(child.get("BoundingBox"), 4)
+                if gbb:
+                    if (child.get("GraphicType") or "").strip() == "Symbol":
+                        new_gx = ax0 + (gbb[0] - ax0) * scale
+                        new_gy = ay0 + (gbb[1] - ay0) * scale
+                        vx, vy = gbb[2] - gbb[0], gbb[3] - gbb[1]
+                        child.set(
+                            "BoundingBox",
+                            f"{_fmt(new_gx)} {_fmt(new_gy)} {_fmt(new_gx + vx)} {_fmt(new_gy + vy)}",
+                        )
+                    else:
+                        nx0 = ax0 + (gbb[0] - ax0) * scale
+                        ny0 = ay0 + (gbb[1] - ay0) * scale
+                        nx1 = ax0 + (gbb[2] - ax0) * scale
+                        ny1 = ay0 + (gbb[3] - ay0) * scale
+                        child.set("BoundingBox", f"{_fmt(nx0)} {_fmt(ny0)} {_fmt(nx1)} {_fmt(ny1)}")
+        elif child.tag == "arrow":
+            if do_scale:
+                for attr in ("Head3D", "Tail3D", "Center3D", "MajorAxisEnd3D", "MinorAxisEnd3D"):
+                    coords = _floats(child.get(attr), 2)
+                    if coords:
+                        rest = (child.get(attr) or "").split()[2:]
+                        tail = (" " + " ".join(rest)) if rest else ""
+                        nx = ax0 + (coords[0] - ax0) * scale
+                        ny = ay0 + (coords[1] - ay0) * scale
+                        child.set(attr, f"{_fmt(nx)} {_fmt(ny)}{tail}")
+                abb = _floats(child.get("BoundingBox"), 4)
+                if abb:
+                    nx0 = ax0 + (abb[0] - ax0) * scale
+                    ny0 = ay0 + (abb[1] - ay0) * scale
+                    nx1 = ax0 + (abb[2] - ax0) * scale
+                    ny1 = ay0 + (abb[3] - ay0) * scale
+                    child.set("BoundingBox", f"{_fmt(nx0)} {_fmt(ny0)} {_fmt(nx1)} {_fmt(ny1)}")
+        elif child.tag == "curve":
+            if do_scale:
+                cpts = _floats(child.get("CurvePoints"), 4)
+                if cpts and len(cpts) % 2 == 0:
+                    scaled_pts: list[str] = []
+                    for k in range(0, len(cpts), 2):
+                        scaled_pts.append(_fmt(ax0 + (cpts[k] - ax0) * scale))
+                        scaled_pts.append(_fmt(ay0 + (cpts[k + 1] - ay0) * scale))
+                    child.set("CurvePoints", " ".join(scaled_pts))
+                cbb = _floats(child.get("BoundingBox"), 4)
+                if cbb:
+                    nx0 = ax0 + (cbb[0] - ax0) * scale
+                    ny0 = ay0 + (cbb[1] - ay0) * scale
+                    nx1 = ax0 + (cbb[2] - ax0) * scale
+                    ny1 = ay0 + (cbb[3] - ay0) * scale
+                    child.set("BoundingBox", f"{_fmt(nx0)} {_fmt(ny0)} {_fmt(nx1)} {_fmt(ny1)}")
+        elif child.tag == "group":
+            fragments_styled += _scale_mechanism_group(
+                child,
+                ax0,
+                ay0,
+                scale,
+                preset,
+                is_selection_mode=is_selection_mode,
+                handled_frags=handled_frags,
+            )
+
+    if do_scale:
+        # 缩放后字宽保持固定，对夹在两同行物种片段之间的 '+' 号按真实视觉外框重新居中
+        _recenter_group_plus_signs(grp, preset.label_size, scale)
+        child_bb = _children_bbox(grp)
+        final_bb = child_bb
+        if orig_grp_bb is not None:
+            scaled_orig = Rect(
+                ax0 + (orig_grp_bb.left - ax0) * scale,
+                ay0 + (orig_grp_bb.top - ay0) * scale,
+                ax0 + (orig_grp_bb.right - ax0) * scale,
+                ay0 + (orig_grp_bb.bottom - ay0) * scale,
+            )
+            final_bb = scaled_orig if final_bb is None else final_bb.union(scaled_orig)
+        if final_bb is not None and (grp.get("BoundingBox") is not None or child_bb is not None):
+            grp.set(
+                "BoundingBox",
+                f"{_fmt(final_bb.left)} {_fmt(final_bb.top)} {_fmt(final_bb.right)} {_fmt(final_bb.bottom)}",
+            )
+
+    return fragments_styled
+
+
+def _frag_visual_x_span(frag: ET.Element, default_fs: float = 10.0) -> tuple[float, float, float] | None:
+    """估算片段缩放后的真实视觉水平跨度 (left, right, cy)，兼顾 ChemDraw 导出 BoundingBox 与显式/原生原子标签。"""
+    from .tidy import text_width
+
+    xs_l: list[float] = []
+    xs_r: list[float] = []
+    ys: list[float] = []
+    deg: dict[str, int] = {}
+    for b in frag.findall("b"):
+        for ep in ("B", "E"):
+            eid = b.get(ep)
+            if eid:
+                deg[eid] = deg.get(eid, 0) + 1
+
+    half_d = default_fs * 0.36
+    pad_r = default_fs * 0.06
+    for n in frag.findall("n"):
+        p = _floats(n.get("p"), 2)
+        if not p:
+            continue
+        nx, ny = p[0], p[1]
+        xs_l.append(nx - 1.5)
+        xs_r.append(nx + 1.5)
+        ys.append(ny)
+        t = n.find("t")
+        if t is not None:
+            tbb = _floats(t.get("BoundingBox"), 4)
+            if tbb:
+                xs_l.append(min(tbb[0], tbb[2]))
+                xs_r.append(max(tbb[0], tbb[2]))
+            else:
+                txt = "".join(t.itertext()).strip()
+                if txt:
+                    fs = default_fs
+                    s0 = t.find("s")
+                    if s0 is not None and s0.get("size"):
+                        try:
+                            fs = float(s0.get("size"))
+                        except ValueError:
+                            pass
+                    w = max(fs * 0.65, text_width(txt, fs))
+                    h_f = fs * 0.36
+                    p_r = fs * 0.06
+                    just = (t.get("LabelJustification") or t.get("LabelAlignment") or "Left").strip()
+                    if just == "Right":
+                        xs_l.append(nx + h_f - w - p_r)
+                        xs_r.append(nx + h_f)
+                    elif just == "Center":
+                        xs_l.append(nx - w / 2.0)
+                        xs_r.append(nx + w / 2.0)
+                    else:
+                        xs_l.append(nx - h_f)
+                        xs_r.append(nx - h_f + w + p_r)
+        else:
+            elem = (n.get("Element") or "").strip()
+            if elem and elem != "6":
+                nh = int(n.get("NumHydrogens") or "0") if (n.get("NumHydrogens") or "").isdigit() else 0
+                is_iso = deg.get(n.get("id") or "", 0) == 0
+                if elem == "8" and nh > 0:
+                    xs_l.append(nx - 3.9)
+                    xs_r.append(nx + 11.4)
+                elif elem == "35":
+                    xs_l.append(nx - 3.4)
+                    xs_r.append(nx + 6.7)
+                else:
+                    w = max(default_fs * 0.65, (1 + (1 if nh > 0 else 0) + (1 if nh > 1 else 0)) * default_fs * 0.55)
+                    if is_iso:
+                        xs_l.append(nx - half_d)
+                        xs_r.append(nx - half_d + w + pad_r)
+                    else:
+                        xs_l.append(nx - w / 2.0)
+                        xs_r.append(nx + w / 2.0)
+    for gr in frag.findall("graphic"):
+        gbb = _floats(gr.get("BoundingBox"), 4)
+        if gbb:
+            if (gr.get("GraphicType") or "").strip() == "Symbol":
+                xs_l.append(gbb[0] - 3.0)
+                xs_r.append(gbb[0] + 3.0)
+            else:
+                xs_l.append(min(gbb[0], gbb[2]))
+                xs_r.append(max(gbb[0], gbb[2]))
+    if not xs_l or not ys:
+        return None
+    return min(xs_l), max(xs_r), (min(ys) + max(ys)) / 2.0
+
+
+def _recenter_group_plus_signs(grp: ET.Element, default_fs: float, scale: float) -> None:
+    """将机理组内夹在左右同行片段之间的 '+' 号重新居中于真实视觉空隙中心。"""
+    frag_spans: list[tuple[float, float, float]] = []
+    for f in grp.findall("fragment"):
+        sp = _frag_visual_x_span(f, default_fs=default_fs)
+        if sp is not None:
+            frag_spans.append(sp)
+    if len(frag_spans) < 2:
+        return
+    arrow_xs: list[tuple[float, float, float]] = []
+    for ar in grp.findall("arrow"):
+        if (ar.get("LineType") or "").strip() == "Dashed" and not ar.get("ArrowheadHead"):
+            continue
+        ab = _element_bbox(ar)
+        if ab is not None:
+            arrow_xs.append((ab.left, ab.right, ab.cy))
+
+    row_tol = max(24.0, 24.0 * scale)
+    max_gap = max(80.0, 64.0 * scale)
+    for t in grp.findall("t"):
+        if _has_mech_tag(t) or "".join(t.itertext()).strip() != "+":
+            continue
+        tp = _floats(t.get("p"), 2)
+        if not tp:
+            continue
+        px, py = tp[0], tp[1]
+        left_cands = [sp for sp in frag_spans if abs(sp[2] - py) <= row_tol and sp[1] <= px + 2.0]
+        right_cands = [sp for sp in frag_spans if abs(sp[2] - py) <= row_tol and sp[0] >= px - 2.0]
+        if not left_cands or not right_cands:
+            continue
+        fl = max(left_cands, key=lambda sp: sp[1])
+        fr = min(right_cands, key=lambda sp: sp[0])
+        if fr[0] <= fl[1] or (fr[0] - fl[1]) > max_gap:
+            continue
+        has_arrow_between = any(
+            abs(acy - py) <= row_tol and fl[1] - 2.0 <= al and ar_r <= fr[0] + 2.0
+            for al, ar_r, acy in arrow_xs
+        )
+        if has_arrow_between:
+            continue
+        new_px = (fl[1] + fr[0]) / 2.0
+        dx = new_px - px
+        if abs(dx) > 0.05:
+            t.set("p", f"{_fmt(new_px)} {_fmt(py)}")
+            tbb = _floats(t.get("BoundingBox"), 4)
+            if tbb:
+                t.set("BoundingBox", f"{_fmt(tbb[0] + dx)} {_fmt(tbb[1])} {_fmt(tbb[2] + dx)} {_fmt(tbb[3])}")
+
+
+def _style_fragment(
+    frag: ET.Element,
+    preset: StylePreset,
+    *,
+    is_selection_mode: bool,
+    fallback_doc_bl: float | None = None,
+) -> tuple[bool, Rect | None, Rect | None, float]:
+    """对单个 <fragment> 应用质心锚定键长缩放与键参数，返回 (是否有效, 缩放前外框, 缩放后外框, 应用的缩放倍率)。"""
+    nodes = frag.findall("n")
+    pos: dict[str, tuple[float, float]] = {}
+    for n in nodes:
+        nid = n.get("id")
+        p = _floats(n.get("p"), 2)
+        if nid and p:
+            pos[nid] = (p[0], p[1])
+
+    old_bbox = _element_bbox(frag) if nodes else None
+    new_bbox = old_bbox
+    non_partial_lengths: list[float] = []
+    bonds = frag.findall("b")
+    for b in bonds:
+        pa = pos.get(b.get("B") or "")
+        pb = pos.get(b.get("E") or "")
+        if pa and pb:
+            d = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
+            if d > 0.1 and not _is_mech_partial_bond(b):
+                non_partial_lengths.append(d)
+
+    scale = 1.0
+    if non_partial_lengths and pos:
+        scale = preset.bond_length / statistics.median(non_partial_lengths)
+    elif not is_selection_mode and fallback_doc_bl is not None and fallback_doc_bl > 0.1 and len(pos) >= 2:
+        scale = preset.bond_length / fallback_doc_bl
+
+    applied_scale = 1.0
+    if abs(scale - 1.0) > 1e-4 and pos:
+        cx = sum(x for x, _ in pos.values()) / len(pos)
+        cy = sum(y for _, y in pos.values()) / len(pos)
+        scaled = _scale_fragment_tree(frag, cx, cy, scale)
+        if scaled is not None:
+            new_bbox = scaled
+        applied_scale = scale
+
+    _update_bond_styles(frag, preset, is_selection_mode=is_selection_mode)
+
+    return bool(nodes), old_bbox, new_bbox, applied_scale
 
 
 def _style_text_element(
@@ -497,6 +899,117 @@ def _shift_element(el: ET.Element, dx: float, dy: float) -> None:
                     rest = sub.get(attr, "").split()[2:]
                     tail = (" " + " ".join(rest)) if rest else ""
                     sub.set(attr, f"{_fmt(coords[0] + dx)} {_fmt(coords[1] + dy)}{tail}")
+        elif sub.tag == "curve":
+            cpts = _floats(sub.get("CurvePoints"), 4)
+            if cpts and len(cpts) % 2 == 0:
+                shifted_pts: list[str] = []
+                for k in range(0, len(cpts), 2):
+                    shifted_pts.append(_fmt(cpts[k] + dx))
+                    shifted_pts.append(_fmt(cpts[k + 1] + dy))
+                sub.set("CurvePoints", " ".join(shifted_pts))
+
+
+def _update_page_bounds_if_needed(page: ET.Element, margin: float = 36.0) -> None:
+    """当内容超出当前页面外框时，按单页尺寸自动扩展 <page> BoundingBox 与页数。"""
+    content = _children_bbox(page)
+    if content is None:
+        return
+    pbb = _floats(page.get("BoundingBox"), 4)
+    if not pbb:
+        return
+    cur_pw = max(pbb[0], pbb[2]) - min(pbb[0], pbb[2])
+    cur_ph = max(pbb[1], pbb[3]) - min(pbb[1], pbb[3])
+    if cur_pw <= 1.0 or cur_ph <= 1.0:
+        return
+    need_w = content.right + margin
+    need_h = content.bottom + margin
+    if need_w <= cur_pw + 0.5 and need_h <= cur_ph + 0.5:
+        return
+    if (page.get("DrawingSpace") or "").strip().lower() == "poster":
+        new_w = max(cur_pw, float(math.ceil(need_w)))
+        new_h = max(cur_ph, float(math.ceil(need_h)))
+        page.set("Width", _fmt_num(new_w))
+        page.set("Height", _fmt_num(new_h))
+        page.set("BoundingBox", f"0 0 {_fmt(new_w)} {_fmt(new_h)}")
+        return
+    try:
+        cur_wp = max(1, int(page.get("WidthPages") or "1"))
+    except ValueError:
+        cur_wp = 1
+    try:
+        cur_hp = max(1, int(page.get("HeightPages") or "1"))
+    except ValueError:
+        cur_hp = 1
+    single_w = cur_pw / cur_wp
+    single_h = cur_ph / cur_hp
+    new_wp = max(cur_wp, int(math.ceil(need_w / single_w))) if single_w > 1.0 else cur_wp
+    new_hp = max(cur_hp, int(math.ceil(need_h / single_h))) if single_h > 1.0 else cur_hp
+    if new_wp > cur_wp or new_hp > cur_hp:
+        if page.get("WidthPages") is not None or new_wp > 1:
+            page.set("WidthPages", str(new_wp))
+        if page.get("HeightPages") is not None or new_hp > 1:
+            page.set("HeightPages", str(new_hp))
+        page.set("BoundingBox", f"0 0 {_fmt(new_wp * single_w)} {_fmt(new_hp * single_h)}")
+
+
+def _is_vertically_stacked(pre_above: Rect, pre_below: Rect) -> bool:
+    """判定两顶层 <group> 在缩放前是否属于上下堆叠面板（而非同行左右并排结构）。"""
+    if pre_below.top >= pre_above.bottom - 6.0:
+        return True
+    horiz_overlap = min(pre_below.right, pre_above.right) > max(pre_below.left, pre_above.left)
+    return horiz_overlap and pre_below.top > pre_above.top + 10.0
+
+
+def _reflow_scaled_top_groups(
+    root: ET.Element,
+    pre_group_bbs: dict[ET.Element, Rect],
+    top_group_scales: dict[ET.Element, float],
+    *,
+    min_left: float = 36.0,
+    min_vgap: float = 24.0,
+    target_vgap: float = 28.0,
+) -> None:
+    """全画布缩放后保护组左缘 >= 36pt、防止多面板垂直碰撞，并按需扩展 <page> 边界。"""
+    for page in root.iter("page"):
+        top_groups = [g for g in page.findall("group") if g in pre_group_bbs]
+        if not top_groups:
+            continue
+        any_scaled = any(abs(top_group_scales.get(g, 1.0) - 1.0) > 1.5e-3 for g in top_groups)
+        if not any_scaled:
+            continue
+
+        # 保护组左缘 >= 36.0 pt
+        for g in top_groups:
+            cur_bb = _element_bbox(g)
+            pre_bb = pre_group_bbs[g]
+            if cur_bb is not None and cur_bb.left < min_left - 0.1 and (pre_bb.left >= min_left - 0.5 or _has_mech_tag(g)):
+                _shift_element(g, min_left - cur_bb.left, 0.0)
+
+        # 多面板防垂直碰撞重排（仅当存在 >= 2 顶层组且至少一个组放大 > 1.0 时）
+        has_upscaled = any(top_group_scales.get(g, 1.0) > 1.0 + 1.5e-3 for g in top_groups)
+        if len(top_groups) >= 2 and has_upscaled:
+            ordered = sorted(top_groups, key=lambda g: (pre_group_bbs[g].top, pre_group_bbs[g].left))
+            pre_bbs = [pre_group_bbs[g] for g in ordered]
+            cur_bbs = [_element_bbox(g) for g in ordered]
+            for i in range(1, len(ordered)):
+                if cur_bbs[i] is None:
+                    continue
+                above_bottoms = [
+                    cur_bbs[j].bottom
+                    for j in range(i)
+                    if cur_bbs[j] is not None and _is_vertically_stacked(pre_bbs[j], pre_bbs[i])
+                ]
+                if not above_bottoms:
+                    continue
+                prev_bottom = max(above_bottoms)
+                if cur_bbs[i].top < prev_bottom + min_vgap:
+                    dy = (prev_bottom + target_vgap) - cur_bbs[i].top
+                    for k in range(i, len(ordered)):
+                        _shift_element(ordered[k], 0.0, dy)
+                        if cur_bbs[k] is not None:
+                            cur_bbs[k] = cur_bbs[k].moved(0.0, dy)
+
+        _update_page_bounds_if_needed(page, margin=min_left)
 
 
 def _refresh_group_bounds_and_caption(
@@ -520,7 +1033,7 @@ def _refresh_group_bounds_and_caption(
                         _shift_element(t, 0.0, dy)
 
     if grp.get("BoundingBox") is not None:
-        gb = _element_bbox(grp)
+        gb = _children_bbox(grp) or _element_bbox(grp)
         if gb is not None:
             grp.set("BoundingBox", f"{_fmt(gb.left)} {_fmt(gb.top)} {_fmt(gb.right)} {_fmt(gb.bottom)}")
 
@@ -593,7 +1106,7 @@ def _align_rows_and_arrows(
     for child in container:
         if child.tag not in ("group", "fragment", "arrow"):
             continue
-        if child not in targets:
+        if child not in targets or _has_mech_tag(child):
             continue
         if child.tag == "group":
             frags = child.findall("fragment")
@@ -722,6 +1235,12 @@ def apply_style_to_cdxml(
     font_id = _ensure_font_in_table(root, preset.font_name, next_id_box)
 
     try:
+        orig_doc_bl = float(root.get("BondLength") or 0.0)
+    except ValueError:
+        orig_doc_bl = 0.0
+    fallback_doc_bl = orig_doc_bl if orig_doc_bl > 0.1 else None
+
+    try:
         base_caption_size = float(root.get("CaptionSize") or 10.0)
     except ValueError:
         base_caption_size = 10.0
@@ -741,24 +1260,177 @@ def apply_style_to_cdxml(
 
     parent_map = {child: parent for parent in root.iter() for child in parent}
 
-    # 1. 缩放片段并更新键样式（仅处理顶层 fragment，避免 nested superatom 重复缩放）
+    # 记录全文档所有顶层 <group> 缩放前外框，供多面板防垂直碰撞重排使用
+    pre_page_group_bbs: dict[ET.Element, Rect] = {}
+    for page in root.iter("page"):
+        for grp in page.findall("group"):
+            gbb = _element_bbox(grp)
+            if gbb is not None:
+                pre_page_group_bbs[grp] = gbb
+
+    # 0. 对全组命中的机理顶层 <group> 执行整体一致等比缩放（同步覆盖虚线 <arrow LineType="Dashed">、左右拆分方括号、+ 号与标注）
     fragments_styled = 0
+    handled_frags: set[ET.Element] = set()
+    scaled_mech_groups: set[ET.Element] = set()
+    top_group_scales: dict[ET.Element, float] = {}
+    for page in root.iter("page"):
+        for grp in page.findall("group"):
+            if not (grp in targets and _has_mech_tag(grp)):
+                continue
+            if not all(sub in targets for sub in grp.iter() if sub.tag in _DRAWABLE_TAGS):
+                continue
+            cov_lens = _group_covalent_bond_lengths(grp)
+            if cov_lens:
+                m_scale = preset.bond_length / statistics.median(cov_lens)
+            elif fallback_doc_bl is not None and fallback_doc_bl > 0.1:
+                m_scale = preset.bond_length / fallback_doc_bl
+            else:
+                m_scale = 1.0
+            grp_bb = pre_page_group_bbs.get(grp) or _element_bbox(grp)
+            ax0, ay0 = (grp_bb.left, grp_bb.top) if grp_bb is not None else (0.0, 0.0)
+            fragments_styled += _scale_mechanism_group(
+                grp,
+                ax0,
+                ay0,
+                m_scale,
+                preset,
+                is_selection_mode=is_selection_mode,
+                handled_frags=handled_frags,
+            )
+            scaled_mech_groups.add(grp)
+            if abs(m_scale - 1.0) > 1.5e-3:
+                top_group_scales[grp] = m_scale
+
+    pre_mech_bboxes: dict[ET.Element, Rect] = {}
+    pre_mech_text_pos: dict[ET.Element, list[float]] = {}
+    mech_groups_scaled: set[ET.Element] = set()
+    scaled_overlays: set[ET.Element] = set()
+    for grp in root.iter("group"):
+        if grp in targets and _has_mech_tag(grp) and grp not in scaled_mech_groups:
+            for sub in grp:
+                if sub.tag in ("fragment", "arrow", "graphic") or (sub.tag == "t" and _has_mech_tag(sub)):
+                    sbb = _element_bbox(sub)
+                    if sbb is not None:
+                        pre_mech_bboxes[sub] = sbb
+                    if sub.tag == "t":
+                        tp = _floats(sub.get("p"), 2)
+                        if tp:
+                            pre_mech_text_pos[sub] = tp
+
+    # 1. 缩放片段并更新键样式（仅处理顶层 fragment，避免 nested superatom 与已整体缩放机理组重复缩放）
     scaled_frags: dict[ET.Element, tuple[Rect, Rect]] = {}
     for frag in root.iter("fragment"):
-        if frag not in targets:
+        if frag not in targets or frag in handled_frags:
             continue
         p = parent_map.get(frag)
         if p is not None and p.tag == "n":
             continue
-        ok, old_bb, new_bb = _style_fragment(frag, preset, is_selection_mode=is_selection_mode)
+        # 记录缩放前的锚点与比例，便于同步缩放局部选中机理阶段组的叠加原语与括号
+        pre_pts = [
+            pt for n in frag.findall("n") if (pt := _floats(n.get("p"), 2)) is not None
+        ]
+        ok, old_bb, new_bb, applied_scale = _style_fragment(
+            frag,
+            preset,
+            is_selection_mode=is_selection_mode,
+            fallback_doc_bl=fallback_doc_bl,
+        )
         if ok:
             fragments_styled += 1
             if old_bb is not None and new_bb is not None:
                 scaled_frags[frag] = (old_bb, new_bb)
+            if abs(applied_scale - 1.0) > 1.5e-3:
+                cur_anc = p
+                while cur_anc is not None:
+                    if cur_anc in pre_page_group_bbs:
+                        top_group_scales[cur_anc] = max(top_group_scales.get(cur_anc, 1.0), applied_scale)
+                        break
+                    cur_anc = parent_map.get(cur_anc)
+            if p is not None and p.tag == "group" and _has_mech_tag(p) and p not in scaled_mech_groups and pre_pts and abs(applied_scale - 1.0) > 1e-4:
+                scale = applied_scale
+                mech_groups_scaled.add(p)
+                cx = sum(pt[0] for pt in pre_pts) / len(pre_pts)
+                cy = sum(pt[1] for pt in pre_pts) / len(pre_pts)
+                for sib in p:
+                    if sib not in scaled_overlays and _is_mech_overlay_text(sib):
+                        tp = _floats(sib.get("p"), 2)
+                        if tp and (
+                            old_bb is None
+                            or (
+                                (old_bb.left - 24.0) <= tp[0] <= (old_bb.right + 24.0)
+                                and (old_bb.top - 24.0) <= tp[1] <= (old_bb.bottom + 24.0)
+                            )
+                        ):
+                            _shift_element(sib, (tp[0] - cx) * (scale - 1.0), (tp[1] - cy) * (scale - 1.0))
+                            scaled_overlays.add(sib)
+                    elif sib not in scaled_overlays and _is_mech_partial_graphic(sib):
+                        gbb = _floats(sib.get("BoundingBox"), 4)
+                        if gbb:
+                            gmx = (gbb[0] + gbb[2]) / 2.0
+                            gmy = (gbb[1] + gbb[3]) / 2.0
+                            if (
+                                old_bb is None
+                                or (
+                                    (old_bb.left - 24.0) <= gmx <= (old_bb.right + 24.0)
+                                    and (old_bb.top - 24.0) <= gmy <= (old_bb.bottom + 24.0)
+                                )
+                            ):
+                                nx0 = cx + (gbb[0] - cx) * scale
+                                ny0 = cy + (gbb[1] - cy) * scale
+                                nx1 = cx + (gbb[2] - cx) * scale
+                                ny1 = cy + (gbb[3] - cy) * scale
+                                sib.set("BoundingBox", f"{_fmt(nx0)} {_fmt(ny0)} {_fmt(nx1)} {_fmt(ny1)}")
+                                scaled_overlays.add(sib)
 
-    # 2. 刷新受影响 <group> 的外框（仅对单分子组且向下放大时保护标题）
     for grp in root.iter("group"):
-        if grp in targets:
+        if grp not in mech_groups_scaled:
+            continue
+        for gr in grp:
+            if not _is_mech_bracket(gr):
+                continue
+            old_gr = pre_mech_bboxes.get(gr)
+            if old_gr is None:
+                continue
+            content_bb: Rect | None = None
+            for sib in grp:
+                if sib.tag in ("fragment", "arrow") or _is_mech_overlay_text(sib) or _is_mech_partial_graphic(sib):
+                    pre_bb = pre_mech_bboxes.get(sib)
+                    if pre_bb is None:
+                        continue
+                    if (
+                        (old_gr.left - 2.0) <= pre_bb.cx <= (old_gr.right + 2.0)
+                        and (old_gr.top - 2.0) <= pre_bb.cy <= (old_gr.bottom + 2.0)
+                    ):
+                        cur_bb = _element_bbox(sib)
+                        if cur_bb is not None:
+                            content_bb = cur_bb if content_bb is None else content_bb.union(cur_bb)
+            if content_bb is None:
+                continue
+            bx0 = content_bb.left - 10.0
+            by0 = content_bb.top - 9.0
+            bx1 = content_bb.right + 10.0
+            by1 = content_bb.bottom + 9.0
+            if by1 - by0 < 36.0:
+                my = (by0 + by1) / 2.0
+                by0, by1 = my - 18.0, my + 18.0
+            if bx1 - bx0 < 40.0:
+                mx = (bx0 + bx1) / 2.0
+                bx0, bx1 = mx - 20.0, mx + 20.0
+            gr.set("BoundingBox", f"{_fmt(bx0)} {_fmt(by0)} {_fmt(bx1)} {_fmt(by1)}")
+            dx_m = bx1 - old_gr.right
+            dy_m = by0 - old_gr.top
+            for sib in grp:
+                if _is_mech_bracket_mark(sib):
+                    tp = pre_mech_text_pos.get(sib)
+                    if tp and (
+                        (old_gr.right - 2.0) <= tp[0] <= (old_gr.right + 22.0)
+                        and (old_gr.top - 10.0) <= tp[1] <= (old_gr.bottom + 10.0)
+                    ):
+                        _shift_element(sib, dx_m, dy_m)
+
+    # 2. 刷新受影响 <group> 的外框（仅对单分子组且向下放大时保护标题；跳过已整体缩放的机理组）
+    for grp in root.iter("group"):
+        if grp in targets and grp not in scaled_mech_groups:
             _refresh_group_bounds_and_caption(grp, preset, scaled_frags=scaled_frags)
 
     # 3. 更新所有目标箭头样式，并收集箭头附近条件文本（含多步反应 <group> 内箭头）
@@ -767,6 +1439,13 @@ def apply_style_to_cdxml(
         if arrow in targets:
             arrow.set("LineWidth", _fmt_num(preset.line_width))
             arrow.set("BoldWidth", _fmt_num(preset.bold_width))
+            is_plain_dashed_line = (
+                (arrow.get("LineType") or "").strip() == "Dashed"
+                and not (arrow.get("ArrowheadHead") or "").strip()
+                and not (arrow.get("ArrowheadTail") or "").strip()
+            )
+            if is_plain_dashed_line:
+                continue
             container = parent_map.get(arrow)
             if container is not None:
                 for ct in _arrow_attached_texts(container, arrow, targets):
@@ -779,6 +1458,11 @@ def apply_style_to_cdxml(
     descriptors_italicized = 0
     for t in root.iter("t"):
         if t not in targets:
+            continue
+        if _has_mech_tag(t):
+            for s in t.findall("s"):
+                s.set("font", font_id)
+            texts_styled += 1
             continue
         parent = parent_map.get(t)
         is_atom_label = parent is not None and parent.tag == "n"
@@ -816,9 +1500,15 @@ def apply_style_to_cdxml(
             arrows_adjusted += aa
         for grp in root.iter("group"):
             if grp in targets and (grp.findall("arrow") or len(grp.findall("fragment")) > 1):
+                if _in_mech_block(grp, parent_map):
+                    continue
                 ra, aa = _align_rows_and_arrows(grp, targets, preset)
                 rows_aligned += ra
                 arrows_adjusted += aa
+
+    # 6. 全画布缩放后保护组左缘 >= 36pt、防止多面板垂直碰撞并按需扩展 <page> 边界
+    if not is_selection_mode and top_group_scales:
+        _reflow_scaled_top_groups(root, pre_page_group_bbs, top_group_scales)
 
     out_xml = serialize_cdxml(root, header=header, ensure_header=ensure_header)
     return StyleApplyReport(

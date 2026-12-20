@@ -22,6 +22,9 @@ from .ir import (
     CycleBranchIR,
     CycleEdgeIR,
     CycleNodeIR,
+    MechArrowIR,
+    MechanismIR,
+    MechStageIR,
     ReactionPathwayIR,
     ReactionStepIR,
     SpeciesIR,
@@ -31,10 +34,12 @@ from .model import Rect
 from .selfcheck import top_fragments
 from .style_apply import (
     _ensure_font_in_table,
+    _fmt,
     _shift_element,
     element_bbox,
     extract_xml_header,
     max_numeric_id,
+    parse_floats,
     serialize_cdxml,
 )
 
@@ -315,6 +320,18 @@ class IRReplaceResult:
     warnings: list[str] = field(default_factory=list)
 
 
+@dataclass
+class IRAppendResult:
+    """CDXML 文档内原子化追加独立 IR 图块的结果。"""
+
+    appended: bool
+    cdxml: str
+    new_group_ids: list[str] = field(default_factory=list)
+    new_fragment_ids: list[str] = field(default_factory=list)
+    new_bbox: tuple[float, float, float, float] | None = None
+    warnings: list[str] = field(default_factory=list)
+
+
 # ------------------------------------------------------------ 本地离线缩写解析与 SMILES 拼接
 
 def _looks_like_smiles(text: str) -> bool:
@@ -578,6 +595,10 @@ _CYCLE_EDIT_CUE_RE = re.compile(
     r"循环里|循环中|这个循环|那个循环)",
     re.IGNORECASE,
 )
+_MECH_EDIT_CUE_RE = re.compile(
+    r"(?:机理|过渡态|共振|基元步|方括号|虚键|transition\s*state|resonance|mechanism)",
+    re.IGNORECASE,
+)
 _EDIT_VERB_RE = re.compile(
     r"(?:加上|增加|补充|加个|加一个|改[成为]|换[成为]|替换为|去掉|删除|微调|调整|改成|换成)"
 )
@@ -612,9 +633,11 @@ def detect_revision_intent(raw_text: str, memory: "SessionMemory | None" = None)
     if memory is not None and memory.get_active_snapshot() is not None:
         if _CYCLE_EDIT_CUE_RE.search(s) and _EDIT_VERB_RE.search(s):
             return True
+        if _MECH_EDIT_CUE_RE.search(s) and _EDIT_VERB_RE.search(s):
+            return True
         if _EDIT_VERB_RE.search(s) and (
             _ENTITY_REF_CUE_RE.search(s)
-            or any(k in s for k in ("催化循环", "循环", "反应式", "反应", "步骤", "条件", "温度", "收率", "溶剂", "试剂"))
+            or any(k in s for k in ("催化循环", "循环", "机理", "过渡态", "共振", "反应式", "反应", "步骤", "条件", "温度", "收率", "溶剂", "试剂"))
         ):
             return True
     return False
@@ -872,6 +895,10 @@ class SessionMemory:
             cyc = self.get_active_snapshot("cycle") or self.get_latest_snapshot("cycle")
             if cyc is not None:
                 return cyc
+        if _MECH_EDIT_CUE_RE.search(s):
+            mech = self.get_active_snapshot("mechanism") or self.get_latest_snapshot("mechanism")
+            if mech is not None:
+                return mech
         if _STEP_CUE_RE.search(s) or any(k in s for k in ("反应", "条件", "温度", "收率", "溶剂", "试剂")):
             rxn = self.get_active_snapshot("reaction") or self.get_latest_snapshot("reaction")
             if rxn is not None:
@@ -941,7 +968,11 @@ class SessionMemory:
                 avail_ir = max(120, budget - overhead)
                 if len(ir_json) > avail_ir:
                     ir_json = _compact_ir_json_for_budget(snap, avail_ir)
-                tool_hint = "draw" if snap.kind == "reaction" else "draw_catalytic_cycle"
+                tool_hint = (
+                    "draw"
+                    if snap.kind == "reaction"
+                    else ("draw_mechanism" if snap.kind == "mechanism" else "draw_catalytic_cycle")
+                )
                 lines.append(f"最近IR[{snap.uid}|{snap.kind}]: {ir_json}")
                 lines.append(f'增量修改要求: 调{tool_hint}并填revision_of="{snap.uid}"，在上面IR基础上改动并提交完整数组。')
 
@@ -969,6 +1000,11 @@ def _compact_ir_json_for_budget(snap: IRSnapshot, avail: int) -> str:
             sp = nd.get("species")
             if isinstance(sp, dict) and len(str(sp.get("smiles") or "")) > 24:
                 sp.pop("smiles", None)
+    elif snap.kind == "mechanism" and isinstance(d.get("stages"), list):
+        for st in d["stages"]:
+            for sp in st.get("species") or []:
+                if isinstance(sp, dict) and len(str(sp.get("smiles") or "")) > 28:
+                    sp.pop("smiles", None)
     s = json.dumps(d, ensure_ascii=False, separators=(",", ":"))
     if len(s) <= avail:
         return s
@@ -1289,6 +1325,157 @@ def backfill_cycle_plan(
     return out, None
 
 
+def backfill_mechanism_plan(
+    plan: dict,
+    memory: SessionMemory | None,
+    raw_request: str = "",
+) -> tuple[dict, IRSnapshot | None]:
+    """基于最近机理 IR 快照与会话缩写，补全增量编辑返回的 draw_mechanism 参数。"""
+    if not isinstance(plan, dict):
+        return plan, None
+    out = copy.deepcopy(plan)
+    if isinstance(out.get("draw_mechanism"), dict):
+        key = "draw_mechanism"
+        raw_mech = out[key]
+    elif isinstance(out.get("mechanism"), dict):
+        key = "mechanism"
+        raw_mech = out[key]
+    else:
+        key = ""
+        raw_mech = out
+
+    explicit_uid = str(raw_mech.get("revision_of") or out.get("revision_of") or "").strip()
+    target_snap = _infer_target_snapshot(memory, explicit_uid, "mechanism", raw_request)
+
+    merged_raw = copy.deepcopy(raw_mech)
+    base_ir: MechanismIR | None = None
+    if target_snap is not None:
+        try:
+            base_ir = MechanismIR.from_dict(target_snap.ir_dict)
+        except Exception:
+            base_ir = None
+
+    if target_snap is not None and base_ir is not None:
+        stage_alias_to_id: dict[str, str] = {}
+        for st in base_ir.stages:
+            stage_alias_to_id[st.id.lower()] = st.id
+            lbl_key = (st.label or "").strip().lower()
+            if lbl_key and lbl_key not in stage_alias_to_id:
+                stage_alias_to_id[lbl_key] = st.id
+
+        if not merged_raw.get("stages"):
+            merged_raw["stages"] = copy.deepcopy(target_snap.ir_dict.get("stages") or [])
+            for top_k in ("layout", "title", "style"):
+                if not merged_raw.get(top_k) and target_snap.ir_dict.get(top_k):
+                    merged_raw[top_k] = target_snap.ir_dict[top_k]
+
+        raw_arrows = merged_raw.get("arrows")
+        if isinstance(raw_arrows, list):
+            norm_arrows = []
+            for a_item in raw_arrows:
+                if isinstance(a_item, dict):
+                    ac = copy.deepcopy(a_item)
+                    for fk in ("from_stage", "to_stage"):
+                        fv = str(ac.get(fk) or "").strip()
+                        if fv and fv.lower() in stage_alias_to_id:
+                            ac[fk] = stage_alias_to_id[fv.lower()]
+                    norm_arrows.append(ac)
+                else:
+                    norm_arrows.append(a_item)
+            if norm_arrows and len(norm_arrows) < len(base_ir.arrows):
+                base_arrows_list = copy.deepcopy(target_snap.ir_dict.get("arrows") or [])
+                idx_by_pair = {
+                    (str(a.get("from_stage") or ""), str(a.get("to_stage") or "")): i
+                    for i, a in enumerate(base_arrows_list)
+                    if isinstance(a, dict)
+                }
+                for patch_a in norm_arrows:
+                    if not isinstance(patch_a, dict):
+                        continue
+                    pair = (str(patch_a.get("from_stage") or ""), str(patch_a.get("to_stage") or ""))
+                    if pair in idx_by_pair:
+                        dst = base_arrows_list[idx_by_pair[pair]]
+                        for k_fld in ("reagents_above", "conditions_below", "yield", "yield_text", "arrow_type", "branch"):
+                            if k_fld in patch_a and patch_a[k_fld] not in (None, "", []):
+                                dst[k_fld] = copy.deepcopy(patch_a[k_fld])
+                    else:
+                        base_arrows_list.append(patch_a)
+                merged_raw["arrows"] = base_arrows_list
+            elif norm_arrows:
+                merged_raw["arrows"] = norm_arrows
+            elif base_ir.arrows:
+                merged_raw["arrows"] = copy.deepcopy(target_snap.ir_dict.get("arrows") or [])
+        elif not raw_arrows and base_ir.arrows:
+            merged_raw["arrows"] = copy.deepcopy(target_snap.ir_dict.get("arrows") or [])
+
+    try:
+        new_ir = MechanismIR.from_dict(merged_raw)
+    except Exception:
+        return out, None
+
+    if target_snap is not None and base_ir is not None:
+        if not new_ir.title and base_ir.title:
+            new_ir.title = base_ir.title
+        if not new_ir.style and base_ir.style:
+            new_ir.style = base_ir.style
+
+        base_by_id = {st.id: st for st in base_ir.stages}
+        for idx, st in enumerate(new_ir.stages):
+            bst = base_by_id.get(st.id) or (base_ir.stages[idx] if idx < len(base_ir.stages) else None)
+            if bst is not None:
+                if not st.label and bst.label:
+                    st.label = bst.label
+                if not st.sublabel and bst.sublabel:
+                    st.sublabel = bst.sublabel
+                if not st.bracket_charge and bst.bracket_charge:
+                    st.bracket_charge = bst.bracket_charge
+                if not st.partial_bonds and bst.partial_bonds and st.kind == bst.kind == "ts":
+                    st.partial_bonds = copy.deepcopy(bst.partial_bonds)
+                if not st.annotations and bst.annotations and len(st.species) == len(bst.species):
+                    st.annotations = copy.deepcopy(bst.annotations)
+                for sp_i, sp in enumerate(st.species):
+                    bsp = bst.species[sp_i] if sp_i < len(bst.species) else None
+                    if bsp is not None and not sp.smiles and bsp.smiles and not sp.placeholder:
+                        if sp.name.strip().lower() == bsp.name.strip().lower() or (
+                            sp.label and sp.label.strip().lower() == bsp.label.strip().lower()
+                        ):
+                            sp.smiles = bsp.smiles
+            st.species = [expand_species_with_aliases(sp, memory) for sp in st.species]
+
+        base_arrows = {(a.from_stage, a.to_stage): a for a in base_ir.arrows}
+        req = raw_request or ""
+        for idx, ar in enumerate(new_ir.arrows):
+            bar = base_arrows.get((ar.from_stage, ar.to_stage)) or (
+                base_ir.arrows[idx] if idx < len(base_ir.arrows) else None
+            )
+            if bar is not None:
+                if not ar.reagents_above and bar.reagents_above and not _CLEAR_COND_CUE_RE.search(req):
+                    ar.reagents_above = list(bar.reagents_above)
+                ar.conditions_below = _merge_conditions(bar.conditions_below, ar.conditions_below, req)
+                if not ar.yield_text and bar.yield_text and not _CLEAR_YIELD_CUE_RE.search(req):
+                    ar.yield_text = bar.yield_text
+                if ar.arrow_type == "single" and bar.arrow_type != "single" and not _ARROW_CUE_RE.search(req):
+                    ar.arrow_type = bar.arrow_type
+
+        new_ir.revision_of = target_snap.uid
+        ir_dict = new_ir.to_dict()
+        if key:
+            out[key] = ir_dict
+            out["revision_of"] = target_snap.uid
+        else:
+            out.update(ir_dict)
+        return out, target_snap
+
+    for st in new_ir.stages:
+        st.species = [expand_species_with_aliases(sp, memory) for sp in st.species]
+    ir_dict = new_ir.to_dict()
+    if key:
+        out[key] = ir_dict
+    else:
+        out.update(ir_dict)
+    return out, None
+
+
 def backfill_compounds_plan(plan: dict, memory: SessionMemory | None) -> dict:
     """为普通化合物列表画图展开自定义缩写与实体账本中已知的 SMILES。"""
     if not isinstance(plan, dict) or memory is None or memory.is_empty:
@@ -1456,15 +1643,18 @@ def extract_ir_subdocument(
     gid_set = {str(g) for g in (group_ids or []) if str(g).strip()}
     picked: list[ET.Element] = []
 
-    for ch in page:
-        if target_uid and any(
-            ot.get("Name") == ENTITY_TAG_NAME
-            and _parse_entity_tag_value(ot.get("Value")).get("ir", "").lower() == target_uid
-            for ot in ch.iter("objecttag")
-        ):
-            picked.append(copy.deepcopy(ch))
-        elif gid_set and ch.get("id") in gid_set:
-            picked.append(copy.deepcopy(ch))
+    if target_uid:
+        for ch in page:
+            if any(
+                ot.get("Name") == ENTITY_TAG_NAME
+                and _parse_entity_tag_value(ot.get("Value")).get("ir", "").lower() == target_uid
+                for ot in ch.iter("objecttag")
+            ):
+                picked.append(copy.deepcopy(ch))
+    if not picked and gid_set:
+        for ch in page:
+            if ch.get("id") in gid_set:
+                picked.append(copy.deepcopy(ch))
 
     if not picked:
         return None
@@ -1496,6 +1686,95 @@ def _bbox_close(a: Rect | None, b_tuple: tuple[float, float, float, float]) -> b
         hr = a.height / b.height
         return 0.8 <= wr <= 1.25 and 0.8 <= hr <= 1.25
     return False
+
+
+def _parse_pos_float(val: str | None) -> float | None:
+    if not val:
+        return None
+    try:
+        f = float(val.strip())
+        return f if f > 0.1 else None
+    except ValueError:
+        return None
+
+
+def _scale_element(el: ET.Element, cx: float, cy: float, scale: float) -> None:
+    """以 (cx, cy) 为中心按 scale 等比缩放元素内所有坐标，同时保持字号与符号半径不变。"""
+    if abs(scale - 1.0) < 1e-4:
+        return
+    parent_map = {child: parent for parent in el.iter() for child in parent}
+    node_deltas: dict[ET.Element, tuple[float, float]] = {}
+    for sub in el.iter():
+        if sub.tag == "n":
+            p = parse_floats(sub.get("p"), 2)
+            if p:
+                nx = cx + (p[0] - cx) * scale
+                ny = cy + (p[1] - cy) * scale
+                sub.set("p", f"{_fmt(nx)} {_fmt(ny)}")
+                node_deltas[sub] = (nx - p[0], ny - p[1])
+            continue
+        parent = parent_map.get(sub)
+        if sub.tag == "t" and parent is not None and parent.tag == "n" and parent in node_deltas:
+            dx_a, dy_a = node_deltas[parent]
+            p = parse_floats(sub.get("p"), 2)
+            if p:
+                sub.set("p", f"{_fmt(p[0] + dx_a)} {_fmt(p[1] + dy_a)}")
+            bb = parse_floats(sub.get("BoundingBox"), 4)
+            if bb:
+                sub.set(
+                    "BoundingBox",
+                    f"{_fmt(bb[0] + dx_a)} {_fmt(bb[1] + dy_a)} {_fmt(bb[2] + dx_a)} {_fmt(bb[3] + dy_a)}",
+                )
+            continue
+        if sub.tag == "graphic" and (sub.get("GraphicType") or "").strip() == "Symbol":
+            gbb = parse_floats(sub.get("BoundingBox"), 4)
+            if gbb:
+                new_gx = cx + (gbb[0] - cx) * scale
+                new_gy = cy + (gbb[1] - cy) * scale
+                vx, vy = gbb[2] - gbb[0], gbb[3] - gbb[1]
+                sub.set(
+                    "BoundingBox",
+                    f"{_fmt(new_gx)} {_fmt(new_gy)} {_fmt(new_gx + vx)} {_fmt(new_gy + vy)}",
+                )
+            continue
+        p = parse_floats(sub.get("p"), 2)
+        if p:
+            nx = cx + (p[0] - cx) * scale
+            ny = cy + (p[1] - cy) * scale
+            sub.set("p", f"{_fmt(nx)} {_fmt(ny)}")
+            if sub.tag == "t":
+                dx_t, dy_t = nx - p[0], ny - p[1]
+                bb = parse_floats(sub.get("BoundingBox"), 4)
+                if bb:
+                    sub.set(
+                        "BoundingBox",
+                        f"{_fmt(bb[0] + dx_t)} {_fmt(bb[1] + dy_t)} {_fmt(bb[2] + dx_t)} {_fmt(bb[3] + dy_t)}",
+                    )
+                continue
+        bb = parse_floats(sub.get("BoundingBox"), 4)
+        if bb and sub.tag != "page":
+            sub.set(
+                "BoundingBox",
+                f"{_fmt(cx + (bb[0] - cx) * scale)} {_fmt(cy + (bb[1] - cy) * scale)} "
+                f"{_fmt(cx + (bb[2] - cx) * scale)} {_fmt(cy + (bb[3] - cy) * scale)}",
+            )
+        if sub.tag == "arrow":
+            for attr in ("Head3D", "Tail3D", "Center3D", "MajorAxisEnd3D", "MinorAxisEnd3D"):
+                coords = parse_floats(sub.get(attr), 2)
+                if coords:
+                    rest = (sub.get(attr) or "").split()[2:]
+                    tail = (" " + " ".join(rest)) if rest else ""
+                    nx = cx + (coords[0] - cx) * scale
+                    ny = cy + (coords[1] - cy) * scale
+                    sub.set(attr, f"{_fmt(nx)} {_fmt(ny)}{tail}")
+        elif sub.tag == "curve":
+            cpts = parse_floats(sub.get("CurvePoints"), 4)
+            if cpts and len(cpts) % 2 == 0:
+                scaled_pts: list[str] = []
+                for k in range(0, len(cpts), 2):
+                    scaled_pts.append(_fmt(cx + (cpts[k] - cx) * scale))
+                    scaled_pts.append(_fmt(cy + (cpts[k + 1] - cy) * scale))
+                sub.set("CurvePoints", " ".join(scaled_pts))
 
 
 def replace_ir_block_in_cdxml(
@@ -1578,6 +1857,25 @@ def replace_ir_block_in_cdxml(
         if bb is not None:
             new_bbox = bb if new_bbox is None else new_bbox.union(bb)
 
+    doc_bl = _parse_pos_float(doc_root.get("BondLength"))
+    new_bl = _parse_pos_float(new_root.get("BondLength"))
+    if (
+        doc_bl is not None
+        and new_bl is not None
+        and new_bbox is not None
+        and abs(doc_bl / new_bl - 1.0) > 1e-3
+    ):
+        scale = doc_bl / new_bl
+        if 0.25 <= scale <= 4.0:
+            scx, scy = new_bbox.cx, new_bbox.cy
+            for ch in new_children:
+                _scale_element(ch, scx, scy, scale)
+            new_bbox = None
+            for ch in new_children:
+                bb = element_bbox(ch)
+                if bb is not None:
+                    new_bbox = bb if new_bbox is None else new_bbox.union(bb)
+
     if old_bbox is not None and new_bbox is not None:
         dx = old_bbox.cx - new_bbox.cx
         dy = old_bbox.top - new_bbox.top
@@ -1626,6 +1924,10 @@ def replace_ir_block_in_cdxml(
                 sup = el.get("SupersededBy")
                 if sup in id_map:
                     el.set("SupersededBy", id_map[sup])
+            elif el.tag == "represent":
+                obj = el.get("object")
+                if obj in id_map:
+                    el.set("object", id_map[obj])
 
     # 在原位置原子替换旧节点
     page_list = list(doc_page)
@@ -1652,6 +1954,159 @@ def replace_ir_block_in_cdxml(
         replaced=True,
         cdxml=out_cdxml,
         matched_by=matched_by,
+        new_group_ids=new_group_ids,
+        new_fragment_ids=new_frag_ids,
+        new_bbox=bb_tuple,
+    )
+
+
+def append_ir_block_to_cdxml(
+    doc_cdxml: str,
+    new_block_cdxml: str,
+    *,
+    target_top: float,
+    target_cx: float,
+    margin: float = 36.0,
+    page_w: float = 540.0,
+    page_h: float = 719.75,
+) -> IRAppendResult:
+    """将新 IR 图块原子化追加为现有 CDXML `<page>` 的独立顶层 `<group>`（零修改已有面板）。"""
+    import math
+
+    header, doc_body = extract_xml_header(doc_cdxml or "")
+    _, new_body = extract_xml_header(new_block_cdxml or "")
+    if not doc_body.strip() or not new_body.strip():
+        return IRAppendResult(appended=False, cdxml=doc_cdxml, warnings=["空文档无法追加图块。"])
+    try:
+        doc_root = ET.fromstring(doc_body)
+        new_root = ET.fromstring(new_body)
+    except ET.ParseError as e:
+        return IRAppendResult(appended=False, cdxml=doc_cdxml, warnings=[f"CDXML 解析失败：{e}"])
+
+    doc_page = doc_root.find("page")
+    new_page = new_root.find("page")
+    if doc_page is None or new_page is None:
+        return IRAppendResult(appended=False, cdxml=doc_cdxml, warnings=["缺少 <page> 节点。"])
+
+    drawable_tags = ("group", "fragment", "t", "arrow", "graphic", "curve")
+    new_children = [copy.deepcopy(c) for c in new_page if c.tag in drawable_tags]
+    if not new_children:
+        return IRAppendResult(appended=False, cdxml=doc_cdxml, warnings=["新 IR 未生成可追加图块。"])
+
+    new_bbox: Rect | None = None
+    for ch in new_children:
+        bb = element_bbox(ch)
+        if bb is not None:
+            new_bbox = bb if new_bbox is None else new_bbox.union(bb)
+
+    doc_bl = _parse_pos_float(doc_root.get("BondLength"))
+    new_bl = _parse_pos_float(new_root.get("BondLength"))
+    if (
+        doc_bl is not None
+        and new_bl is not None
+        and new_bbox is not None
+        and abs(doc_bl / new_bl - 1.0) > 1e-3
+    ):
+        scale = doc_bl / new_bl
+        if 0.25 <= scale <= 4.0:
+            scx, scy = new_bbox.cx, new_bbox.cy
+            for ch in new_children:
+                _scale_element(ch, scx, scy, scale)
+            new_bbox = None
+            for ch in new_children:
+                bb = element_bbox(ch)
+                if bb is not None:
+                    new_bbox = bb if new_bbox is None else new_bbox.union(bb)
+
+    if new_bbox is not None:
+        from .mechanism import snap_origin_y_away_from_page_break
+
+        eff_cx = float(target_cx)
+        if new_bbox.width <= page_w - 2.0 * margin and eff_cx + new_bbox.width / 2.0 > page_w - margin:
+            eff_cx = page_w / 2.0
+        dx = eff_cx - new_bbox.cx
+        if new_bbox.left + dx < margin:
+            dx = margin - new_bbox.left
+        eff_top = snap_origin_y_away_from_page_break(float(target_top), new_bbox.height, page_h, margin)
+        dy = eff_top - new_bbox.top
+        if abs(dx) > 1e-6 or abs(dy) > 1e-6:
+            for ch in new_children:
+                _shift_element(ch, dx, dy)
+            new_bbox = new_bbox.moved(dx, dy)
+
+    next_id_box = [max_numeric_id(doc_root) + 1]
+    font_map: dict[str, str] = {}
+    new_ft = new_root.find("fonttable")
+    if new_ft is not None:
+        for f in new_ft.findall("font"):
+            old_fid = f.get("id")
+            fname = f.get("name") or "Arial"
+            if old_fid:
+                font_map[old_fid] = _ensure_font_in_table(doc_root, fname, next_id_box)
+    if font_map:
+        for ch in new_children:
+            for s in ch.iter("s"):
+                of = s.get("font")
+                if of in font_map:
+                    s.set("font", font_map[of])
+
+    id_map: dict[str, str] = {}
+    for ch in new_children:
+        for el in ch.iter():
+            old_eid = el.get("id")
+            if old_eid:
+                new_eid = str(next_id_box[0])
+                next_id_box[0] += 1
+                id_map[old_eid] = new_eid
+                el.set("id", new_eid)
+
+    for ch in new_children:
+        for el in ch.iter():
+            if el.tag == "b":
+                for ep in ("B", "E"):
+                    ev = el.get(ep)
+                    if ev in id_map:
+                        el.set(ep, id_map[ev])
+            elif el.tag == "graphic":
+                sup = el.get("SupersededBy")
+                if sup in id_map:
+                    el.set("SupersededBy", id_map[sup])
+            elif el.tag == "represent":
+                obj = el.get("object")
+                if obj in id_map:
+                    el.set("object", id_map[obj])
+
+    for new_el in new_children:
+        doc_page.append(new_el)
+
+    if new_bbox is not None and page_w > 1.0 and page_h > 1.0:
+        pbb = parse_floats(doc_page.get("BoundingBox"), 4)
+        cur_pw = pbb[2] if pbb else page_w
+        cur_ph = pbb[3] if pbb else page_h
+        need_w = max(cur_pw, new_bbox.right + margin)
+        need_h = max(cur_ph, new_bbox.bottom + margin)
+        wp = max(int(doc_page.get("WidthPages") or "1"), int(math.ceil(need_w / page_w)))
+        hp = max(int(doc_page.get("HeightPages") or "1"), int(math.ceil(need_h / page_h)))
+        doc_page.set("WidthPages", str(wp))
+        doc_page.set("HeightPages", str(hp))
+        doc_page.set("BoundingBox", f"0 0 {_fmt(wp * page_w)} {_fmt(hp * page_h)}")
+
+    new_group_ids = [str(el.get("id")) for el in new_children if el.tag == "group" and el.get("id")]
+    new_frag_ids: list[str] = []
+    for el in new_children:
+        for frag in top_fragments(el) if el.tag != "fragment" else [el]:
+            if frag.get("id"):
+                new_frag_ids.append(str(frag.get("id")))
+
+    bb_tuple = (
+        (round(new_bbox.left, 2), round(new_bbox.top, 2), round(new_bbox.right, 2), round(new_bbox.bottom, 2))
+        if new_bbox is not None
+        else None
+    )
+    out_cdxml = serialize_cdxml(doc_root, header=header, ensure_header=True)
+    return IRAppendResult(
+        appended=True,
+        cdxml=out_cdxml,
         new_group_ids=new_group_ids,
         new_fragment_ids=new_frag_ids,
         new_bbox=bb_tuple,

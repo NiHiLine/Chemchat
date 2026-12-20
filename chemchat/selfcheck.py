@@ -32,11 +32,43 @@ def top_fragments(root):
     return out
 
 
+_RADICAL_MAP = {"Singlet": 1, "Doublet": 2, "Triplet": 3}
+_RADICAL_SYM_MAP = {"RadicalSinglet": 1, "RadicalDoublet": 2, "RadicalTriplet": 3}
+
+
+def _parse_molblock_bond_order(order_raw: str | None) -> int:
+    raw = (order_raw or "1").strip().lower()
+    if raw in ("1.5", "aromatic"):
+        return 4
+    try:
+        val = int(float(raw))
+        return val if val in (1, 2, 3, 4) else 1
+    except ValueError:
+        # 非数字零价键（如 hydrogen / dative / ionic / threecenter）读回为 1 以保持 V2000 连通拓扑
+        return 1
+
+
 def cdxml_to_molblocks(xml: str) -> list[str]:
     root = ET.fromstring(xml)
     blocks = []
     for frag in top_fragments(root):
-        idx, atoms, charges = {}, [], []
+        rep_radicals: dict[str, int] = {}
+        for g in frag.findall("graphic"):
+            if (g.get("GraphicType") or "").strip() != "Symbol":
+                continue
+            stype = (g.get("SymbolType") or "").strip()
+            rep = g.find("represent")
+            if rep is None or (rep.get("attribute") or "").strip() != "Radical":
+                continue
+            oid = (rep.get("object") or "").strip()
+            if not oid:
+                continue
+            if stype in _RADICAL_SYM_MAP:
+                rep_radicals[oid] = _RADICAL_SYM_MAP[stype]
+            elif stype == "Electron":
+                rep_radicals[oid] = 3 if rep_radicals.get(oid, 0) >= 2 else 2
+
+        idx, atoms, charges, radicals = {}, [], [], []
         for n in frag.findall("n"):
             if n.find("fragment") is not None:
                 raise ValueError("含缩写基团（Nickname），无法读回核对")
@@ -44,9 +76,25 @@ def cdxml_to_molblocks(xml: str) -> list[str]:
             z = int(n.get("Element", "6"))
             if z < 1 or z > len(_SYMBOLS):
                 raise ValueError(f"unsupported element number {z}")
-            idx[n.get("id")] = len(atoms) + 1
+            nid = n.get("id")
+            idx[nid] = len(atoms) + 1
             atoms.append((x / _SCALE, -y / _SCALE, _SYMBOLS[z - 1]))      # y 翻回向上
             charges.append(int(n.get("Charge", "0")))
+            rad = _RADICAL_MAP.get((n.get("Radical") or "").strip(), 0)
+            if not rad and nid:
+                rad = rep_radicals.get(nid, 0)
+            if not rad:
+                for ot in n.findall("objecttag"):
+                    if ot.get("Name") == "ChemChat_Mech":
+                        val = (ot.get("Value") or "").strip()
+                        if val.startswith("radical_atom:"):
+                            try:
+                                rnum = int(val.split(":", 1)[1] or "1")
+                            except ValueError:
+                                rnum = 1
+                            rad = 3 if rnum >= 2 else 2
+                            break
+            radicals.append(rad)
         bonds = []
         for b in frag.findall("b"):
             a_id, b_id = b.get("B"), b.get("E")
@@ -55,8 +103,7 @@ def cdxml_to_molblocks(xml: str) -> list[str]:
             flag, swap = _WEDGE.get(b.get("Display", ""), (0, False))
             if swap:                                                       # WedgeEnd：窄端在 E，MolBlock 要求窄端在前
                 a_id, b_id = b_id, a_id
-            order = b.get("Order", "1")
-            o = 4 if order == "1.5" else int(float(order))
+            o = _parse_molblock_bond_order(b.get("Order"))
             bonds.append((idx[a_id], idx[b_id], o, flag))
         lines = ["", "  chemchat selfcheck", "",
                  f"{len(atoms):3d}{len(bonds):3d}  0  0  1  0  0  0  0  0999 V2000"]
@@ -68,6 +115,10 @@ def cdxml_to_molblocks(xml: str) -> list[str]:
         for k in range(0, len(chg), 8):
             part = chg[k:k + 8]
             lines.append(f"M  CHG{len(part):3d}" + "".join(f" {i:3d} {c:3d}" for i, c in part))
+        rad_list = [(i + 1, r) for i, r in enumerate(radicals) if r]
+        for k in range(0, len(rad_list), 8):
+            part = rad_list[k:k + 8]
+            lines.append(f"M  RAD{len(part):3d}" + "".join(f" {i:3d} {r:3d}" for i, r in part))
         lines.append("M  END")
         blocks.append("\n".join(lines) + "\n")
     return blocks
@@ -169,8 +220,7 @@ def _frag_to_core(frag: ET.Element) -> tuple[str, dict[int, str], list[str]]:
         flag, swap = _WEDGE.get(b.get("Display", ""), (0, False))
         if swap:
             a_id, b_id = b_id, a_id
-        order = b.get("Order", "1")
-        o = 4 if order == "1.5" else int(float(order))
+        o = _parse_molblock_bond_order(b.get("Order"))
         bonds.append((idx[a_id], idx[b_id], o, flag))
 
     lines = [

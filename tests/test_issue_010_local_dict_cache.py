@@ -362,7 +362,8 @@ class TestPubChemPersistentCache(unittest.TestCase):
 
 class TestIssue010OfflineReactionAndCompatibilityMatrix(unittest.TestCase):
     def test_zero_new_llm_tools(self):
-        self.assertEqual(len(agent.TOOLS), 12)
+        self.assertEqual(len(agent.TOOLS), 13)
+        self.assertLessEqual(len(agent.TOOLS), 15)
 
     def test_offline_filemode_reaction_with_local_dict_and_style_lint_undo(self):
         with patch("urllib.request.urlopen", side_effect=AssertionError("unexpected network call")):

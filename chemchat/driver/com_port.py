@@ -19,6 +19,7 @@ import os
 import re
 import time
 import traceback
+import xml.etree.ElementTree as ET
 
 from ..cdxml_read import content_bounds
 from ..log import get_logger
@@ -156,6 +157,62 @@ def _text(v) -> str:
     return str(v)
 
 
+_DOC_SETTINGS_FLOAT_ATTRS = (
+    "BondLength",
+    "LineWidth",
+    "BoldWidth",
+    "BondSpacing",
+    "HashSpacing",
+    "MarginWidth",
+    "LabelSize",
+    "CaptionSize",
+)
+_DOC_SETTINGS_FONT_ATTRS = ("LabelFont", "CaptionFont")
+
+
+def _sync_doc_settings_from_cdxml(doc, clean_cdxml: str) -> None:
+    """将 CDXML 根样式属性与字体名同步写入 ChemDraw doc.Settings，避免贴入不同 BondLength 时被等比缩放。"""
+    settings = getattr(doc, "Settings", None)
+    if settings is None or not clean_cdxml:
+        return
+    try:
+        root = ET.fromstring(strip_xml_header(clean_cdxml))
+    except Exception:                                                # noqa: BLE001
+        return
+
+    for attr in _DOC_SETTINGS_FLOAT_ATTRS:
+        raw = root.get(attr)
+        if raw is None or not raw.strip():
+            continue
+        try:
+            setattr(settings, attr, float(raw.strip()))
+        except Exception:                                            # noqa: BLE001
+            pass
+
+    font_map: dict[str, str] = {}
+    ft = root.find("fonttable")
+    if ft is not None:
+        for f_el in ft.findall("font"):
+            fid = (f_el.get("id") or "").strip()
+            fname = (f_el.get("name") or "").strip()
+            if fid and fname:
+                font_map[fid] = fname
+
+    for attr in _DOC_SETTINGS_FONT_ATTRS:
+        raw = (root.get(attr) or "").strip()
+        if not raw:
+            continue
+        fname = font_map.get(raw)
+        if not fname and not raw.isdigit():
+            fname = raw
+        if not fname:
+            continue
+        try:
+            setattr(settings, attr, fname)
+        except Exception:                                            # noqa: BLE001
+            pass
+
+
 class ComPort(ChemDrawPort):
     def __init__(self, worker: ComWorker | None = None, app_factory=None, settle: float = 0.15, retries: int = 3):
         self._w = worker or ComWorker(init=_com_init, nudge=winutil.send_escape)
@@ -262,6 +319,10 @@ class ComPort(ChemDrawPort):
         def f():
             doc = self._find_doc()
             a0, g0 = self._counts(doc)
+            try:
+                doc.Objects.Unselect()
+            except Exception:                                        # noqa: BLE001
+                pass
             data_put(doc.Objects, mime, payload)
             a1, g1 = a0, g0
             for _ in range(self._retries + 1):                       # 读到旧计数时多读几次，才下"静默失败"的结论
@@ -272,11 +333,24 @@ class ComPort(ChemDrawPort):
                 self._touch()
             added = (g1 - g0) if (g0 is not None and g1 is not None) else 0
             # 当插入产生多个组（例如 CDXML 的外层 group + 内层 fragment）时，
-            # 必须取最外层的父组 (g0 + 1)。
-            # 在 ChemDraw COM 中：
-            #   - g0 + 1: 外层父组，包含结构（fragment）和标注文字（caption），移动它整体一起走；
-            #   - g0 + 2: 内层 fragment，仅包含原子/键。若移动它，文字会遗留在插入原点堆叠。
+            # 优先选取新增组中外框面积最大的外层父组（读框异常或并列时回退 g0 + 1），
+            # 防止子组排在父组前导致移动错组。
             target_group = (g0 + 1) if (added > 0 and g0 is not None) else None
+            if added > 1 and g0 is not None and g1 is not None:
+                best_idx = g0 + 1
+                best_area = -1.0
+                for idx in range(g0 + 1, g1 + 1):
+                    try:
+                        g = doc.Groups.Item(idx)
+                        l, t, r, b = float(g.Left), float(g.Top), float(g.Right), float(g.Bottom)
+                        area = abs(r - l) * abs(b - t)
+                        if area > best_area + 1e-6:
+                            best_area = area
+                            best_idx = idx
+                    except Exception:                                # noqa: BLE001
+                        best_idx = g0 + 1
+                        break
+                target_group = best_idx
             return InsertResult(a1 - a0, added, target_group)
         return self._run(f)
 
@@ -369,8 +443,10 @@ class ComPort(ChemDrawPort):
                 doc.Objects.Clear()
             except Exception:
                 pass
+            clean = strip_xml_header(snapshot) if snapshot else ""
+            if clean and "<CDXML" in clean:
+                _sync_doc_settings_from_cdxml(doc, clean)
             if snapshot and any(tag in snapshot for tag in ("<fragment", "<n ", "<t ", "<arrow", "<graphic")):
-                clean = strip_xml_header(snapshot)
                 expected = content_bounds(clean)
                 data_put(doc.Objects, "text/xml", clean)
                 if expected is not None:

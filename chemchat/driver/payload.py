@@ -9,12 +9,20 @@ from ..placement import Placed
 from ..selfcheck import cdxml_to_molblocks
 
 
+def escape_non_ascii_xml(xml: str) -> str:
+    """将非 ASCII 字符转为十进制 XML 字符引用（&#NNN;），避免 ChemDraw COM 无声明头时误判编码生成 '?'。"""
+    if xml.isascii():
+        return xml
+    return "".join(f"&#{ord(ch)};" if ord(ch) > 127 else ch for ch in xml)
+
+
 def strip_xml_header(xml: str) -> str:
     """ChemDraw 的 Objects.Data('chemical/x-cdxml') 要求以 <CDXML 开头；
-    包含 <?xml ...?> 或 <!DOCTYPE ...> 会导致 ChemDraw 静默丢弃插入。"""
+    包含 <?xml ...?> 或 <!DOCTYPE ...> 会导致 ChemDraw 静默丢弃插入。
+    同时将非 ASCII 字符转义为 7-bit ASCII 字符引用，防止不含 GBK 字符的 Unicode 符号被误判为 '?'。"""
     xml = re.sub(r'<\?xml[^>]+>\s*', '', xml)
     xml = re.sub(r'<!DOCTYPE[^>]+>\s*', '', xml)
-    return xml.lstrip()
+    return escape_non_ascii_xml(xml.lstrip())
 
 
 def unit_cdxml(placed: Placed, font_size: float = 10, native_labels: bool = True, style=None) -> str:
