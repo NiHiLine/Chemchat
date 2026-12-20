@@ -1643,15 +1643,18 @@ def extract_ir_subdocument(
     gid_set = {str(g) for g in (group_ids or []) if str(g).strip()}
     picked: list[ET.Element] = []
 
-    for ch in page:
-        if target_uid and any(
-            ot.get("Name") == ENTITY_TAG_NAME
-            and _parse_entity_tag_value(ot.get("Value")).get("ir", "").lower() == target_uid
-            for ot in ch.iter("objecttag")
-        ):
-            picked.append(copy.deepcopy(ch))
-        elif gid_set and ch.get("id") in gid_set:
-            picked.append(copy.deepcopy(ch))
+    if target_uid:
+        for ch in page:
+            if any(
+                ot.get("Name") == ENTITY_TAG_NAME
+                and _parse_entity_tag_value(ot.get("Value")).get("ir", "").lower() == target_uid
+                for ot in ch.iter("objecttag")
+            ):
+                picked.append(copy.deepcopy(ch))
+    if not picked and gid_set:
+        for ch in page:
+            if ch.get("id") in gid_set:
+                picked.append(copy.deepcopy(ch))
 
     if not picked:
         return None

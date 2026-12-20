@@ -19,6 +19,7 @@ import os
 import re
 import time
 import traceback
+import xml.etree.ElementTree as ET
 
 from ..cdxml_read import content_bounds
 from ..log import get_logger
@@ -154,6 +155,62 @@ def _text(v) -> str:
     if isinstance(v, (bytes, bytearray)):
         return bytes(v).decode("utf-8", "replace")
     return str(v)
+
+
+_DOC_SETTINGS_FLOAT_ATTRS = (
+    "BondLength",
+    "LineWidth",
+    "BoldWidth",
+    "BondSpacing",
+    "HashSpacing",
+    "MarginWidth",
+    "LabelSize",
+    "CaptionSize",
+)
+_DOC_SETTINGS_FONT_ATTRS = ("LabelFont", "CaptionFont")
+
+
+def _sync_doc_settings_from_cdxml(doc, clean_cdxml: str) -> None:
+    """将 CDXML 根样式属性与字体名同步写入 ChemDraw doc.Settings，避免贴入不同 BondLength 时被等比缩放。"""
+    settings = getattr(doc, "Settings", None)
+    if settings is None or not clean_cdxml:
+        return
+    try:
+        root = ET.fromstring(strip_xml_header(clean_cdxml))
+    except Exception:                                                # noqa: BLE001
+        return
+
+    for attr in _DOC_SETTINGS_FLOAT_ATTRS:
+        raw = root.get(attr)
+        if raw is None or not raw.strip():
+            continue
+        try:
+            setattr(settings, attr, float(raw.strip()))
+        except Exception:                                            # noqa: BLE001
+            pass
+
+    font_map: dict[str, str] = {}
+    ft = root.find("fonttable")
+    if ft is not None:
+        for f_el in ft.findall("font"):
+            fid = (f_el.get("id") or "").strip()
+            fname = (f_el.get("name") or "").strip()
+            if fid and fname:
+                font_map[fid] = fname
+
+    for attr in _DOC_SETTINGS_FONT_ATTRS:
+        raw = (root.get(attr) or "").strip()
+        if not raw:
+            continue
+        fname = font_map.get(raw)
+        if not fname and not raw.isdigit():
+            fname = raw
+        if not fname:
+            continue
+        try:
+            setattr(settings, attr, fname)
+        except Exception:                                            # noqa: BLE001
+            pass
 
 
 class ComPort(ChemDrawPort):
@@ -386,8 +443,10 @@ class ComPort(ChemDrawPort):
                 doc.Objects.Clear()
             except Exception:
                 pass
+            clean = strip_xml_header(snapshot) if snapshot else ""
+            if clean and "<CDXML" in clean:
+                _sync_doc_settings_from_cdxml(doc, clean)
             if snapshot and any(tag in snapshot for tag in ("<fragment", "<n ", "<t ", "<arrow", "<graphic")):
-                clean = strip_xml_header(snapshot)
                 expected = content_bounds(clean)
                 data_put(doc.Objects, "text/xml", clean)
                 if expected is not None:

@@ -2530,6 +2530,345 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
             self.assertEqual(len(list(final_groups[2].iter("fragment"))), 3, mode)
             assert_valid_layout_cdxml(self, final_xml, style="ACS 1996", expected_tags=(MECH_TAG_NAME,))
 
+    def test_rsc_style_apply_scales_chemdraw_exported_mechanism_group_and_reflows_two_panels(self):
+        """Round 2 DEFECT-01 回归：ChemDraw 导出的机理 CDXML（含 SupersededBy 虚线 arrow、左右拆分 Square 括号、+、δ±、‡/−、CircleMinus 与双面板）转 RSC 18pt 零碰撞。"""
+        import copy
+        import math
+        from chemchat.driver.session import DrawSession
+        from chemchat.ir import StyleFormatIR
+        from chemchat.style_apply import element_bbox, max_numeric_id
+        from chemchat.styles import get_style
+
+        # 构造 Panel 1（SN2：OH- + CH3Br -> [HO···CH3···Br]‡- -> CH3OH + Br-）与 Panel 2（CH3• -> Acetate 共振）
+        p1_sc = MechanismScheme(
+            stages=[
+                MechStageSpec(
+                    id="s1",
+                    kind="species",
+                    units=[_mech_unit("[OH-:1]", "OH-"), _mech_unit("[CH3:2][Br:3]", "CH3Br")],
+                    label="Reactants",
+                    annotations=[
+                        MechAnnotationSpec("delta_plus", 2, species_index=1),
+                        MechAnnotationSpec("delta_minus", 3, species_index=1),
+                    ],
+                ),
+                MechStageSpec(
+                    id="ts1",
+                    kind="ts",
+                    units=[_mech_unit("[OH-:1].[CH3:2][Br:3]", "TS", partial_bonds=[(1, 2, "forming"), (2, 3, "breaking")])],
+                    label="TS-1",
+                    bracket_charge="-",
+                    annotations=[
+                        MechAnnotationSpec("delta_minus", 1),
+                        MechAnnotationSpec("delta_plus", 2),
+                        MechAnnotationSpec("delta_minus", 3),
+                    ],
+                ),
+                MechStageSpec(
+                    id="s2",
+                    kind="species",
+                    units=[_mech_unit("[CH3:2][OH:1]", "CH3OH"), _mech_unit("[Br-:3]", "Br-")],
+                    label="Products",
+                ),
+            ],
+            arrows=[
+                MechArrowSpec("s1", "ts1", reagents_above=["backside attack"]),
+                MechArrowSpec("ts1", "s2"),
+            ],
+            layout="linear",
+            title="SN2 Mechanism",
+        )
+        p2_sc = MechanismScheme(
+            stages=[
+                MechStageSpec("rad", "species", [_mech_unit("[CH3]", "CH3")], label="Methyl radical"),
+                MechStageSpec(
+                    "res",
+                    "resonance",
+                    [_mech_unit("CC(=O)[O-]", ""), _mech_unit("CC([O-])=O", "")],
+                    label="Acetate",
+                    bracket_charge="-",
+                ),
+            ],
+            arrows=[MechArrowSpec("rad", "res")],
+            layout="linear",
+        )
+
+        p1_res = plan_mechanism_layout(p1_sc, page_w=540.0, style="ACS 1996", native_labels=True)
+        p2_res = plan_mechanism_layout(
+            p2_sc,
+            page_w=540.0,
+            origin_y=p1_res.rect.bottom + 28.0,
+            style="ACS 1996",
+            native_labels=True,
+        )
+
+        # 合并两面板，并模拟 ChemDraw 23.1.1 真实导出变形：
+        # 1) 将 <graphic LineType="Dashed"> 挂上 SupersededBy 指向伴生 <arrow LineType="Dashed">
+        # 2) 将 <graphic BracketType="SquarePair"> 拆成左右两条 <graphic BracketType="Square">，左侧括号不带 ChemChat_Mech 标签
+        hdr, p1_body = extract_xml_header(p1_res.cdxml)
+        _, p2_body = extract_xml_header(p2_res.cdxml)
+        root = ET.fromstring(p1_body)
+        page = root.find("page")
+        p2_root = ET.fromstring(p2_body)
+        next_id = max_numeric_id(root) + 10
+
+        p2_grp = copy.deepcopy(p2_root.find("page").find("group"))
+        id_map: dict[str, str] = {}
+        for el in p2_grp.iter():
+            old_id = el.get("id")
+            if old_id:
+                id_map[old_id] = str(next_id)
+                el.set("id", str(next_id))
+                next_id += 1
+        for el in p2_grp.iter():
+            if el.tag == "b":
+                for ep in ("B", "E"):
+                    if el.get(ep) in id_map:
+                        el.set(ep, id_map[el.get(ep)])
+            elif el.tag == "represent" and el.get("object") in id_map:
+                el.set("object", id_map[el.get("object")])
+        page.append(p2_grp)
+
+        p1_grp = page.findall("group")[0]
+        for gr in list(p1_grp):
+            if gr.tag == "graphic" and gr.get("GraphicType") == "Line" and gr.get("LineType") == "Dashed":
+                bb = [float(v) for v in gr.get("BoundingBox").split()[:4]]
+                ar_id = str(next_id)
+                next_id += 1
+                gr.set("SupersededBy", ar_id)
+                ET.SubElement(
+                    p1_grp,
+                    "arrow",
+                    {
+                        "id": ar_id,
+                        "BoundingBox": f"{bb[0]:.2f} {bb[1]:.2f} {bb[2]:.2f} {bb[3]:.2f}",
+                        "LineType": "Dashed",
+                        "Head3D": f"{bb[2]:.2f} {bb[3]:.2f} 0",
+                        "Tail3D": f"{bb[0]:.2f} {bb[1]:.2f} 0",
+                    },
+                )
+            elif gr.tag == "graphic" and gr.get("GraphicType") == "Bracket" and gr.get("BracketType") == "SquarePair":
+                bb = [float(v) for v in gr.get("BoundingBox").split()[:4]]
+                p1_grp.remove(gr)
+                # 左侧括号故意不带 ChemChat_Mech 标签，且 x0==x1（零宽单边）
+                ET.SubElement(
+                    p1_grp,
+                    "graphic",
+                    {
+                        "id": str(next_id),
+                        "GraphicType": "Bracket",
+                        "BracketType": "Square",
+                        "BoundingBox": f"{bb[0]:.2f} {bb[1]:.2f} {bb[0]:.2f} {bb[3]:.2f}",
+                    },
+                )
+                next_id += 1
+                rb = ET.SubElement(
+                    p1_grp,
+                    "graphic",
+                    {
+                        "id": str(next_id),
+                        "GraphicType": "Bracket",
+                        "BracketType": "Square",
+                        "BoundingBox": f"{bb[2]:.2f} {bb[3]:.2f} {bb[2]:.2f} {bb[1]:.2f}",
+                    },
+                )
+                next_id += 1
+                ET.SubElement(
+                    rb,
+                    "objecttag",
+                    {"id": str(next_id), "TagType": "String", "Visible": "no", "Name": MECH_TAG_NAME, "Value": "ts_bracket"},
+                )
+                next_id += 1
+
+        exported_cdxml = hdr + ET.tostring(root, encoding="unicode")
+        pre_dash_lens = [
+            abs(float(a.get("Head3D").split()[0]) - float(a.get("Tail3D").split()[0]))
+            for a in p1_grp.findall("arrow")
+            if a.get("LineType") == "Dashed"
+        ]
+        self.assertEqual(len(pre_dash_lens), 2)
+
+        # 应用 RSC 样式（14.4 -> 18.0，1.25x）
+        rep1 = apply_style_to_cdxml(exported_cdxml, "RSC")
+        out_root = ET.fromstring(extract_xml_header(rep1.cdxml)[1])
+        self.assertEqual(out_root.get("BondLength"), "18")
+
+        out_groups = out_root.find("page").findall("group")
+        self.assertEqual(len(out_groups), 2)
+        g1, g2 = out_groups[0], out_groups[1]
+
+        # 1. 所有共价键长精确变为 18.0 pt
+        cov_lens = []
+        for frag in out_root.iter("fragment"):
+            pos = {n.get("id"): [float(v) for v in n.get("p").split()[:2]] for n in frag.findall("n") if n.get("id") and n.get("p")}
+            for b in frag.findall("b"):
+                if b.get("Display") == "Dash":
+                    continue
+                pa, pb = pos[b.get("B")], pos[b.get("E")]
+                cov_lens.append(math.hypot(pb[0] - pa[0], pb[1] - pa[1]))
+        self.assertTrue(cov_lens)
+        for bl in cov_lens:
+            self.assertAlmostEqual(bl, 18.0, delta=0.15)
+
+        # 2. 伴生虚线 <arrow LineType="Dashed"> 同步放大 1.25x，且端点距 HO/CH3/Br 净空 >= 3.0 pt
+        dash_arrows = sorted(
+            [a for a in g1.findall("arrow") if a.get("LineType") == "Dashed"],
+            key=lambda a: float(a.get("Tail3D").split()[0]),
+        )
+        self.assertEqual(len(dash_arrows), 2)
+        for pre_l, ar in zip(pre_dash_lens, dash_arrows):
+            post_l = abs(float(ar.get("Head3D").split()[0]) - float(ar.get("Tail3D").split()[0]))
+            self.assertAlmostEqual(post_l / pre_l, 1.25, delta=0.02)
+
+        ts_frag = next(
+            f for f in g1.findall("fragment")
+            if any(ot.get("Name") == MECH_TAG_NAME and ot.get("Value") == "ts_fragment" for ot in f.findall("objecttag"))
+        )
+        ox = next(float(n.get("p").split()[0]) for n in ts_frag.findall("n") if n.get("Element") == "8")
+        cx = next(float(n.get("p").split()[0]) for n in ts_frag.findall("n") if n.get("Element") == "6")
+        brx = next(float(n.get("p").split()[0]) for n in ts_frag.findall("n") if n.get("Element") == "35")
+        ho_right, ch3_left, ch3_right, br_left = ox + 11.38, cx - 3.62, cx + 15.00, brx - 3.34
+        d1_l, d1_r = float(dash_arrows[0].get("Tail3D").split()[0]), float(dash_arrows[0].get("Head3D").split()[0])
+        d2_l, d2_r = float(dash_arrows[1].get("Tail3D").split()[0]), float(dash_arrows[1].get("Head3D").split()[0])
+        self.assertGreaterEqual(d1_l - ho_right, 3.0)
+        self.assertGreaterEqual(ch3_left - d1_r, 3.0)
+        self.assertGreaterEqual(d2_l - ch3_right, 3.0)
+        self.assertGreaterEqual(br_left - d2_r, 3.0)
+
+        # 3. 左右两条 BracketType="Square" 同步外扩，完整包裹 TS 全部内容且与 ‡ / − 无碰撞
+        sq_brackets = sorted(
+            [g for g in g1.findall("graphic") if g.get("GraphicType") == "Bracket" and g.get("BracketType") == "Square"],
+            key=lambda g: float(g.get("BoundingBox").split()[0]),
+        )
+        self.assertEqual(len(sq_brackets), 2)
+        lb_bb = [float(v) for v in sq_brackets[0].get("BoundingBox").split()[:4]]
+        rb_bb = [float(v) for v in sq_brackets[1].get("BoundingBox").split()[:4]]
+        self.assertLess(lb_bb[0], ox - 3.62 - 2.0)
+        self.assertGreater(rb_bb[0], brx + 6.66 + 2.0)
+        self.assertGreater(rb_bb[0] - lb_bb[0], 110.0)
+        # 确认左右括号朝向均保留（左括号 y0 < y1，右括号 y0 > y1）
+        self.assertLess(lb_bb[1], lb_bb[3])
+        self.assertGreater(rb_bb[1], rb_bb[3])
+
+        ts_mark = next(
+            t for t in g1.findall("t")
+            if any(ot.get("Name") == MECH_TAG_NAME and ot.get("Value") == "ts_mark" for ot in t.findall("objecttag"))
+        )
+        bc_mark = next(
+            t for t in g1.findall("t")
+            if any(ot.get("Name") == MECH_TAG_NAME and ot.get("Value") == "bracket_charge" for ot in t.findall("objecttag"))
+        )
+        ts_mx = float(ts_mark.get("p").split()[0])
+        bc_mx = float(bc_mark.get("p").split()[0])
+        self.assertGreater(ts_mx, rb_bb[0] + 1.5)
+        self.assertGreater(bc_mx, ts_mx + 6.5)
+
+        # 4. "+" 号依然居中（偏差 <= 1.0 pt）
+        frags_g1 = g1.findall("fragment")
+        plus_xs = sorted(float(t.get("p").split()[0]) for t in g1.findall("t") if "".join(t.itertext()).strip() == "+")
+        self.assertEqual(len(plus_xs), 2)
+        cm_oh_x = next(float(g.get("BoundingBox").split()[0]) for g in frags_g1[0].findall("graphic") if g.get("SymbolType") == "CircleMinus")
+        ch3br_cx = next(float(n.get("p").split()[0]) for n in frags_g1[1].findall("n") if n.get("Element") == "6")
+        mid_reactants = ((cm_oh_x + 3.0) + (ch3br_cx - 15.84)) / 2.0
+        self.assertLessEqual(abs(plus_xs[0] - mid_reactants), 1.0, (plus_xs[0], mid_reactants))
+
+        # 5. 双面板垂直无重叠（间距 >= 24.0 pt）且左缘 >= 36.0 pt，再次应用 RSC 严格幂等
+        g1_bb = element_bbox(g1)
+        g2_bb = element_bbox(g2)
+        self.assertIsNotNone(g1_bb)
+        self.assertIsNotNone(g2_bb)
+        self.assertGreaterEqual(g1_bb.left, 35.9)
+        self.assertGreaterEqual(g2_bb.left, 35.9)
+        self.assertGreaterEqual(g2_bb.top - g1_bb.bottom, 24.0, (g1_bb, g2_bb))
+
+        rep2 = apply_style_to_cdxml(rep1.cdxml, "RSC")
+        out_root2 = ET.fromstring(extract_xml_header(rep2.cdxml)[1])
+        self.assertEqual(
+            [a.get("Head3D") for a in out_root.iter("arrow")],
+            [a.get("Head3D") for a in out_root2.iter("arrow")],
+        )
+        self.assertEqual(
+            [g.get("BoundingBox") for g in out_root.iter("graphic")],
+            [g.get("BoundingBox") for g in out_root2.iter("graphic")],
+        )
+
+        # 6. DrawSession.apply_style 写入前自动扩页不裁切
+        app = FakeApp(preload_cdxml=exported_cdxml, page=(540.0, 720.0))
+        session = DrawSession(make_fake_port(app))
+        s_rep = session.apply_style(StyleFormatIR(style="RSC", scope="all"), get_style("RSC"))
+        self.assertGreater(s_rep.drawn, 0)
+        self.assertGreaterEqual(app.docs[0].NumPagesWide, 2)
+
+    def test_draw_mechanism_prepended_new_group_still_passes_selfcheck_3_of_3(self):
+        """Round 2 DEFECT-02 回归：ChemDraw 导出多面板时若将 Turn 2 新 <group> 排在 Turn 1 旧 <group> 之前，mechanism_checker 仍精准命中 3/3 ok。"""
+        from chemchat.driver.session import DrawSession
+
+        p1_sc = _sn2_scheme()
+        p2_sc = MechanismScheme(
+            stages=[
+                MechStageSpec("rad", "species", [_mech_unit("[CH3]", "CH3")], label="CH3•"),
+                MechStageSpec(
+                    "res",
+                    "resonance",
+                    [_mech_unit("CC(=O)[O-]", ""), _mech_unit("CC([O-])=O", "")],
+                    label="Acetate",
+                    bracket_charge="-",
+                ),
+            ],
+            arrows=[MechArrowSpec("rad", "res")],
+        )
+
+        for strip_entity_value, ir_uid in ((False, "ir-2"), (True, "ir-2"), (False, "")):
+            doc_p1 = plan_mechanism_layout(p1_sc, style="ACS 1996").cdxml
+            # 给 Turn 1 赋予与 Turn 2 不冲突的真实 ChemDraw 风格高位 ID
+            hdr, body1 = extract_xml_header(doc_p1)
+            r1 = ET.fromstring(body1)
+            for el in r1.iter():
+                if el.get("id") and el.get("id").isdigit():
+                    el.set("id", str(int(el.get("id")) + 5000))
+                if el.tag == "b":
+                    for ep in ("B", "E"):
+                        if el.get(ep) and el.get(ep).isdigit():
+                            el.set(ep, str(int(el.get(ep)) + 5000))
+                elif el.tag == "represent" and el.get("object") and el.get("object").isdigit():
+                    el.set("object", str(int(el.get("object")) + 5000))
+            preload_p1 = hdr + ET.tostring(r1, encoding="unicode")
+
+            app = FakeApp(preload_cdxml=preload_p1, page=(540.0, 720.0))
+            base_port = make_fake_port(app)
+
+            class _PrependExportPort:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def __getattr__(self, name):
+                    return getattr(self._inner, name)
+
+                def export_cdxml(self) -> str:
+                    xml = self._inner.export_cdxml()
+                    root = ET.fromstring(extract_xml_header(xml)[1])
+                    page = root.find("page")
+                    top_gs = [c for c in page if c.tag == "group"]
+                    if len(top_gs) >= 2:
+                        # 模拟 ChemDraw 23.1.1 将新插入的 Turn 2 <group> 排在旧 Turn 1 <group> 之前
+                        new_g = top_gs[-1]
+                        page.remove(new_g)
+                        if strip_entity_value:
+                            for ot in new_g.iter("objecttag"):
+                                if ot.get("Name") == "ChemChat_Entity":
+                                    ot.attrib.pop("Value", None)
+                        page.insert(0, new_g)
+                    return ET.tostring(root, encoding="unicode")
+
+            session = DrawSession(_PrependExportPort(base_port))
+            rep = session.draw_mechanism(p2_sc, RenderOptions(style="ACS 1996"), ir_uid=ir_uid)
+            self.assertEqual(len(rep.checks), 3, (strip_entity_value, ir_uid, rep.checks))
+            self.assertEqual(
+                [c["status"] for c in rep.checks],
+                ["ok", "ok", "ok"],
+                (strip_entity_value, ir_uid, rep.checks),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

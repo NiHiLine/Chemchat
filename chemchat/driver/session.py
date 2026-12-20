@@ -182,7 +182,8 @@ def _collect_block_meta(
     if after_xml:
         from ..memory import extract_canvas_ids, extract_ir_subdocument
 
-        grp_ids, frag_ids, bbox = extract_canvas_ids(after_xml, ir_uid=ir_uid)
+        if ir_uid:
+            grp_ids, frag_ids, bbox = extract_canvas_ids(after_xml, ir_uid=ir_uid)
         if not grp_ids:
             grp_ids = [i for i in _page_top_ids(after_xml) if i not in before_top_ids]
         if not frag_ids:
@@ -200,6 +201,24 @@ def _collect_block_meta(
         "bbox": bbox,
         "final_cdxml": after_xml,
     }
+
+
+def _check_with_subdocument(
+    check_fn,
+    units: list[Unit],
+    after_xml: str,
+    *,
+    ir_uid: str = "",
+    group_ids: list[str] | None = None,
+    frags_before: int = 0,
+) -> list[dict]:
+    """优先提取本次新增图块子文档并按 offset=0 自检，规避 ChemDraw 导出新组前置导致的切片错位。"""
+    from ..memory import extract_ir_subdocument
+
+    sub_xml = extract_ir_subdocument(after_xml, ir_uid=ir_uid, group_ids=group_ids)
+    if sub_xml and "<fragment" in sub_xml:
+        return check_fn(units, sub_xml, 0)
+    return check_fn(units, after_xml, frags_before)
 
 
 class LiveUnavailable(ChemDrawError):
@@ -644,18 +663,35 @@ class DrawSession:
         self._emit("verifying")
         rxn_units = reaction_drawn_units(scheme)
         after_xml = ""
+        meta = None
         try:
             after_xml = self.port.export_cdxml()
-            rep.checks = self.checker(rxn_units, after_xml, frags_before)
+            meta = _collect_block_meta(
+                after_xml,
+                ir_uid=ir_uid,
+                before_top_ids=before_top_ids,
+                before_frag_ids=before_frag_ids,
+                fallback_rect=after_bounds or full_rect,
+            )
+            rep.checks = _check_with_subdocument(
+                self.checker,
+                rxn_units,
+                after_xml,
+                ir_uid=ir_uid,
+                group_ids=meta.get("canvas_group_ids"),
+                frags_before=frags_before,
+            )
         except ChemDrawError as e:
             rep.checks = [dict(status="unverified", detail=str(e)) for _ in rxn_units]
-        rep.meta = _collect_block_meta(
-            after_xml,
-            ir_uid=ir_uid,
-            before_top_ids=before_top_ids,
-            before_frag_ids=before_frag_ids,
-            fallback_rect=after_bounds or full_rect,
-        )
+        if meta is None:
+            meta = _collect_block_meta(
+                after_xml,
+                ir_uid=ir_uid,
+                before_top_ids=before_top_ids,
+                before_frag_ids=before_frag_ids,
+                fallback_rect=after_bounds or full_rect,
+            )
+        rep.meta = meta
         self.port.bring_to_front()
         rep.elapsed = time.monotonic() - t0
         return rep
@@ -680,6 +716,7 @@ class DrawSession:
         origin_y = MARGIN if existing is None else existing.bottom + 36.0
 
         from ..scope import build_scope_cdxml
+        before_top_ids = set(_page_top_ids(before))
         before_frag_ids = set(_page_frag_ids(before))
         full_cdxml, plan = build_scope_cdxml(
             units,
@@ -729,7 +766,14 @@ class DrawSession:
         after_xml = ""
         try:
             after_xml = self.port.export_cdxml()
-            rep.checks = self.checker(units, after_xml, frags_before)
+            new_group_ids = [i for i in _page_top_ids(after_xml) if i not in before_top_ids]
+            rep.checks = _check_with_subdocument(
+                self.checker,
+                units,
+                after_xml,
+                group_ids=new_group_ids,
+                frags_before=frags_before,
+            )
         except ChemDrawError as e:
             rep.checks = [dict(status="unverified", detail=str(e)) for _ in units]
         if after_xml:
@@ -868,20 +912,36 @@ class DrawSession:
         self._emit("fixing")
         self._emit("verifying")
         after_xml = ""
+        meta = None
         try:
             after_xml = self.port.export_cdxml()
+            meta = _collect_block_meta(
+                after_xml,
+                ir_uid=ir_uid,
+                before_top_ids=before_top_ids,
+                before_frag_ids=before_frag_ids,
+                fallback_rect=after_bounds or layout.rect,
+            )
             if layout.drawn_units:
-                rep.checks = self.checker(layout.drawn_units, after_xml, frags_before)
+                rep.checks = _check_with_subdocument(
+                    self.checker,
+                    layout.drawn_units,
+                    after_xml,
+                    ir_uid=ir_uid,
+                    group_ids=meta.get("canvas_group_ids"),
+                    frags_before=frags_before,
+                )
         except ChemDrawError as e:
             if layout.drawn_units:
                 rep.checks = [dict(status="unverified", detail=str(e)) for _ in layout.drawn_units]
-        meta = _collect_block_meta(
-            after_xml,
-            ir_uid=ir_uid,
-            before_top_ids=before_top_ids,
-            before_frag_ids=before_frag_ids,
-            fallback_rect=after_bounds or layout.rect,
-        )
+        if meta is None:
+            meta = _collect_block_meta(
+                after_xml,
+                ir_uid=ir_uid,
+                before_top_ids=before_top_ids,
+                before_frag_ids=before_frag_ids,
+                fallback_rect=after_bounds or layout.rect,
+            )
         meta.update({
             "node_count": len(scheme.nodes),
             "direction": scheme.direction,
@@ -1039,6 +1099,7 @@ class DrawSession:
         self._emit("fixing")
         self._emit("verifying")
         after_xml = ""
+        meta = None
         try:
             after_xml = self.port.export_cdxml()
             if existing is not None and after_xml:
@@ -1071,18 +1132,33 @@ class DrawSession:
                         after_xml = self.port.export_cdxml()
                         if app_res.new_bbox is not None:
                             after_bounds = Rect(*app_res.new_bbox)
+            meta = _collect_block_meta(
+                after_xml,
+                ir_uid=ir_uid,
+                before_top_ids=before_top_ids,
+                before_frag_ids=before_frag_ids,
+                fallback_rect=after_bounds or layout.rect,
+            )
             if layout.drawn_units:
-                rep.checks = check_fn(layout.drawn_units, after_xml, frags_before)
+                rep.checks = _check_with_subdocument(
+                    check_fn,
+                    layout.drawn_units,
+                    after_xml,
+                    ir_uid=ir_uid,
+                    group_ids=meta.get("canvas_group_ids"),
+                    frags_before=frags_before,
+                )
         except ChemDrawError as e:
             if layout.drawn_units:
                 rep.checks = [dict(status="unverified", detail=str(e)) for _ in layout.drawn_units]
-        meta = _collect_block_meta(
-            after_xml,
-            ir_uid=ir_uid,
-            before_top_ids=before_top_ids,
-            before_frag_ids=before_frag_ids,
-            fallback_rect=after_bounds or layout.rect,
-        )
+        if meta is None:
+            meta = _collect_block_meta(
+                after_xml,
+                ir_uid=ir_uid,
+                before_top_ids=before_top_ids,
+                before_frag_ids=before_frag_ids,
+                fallback_rect=after_bounds or layout.rect,
+            )
         meta.update({
             "stage_count": len(scheme.stages),
             "layout_mode": layout.layout_mode,
@@ -1136,6 +1212,9 @@ class DrawSession:
         self.last_snapshot = before
         rep.snapshot = before
         rep.backup = self._backup(before)
+        new_bounds = content_bounds(styled.cdxml)
+        if new_bounds is not None:
+            self.port.ensure_page_size(new_bounds.right + MARGIN, new_bounds.bottom + MARGIN)
         self._emit("fixing")
         self.port.restore_snapshot(styled.cdxml)
         self.port.bring_to_front()
