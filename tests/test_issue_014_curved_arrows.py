@@ -262,6 +262,7 @@ class TestCurvedArrowLayoutAndCDXML(unittest.TestCase):
         self.assertEqual(len(c_arrows), 2)
         for ar in c_arrows:
             self.assertEqual(ar.get("ArrowheadHead"), "Full")
+            self.assertLessEqual(abs(float(ar.get("AngularSize") or "0")), 165.0)
             _assert_valid_circle_arrow(self, ar)
 
         # Cross-module 1: Linter zero false positives
@@ -336,6 +337,7 @@ class TestCurvedArrowLayoutAndCDXML(unittest.TestCase):
         # Symmetric left/right upward fishhooks should have opposite outer-side barbs
         self.assertEqual(heads, {"HalfLeft", "HalfRight"})
         for a in c_arrows:
+            self.assertLessEqual(abs(float(a.get("AngularSize") or "0")), 165.0)
             _assert_valid_circle_arrow(self, a)
         lint = lint_cdxml(res.cdxml, scope="all")
         self.assertEqual(lint.error_count, 0)

@@ -382,6 +382,42 @@ class ComPort(ChemDrawPort):
             self._doc_name = None                                    # 新打开的文档成为当前文档，下次重新解析
         self._run(f)
 
+    @staticmethod
+    def _ensure_doc_page_size(doc, needed_w: float, needed_h: float) -> tuple[int, int]:
+        """按所需宽高扩展 ChemDraw 文档页面（兼容 Poster 与分页模式）。"""
+        import math
+        drawing_space = int(getattr(doc, "DrawingSpace", 0) or 0)
+        cur_wp = max(1, int(getattr(doc, "NumPagesWide", 1) or 1))
+        cur_hp = max(1, int(getattr(doc, "NumPagesHigh", 1) or 1))
+        doc_w = float(getattr(doc, "Width", 540.0) or 540.0)
+        doc_h = float(getattr(doc, "Height", 720.0) or 720.0)
+
+        if drawing_space == 1:
+            base_w = doc_w / cur_wp if cur_wp > 0 else 540.0
+            base_h = doc_h / cur_hp if cur_hp > 0 else 720.0
+            if needed_w > doc_w:
+                doc.Width = float(math.ceil(needed_w))
+            if needed_h > doc_h:
+                doc.Height = float(math.ceil(needed_h))
+            final_w = float(getattr(doc, "Width", doc_w) or doc_w)
+            final_h = float(getattr(doc, "Height", doc_h) or doc_h)
+            return (
+                max(1, int(math.ceil(final_w / base_w))) if base_w > 0 else cur_wp,
+                max(1, int(math.ceil(final_h / base_h))) if base_h > 0 else cur_hp,
+            )
+
+        single_w = doc_w / cur_wp if cur_wp > 0 else 540.0
+        single_h = doc_h / cur_hp if cur_hp > 0 else 720.0
+        req_wp = max(1, int(math.ceil(needed_w / single_w)))
+        req_hp = max(1, int(math.ceil(needed_h / single_h)))
+        target_wp = max(cur_wp, req_wp)
+        target_hp = max(cur_hp, req_hp)
+        if target_wp > cur_wp:
+            doc.NumPagesWide = target_wp
+        if target_hp > cur_hp:
+            doc.NumPagesHigh = target_hp
+        return (int(doc.NumPagesWide), int(doc.NumPagesHigh))
+
     def ensure_page_size(self, needed_w: float, needed_h: float) -> tuple[int, int]:
         """根据内容所需的宽高，确保 ChemDraw 文档画布足够（兼容 Pages 与 Poster 双模式）。返回 (wp, hp)。"""
         def f():
@@ -448,6 +484,11 @@ class ComPort(ChemDrawPort):
                 _sync_doc_settings_from_cdxml(doc, clean)
             if snapshot and any(tag in snapshot for tag in ("<fragment", "<n ", "<t ", "<arrow", "<graphic")):
                 expected = content_bounds(clean)
+                if expected is not None:
+                    try:
+                        self._ensure_doc_page_size(doc, expected.right + 36.0, expected.bottom + 36.0)
+                    except Exception as e:                                     # noqa: BLE001
+                        _LOG.debug("restore_snapshot 扩页跳过: %s", e)
                 data_put(doc.Objects, "text/xml", clean)
                 if expected is not None:
                     try:

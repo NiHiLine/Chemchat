@@ -1576,8 +1576,12 @@ def _build_circular_arc(
     chord = math.hypot(dx, dy)
     if chord < 2.0:
         return None
-    h = max(2.0, sagitta)
-    nx, ny = normal
+    h = max(1.2, sagitta)
+    # 以退让后的实际弦向量重算正交单位法线（保留原方向侧），确保 Head3D/Tail3D 严格共圆
+    ux, uy = dx / chord, dy / chord
+    nx, ny = -uy, ux
+    if nx * normal[0] + ny * normal[1] < 0.0:
+        nx, ny = -nx, -ny
     mx_ch, my_ch = (tx + hx) * 0.5, (ty + hy) * 0.5
     mid = (mx_ch + nx * h, my_ch + ny * h)
 
@@ -1762,13 +1766,13 @@ def _pick_curved_arrow_arc(
             if all(abs(r - prev) > 1e-3 for prev in k_cands):
                 k_cands.append(r)
     else:
-        k_cands = [0.28, 0.36, 0.45, 0.56]
+        k_cands = [0.24, 0.30, 0.36, 0.42]
 
     pad_tail_lbl = 2.6 * inv_scale
-    pad_head_lbl = 3.2 * inv_scale
+    pad_head_lbl = 3.5 * inv_scale
     bare_tail = 2.4 * inv_scale
     bare_head = 2.8 * inv_scale
-    bond_off = 2.2 * inv_scale
+    bond_off = 2.8 * inv_scale
     lbl_clr = 2.2 * inv_scale
     ov_clr = 2.0 * inv_scale
     bond_clr = 2.5 * inv_scale
@@ -1786,13 +1790,13 @@ def _pick_curved_arrow_arc(
         is_tail: bool,
     ) -> tuple[float, float]:
         if ep.kind == "bond":
-            off = bond_off if is_tail else (bond_off * 0.7)
+            off = bond_off if is_tail else (bond_off * 0.72)
             return (ep.pt[0] + normal[0] * off, ep.pt[1] + normal[1] * off)
         if ep.label_box is not None:
             pad = pad_tail_lbl if is_tail else pad_head_lbl
             d_exit = _box_exit_dist(ep.pt[0], ep.pt[1], dep_dir[0], dep_dir[1], ep.label_box, pad)
             # 防止极短跨度退让过度反转端点
-            max_exit = max(2.0, chord_raw * 0.34)
+            max_exit = max(2.0, chord_raw * 0.36)
             d_exit = min(d_exit, max_exit)
             return (ep.pt[0] + dep_dir[0] * d_exit, ep.pt[1] + dep_dir[1] * d_exit)
         bare = bare_tail if is_tail else bare_head
@@ -1818,7 +1822,7 @@ def _pick_curved_arrow_arc(
                 eff_chord = math.hypot(pt_h[0] - pt_t[0], pt_h[1] - pt_t[1])
                 if eff_chord < 2.0:
                     continue
-            sagitta = max(3.0 * inv_scale, k * eff_chord)
+            sagitta = min(eff_chord * 0.42, max(1.8 * inv_scale, k * eff_chord))
             arc = _build_circular_arc(pt_t, pt_h, normal, sagitta, bb_pad, n_samples=15)
             if arc is None:
                 continue
@@ -1833,9 +1837,10 @@ def _pick_curved_arrow_arc(
             for lb, owner in label_boxes:
                 if owner is not None and owner in incident_union:
                     # 仅对端点自身标签框的中间采样做温和避让，避免弧线回头穿字
-                    for s_pt in samples[2:-2]:
+                    inner_samples = samples[2:-3] if dst.kind == "atom" else samples[2:-2]
+                    for s_pt in inner_samples:
                         if _dist_to_rect(s_pt[0], s_pt[1], lb) < 0.8 * inv_scale:
-                            hard_pen += 220.0
+                            hard_pen += 120.0
                     continue
                 for s_pt in samples:
                     d_lbl = _dist_to_rect(s_pt[0], s_pt[1], lb)
