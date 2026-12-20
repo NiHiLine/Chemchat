@@ -630,6 +630,148 @@ class TestAgentRunnerUndoAndMemory(unittest.TestCase):
             exported_after = app.docs[0]._export()
             self.assertEqual(len(_curved_arrows_in_xml(exported_after)), 2)
 
+    def test_auto_side_sn2_and_br2_arch_up_and_suppress_resonance_smiles_sublabel(self) -> None:
+        # 1. SN2 with side="auto" must arch UP over OH- and '+' instead of curving underneath
+        sn2_auto = MechanismScheme(
+            stages=[
+                MechStageSpec(
+                    id="s1",
+                    kind="species",
+                    units=[_mech_unit("[OH-:1]", "HO-"), _mech_unit("[CH3:2][Br:3]", "CH3Br")],
+                    label="reactants",
+                    curved_arrows=[
+                        MechCurvedArrowSpec(
+                            from_ep=MechCurvedArrowEndpoint(atom_map=1),
+                            to_ep=MechCurvedArrowEndpoint(atom_map=2),
+                            electrons=2,
+                            side="auto",
+                        ),
+                        MechCurvedArrowSpec(
+                            from_ep=MechCurvedArrowEndpoint(kind="bond", bond_maps=(2, 3)),
+                            to_ep=MechCurvedArrowEndpoint(atom_map=3),
+                            electrons=2,
+                            side="auto",
+                        ),
+                    ],
+                )
+            ]
+        )
+        res_sn2 = plan_mechanism_layout(sn2_auto)
+        ars = _curved_arrows_in_xml(res_sn2.cdxml)
+        self.assertEqual(len(ars), 2)
+        for ar in ars:
+            # Left-to-right upward arch in y-down coords has negative AngularSize (CW)
+            self.assertLess(float(ar.get("AngularSize") or "0"), 0.0)
+            _assert_valid_circle_arrow(self, ar)
+
+        # 2. Br2 homolysis with side="auto" must arch BOTH fishhooks symmetrically UP
+        br2_auto = MechanismScheme(
+            stages=[
+                MechStageSpec(
+                    id="s1",
+                    kind="species",
+                    units=[_mech_unit("[Br:1][Br:2]", "Br2")],
+                    label="Br2",
+                    curved_arrows=[
+                        MechCurvedArrowSpec(
+                            from_ep=MechCurvedArrowEndpoint(kind="bond", bond_maps=(1, 2)),
+                            to_ep=MechCurvedArrowEndpoint(atom_map=1),
+                            electrons=1,
+                            arrow_head="auto",
+                            side="auto",
+                        ),
+                        MechCurvedArrowSpec(
+                            from_ep=MechCurvedArrowEndpoint(kind="bond", bond_maps=(1, 2)),
+                            to_ep=MechCurvedArrowEndpoint(atom_map=2),
+                            electrons=1,
+                            arrow_head="auto",
+                            side="auto",
+                        ),
+                    ],
+                )
+            ]
+        )
+        res_br2 = plan_mechanism_layout(br2_auto)
+        br_ars = _curved_arrows_in_xml(res_br2.cdxml)
+        self.assertEqual(len(br_ars), 2)
+        self.assertEqual({a.get("ArrowheadHead") for a in br_ars}, {"HalfLeft", "HalfRight"})
+        for ar in br_ars:
+            bb = parse_floats(ar.get("BoundingBox"), 4)
+            tail = parse_floats(ar.get("Tail3D"), 2)
+            # Arc top must be clearly above the tail (both arching UP)
+            self.assertLess(bb[1], tail[1] - 2.0)
+            _assert_valid_circle_arrow(self, ar)
+
+        # 3. Resonance pseudo-SMILES sublabel auto-suppressed
+        enolate = MechanismScheme(
+            stages=[
+                MechStageSpec(
+                    id="r1",
+                    kind="resonance",
+                    units=[
+                        _mech_unit("[CH2:1]=[C:2]([O-:3])[CH3:4]", "enolate-O"),
+                        _mech_unit("[CH2-:1][C:2](=[O:3])[CH3:4]", "enolate-C"),
+                    ],
+                    label="Acetone enolate",
+                    sublabel="[CH2=C(O-)CH3 ↔ -CH2-C(=O)CH3]",
+                )
+            ]
+        )
+        res_en = plan_mechanism_layout(enolate)
+        plain = "".join(ET.fromstring(res_en.cdxml).itertext())
+        self.assertIn("Acetone enolate", plain)
+        self.assertNotIn("C(=O)", plain)
+
+    def test_detect_append_corruption_catches_stolen_plus_and_radical_dot(self) -> None:
+        from chemchat.driver.session import _detect_append_group_corruption
+        from chemchat.memory import append_ir_block_to_cdxml
+
+        br2_scheme = MechanismScheme(
+            stages=[
+                MechStageSpec(id="s1", kind="species", units=[_mech_unit("[Br:1][Br:2]", "Br2")], label="Br2"),
+                MechStageSpec(
+                    id="p1",
+                    kind="species",
+                    units=[_mech_unit("[Br:1]", "Br•"), _mech_unit("[Br:2]", "Br•")],
+                    label="2 Br•",
+                ),
+            ],
+            arrows=[MechArrowSpec(from_stage="s1", to_stage="p1", reagents_above=["hν"])],
+        )
+        enolate_scheme = MechanismScheme(
+            stages=[
+                MechStageSpec(
+                    id="r1",
+                    kind="resonance",
+                    units=[
+                        _mech_unit("[CH2:1]=[C:2]([O-:3])[CH3:4]", "e1"),
+                        _mech_unit("[CH2-:1][C:2](=[O:3])[CH3:4]", "e2"),
+                    ],
+                    label="Acetone enolate",
+                )
+            ]
+        )
+        before_xml = plan_mechanism_layout(br2_scheme, start_id=400).cdxml
+        new_xml = plan_mechanism_layout(enolate_scheme, start_id=800).cdxml
+        clean_merged = append_ir_block_to_cdxml(before_xml, new_xml, target_top=180.0, target_cx=270.0)
+        self.assertTrue(clean_merged.appended)
+        self.assertIsNone(_detect_append_group_corruption(before_xml, clean_merged.cdxml, new_xml))
+
+        # Simulate ChemDraw stealing '+' and '•' out of existing Br2 group into the new Enolate group
+        corrupted_root = ET.fromstring(clean_merged.cdxml)
+        top_groups = [c for c in corrupted_root.find("page") if c.tag == "group"]
+        self.assertEqual(len(top_groups), 2)
+        g_old, g_new = top_groups[0], top_groups[1]
+        stolen = [t for t in g_old.findall("t") if "".join(t.itertext()).strip() in ("+", "•")]
+        self.assertGreaterEqual(len(stolen), 2)
+        for t in stolen[:2]:
+            g_old.remove(t)
+            g_new.append(t)
+        corrupted_xml = ET.tostring(corrupted_root, encoding="unicode")
+        reason = _detect_append_group_corruption(before_xml, corrupted_xml, new_xml)
+        self.assertIsNotNone(reason)
+        self.assertIn("existing_group_mutated", reason)
+
 
 if __name__ == "__main__":
     unittest.main()

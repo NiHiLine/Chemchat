@@ -937,6 +937,7 @@ class _PlacedUnitGeom:
     overlay_boxes: list[Rect]
     bbox: Rect
     is_placeholder: bool = False
+    overlay_owners: list[tuple[Rect, tuple[int, int] | None]] = field(default_factory=list)
 
 
 def _mech_fragment(
@@ -1212,6 +1213,7 @@ def _mech_fragment_ex(
 
     # 发射原子级原语叠加符号（⊕/⊖ 优先采用 ChemDraw 原生 <graphic GraphicType="Symbol">，自由基圆点用加粗放大 •，δ± 与非绑定符号使用 <t>）
     placed_frag_boxes: list[Rect] = []
+    placed_frag_owners: list[tuple[Rect, tuple[int, int] | None]] = []
     for idx, ovs in per_atom.items():
         a = work_mol.atoms[idx]
         ax, ay = a.x + dx, a.y + dy
@@ -1271,6 +1273,7 @@ def _mech_fragment_ex(
                 placed_box = Rect(ox - placed_r, oy - placed_r, ox + placed_r, oy + placed_r)
                 placed_atom_boxes.append(placed_box)
                 placed_frag_boxes.append(placed_box)
+                placed_frag_owners.append((placed_box, (species_index, idx)))
                 combined_rect = combined_rect.union(placed_box)
                 continue
 
@@ -1330,6 +1333,7 @@ def _mech_fragment_ex(
                 placed_box = Rect(cx_dot - placed_r, cy_dot - placed_r, cx_dot + placed_r, cy_dot + placed_r)
                 placed_atom_boxes.append(placed_box)
                 placed_frag_boxes.append(placed_box)
+                placed_frag_owners.append((placed_box, (species_index, idx)))
                 combined_rect = combined_rect.union(placed_box)
                 continue
 
@@ -1377,6 +1381,7 @@ def _mech_fragment_ex(
                 placed_box = _symbol_box(ox, oy, sym, ov_geom_fs, just="Center")
                 placed_atom_boxes.append(placed_box)
                 placed_frag_boxes.append(placed_box)
+                placed_frag_owners.append((placed_box, (species_index, idx)))
                 combined_rect = combined_rect.union(placed_box)
                 continue
 
@@ -1414,6 +1419,7 @@ def _mech_fragment_ex(
             placed_box = _symbol_box(ox, oy, sym, ov_geom_fs, just="Center")
             placed_atom_boxes.append(placed_box)
             placed_frag_boxes.append(placed_box)
+            placed_frag_owners.append((placed_box, (species_index, idx)))
             combined_rect = combined_rect.union(placed_box)
 
     parts.extend(frag_graphics)
@@ -1465,6 +1471,7 @@ def _mech_fragment_ex(
         overlay_boxes=list(placed_frag_boxes),
         bbox=combined_rect,
         is_placeholder=False,
+        overlay_owners=list(placed_frag_owners),
     )
     return "".join(parts), overlay_xmls, combined_rect, atom_map_coords, placed_geom
 
@@ -1481,6 +1488,15 @@ class _ResolvedCurvedEndpoint:
 
 
 @dataclass
+class _PlacedArcInfo:
+    src_pt: tuple[float, float]
+    dst_pt: tuple[float, float]
+    normal: tuple[float, float]
+    electrons: int
+    samples: list[tuple[float, float]]
+
+
+@dataclass
 class _ArcCandidate:
     cx: float
     cy: float
@@ -1490,6 +1506,7 @@ class _ArcCandidate:
     tail: tuple[float, float]
     head: tuple[float, float]
     mid: tuple[float, float]
+    normal: tuple[float, float]
     bbox: Rect
     samples: list[tuple[float, float]]
     score: tuple[float, float]
@@ -1695,11 +1712,12 @@ def _pick_curved_arrow_arc(
     src: _ResolvedCurvedEndpoint,
     dst: _ResolvedCurvedEndpoint,
     *,
+    electrons: int = 2,
     side_hint: str,
     curvature_hint: float | None,
     placed_units: list[_PlacedUnitGeom],
     extra_obstacle_boxes: list[Rect],
-    existing_arc_samples: list[list[tuple[float, float]]],
+    existing_arcs: list[_PlacedArcInfo],
     inv_scale: float,
 ) -> _ArcCandidate | None:
     vx = dst.pt[0] - src.pt[0]
@@ -1711,9 +1729,9 @@ def _pick_curved_arrow_arc(
     n_left = (uy, -ux)   # 沿 Tail→Head 左侧（从左向右时朝上）
     n_right = (-uy, ux)  # 沿 Tail→Head 右侧（从左向右时朝下）
 
-    # 收集碰撞体：标签框、叠加符号框、非端点共价键段
+    # 收集碰撞体：标签框、带归属的叠加符号框、非端点共价键段
     label_boxes: list[tuple[Rect, tuple[int, int] | None]] = []
-    overlay_boxes: list[Rect] = list(extra_obstacle_boxes)
+    overlay_boxes: list[tuple[Rect, tuple[int, int] | None]] = [(ob, None) for ob in extra_obstacle_boxes]
     bond_segs: list[tuple[tuple[float, float], tuple[float, float], tuple[int, int], tuple[int, int]]] = []
     all_pts: list[tuple[float, float]] = []
     for pu in placed_units:
@@ -1724,7 +1742,10 @@ def _pick_curved_arrow_arc(
             lb = pu.atom_label_boxes.get(ai)
             if lb is not None:
                 label_boxes.append((lb, (pu.species_index, ai)))
-        overlay_boxes.extend(pu.overlay_boxes)
+        if pu.overlay_owners:
+            overlay_boxes.extend(pu.overlay_owners)
+        else:
+            overlay_boxes.extend((ob, None) for ob in pu.overlay_boxes)
         for b in pu.mol.bonds:
             if b.partial:
                 continue
@@ -1760,16 +1781,17 @@ def _pick_curved_arrow_arc(
             min(0.62, float(curvature_hint) + 0.12),
             min(0.75, float(curvature_hint) + 0.24),
         ]
-        # 去重保持顺序
         k_cands: list[float] = []
         for r in ratios:
             if all(abs(r - prev) > 1e-3 for prev in k_cands):
                 k_cands.append(r)
+    elif src.kind == "bond" and dst.kind == "atom" and chord_raw < 11.5 * inv_scale:
+        k_cands = [0.34, 0.40]
     else:
         k_cands = [0.24, 0.30, 0.36, 0.42]
 
     pad_tail_lbl = 2.6 * inv_scale
-    pad_head_lbl = 3.5 * inv_scale
+    pad_head_lbl = 3.2 * inv_scale
     bare_tail = 2.4 * inv_scale
     bare_head = 2.8 * inv_scale
     bond_off = 2.8 * inv_scale
@@ -1779,7 +1801,13 @@ def _pick_curved_arrow_arc(
     arc_clr = 4.5 * inv_scale
     bb_pad = 4.5 * inv_scale
 
-    # 排除与起止端点直接相连的键段（允许从键中点或目标原子出发/抵达）
+    shared_src_arcs = [
+        pa for pa in existing_arcs
+        if math.hypot(pa.src_pt[0] - src.pt[0], pa.src_pt[1] - src.pt[1]) < 3.0 * inv_scale
+    ]
+    is_short_bond_to_atom = (src.kind == "bond" and dst.kind == "atom" and chord_raw < 11.5 * inv_scale)
+    is_horiz_intermol = (chord_raw >= 20.0 * inv_scale and abs(uy) < 0.35)
+
     incident_union = src.incident_atoms | dst.incident_atoms
 
     def _retract(
@@ -1791,11 +1819,20 @@ def _pick_curved_arrow_arc(
     ) -> tuple[float, float]:
         if ep.kind == "bond":
             off = bond_off if is_tail else (bond_off * 0.72)
-            return (ep.pt[0] + normal[0] * off, ep.pt[1] + normal[1] * off)
+            along = (0.75 * inv_scale) if (is_tail and shared_src_arcs and electrons == 1) else 0.0
+            return (ep.pt[0] + normal[0] * off + ux * along, ep.pt[1] + normal[1] * off + uy * along)
+        if not is_tail and is_short_bond_to_atom:
+            outer_dx = normal[0] * 0.96 + ux * 0.15
+            outer_dy = normal[1] * 0.96 + uy * 0.15
+            onorm = math.hypot(outer_dx, outer_dy) or 1.0
+            odx, ody = outer_dx / onorm, outer_dy / onorm
+            if ep.label_box is not None:
+                d_exit = _box_exit_dist(ep.pt[0], ep.pt[1], odx, ody, ep.label_box, 1.5 * inv_scale)
+                return (ep.pt[0] + odx * d_exit, ep.pt[1] + ody * d_exit)
+            return (ep.pt[0] + odx * bare_head, ep.pt[1] + ody * bare_head)
         if ep.label_box is not None:
             pad = pad_tail_lbl if is_tail else pad_head_lbl
             d_exit = _box_exit_dist(ep.pt[0], ep.pt[1], dep_dir[0], dep_dir[1], ep.label_box, pad)
-            # 防止极短跨度退让过度反转端点
             max_exit = max(2.0, chord_raw * 0.36)
             d_exit = min(d_exit, max_exit)
             return (ep.pt[0] + dep_dir[0] * d_exit, ep.pt[1] + dep_dir[1] * d_exit)
@@ -1816,7 +1853,6 @@ def _pick_curved_arrow_arc(
             pt_h = _retract(dst, t_head, normal, is_tail=False)
             eff_chord = math.hypot(pt_h[0] - pt_t[0], pt_h[1] - pt_t[1])
             if eff_chord < 3.5:
-                # 极短间距退化回原始端点 + 小退让
                 pt_t = (src.pt[0] + normal[0] * 1.6 * inv_scale, src.pt[1] + normal[1] * 1.6 * inv_scale)
                 pt_h = (dst.pt[0] + normal[0] * 1.6 * inv_scale, dst.pt[1] + normal[1] * 1.6 * inv_scale)
                 eff_chord = math.hypot(pt_h[0] - pt_t[0], pt_h[1] - pt_t[1])
@@ -1836,7 +1872,8 @@ def _pick_curved_arrow_arc(
             # 1. 检测穿透原子标签框
             for lb, owner in label_boxes:
                 if owner is not None and owner in incident_union:
-                    # 仅对端点自身标签框的中间采样做温和避让，避免弧线回头穿字
+                    if is_short_bond_to_atom:
+                        continue
                     inner_samples = samples[2:-3] if dst.kind == "atom" else samples[2:-2]
                     for s_pt in inner_samples:
                         if _dist_to_rect(s_pt[0], s_pt[1], lb) < 0.8 * inv_scale:
@@ -1847,12 +1884,17 @@ def _pick_curved_arrow_arc(
                     if d_lbl < lbl_clr:
                         hard_pen += 900.0 + (lbl_clr - d_lbl) * 60.0
 
-            # 2. 检测压到电荷/偶极/自由基/加号等叠加框
-            for ob in overlay_boxes:
-                for s_pt in samples:
+            # 2. 检测压到电荷/偶极/自由基/加号等叠加框（起点原子自身电荷圆圈 ⊖ 允许弧线从其旁/上方光滑越过）
+            for ob, ob_owner in overlay_boxes:
+                is_src_own_ov = ob_owner is not None and ob_owner in src.incident_atoms
+                chk_samples = samples[2:] if is_src_own_ov else samples
+                for s_pt in chk_samples:
                     d_ov = _dist_to_rect(s_pt[0], s_pt[1], ob)
                     if d_ov < ov_clr:
-                        hard_pen += 520.0 + (ov_clr - d_ov) * 50.0
+                        if is_src_own_ov:
+                            soft_pen += 60.0 + (ov_clr - d_ov) * 20.0
+                        else:
+                            hard_pen += 520.0 + (ov_clr - d_ov) * 50.0
 
             # 3. 检测穿共价键（排除端点自身相连键）
             poly = [pt_t] + samples + [pt_h]
@@ -1873,21 +1915,37 @@ def _pick_curved_arrow_arc(
                     if d_b < bond_clr:
                         soft_pen += (25.0 if is_inc else 75.0) + (bond_clr - d_b) * 15.0
 
-            # 4. 检测与已放置的其他弯箭头重叠
-            for prev_samples in existing_arc_samples:
-                for s_pt in samples[1:-1]:
-                    for p_pt in prev_samples[1:-1]:
-                        d_a = math.hypot(s_pt[0] - p_pt[0], s_pt[1] - p_pt[1])
-                        if d_a < arc_clr:
-                            soft_pen += 110.0 + (arc_clr - d_a) * 18.0
+            # 4. 检测与已放置的其他弯箭头重叠（同源反向均裂双鱼钩天然分向两侧，跳过重叠惩罚并鼓励同侧对称拱起）
+            for prev_arc in existing_arcs:
+                same_origin = math.hypot(prev_arc.src_pt[0] - src.pt[0], prev_arc.src_pt[1] - src.pt[1]) < 3.0 * inv_scale
+                pvx = prev_arc.dst_pt[0] - prev_arc.src_pt[0]
+                pvy = prev_arc.dst_pt[1] - prev_arc.src_pt[1]
+                diverging_pair = same_origin and ((pvx * vx + pvy * vy) < 0.0)
+                if not diverging_pair:
+                    cur_chk = samples[4:-1] if same_origin else samples[1:-1]
+                    prev_chk = prev_arc.samples[4:-1] if same_origin else prev_arc.samples[1:-1]
+                    for s_pt in cur_chk:
+                        for p_pt in prev_chk:
+                            d_a = math.hypot(s_pt[0] - p_pt[0], s_pt[1] - p_pt[1])
+                            if d_a < arc_clr:
+                                soft_pen += 110.0 + (arc_clr - d_a) * 18.0
+                if diverging_pair and electrons == 1 and prev_arc.electrons == 1 and pref_normal is None:
+                    if (normal[0] * prev_arc.normal[0] + normal[1] * prev_arc.normal[1]) > 0.5:
+                        soft_pen -= 60.0
 
-            # 5. 外法线与教科书曲率偏好（无碰撞时优先选外侧 + 适中弧高 + 略偏上方）
+            # 5. 外法线与教科书曲率偏好（水平分子间进攻与自由基均裂优先拱向上方，避免压向下方标题）
             if outward_dot < -1.0:
                 soft_pen += 18.0
             elif outward_dot > 1.0:
                 soft_pen -= 10.0
-            if pref_normal is None and normal[1] < -0.25:
-                soft_pen -= 6.0  # 水平反应默认优先拱向上方（教科书惯例）
+            if pref_normal is None:
+                if is_horiz_intermol or (is_short_bond_to_atom and abs(uy) < 0.35):
+                    if normal[1] < -0.5:
+                        soft_pen -= 45.0
+                    elif normal[1] > 0.5:
+                        soft_pen += 45.0
+                elif normal[1] < -0.25:
+                    soft_pen -= 12.0
             soft_pen += k_idx * 10.0
 
             score = (round(hard_pen, 2), round(soft_pen, 2))
@@ -1900,6 +1958,7 @@ def _pick_curved_arrow_arc(
                 tail=pt_t,
                 head=pt_h,
                 mid=mid_pt,
+                normal=normal,
                 bbox=bbox,
                 samples=samples,
                 score=score,
@@ -1925,7 +1984,7 @@ def _emit_stage_curved_arrows(
     xmls: list[str] = []
     combined: Rect | None = None
     warnings: list[str] = []
-    existing_samples: list[list[tuple[float, float]]] = []
+    existing_arcs: list[_PlacedArcInfo] = []
     head_size = 750
     head_width = 200
 
@@ -1936,22 +1995,31 @@ def _emit_stage_curved_arrows(
             missing = "起点" if src is None else "终点"
             warnings.append(f"弯箭头{missing}未能匹配到已落位原子或键，已跳过。")
             continue
+        e_count = 1 if ca.electrons == 1 else 2
         arc = _pick_curved_arrow_arc(
             src,
             dst,
+            electrons=e_count,
             side_hint=ca.side,
             curvature_hint=ca.curvature,
             placed_units=placed_units,
             extra_obstacle_boxes=extra_obstacle_boxes,
-            existing_arc_samples=existing_samples,
+            existing_arcs=existing_arcs,
             inv_scale=inv_scale,
         )
         if arc is None:
             warnings.append("弯箭头起止坐标过近，无法构造有效圆弧，已跳过。")
             continue
 
-        existing_samples.append(arc.samples)
-        e_count = 1 if ca.electrons == 1 else 2
+        existing_arcs.append(
+            _PlacedArcInfo(
+                src_pt=src.pt,
+                dst_pt=dst.pt,
+                normal=arc.normal,
+                electrons=e_count,
+                samples=arc.samples,
+            )
+        )
         norm_head = normalize_curved_arrow_head(ca.arrow_head, electrons=e_count)
         if e_count == 2 and norm_head == "full":
             cd_head = "Full"
@@ -2339,7 +2407,12 @@ def _measure_stage(
         bot_base = max(10.0, inner_bot + 2.0)
 
     max_caption_w = max(150.0, box_w + right_mark_pad + 36.0)
-    caption_lines = _wrap_stage_caption_lines(stage.label, stage.sublabel, fs, max_caption_w)
+    eff_sublabel = stage.sublabel
+    if kind == "resonance" and eff_sublabel and ("↔" in eff_sublabel or "<->" in eff_sublabel) and any(
+        ch in eff_sublabel for ch in ("=", "(", "[")
+    ):
+        eff_sublabel = ""
+    caption_lines = _wrap_stage_caption_lines(stage.label, eff_sublabel, fs, max_caption_w)
     name_lines = [ln for ln, _ in caption_lines]
     lbl_w = max(
         (text_width(ln, fs if is_prim else max(7.0, fs - 1.0)) for ln, is_prim in caption_lines),
@@ -3236,6 +3309,7 @@ def plan_mechanism_layout(
     native_labels: bool = True,
     doc_bond_length: float | None = None,
     snap_page_break: bool = True,
+    start_id: int = 400,
 ) -> MechanismLayoutResult:
     """规划线性或分支多步基元机理排版并生成单顶层 <group> full_cdxml。"""
     if not scheme.stages:
@@ -3244,7 +3318,7 @@ def plan_mechanism_layout(
     preset = style if isinstance(style, StylePreset) else get_style(style)
     fs = font_size
     cfs = max(6.0, fs - 1.0)
-    ids = itertools.count(400)
+    ids = itertools.count(max(400, int(start_id)))
     warnings: list[str] = []
 
     raw_ordered, mode = _order_stages_and_mode(scheme)
