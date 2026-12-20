@@ -1332,16 +1332,76 @@ def backfill_mechanism_plan(
         key = ""
         raw_mech = out
 
-    try:
-        new_ir = MechanismIR.from_dict(raw_mech)
-    except Exception:
-        return out, None
-
     explicit_uid = str(raw_mech.get("revision_of") or out.get("revision_of") or "").strip()
     target_snap = _infer_target_snapshot(memory, explicit_uid, "mechanism", raw_request)
 
+    merged_raw = copy.deepcopy(raw_mech)
+    base_ir: MechanismIR | None = None
     if target_snap is not None:
-        base_ir = MechanismIR.from_dict(target_snap.ir_dict)
+        try:
+            base_ir = MechanismIR.from_dict(target_snap.ir_dict)
+        except Exception:
+            base_ir = None
+
+    if target_snap is not None and base_ir is not None:
+        stage_alias_to_id: dict[str, str] = {}
+        for st in base_ir.stages:
+            stage_alias_to_id[st.id.lower()] = st.id
+            lbl_key = (st.label or "").strip().lower()
+            if lbl_key and lbl_key not in stage_alias_to_id:
+                stage_alias_to_id[lbl_key] = st.id
+
+        if not merged_raw.get("stages"):
+            merged_raw["stages"] = copy.deepcopy(target_snap.ir_dict.get("stages") or [])
+            for top_k in ("layout", "title", "style"):
+                if not merged_raw.get(top_k) and target_snap.ir_dict.get(top_k):
+                    merged_raw[top_k] = target_snap.ir_dict[top_k]
+
+        raw_arrows = merged_raw.get("arrows")
+        if isinstance(raw_arrows, list):
+            norm_arrows = []
+            for a_item in raw_arrows:
+                if isinstance(a_item, dict):
+                    ac = copy.deepcopy(a_item)
+                    for fk in ("from_stage", "to_stage"):
+                        fv = str(ac.get(fk) or "").strip()
+                        if fv and fv.lower() in stage_alias_to_id:
+                            ac[fk] = stage_alias_to_id[fv.lower()]
+                    norm_arrows.append(ac)
+                else:
+                    norm_arrows.append(a_item)
+            if norm_arrows and len(norm_arrows) < len(base_ir.arrows):
+                base_arrows_list = copy.deepcopy(target_snap.ir_dict.get("arrows") or [])
+                idx_by_pair = {
+                    (str(a.get("from_stage") or ""), str(a.get("to_stage") or "")): i
+                    for i, a in enumerate(base_arrows_list)
+                    if isinstance(a, dict)
+                }
+                for patch_a in norm_arrows:
+                    if not isinstance(patch_a, dict):
+                        continue
+                    pair = (str(patch_a.get("from_stage") or ""), str(patch_a.get("to_stage") or ""))
+                    if pair in idx_by_pair:
+                        dst = base_arrows_list[idx_by_pair[pair]]
+                        for k_fld in ("reagents_above", "conditions_below", "yield", "yield_text", "arrow_type", "branch"):
+                            if k_fld in patch_a and patch_a[k_fld] not in (None, "", []):
+                                dst[k_fld] = copy.deepcopy(patch_a[k_fld])
+                    else:
+                        base_arrows_list.append(patch_a)
+                merged_raw["arrows"] = base_arrows_list
+            elif norm_arrows:
+                merged_raw["arrows"] = norm_arrows
+            elif base_ir.arrows:
+                merged_raw["arrows"] = copy.deepcopy(target_snap.ir_dict.get("arrows") or [])
+        elif not raw_arrows and base_ir.arrows:
+            merged_raw["arrows"] = copy.deepcopy(target_snap.ir_dict.get("arrows") or [])
+
+    try:
+        new_ir = MechanismIR.from_dict(merged_raw)
+    except Exception:
+        return out, None
+
+    if target_snap is not None and base_ir is not None:
         if not new_ir.title and base_ir.title:
             new_ir.title = base_ir.title
         if not new_ir.style and base_ir.style:

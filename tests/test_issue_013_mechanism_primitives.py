@@ -809,6 +809,16 @@ class TestMechanismPrimitivesAndLayouts(unittest.TestCase):
         ax, ay = [float(v) for v in c_node.get("p").split()[:2]]
         tx, ty = [float(v) for v in rad_t.get("p").split()[:2]]
         cy_dot = ty - 0.34 * rad_fs
+        el_g = next(
+            g for g in root.iter("graphic")
+            if g.get("GraphicType") == "Symbol" and g.get("SymbolType") == "Electron"
+        )
+        el_rep = el_g.find("represent")
+        self.assertIsNotNone(el_rep)
+        self.assertEqual(el_rep.get("attribute"), "Radical")
+        self.assertEqual(el_rep.get("object"), c_node.get("id"))
+        ex, ey = [float(v) for v in el_g.get("BoundingBox").split()[:2]]
+        self.assertLessEqual(math.hypot(ex - tx, ey - cy_dot), 0.5, (ex, ey, tx, cy_dot))
         self.assertGreater(tx, ax + 13.0, (ax, ay, tx, cy_dot))
         self.assertLess(cy_dot, ay - 3.5, (ax, ay, tx, cy_dot))
         ch3_actual = Rect(ax - 3.9, ay - 4.7, ax + 15.0, ay + 4.5)
@@ -2118,6 +2128,79 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
         self.assertGreaterEqual(mech_rect.top, 719.75 + 36.0 - 1.0, mech_rect)
         self.assertFalse(mech_rect.top < 719.75 < mech_rect.bottom, mech_rect)
         self.assertGreaterEqual(app.docs[0].NumPagesHigh, 2)
+
+    def test_backfill_mechanism_plan_inherits_stages_and_merges_partial_arrows_on_revision(self):
+        from chemchat.memory import backfill_mechanism_plan
+
+        init_plan = {
+            "action": "draw_mechanism",
+            "draw_mechanism": {
+                "stages": [
+                    {"id": "sm", "kind": "species", "label": "SM", "species": [{"name": "t-BuBr", "smiles": "CC(C)(C)Br"}]},
+                    {"id": "ts1", "kind": "ts", "label": "TS-1", "species": [{"name": "TS-1", "smiles": "[C+:1](C)(C)C.[Br-:2]"}], "partial_bonds": [[1, 2, "breaking"]]},
+                    {"id": "int1", "kind": "species", "label": "INT-1", "species": [{"name": "t-Bu+", "smiles": "C[C+](C)C"}, {"name": "Br-", "smiles": "[Br-]"}]},
+                    {"id": "int2", "kind": "species", "label": "INT-2", "species": [{"name": "t-BuOH2+", "smiles": "CC(C)(C)[OH2+]"}]},
+                    {"id": "p1", "kind": "species", "label": "P1", "species": [{"name": "t-BuOH", "smiles": "CC(C)(C)O"}]},
+                    {"id": "p2", "kind": "species", "label": "P2", "species": [{"name": "isobutene", "smiles": "CC(=C)C"}]},
+                ],
+                "arrows": [
+                    {"from_stage": "sm", "to_stage": "ts1", "reagents_above": ["polar protic solvent"]},
+                    {"from_stage": "ts1", "to_stage": "int1"},
+                    {"from_stage": "int1", "to_stage": "int2", "reagents_above": ["H2O"], "branch": "upper"},
+                    {"from_stage": "int2", "to_stage": "p1", "reagents_above": ["H2O"], "conditions_below": ["-H+"], "branch": "upper"},
+                    {"from_stage": "int1", "to_stage": "p2", "reagents_above": ["H2O"], "conditions_below": ["E1"], "branch": "lower"},
+                ],
+                "layout": "branched",
+            },
+        }
+        partial_rev_plan = {
+            "action": "draw_mechanism",
+            "draw_mechanism": {
+                "revision_of": "ir-1",
+                "arrows": [
+                    {"from_stage": "INT-1", "to_stage": "INT-2", "reagents_above": ["H2O"], "conditions_below": ["50 °C"]},
+                ],
+            },
+        }
+
+        mem = SessionMemory()
+        app = FakeApp()
+        plans = [init_plan, partial_rev_plan]
+        with tempfile.TemporaryDirectory() as td:
+            runner = Runner(
+                {"out_dir": td, "confidential_mode": True},
+                port_factory=lambda: make_fake_port(app),
+                plan_fn=lambda req, k, m, **kw: {"text": "", "plan": plans.pop(0)},
+                session_memory=mem,
+            )
+            r1 = runner.run("画 SN1/E1 分支机理", "")
+            self.assertTrue(r1.ok, r1.summary)
+            self.assertEqual(r1.checks_ok, 7)
+
+            # 直接验证 backfill_mechanism_plan 能继承 stages 且仅更新 INT-1 -> INT-2 箭头
+            bf, snap = backfill_mechanism_plan(
+                partial_rev_plan,
+                mem,
+                "把刚才机理图上支路 INT-1 到 INT-2 箭头上的条件改成 H2O 和 50 °C",
+            )
+            self.assertIsNotNone(snap)
+            self.assertEqual(len(bf["draw_mechanism"]["stages"]), 6)
+            self.assertEqual(len(bf["draw_mechanism"]["arrows"]), 5)
+            ar_u = next(a for a in bf["draw_mechanism"]["arrows"] if a["from_stage"] == "int1" and a["to_stage"] == "int2")
+            self.assertEqual(ar_u["reagents_above"], ["H2O"])
+            self.assertEqual(ar_u["conditions_below"], ["50 °C"])
+            self.assertEqual(ar_u["branch"], "upper")
+
+            # 端到端执行第二轮增量替换
+            r2 = runner.run("把刚才机理图上支路 INT-1 到 INT-2 箭头上的条件改成 H2O 和 50 °C", "")
+            self.assertTrue(r2.ok, r2.summary)
+            self.assertEqual(r2.checks_ok, 7)
+
+        exported = app.docs[0]._export()
+        plain = "".join(ET.fromstring(extract_xml_header(exported)[1]).itertext())
+        self.assertIn("50 °C", plain)
+        self.assertIn("P1", plain)
+        self.assertIn("P2", plain)
 
 
 if __name__ == "__main__":

@@ -1048,6 +1048,20 @@ def _mech_fragment(
                         cy_dot += duy * 1.5 * scale
                 ox = cx_dot
                 oy = cy_dot + 0.34 * rad_fs
+                if a.radical > 0:
+                    frag_graphics.append(
+                        _symbol_graphic_el(
+                            next(ids),
+                            cx_dot,
+                            cy_dot,
+                            "Electron",
+                            2.0 * scale,
+                            "Radical",
+                            atom_id[idx],
+                            ids,
+                            tag_value="radical_rep",
+                        )
+                    )
                 overlay_xmls.append(
                     _mech_symbol_el(
                         next(ids),
