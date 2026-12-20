@@ -327,6 +327,21 @@ TOOLS = [
                          },
                      },
                      "bracket_charge": {"type": "string", "description": "方括号外总体电荷角标（如 -, +, 2-）"},
+                     "curved_arrows": {
+                         "type": "array",
+                         "description": "电子推动弯箭头（2e全箭头或1e鱼钩半箭头）；端点用 atom_map/bond_maps/smarts/site 确定性定位，严禁猜原子序号",
+                         "items": {
+                             "type": "object",
+                             "properties": {
+                                 "from": {"description": "起点：原子 {atom_map:1} 或键中点 {bond_maps:[2,3]} 或语义 {site:\"anion\"|\"pi_bond\"|\"radical\", smarts:\"...\", species_index:0}"},
+                                 "to": {"description": "终点：原子 {atom_map:2} 或键中点 {bond_maps:[2,3]} 或语义 {site:\"electrophile\"|\"carbonyl_c\"|\"leaving_group\", smarts:\"...\"}"},
+                                 "electrons": {"type": "integer", "enum": [1, 2], "description": "2=双电子全箭头(默认)，1=单电子鱼钩半箭头"},
+                                 "arrow_head": {"type": "string", "enum": ["full", "half_left", "half_right", "auto"]},
+                                 "side": {"type": "string", "enum": ["auto", "up", "down", "left", "right"]},
+                             },
+                             "required": ["from", "to"],
+                         },
+                     },
                  },
                  "required": ["species"],
              },
@@ -387,7 +402,7 @@ SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用�
    - 当用户要求原地修改当前画布或选区中的某个部分（如“把选中的结构换成萘”“把反应条件里的 20 °C 改成 80 °C”“把箭头拉长 30%”），必须调用 edit_canvas 工具（不要用 draw 重新画整张图）。若上下文中有 `[ChemDraw 选区: ...]` 提供的 `fragment#ID`、`text#ID`、`arrow#ID`，优先把对应 ID 填入 `target_id`；替换结构时可先 lookup_compound/check_smiles 再填 `new_smiles` 与 `new_name`。若上下文没有 `[ChemDraw 选区: ...]` 且用户未指明具体要改哪一个对象（如只说“把结构换成萘”），请将 `target_id`/`target_name`/`target_smiles`/`target_text` 全部留空，由程序自动列出候选对象向用户确认，严禁自行猜测目标。
    - 当用户用自然语言要求撤销/撤回/回退 N 步、重做 N 步或查看操作历史时，调用 history_control 工具。
 16. 会话记忆与多轮增量修改：若输入前缀包含 `[会话记忆]...[/会话记忆]`，必须遵守其中的 `自定义缩写`，复用 `实体账本` 中已有编号（如 1a / INT-2 / TS-1）的名称与 SMILES；当用户要求基于最近绘制的反应路线、催化循环或反应机理做微调（如修改某一步条件、替换金属与方向、增删过渡态）时，调用对应原工具（`draw`、`draw_catalytic_cycle` 或 `draw_mechanism`），填上 `revision_of`（如 `"ir-1"`）并在该快照基础上给出更新后的完整数组。
-17. 基元机理与原语排版：当用户要求绘制带过渡态方括号 `[ ... ]‡`、共振贡献式 `[ A ↔ B ]`、虚线部分成键/断键、形式电荷圆圈 `⊕`/`⊖`、偶极 `δ+`/`δ-`、自由基点 `•`、或线性/分支多步基元机理时，调用 `draw_mechanism` 工具；普通 species 阶段包含多个反应物或产物时请拆分为独立的 species 条目（以便自动渲染 + 号），过渡态断成键请用点号拼接放入同一 species 条目并标注 SMILES 原子映射号（如 `[OH-:1].[CH3:2][Br:3]` 配 `partial_bonds=[{a_map:1, b_map:2, kind:"forming"}, {a_map:2, b_map:3, kind:"breaking"}]`），禁止猜测原子序号；偶极 `δ+`/`δ-` 只标在中性底物极性键两端（如 `CH3(δ+)—Br(δ-)`），不要标在已带完整形式负电荷的 `OH-`/`Br-` 上；`kind="ts"` 时系统会自动在方括号外标注 `‡`，`annotations` 中严禁再填 `"ts"`，且过渡态使用 `δ+`/`δ-` 时不要混排形式电荷；共振贡献式内部已显示完整形式电荷时，`bracket_charge` 留空以免与内部 `⊖`/`⊕` 重复；同一基元步的反应条件/溶剂写在 `反应物 → TS` 箭头上，`TS → 中间体/产物` 箭头默认留空。
+17. 基元机理与原语排版：当用户要求绘制带过渡态方括号 `[ ... ]‡`、共振贡献式 `[ A ↔ B ]`、虚线部分成键/断键、形式电荷圆圈 `⊕`/`⊖`、偶极 `δ+`/`δ-`、自由基点 `•`、电子推动弯箭头（双电子全箭头 / 单电子鱼钩半箭头）、或线性/分支多步基元机理时，调用 `draw_mechanism` 工具；普通 species 阶段包含多个反应物或产物时请拆分为独立的 species 条目（以便自动渲染 + 号），过渡态断成键请用点号拼接放入同一 species 条目并标注 SMILES 原子映射号（如 `[OH-:1].[CH3:2][Br:3]` 配 `partial_bonds=[{a_map:1, b_map:2, kind:"forming"}, {a_map:2, b_map:3, kind:"breaking"}]`），禁止猜测原子序号；电子推动弯箭头放在对应 `stage.curved_arrows` 中（如 SN2 反应物 `[OH-:1]` + `[CH3:2][Br:3]` 配 `[{from:{atom_map:1}, to:{atom_map:2}, electrons:2}, {from:{bond_maps:[2,3]}, to:{atom_map:3}, electrons:2}]`；均裂用 `electrons:1` 鱼钩半箭头，可填 `arrow_head:"half_left"|"half_right"|"auto"` 或用 `smarts`/`site` 定位），切勿给无 `curved_arrows` 要求的普通反应硬塞弯箭头；偶极 `δ+`/`δ-` 只标在中性底物极性键两端（如 `CH3(δ+)—Br(δ-)`），不要标在已带完整形式负电荷的 `OH-`/`Br-` 上；`kind="ts"` 时系统会自动在方括号外标注 `‡`，`annotations` 中严禁再填 `"ts"`，且过渡态使用 `δ+`/`δ-` 时不要混排形式电荷；共振贡献式内部已显示完整形式电荷时，`bracket_charge` 留空以免与内部 `⊖`/`⊕` 重复；同一基元步的反应条件/溶剂写在 `反应物 → TS` 箭头上，`TS → 中间体/产物` 箭头默认留空。
 18. 需要时先 lookup_compound 确认，然后调用一次 draw、format_style、generate_scope、lint_chemistry、annotate_properties、import_structures、export_structures、draw_catalytic_cycle、draw_mechanism、edit_canvas 或 history_control 提交，不要做别的。回复用纯文本。"""
 
 LOCAL_SYSTEM = """你是 ChemChat，直接把用户需求转换成 ChemDraw 工具调用，一次做对：
@@ -822,6 +837,10 @@ def normalize_tool_args(name: str, args: dict, request: str = "") -> dict:
                         st_copy["annotations"] = _decode_json_container(st_copy["annotations"])
                         if isinstance(st_copy["annotations"], (dict, str)):
                             st_copy["annotations"] = [st_copy["annotations"]]
+                    if "curved_arrows" in st_copy:
+                        st_copy["curved_arrows"] = _decode_json_container(st_copy["curved_arrows"])
+                        if isinstance(st_copy["curved_arrows"], dict):
+                            st_copy["curved_arrows"] = [st_copy["curved_arrows"]]
                     norm_stages.append(st_copy)
                 else:
                     norm_stages.append(st)
@@ -1074,6 +1093,7 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
         )
 
     draw_repairs = [0]
+    mech_repairs = [0]
 
     def handle(name, args):
         if name == "draw":
@@ -1141,6 +1161,16 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
                 payload["revision_of"] = str(args["revision_of"]).strip()
             return {"ok": True, "note": "催化循环绘制指令已提交"}, payload
         if name == "draw_mechanism":
+            raw_stages = args.get("stages")
+            if (not isinstance(raw_stages, list) or not raw_stages) and not args.get("revision_of"):
+                if mech_repairs[0] < 2:
+                    mech_repairs[0] += 1
+                    return {
+                        "error": (
+                            "draw_mechanism 的 stages 不能为空（除非基于已有快照传入 revision_of）。"
+                            "请补充完整的非空 stages 数组（每项至少包含 species）后重新调用 draw_mechanism。"
+                        )
+                    }, None
             payload = {
                 "action": "draw_mechanism",
                 "draw_mechanism": dict(args),

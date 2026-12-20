@@ -593,3 +593,229 @@ def depict_mechanism_smiles(
         _enforce_sn2_collinear_geometry(dep.mol2d, target_bl)
     return dep
 
+
+# ------------------------------------------------------------ 弯箭头端点语义/SMARTS 匹配（ISSUE-014）
+
+_BOND_ORDER_TO_RD = {
+    1: Chem.BondType.SINGLE,
+    2: Chem.BondType.DOUBLE,
+    3: Chem.BondType.TRIPLE,
+}
+
+# 反应位点语义名 → [(SMARTS, kind, idx1, idx2), ...]（按优先级依次尝试）
+SEMANTIC_SITE_SMARTS: dict[str, list[tuple[str, str, int, int | None]]] = {
+    "carbonyl_c": [("[CX3]=[OX1]", "atom", 0, None), ("[CX3]=[SX1]", "atom", 0, None)],
+    "carbonyl_o": [("[OX1]=[CX3]", "atom", 0, None)],
+    "carbonyl_pi": [("[CX3]=[OX1]", "bond", 0, 1)],
+    "carboxylate_o": [("[O-][CX3]=O", "atom", 0, None), ("[OX1]=[CX3][O-]", "atom", 0, None)],
+    "double_bond": [("[*]=[*]", "bond", 0, 1)],
+    "pi_bond": [("[*]=[*]", "bond", 0, 1), ("[*]#[*]", "bond", 0, 1)],
+    "triple_bond": [("[*]#[*]", "bond", 0, 1)],
+    "cc_double": [("[#6]=[#6]", "bond", 0, 1)],
+    "cx_bond": [("[#6]-[F,Cl,Br,I]", "bond", 0, 1)],
+    "co_bond": [("[#6]-[OX2]", "bond", 0, 1)],
+    "oh_bond": [("[#8]-[H]", "bond", 0, 1)],
+    "nh_bond": [("[#7]-[H]", "bond", 0, 1)],
+    "ch_bond": [("[#6]-[H]", "bond", 0, 1)],
+    "xx_bond": [("[F,Cl,Br,I]-[F,Cl,Br,I]", "bond", 0, 1)],
+    "oo_bond": [("[#8]-[#8]", "bond", 0, 1)],
+    "homolytic_bond": [
+        ("[F,Cl,Br,I]-[F,Cl,Br,I]", "bond", 0, 1),
+        ("[#8]-[#8]", "bond", 0, 1),
+        ("[#6]-[F,Cl,Br,I]", "bond", 0, 1),
+    ],
+    "leaving_group": [
+        ("[F,Cl,Br,I;D1]", "atom", 0, None),
+        ("[F,Cl,Br,I]", "atom", 0, None),
+        ("[OX2H2+]", "atom", 0, None),
+        ("[OX2]S(=O)(=O)", "atom", 0, None),
+    ],
+    "electrophile": [
+        ("[CX3]=[OX1]", "atom", 0, None),
+        ("[CX4][F,Cl,Br,I]", "atom", 0, None),
+        ("[#6][OX2]S(=O)(=O)", "atom", 0, None),
+        ("[*+]", "atom", 0, None),
+    ],
+    "nucleophile": [
+        ("[*-]", "atom", 0, None),
+        ("[NX3;H2,H1,H0;!$(NC=O);!$(N=*)]", "atom", 0, None),
+        ("[OX2H1,OX2H0]", "atom", 0, None),
+        ("[SX2]", "atom", 0, None),
+        ("[PX3]", "atom", 0, None),
+        ("[#6]=[#6]", "atom", 0, None),
+    ],
+    "lone_pair": [
+        ("[*-]", "atom", 0, None),
+        ("[#7,#8,#16,#15,#9,#17,#35,#53]", "atom", 0, None),
+    ],
+    "anion": [("[*-]", "atom", 0, None)],
+    "cation": [("[*+]", "atom", 0, None)],
+}
+
+
+def mol2d_to_rdmol(mol2d: Mol2D) -> Chem.Mol:
+    """将已落位的 Mol2D 转为保持 0..N-1 原子索引 1:1 对应的 RDKit Mol（供 SMARTS 确定性匹配）。"""
+    rw = Chem.RWMol()
+    for a in mol2d.atoms:
+        ra = Chem.Atom(max(0, int(a.z)))
+        if a.charge:
+            ra.SetFormalCharge(int(a.charge))
+        if a.radical:
+            ra.SetNumRadicalElectrons(int(a.radical))
+        if a.h >= 0:
+            ra.SetNoImplicit(True)
+            ra.SetNumExplicitHs(int(a.h))
+        if a.atom_map > 0:
+            ra.SetAtomMapNum(int(a.atom_map))
+        rw.AddAtom(ra)
+    for b in mol2d.bonds:
+        if b.partial:
+            continue
+        if b.a == b.b or b.a < 0 or b.b < 0 or b.a >= len(mol2d.atoms) or b.b >= len(mol2d.atoms):
+            continue
+        if rw.GetBondBetweenAtoms(b.a, b.b) is None:
+            rw.AddBond(b.a, b.b, _BOND_ORDER_TO_RD.get(b.order, Chem.BondType.SINGLE))
+    mol = rw.GetMol()
+    try:
+        mol.UpdatePropertyCache(strict=False)
+    except Exception:
+        pass
+    try:
+        Chem.FastFindRings(mol)
+    except Exception:
+        pass
+    try:
+        Chem.SanitizeMol(
+            mol,
+            Chem.SanitizeFlags.SANITIZE_SYMMRINGS
+            | Chem.SanitizeFlags.SANITIZE_SETCONJUGATION
+            | Chem.SanitizeFlags.SANITIZE_SETHYBRIDIZATION,
+        )
+    except Exception:
+        pass
+    return mol
+
+
+def _match_smarts_endpoint(
+    rdmol: Chem.Mol,
+    smarts: str,
+    *,
+    kind: str,
+    smarts_index: int = 0,
+    smarts_index2: int | None = None,
+    occurrence: int = 0,
+) -> tuple[str, tuple[int, ...]] | None:
+    if not smarts:
+        return None
+    query = Chem.MolFromSmarts(smarts)
+    if query is None:
+        return None
+    matches = rdmol.GetSubstructMatches(query, uniquify=True)
+    if not matches:
+        return None
+    if occurrence >= len(matches):
+        return None
+    m = matches[occurrence]
+    if smarts_index >= len(m):
+        return None
+    want_bond = (kind == "bond") or (smarts_index2 is not None)
+    if want_bond:
+        idx2 = smarts_index2 if smarts_index2 is not None else (smarts_index + 1)
+        if idx2 >= len(m) or idx2 == smarts_index:
+            return None
+        return ("bond", (int(m[smarts_index]), int(m[idx2])))
+    return ("atom", (int(m[smarts_index]),))
+
+
+def match_mechanism_endpoint(
+    mol2d: Mol2D,
+    *,
+    kind: str = "atom",
+    atom_map: int = 0,
+    bond_maps: tuple[int, int] | None = None,
+    smarts: str = "",
+    smarts_index: int = 0,
+    smarts_index2: int | None = None,
+    site: str = "",
+    occurrence: int = 0,
+) -> tuple[str, tuple[int, ...]] | None:
+    """确定性匹配弯箭头端点，返回 ("atom", (idx,)) 或 ("bond", (idx_a, idx_b))。
+
+    优先级：bond_maps → atom_map → smarts → site（均严格绑定 mol2d.atoms 真实索引）。
+    """
+    if not mol2d.atoms:
+        return None
+
+    amap_to_idx: dict[int, int] = {}
+    for idx, a in enumerate(mol2d.atoms):
+        if a.atom_map > 0 and a.atom_map not in amap_to_idx:
+            amap_to_idx[a.atom_map] = idx
+
+    if bond_maps is not None:
+        m1, m2 = bond_maps
+        if m1 in amap_to_idx and m2 in amap_to_idx:
+            i1, i2 = amap_to_idx[m1], amap_to_idx[m2]
+            if i1 != i2:
+                return ("bond", (i1, i2))
+        return None
+
+    if atom_map > 0:
+        if atom_map in amap_to_idx:
+            return ("atom", (amap_to_idx[atom_map],))
+        return None
+
+    rdmol: Chem.Mol | None = None
+    if smarts:
+        rdmol = mol2d_to_rdmol(mol2d)
+        hit = _match_smarts_endpoint(
+            rdmol,
+            smarts,
+            kind=kind,
+            smarts_index=smarts_index,
+            smarts_index2=smarts_index2,
+            occurrence=occurrence,
+        )
+        if hit is not None:
+            return hit
+
+    site_key = (site or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if not site_key:
+        return None
+
+    # 直接拓扑/电子态匹配（避免 SMARTS 对自由基或部分键的遗漏）
+    if site_key == "radical":
+        hits = [i for i, a in enumerate(mol2d.atoms) if a.radical > 0]
+        return ("atom", (hits[occurrence],)) if occurrence < len(hits) else None
+    if site_key == "anion":
+        hits = [i for i, a in enumerate(mol2d.atoms) if a.charge < 0]
+        return ("atom", (hits[occurrence],)) if occurrence < len(hits) else None
+    if site_key == "cation":
+        hits = [i for i, a in enumerate(mol2d.atoms) if a.charge > 0]
+        return ("atom", (hits[occurrence],)) if occurrence < len(hits) else None
+    if site_key in ("partial_bond", "forming_bond", "breaking_bond"):
+        want = "" if site_key == "partial_bond" else ("forming" if site_key == "forming_bond" else "breaking")
+        bhits = [(b.a, b.b) for b in mol2d.bonds if b.partial and (not want or b.partial == want)]
+        return ("bond", bhits[occurrence]) if occurrence < len(bhits) else None
+    if site_key in ("single_bond", "sigma_bond"):
+        bhits = [(b.a, b.b) for b in mol2d.bonds if not b.partial and b.order == 1]
+        return ("bond", bhits[occurrence]) if occurrence < len(bhits) else None
+
+    if site_key in SEMANTIC_SITE_SMARTS:
+        if rdmol is None:
+            rdmol = mol2d_to_rdmol(mol2d)
+        for pat, pkind, pi1, pi2 in SEMANTIC_SITE_SMARTS[site_key]:
+            eff_kind = kind if (kind == "bond" and pkind == "bond") else pkind
+            hit = _match_smarts_endpoint(
+                rdmol,
+                pat,
+                kind=eff_kind,
+                smarts_index=pi1,
+                smarts_index2=pi2,
+                occurrence=occurrence,
+            )
+            if hit is not None:
+                return hit
+
+    return None
+
+

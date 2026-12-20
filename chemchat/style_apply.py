@@ -1444,7 +1444,7 @@ def apply_style_to_cdxml(
                 and not (arrow.get("ArrowheadHead") or "").strip()
                 and not (arrow.get("ArrowheadTail") or "").strip()
             )
-            if is_plain_dashed_line:
+            if is_plain_dashed_line or _has_mech_tag(arrow, ("curved_arrow",)):
                 continue
             container = parent_map.get(arrow)
             if container is not None:

@@ -1653,6 +1653,9 @@ VALID_MECH_ANNOT_SYMBOLS = (
     "ts",
 )
 VALID_MECH_LAYOUTS = ("linear", "branched")
+VALID_CURVED_ARROW_HEADS = ("full", "half_left", "half_right", "auto")
+VALID_CURVED_ARROW_SIDES = ("auto", "left", "right", "up", "down", "above", "below")
+VALID_CURVED_ENDPOINT_KINDS = ("atom", "bond")
 
 _MECH_STAGE_KIND_ALIASES: dict[str, str] = {
     "species": "species",
@@ -1714,6 +1717,311 @@ _MECH_LAYOUT_ALIASES: dict[str, str] = {
     "tree": "branched",
     "fork": "branched",
 }
+
+_CURVED_ARROW_HEAD_ALIASES: dict[str, str] = {
+    "full": "full",
+    "double": "full",
+    "two_electron": "full",
+    "2e": "full",
+    "normal": "full",
+    "half_left": "half_left",
+    "halfleft": "half_left",
+    "fishhook_left": "half_left",
+    "left": "half_left",
+    "half_right": "half_right",
+    "halfright": "half_right",
+    "fishhook_right": "half_right",
+    "right": "half_right",
+    "auto": "auto",
+    "half": "auto",
+    "fishhook": "auto",
+    "single_electron": "auto",
+    "1e": "auto",
+}
+
+_CURVED_ARROW_SIDE_ALIASES: dict[str, str] = {
+    "": "auto",
+    "auto": "auto",
+    "left": "left",
+    "right": "right",
+    "up": "up",
+    "top": "up",
+    "above": "above",
+    "down": "down",
+    "bottom": "down",
+    "below": "below",
+}
+
+
+def normalize_curved_arrow_head(val: Any, *, electrons: int = 2) -> str:
+    if val is None or str(val).strip() == "":
+        return "full" if electrons == 2 else "auto"
+    key = str(val).strip().lower().replace("-", "_").replace(" ", "_")
+    if key in _CURVED_ARROW_HEAD_ALIASES:
+        mapped = _CURVED_ARROW_HEAD_ALIASES[key]
+        if electrons == 1 and mapped == "full":
+            return "auto"
+        return mapped
+    raise IRValidationError(
+        f"不支持的弯箭头头类型 {val!r}，可选值：{', '.join(VALID_CURVED_ARROW_HEADS)}"
+    )
+
+
+def normalize_curved_arrow_side(val: Any) -> str:
+    key = str(val or "auto").strip().lower()
+    if key in _CURVED_ARROW_SIDE_ALIASES:
+        return _CURVED_ARROW_SIDE_ALIASES[key]
+    raise IRValidationError(
+        f"不支持的弯箭头弧向 {val!r}，可选值：{', '.join(VALID_CURVED_ARROW_SIDES)}"
+    )
+
+
+def _parse_bond_maps_pair(raw: Any, *, field_name: str = "bond_maps") -> tuple[int, int] | None:
+    if raw is None or raw == "" or raw == []:
+        return None
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s.lower().startswith("bond:"):
+            s = s[5:].strip()
+        parts = re.split(r"[\s,\-:;/]+", s)
+        parts = [p for p in parts if p]
+        if len(parts) != 2:
+            raise IRValidationError(f"{field_name} 字符串格式无效：{raw!r}（示例：\"2-3\"）")
+        a = _as_int_map(parts[0], field_name=field_name)
+        b = _as_int_map(parts[1], field_name=field_name)
+    elif isinstance(raw, (list, tuple)) and len(raw) >= 2:
+        a = _as_int_map(raw[0], field_name=field_name)
+        b = _as_int_map(raw[1], field_name=field_name)
+    else:
+        raise IRValidationError(f"{field_name} 必须为两个原子映射号，收到 {raw!r}")
+    if a < 1 or b < 1:
+        raise IRValidationError(f"{field_name} 原子映射号必须 >= 1，收到 ({a}, {b})")
+    if a == b:
+        raise IRValidationError(f"{field_name} 两端映射号不能相同：{a}")
+    return (a, b)
+
+
+@dataclass
+class CurvedArrowEndpointIR:
+    """电子推动弯箭头的起止端点描述（支持 atom_map / bond_maps / SMARTS / 语义位点）。"""
+
+    kind: str = "atom"
+    atom_map: int = 0
+    bond_maps: tuple[int, int] | None = None
+    smarts: str = ""
+    smarts_index: int = 0
+    smarts_index2: int | None = None
+    site: str = ""
+    species_index: int | None = None
+    occurrence: int = 0
+
+    def validate(self) -> None:
+        self.kind = str(self.kind or "").strip().lower()
+        if self.bond_maps is not None:
+            self.bond_maps = _parse_bond_maps_pair(self.bond_maps)
+            self.kind = "bond"
+        elif self.smarts_index2 is not None:
+            self.kind = "bond"
+        elif not self.kind:
+            self.kind = "atom"
+        if self.kind not in VALID_CURVED_ENDPOINT_KINDS:
+            raise IRValidationError(
+                f"不支持的弯箭头端点类型 {self.kind!r}，可选值：{', '.join(VALID_CURVED_ENDPOINT_KINDS)}"
+            )
+        self.atom_map = _as_int_map(self.atom_map, field_name="curved_arrow.atom_map")
+        if self.atom_map < 0:
+            raise IRValidationError("curved_arrow.atom_map 不能为负数")
+        self.smarts = str(self.smarts or "").strip()
+        self.smarts_index = _as_int_map(self.smarts_index, field_name="curved_arrow.smarts_index")
+        if self.smarts_index < 0:
+            raise IRValidationError("curved_arrow.smarts_index 不能为负数")
+        if self.smarts_index2 is not None:
+            self.smarts_index2 = _as_int_map(self.smarts_index2, field_name="curved_arrow.smarts_index2")
+            if self.smarts_index2 < 0 or self.smarts_index2 == self.smarts_index:
+                raise IRValidationError("curved_arrow.smarts_index2 必须为非负整数且不同于 smarts_index")
+        self.site = str(self.site or "").strip().lower().replace("-", "_").replace(" ", "_")
+        if self.species_index is not None:
+            self.species_index = _as_int_map(self.species_index, field_name="curved_arrow.species_index")
+            if self.species_index < 0:
+                raise IRValidationError("curved_arrow.species_index 不能为负数")
+        self.occurrence = _as_int_map(self.occurrence, field_name="curved_arrow.occurrence")
+        if self.occurrence < 0:
+            raise IRValidationError("curved_arrow.occurrence 不能为负数")
+        if not (self.atom_map > 0 or self.bond_maps is not None or self.smarts or self.site):
+            raise IRValidationError("弯箭头端点必须至少提供 atom_map、bond_maps、smarts 或 site 之一")
+
+    @classmethod
+    def from_any(cls, raw: Any) -> "CurvedArrowEndpointIR":
+        if isinstance(raw, cls):
+            raw.validate()
+            return raw
+        if isinstance(raw, bool):
+            raise IRValidationError("弯箭头端点不能为布尔值")
+        if isinstance(raw, int):
+            obj = cls(kind="atom", atom_map=raw)
+            obj.validate()
+            return obj
+        if isinstance(raw, (list, tuple)):
+            pair = _parse_bond_maps_pair(raw)
+            obj = cls(kind="bond", bond_maps=pair)
+            obj.validate()
+            return obj
+        if isinstance(raw, str):
+            s = raw.strip()
+            if not s:
+                raise IRValidationError("弯箭头端点不能为空字符串")
+            if re.fullmatch(r"\d+", s):
+                obj = cls(kind="atom", atom_map=int(s))
+            elif re.fullmatch(r"(?:bond:)?\d+\s*[-,:;/]\s*\d+", s, re.IGNORECASE):
+                obj = cls(kind="bond", bond_maps=_parse_bond_maps_pair(s))
+            elif any(ch in s for ch in ("[", "]", "=", "#", "(", ")")):
+                obj = cls(kind="atom", smarts=s)
+            else:
+                obj = cls(kind="atom", site=s)
+            obj.validate()
+            return obj
+        if isinstance(raw, dict):
+            raw_bond = raw.get("bond_maps")
+            if raw_bond is None:
+                raw_bond = raw.get("bond")
+            if raw_bond is None and raw.get("a_map") is not None and raw.get("b_map") is not None:
+                raw_bond = (raw.get("a_map"), raw.get("b_map"))
+            raw_amap = raw.get("atom_map", raw.get("map", 0))
+            raw_sp = raw.get("species_index")
+            raw_idx2 = raw.get("smarts_index2", raw.get("smarts_b"))
+            raw_kind = raw.get("kind") or ("bond" if (raw_bond is not None or raw_idx2 is not None) else "atom")
+            obj = cls(
+                kind=str(raw_kind),
+                atom_map=0 if raw_amap is None else raw_amap,
+                bond_maps=_parse_bond_maps_pair(raw_bond) if raw_bond is not None else None,
+                smarts=str(raw.get("smarts") or raw.get("pattern") or "").strip(),
+                smarts_index=0 if raw.get("smarts_index") is None else raw.get("smarts_index"),
+                smarts_index2=None if raw_idx2 is None else raw_idx2,
+                site=str(raw.get("site") or raw.get("role") or "").strip(),
+                species_index=None if raw_sp is None else raw_sp,
+                occurrence=0 if raw.get("occurrence") is None else raw.get("occurrence"),
+            )
+            obj.validate()
+            return obj
+        raise IRValidationError(f"弯箭头端点格式无效：{raw!r}")
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        if self.kind != "atom":
+            out["kind"] = self.kind
+        if self.atom_map:
+            out["atom_map"] = self.atom_map
+        if self.bond_maps is not None:
+            out["bond_maps"] = list(self.bond_maps)
+        if self.smarts:
+            out["smarts"] = self.smarts
+        if self.smarts_index:
+            out["smarts_index"] = self.smarts_index
+        if self.smarts_index2 is not None:
+            out["smarts_index2"] = self.smarts_index2
+        if self.site:
+            out["site"] = self.site
+        if self.species_index is not None:
+            out["species_index"] = self.species_index
+        if self.occurrence:
+            out["occurrence"] = self.occurrence
+        return out
+
+
+@dataclass
+class CurvedArrowIR:
+    """机理阶段内的电子推动弯箭头（双电子全箭头 / 单电子鱼钩半箭头）。"""
+
+    from_ep: CurvedArrowEndpointIR
+    to_ep: CurvedArrowEndpointIR
+    electrons: int = 2
+    arrow_head: str = "full"
+    side: str = "auto"
+    curvature: float | None = None
+    label: str = ""
+
+    def validate(self) -> None:
+        self.from_ep.validate()
+        self.to_ep.validate()
+        if isinstance(self.electrons, bool):
+            raise IRValidationError("curved_arrow.electrons 不能为布尔值")
+        try:
+            self.electrons = int(self.electrons)
+        except (TypeError, ValueError) as e:
+            raise IRValidationError(f"curved_arrow.electrons 必须为 1 或 2，收到 {self.electrons!r}") from e
+        if self.electrons not in (1, 2):
+            raise IRValidationError(f"curved_arrow.electrons 必须为 1（单电子鱼钩）或 2（双电子全箭头），收到 {self.electrons}")
+        self.arrow_head = normalize_curved_arrow_head(self.arrow_head, electrons=self.electrons)
+        if self.arrow_head in ("half_left", "half_right"):
+            self.electrons = 1
+        self.side = normalize_curved_arrow_side(self.side)
+        if self.curvature is not None:
+            if isinstance(self.curvature, bool) or not isinstance(self.curvature, (int, float)):
+                raise IRValidationError(f"curved_arrow.curvature 必须为数值，收到 {self.curvature!r}")
+            cval = float(self.curvature)
+            if not (0.12 <= cval <= 1.2):
+                raise IRValidationError(f"curved_arrow.curvature 必须在 [0.12, 1.2] 范围内，收到 {self.curvature!r}")
+            self.curvature = cval
+        self.label = str(self.label or "").strip()
+
+    @classmethod
+    def from_any(cls, raw: Any) -> "CurvedArrowIR":
+        if isinstance(raw, cls):
+            raw.validate()
+            return raw
+        if not isinstance(raw, dict):
+            raise IRValidationError(f"curved_arrows 条目必须为字典，收到 {type(raw).__name__}")
+        raw_from = raw.get("from")
+        if raw_from is None:
+            raw_from = raw.get("from_ep", raw.get("src", raw.get("source", raw.get("start"))))
+        raw_to = raw.get("to")
+        if raw_to is None:
+            raw_to = raw.get("to_ep", raw.get("dst", raw.get("target", raw.get("end"))))
+        if raw_from is None or raw_to is None:
+            raise IRValidationError("curved_arrows 条目必须同时提供 from 与 to 端点")
+        raw_head = raw.get("arrow_head", raw.get("head", raw.get("arrowhead")))
+        raw_e = raw.get("electrons", raw.get("electron_count"))
+        if raw_e is None:
+            kind_str = str(raw.get("kind") or raw.get("type") or "").strip().lower()
+            head_str = str(raw_head or "").strip().lower()
+            if kind_str in ("1e", "single", "single_electron", "fishhook", "half", "radical") or head_str in (
+                "half_left", "halfleft", "half_right", "halfright", "half", "fishhook", "fishhook_left", "fishhook_right"
+            ):
+                raw_e = 1
+            else:
+                raw_e = 2
+        try:
+            e_int = int(raw_e)
+        except (TypeError, ValueError):
+            e_int = 2
+        if raw_head is None:
+            raw_head = "full" if e_int == 2 else "auto"
+        obj = cls(
+            from_ep=CurvedArrowEndpointIR.from_any(raw_from),
+            to_ep=CurvedArrowEndpointIR.from_any(raw_to),
+            electrons=raw_e,
+            arrow_head=raw_head,
+            side=raw.get("side") or raw.get("arc_side") or "auto",
+            curvature=raw.get("curvature"),
+            label=str(raw.get("label") or "").strip(),
+        )
+        obj.validate()
+        return obj
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "from": self.from_ep.to_dict(),
+            "to": self.to_ep.to_dict(),
+            "electrons": self.electrons,
+            "arrow_head": self.arrow_head,
+        }
+        if self.side and self.side != "auto":
+            out["side"] = self.side
+        if self.curvature is not None:
+            out["curvature"] = self.curvature
+        if self.label:
+            out["label"] = self.label
+        return out
 
 
 def normalize_mech_stage_kind(val: Any) -> str:
@@ -1892,6 +2200,7 @@ class MechStageIR:
     sublabel: str = ""
     partial_bonds: list[PartialBondIR] = field(default_factory=list)
     annotations: list[MechAnnotationIR] = field(default_factory=list)
+    curved_arrows: list[CurvedArrowIR] = field(default_factory=list)
     bracket_charge: str = ""
     show_formal_charges: bool = True
     show_radicals: bool = True
@@ -1909,6 +2218,8 @@ class MechStageIR:
             pb.validate()
         for an in self.annotations:
             an.validate()
+        for ca in self.curved_arrows:
+            ca.validate()
         self.label = str(self.label or "").strip()
         self.sublabel = str(self.sublabel or "").strip()
         self.bracket_charge = str(self.bracket_charge or "").strip()
@@ -1949,6 +2260,13 @@ class MechStageIR:
             raise IRValidationError("stage.annotations 必须为列表")
         ann = [MechAnnotationIR.from_any(x) for x in raw_ann]
 
+        raw_ca = d.get("curved_arrows") or []
+        if isinstance(raw_ca, dict):
+            raw_ca = [raw_ca]
+        if not isinstance(raw_ca, list):
+            raise IRValidationError("stage.curved_arrows 必须为列表")
+        curved_arrows = [CurvedArrowIR.from_any(x) for x in raw_ca]
+
         st = cls(
             id=str(d.get("id") or "").strip(),
             kind=d.get("kind") or "species",
@@ -1957,6 +2275,7 @@ class MechStageIR:
             sublabel=str(d.get("sublabel") or "").strip(),
             partial_bonds=pbs,
             annotations=ann,
+            curved_arrows=curved_arrows,
             bracket_charge=str(d.get("bracket_charge") or "").strip(),
             show_formal_charges=bool(d.get("show_formal_charges", True)),
             show_radicals=bool(d.get("show_radicals", True)),
@@ -1978,6 +2297,8 @@ class MechStageIR:
             out["partial_bonds"] = [pb.to_dict() for pb in self.partial_bonds]
         if self.annotations:
             out["annotations"] = [an.to_dict() for an in self.annotations]
+        if self.curved_arrows:
+            out["curved_arrows"] = [ca.to_dict() for ca in self.curved_arrows]
         if self.bracket_charge:
             out["bracket_charge"] = self.bracket_charge
         if not self.show_formal_charges:

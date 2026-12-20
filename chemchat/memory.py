@@ -1433,6 +1433,8 @@ def backfill_mechanism_plan(
                     st.partial_bonds = copy.deepcopy(bst.partial_bonds)
                 if not st.annotations and bst.annotations and len(st.species) == len(bst.species):
                     st.annotations = copy.deepcopy(bst.annotations)
+                if not st.curved_arrows and bst.curved_arrows and len(st.species) == len(bst.species):
+                    st.curved_arrows = copy.deepcopy(bst.curved_arrows)
                 for sp_i, sp in enumerate(st.species):
                     bsp = bst.species[sp_i] if sp_i < len(bst.species) else None
                     if bsp is not None and not sp.smiles and bsp.smiles and not sp.placeholder:

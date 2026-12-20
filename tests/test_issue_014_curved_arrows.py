@@ -1,0 +1,633 @@
+"""ISSUE-014 专项测试：电子推动弯箭头引擎（双电子全箭头 / 单电子鱼钩半箭头）。"""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+
+from chemchat import agent
+from chemchat.chem2d import depict_mechanism_smiles, match_mechanism_endpoint
+from chemchat.driver.port import NotAvailable
+from chemchat.ir import (
+    CurvedArrowEndpointIR,
+    CurvedArrowIR,
+    IRValidationError,
+    MechanismIR,
+    MechStageIR,
+    mechanism_from_plan,
+)
+from chemchat.linter import lint_cdxml
+from chemchat.mechanism import (
+    MECH_TAG_NAME,
+    MechArrowSpec,
+    MechCurvedArrowEndpoint,
+    MechCurvedArrowSpec,
+    MechanismScheme,
+    MechStageSpec,
+    _arc_bbox,
+    _build_circular_arc,
+    plan_mechanism_layout,
+)
+from chemchat.memory import SessionMemory, backfill_mechanism_plan
+from chemchat.options import RenderOptions
+from chemchat.prepare import Unit
+from chemchat.runner import Runner
+from chemchat.style_apply import apply_style_to_cdxml, parse_floats
+from chemchat.ui.controller import PanelController
+from fakecom import FakeApp
+from helpers import FakeView, SyncThread, assert_valid_layout_cdxml, make_fake_port
+
+
+def _mech_unit(smiles: str, name: str = "", *, partial_bonds=None) -> Unit:
+    dep = depict_mechanism_smiles(smiles, partial_bonds=partial_bonds, name=name)
+    return Unit(dep.mol2d, smiles=smiles, source="test", query=name)
+
+
+def _curved_arrows_in_xml(cdxml: str) -> list[ET.Element]:
+    root = ET.fromstring(cdxml)
+    out: list[ET.Element] = []
+    for ar in root.iter("arrow"):
+        tags = [
+            (ot.get("Value") or "").strip()
+            for ot in ar.findall("objecttag")
+            if ot.get("Name") == MECH_TAG_NAME
+        ]
+        if any(t.startswith("curved_arrow:") for t in tags):
+            out.append(ar)
+    return out
+
+
+def _assert_valid_circle_arrow(tc: unittest.TestCase, ar: ET.Element) -> None:
+    head = parse_floats(ar.get("Head3D"), 2)
+    tail = parse_floats(ar.get("Tail3D"), 2)
+    center = parse_floats(ar.get("Center3D"), 2)
+    major = parse_floats(ar.get("MajorAxisEnd3D"), 2)
+    minor = parse_floats(ar.get("MinorAxisEnd3D"), 2)
+    ang = float(ar.get("AngularSize") or "0")
+    tc.assertIsNotNone(head)
+    tc.assertIsNotNone(tail)
+    tc.assertIsNotNone(center)
+    tc.assertIsNotNone(major)
+    tc.assertIsNotNone(minor)
+    tc.assertGreater(abs(ang), 5.0)
+    r_head = math.hypot(head[0] - center[0], head[1] - center[1])
+    r_tail = math.hypot(tail[0] - center[0], tail[1] - center[1])
+    r_maj = math.hypot(major[0] - center[0], major[1] - center[1])
+    r_min = math.hypot(minor[0] - center[0], minor[1] - center[1])
+    tc.assertAlmostEqual(r_head, r_tail, delta=0.3)
+    tc.assertAlmostEqual(r_head, r_maj, delta=0.3)
+    tc.assertAlmostEqual(r_head, r_min, delta=0.3)
+    # Verify AngularSize sign convention: y-down coordinates -> CW is negative, CCW is positive
+    a_t = math.atan2(tail[1] - center[1], tail[0] - center[0])
+    a_h = math.atan2(head[1] - center[1], head[0] - center[0])
+    if ang < 0:
+        # CW in y-down == +angle sweep
+        expected_deg = -math.degrees((a_h - a_t) % (2.0 * math.pi))
+    else:
+        # CCW in y-down == -angle sweep
+        expected_deg = math.degrees((a_t - a_h) % (2.0 * math.pi))
+    tc.assertAlmostEqual(ang, expected_deg, delta=0.5)
+
+
+class TestCurvedArrowIR(unittest.TestCase):
+    def test_round_trip_and_shorthands(self) -> None:
+        raw = {
+            "stages": [
+                {
+                    "id": "s1",
+                    "kind": "species",
+                    "species": [
+                        {"name": "hydroxide", "smiles": "[OH-:1]"},
+                        {"name": "methyl bromide", "smiles": "[CH3:2][Br:3]"},
+                    ],
+                    "curved_arrows": [
+                        {"from": 1, "to": 2},
+                        {"from": [2, 3], "to": "3", "electrons": 2, "side": "up"},
+                        {
+                            "from": {"bond_maps": [2, 3]},
+                            "to": {"atom_map": 3},
+                            "electrons": 1,
+                            "arrow_head": "half_right",
+                        },
+                        {
+                            "from": {"site": "anion", "species_index": 0},
+                            "to": {"smarts": "[CX4][Br]", "smarts_index": 0, "species_index": 1},
+                            "kind": "fishhook",
+                            "curvature": 0.35,
+                        },
+                    ],
+                }
+            ]
+        }
+        ir = MechanismIR.from_dict(raw)
+        cas = ir.stages[0].curved_arrows
+        self.assertEqual(len(cas), 4)
+        self.assertEqual(cas[0].from_ep.atom_map, 1)
+        self.assertEqual(cas[0].to_ep.atom_map, 2)
+        self.assertEqual(cas[0].electrons, 2)
+        self.assertEqual(cas[0].arrow_head, "full")
+        self.assertEqual(cas[1].from_ep.bond_maps, (2, 3))
+        self.assertEqual(cas[1].to_ep.atom_map, 3)
+        self.assertEqual(cas[1].side, "up")
+        self.assertEqual(cas[2].electrons, 1)
+        self.assertEqual(cas[2].arrow_head, "half_right")
+        self.assertEqual(cas[3].electrons, 1)
+        self.assertEqual(cas[3].arrow_head, "auto")
+        self.assertAlmostEqual(cas[3].curvature or 0.0, 0.35)
+
+        d = ir.to_dict()
+        ir2 = MechanismIR.from_dict(d)
+        self.assertEqual(len(ir2.stages[0].curved_arrows), 4)
+        self.assertEqual(ir2.to_dict(), d)
+
+    def test_validation_errors(self) -> None:
+        with self.assertRaises(IRValidationError):
+            CurvedArrowEndpointIR.from_any({})
+        with self.assertRaises(IRValidationError):
+            CurvedArrowEndpointIR.from_any({"bond_maps": [2, 2]})
+        with self.assertRaises(IRValidationError):
+            CurvedArrowIR.from_any({"from": 1, "to": 2, "electrons": 3})
+        with self.assertRaises(IRValidationError):
+            CurvedArrowIR.from_any({"from": 1, "to": 2, "curvature": 2.5})
+        with self.assertRaises(IRValidationError):
+            CurvedArrowIR.from_any({"from": 1})
+
+    def test_existing_stage_without_curved_arrows_unchanged(self) -> None:
+        st = MechStageIR.from_dict({"id": "s1", "species": [{"name": "water", "smiles": "O"}]})
+        self.assertNotIn("curved_arrows", st.to_dict())
+
+
+class TestEndpointMatching(unittest.TestCase):
+    def test_atom_map_bond_maps_and_smarts(self) -> None:
+        mol = depict_mechanism_smiles("[CH3:1][C:2](=[O:3])[CH3:4]").mol2d
+        self.assertEqual(match_mechanism_endpoint(mol, atom_map=3)[0], "atom")
+        idx_o = match_mechanism_endpoint(mol, atom_map=3)[1][0]
+        self.assertEqual(mol.atoms[idx_o].z, 8)
+
+        kind, bidxs = match_mechanism_endpoint(mol, bond_maps=(2, 3))
+        self.assertEqual(kind, "bond")
+        self.assertEqual({mol.atoms[bidxs[0]].z, mol.atoms[bidxs[1]].z}, {6, 8})
+
+        # SMARTS atom & bond matching without atom maps
+        mol_unmapped = depict_mechanism_smiles("CC(=O)C").mol2d
+        kind_c, idxs_c = match_mechanism_endpoint(mol_unmapped, smarts="[CX3]=[OX1]", smarts_index=0)
+        self.assertEqual(kind_c, "atom")
+        self.assertEqual(mol_unmapped.atoms[idxs_c[0]].z, 6)
+
+        kind_pi, idxs_pi = match_mechanism_endpoint(
+            mol_unmapped, smarts="[CX3]=[OX1]", kind="bond", smarts_index=0, smarts_index2=1
+        )
+        self.assertEqual(kind_pi, "bond")
+        self.assertEqual({mol_unmapped.atoms[idxs_pi[0]].z, mol_unmapped.atoms[idxs_pi[1]].z}, {6, 8})
+
+    def test_semantic_site_keywords(self) -> None:
+        sn2_mol = depict_mechanism_smiles("[OH-].CBr").mol2d
+        k_nuc, i_nuc = match_mechanism_endpoint(sn2_mol, site="anion")
+        self.assertEqual(k_nuc, "atom")
+        self.assertEqual(sn2_mol.atoms[i_nuc[0]].z, 8)
+        k_el, i_el = match_mechanism_endpoint(sn2_mol, site="electrophile")
+        self.assertEqual(k_el, "atom")
+        self.assertEqual(sn2_mol.atoms[i_el[0]].z, 6)
+        k_lg, i_lg = match_mechanism_endpoint(sn2_mol, site="leaving_group")
+        self.assertEqual(k_lg, "atom")
+        self.assertEqual(sn2_mol.atoms[i_lg[0]].z, 35)
+        k_cx, i_cx = match_mechanism_endpoint(sn2_mol, site="cx_bond")
+        self.assertEqual(k_cx, "bond")
+        self.assertEqual({sn2_mol.atoms[i_cx[0]].z, sn2_mol.atoms[i_cx[1]].z}, {6, 35})
+
+        rad_mol = depict_mechanism_smiles("[CH3]").mol2d
+        k_rad, i_rad = match_mechanism_endpoint(rad_mol, site="radical")
+        self.assertEqual(k_rad, "atom")
+        self.assertGreater(rad_mol.atoms[i_rad[0]].radical, 0)
+
+        br2 = depict_mechanism_smiles("BrBr").mol2d
+        k_hom, i_hom = match_mechanism_endpoint(br2, site="homolytic_bond")
+        self.assertEqual(k_hom, "bond")
+        self.assertEqual(len(i_hom), 2)
+
+
+class TestCurvedArrowLayoutAndCDXML(unittest.TestCase):
+    def _sn2_curved_scheme(self) -> MechanismScheme:
+        u_oh = _mech_unit("[OH-:1]", "HO-")
+        u_me_br = _mech_unit("[CH3:2][Br:3]", "CH3Br")
+        u_ts = _mech_unit(
+            "[OH-:1].[CH3:2][Br:3]",
+            "TS",
+            partial_bonds=[(1, 2, "forming"), (2, 3, "breaking")],
+        )
+        u_meoh = _mech_unit("[CH3:2][OH:1]", "CH3OH")
+        u_br = _mech_unit("[Br-:3]", "Br-")
+        return MechanismScheme(
+            stages=[
+                MechStageSpec(
+                    id="s1",
+                    kind="species",
+                    units=[u_oh, u_me_br],
+                    label="Reactants",
+                    curved_arrows=[
+                        MechCurvedArrowSpec(
+                            from_ep=MechCurvedArrowEndpoint(atom_map=1),
+                            to_ep=MechCurvedArrowEndpoint(atom_map=2),
+                            electrons=2,
+                            arrow_head="full",
+                            side="up",
+                        ),
+                        MechCurvedArrowSpec(
+                            from_ep=MechCurvedArrowEndpoint(kind="bond", bond_maps=(2, 3)),
+                            to_ep=MechCurvedArrowEndpoint(atom_map=3),
+                            electrons=2,
+                            arrow_head="full",
+                            side="up",
+                        ),
+                    ],
+                ),
+                MechStageSpec(id="ts1", kind="ts", units=[u_ts], label="TS", bracket_charge="-"),
+                MechStageSpec(id="p1", kind="species", units=[u_meoh, u_br], label="Products"),
+            ],
+            arrows=[
+                MechArrowSpec(from_stage="s1", to_stage="ts1", reagents_above=["acetone"]),
+                MechArrowSpec(from_stage="ts1", to_stage="p1"),
+            ],
+            title="SN2 Curved Arrows",
+        )
+
+    def test_sn2_double_electron_full_arrows_and_cross_module(self) -> None:
+        res = plan_mechanism_layout(self._sn2_curved_scheme())
+        assert_valid_layout_cdxml(self, res.cdxml)
+        self.assertEqual(res.warnings, [])
+        c_arrows = _curved_arrows_in_xml(res.cdxml)
+        self.assertEqual(len(c_arrows), 2)
+        for ar in c_arrows:
+            self.assertEqual(ar.get("ArrowheadHead"), "Full")
+            _assert_valid_circle_arrow(self, ar)
+
+        # Cross-module 1: Linter zero false positives
+        lint = lint_cdxml(res.cdxml, scope="all")
+        self.assertEqual(lint.error_count, 0, f"unexpected lint errors: {lint.issues}")
+        self.assertEqual(lint.warning_count, 0, f"unexpected lint warnings: {lint.issues}")
+
+        # Cross-module 2: style_apply RSC scales curved arrows cleanly and keeps tags/angles
+        orig_angs = [float(a.get("AngularSize") or "0") for a in c_arrows]
+        orig_radii = [
+            math.hypot(
+                parse_floats(a.get("Head3D"), 2)[0] - parse_floats(a.get("Center3D"), 2)[0],
+                parse_floats(a.get("Head3D"), 2)[1] - parse_floats(a.get("Center3D"), 2)[1],
+            )
+            for a in c_arrows
+        ]
+        styled = apply_style_to_cdxml(res.cdxml, "RSC", scope="all")
+        s_arrows = _curved_arrows_in_xml(styled.cdxml)
+        self.assertEqual(len(s_arrows), 2)
+        for a, o_ang, o_r in zip(s_arrows, orig_angs, orig_radii):
+            _assert_valid_circle_arrow(self, a)
+            self.assertAlmostEqual(float(a.get("AngularSize") or "0"), o_ang, delta=0.5)
+            new_r = math.hypot(
+                parse_floats(a.get("Head3D"), 2)[0] - parse_floats(a.get("Center3D"), 2)[0],
+                parse_floats(a.get("Head3D"), 2)[1] - parse_floats(a.get("Center3D"), 2)[1],
+            )
+            self.assertAlmostEqual(new_r / o_r, 18.0 / 14.4, delta=0.05)
+
+        # Linter still clean after RSC restyle
+        lint_after = lint_cdxml(styled.cdxml, scope="all")
+        self.assertEqual(lint_after.error_count, 0, f"post-style lint errors: {lint_after.issues}")
+
+    def test_homolytic_fishhook_half_arrows(self) -> None:
+        u_br2 = _mech_unit("[Br:1][Br:2]", "Br2")
+        u_r1 = _mech_unit("[Br:1]", "Br•")
+        u_r2 = _mech_unit("[Br:2]", "Br•")
+        scheme = MechanismScheme(
+            stages=[
+                MechStageSpec(
+                    id="s1",
+                    kind="species",
+                    units=[u_br2],
+                    label="Br2",
+                    curved_arrows=[
+                        MechCurvedArrowSpec(
+                            from_ep=MechCurvedArrowEndpoint(kind="bond", bond_maps=(1, 2)),
+                            to_ep=MechCurvedArrowEndpoint(atom_map=1),
+                            electrons=1,
+                            arrow_head="auto",
+                            side="up",
+                        ),
+                        MechCurvedArrowSpec(
+                            from_ep=MechCurvedArrowEndpoint(kind="bond", bond_maps=(1, 2)),
+                            to_ep=MechCurvedArrowEndpoint(atom_map=2),
+                            electrons=1,
+                            arrow_head="auto",
+                            side="up",
+                        ),
+                    ],
+                ),
+                MechStageSpec(id="p1", kind="species", units=[u_r1, u_r2], label="2 Br•"),
+            ],
+            arrows=[MechArrowSpec(from_stage="s1", to_stage="p1", reagents_above=["hν"])],
+        )
+        res = plan_mechanism_layout(scheme)
+        assert_valid_layout_cdxml(self, res.cdxml)
+        self.assertEqual(res.warnings, [])
+        c_arrows = _curved_arrows_in_xml(res.cdxml)
+        self.assertEqual(len(c_arrows), 2)
+        heads = {a.get("ArrowheadHead") for a in c_arrows}
+        self.assertTrue(heads.issubset({"HalfLeft", "HalfRight"}))
+        # Symmetric left/right upward fishhooks should have opposite outer-side barbs
+        self.assertEqual(heads, {"HalfLeft", "HalfRight"})
+        for a in c_arrows:
+            _assert_valid_circle_arrow(self, a)
+        lint = lint_cdxml(res.cdxml, scope="all")
+        self.assertEqual(lint.error_count, 0)
+        self.assertEqual(lint.warning_count, 0)
+
+    def test_resonance_curved_arrows_inside_brackets(self) -> None:
+        u1 = _mech_unit("[CH2-:1][C:2](=[O:3])[CH3:4]", "enolate")
+        u2 = _mech_unit("[CH2:1]=[C:2]([O-:3])[CH3:4]", "enolate-O")
+        scheme = MechanismScheme(
+            stages=[
+                MechStageSpec(
+                    id="r1",
+                    kind="resonance",
+                    units=[u1, u2],
+                    label="Enolate Resonance",
+                    curved_arrows=[
+                        MechCurvedArrowSpec(
+                            from_ep=MechCurvedArrowEndpoint(atom_map=1, species_index=0),
+                            to_ep=MechCurvedArrowEndpoint(kind="bond", bond_maps=(1, 2), species_index=0),
+                            electrons=2,
+                            arrow_head="full",
+                        ),
+                        MechCurvedArrowSpec(
+                            from_ep=MechCurvedArrowEndpoint(kind="bond", bond_maps=(2, 3), species_index=0),
+                            to_ep=MechCurvedArrowEndpoint(atom_map=3, species_index=0),
+                            electrons=2,
+                            arrow_head="full",
+                        ),
+                    ],
+                )
+            ]
+        )
+        res = plan_mechanism_layout(scheme)
+        assert_valid_layout_cdxml(self, res.cdxml)
+        c_arrows = _curved_arrows_in_xml(res.cdxml)
+        self.assertEqual(len(c_arrows), 2)
+        root = ET.fromstring(res.cdxml)
+        brackets = [
+            g for g in root.iter("graphic")
+            if g.get("GraphicType") == "Bracket"
+        ]
+        self.assertEqual(len(brackets), 1)
+        bb_br = parse_floats(brackets[0].get("BoundingBox"), 4)
+        for ar in c_arrows:
+            _assert_valid_circle_arrow(self, ar)
+            bb_ar = parse_floats(ar.get("BoundingBox"), 4)
+            # Bracket must enclose curved arrows without clipping
+            self.assertLessEqual(bb_br[0], bb_ar[0] + 0.5)
+            self.assertLessEqual(bb_br[1], bb_ar[1] + 0.5)
+            self.assertGreaterEqual(bb_br[2], bb_ar[2] - 0.5)
+            self.assertGreaterEqual(bb_br[3], bb_ar[3] - 0.5)
+
+    def test_unresolvable_endpoint_warns_without_crash(self) -> None:
+        u = _mech_unit("[CH3:1][Br:2]", "CH3Br")
+        scheme = MechanismScheme(
+            stages=[
+                MechStageSpec(
+                    id="s1",
+                    kind="species",
+                    units=[u],
+                    curved_arrows=[
+                        MechCurvedArrowSpec(
+                            from_ep=MechCurvedArrowEndpoint(atom_map=99),
+                            to_ep=MechCurvedArrowEndpoint(atom_map=2),
+                        )
+                    ],
+                )
+            ]
+        )
+        res = plan_mechanism_layout(scheme)
+        self.assertEqual(len(_curved_arrows_in_xml(res.cdxml)), 0)
+        self.assertTrue(any("弯箭头" in w for w in res.warnings))
+
+    def test_arc_math_helper_and_bbox(self) -> None:
+        arc = _build_circular_arc((0.0, 0.0), (20.0, 0.0), (0.0, -1.0), 10.0, pad=2.0)
+        self.assertIsNotNone(arc)
+        cx, cy, r, start_rad, sweep_rad, mid, bb, samples = arc
+        self.assertAlmostEqual(r, 10.0, delta=1e-4)
+        self.assertAlmostEqual(cx, 10.0, delta=1e-4)
+        self.assertAlmostEqual(cy, 0.0, delta=1e-4)
+        self.assertAlmostEqual(mid[1], -10.0, delta=1e-4)
+        self.assertGreater(sweep_rad, 0.0)
+        self.assertAlmostEqual(-math.degrees(sweep_rad), -180.0, delta=0.1)
+        self.assertAlmostEqual(bb.top, -12.0, delta=1e-4)
+        self.assertEqual(len(samples), 15)
+
+
+class TestAgentRunnerUndoAndMemory(unittest.TestCase):
+    def test_tool_budget_and_normalize_curved_arrows(self) -> None:
+        self.assertEqual(len(agent.TOOLS), 13)
+        full_tools = agent._tools_openai(compact=False)
+        compact_tools = agent._tools_openai(compact=True)
+        full_chars = len(agent.SYSTEM) + len(json.dumps(full_tools, ensure_ascii=False))
+        compact_chars = len(agent.LOCAL_SYSTEM) + len(json.dumps(compact_tools, ensure_ascii=False))
+        self.assertLess(compact_chars, 15000)
+        self.assertLess(compact_chars * 2, full_chars)
+
+        raw_args = {
+            "stages": [
+                {
+                    "id": "s1",
+                    "species": json.dumps([{"name": "OH-", "smiles": "[OH-:1]"}]),
+                    "curved_arrows": json.dumps({"from": {"atom_map": 1}, "to": {"atom_map": 2}}),
+                }
+            ]
+        }
+        norm = agent.normalize_tool_args("draw_mechanism", raw_args)
+        self.assertIsInstance(norm["stages"][0]["curved_arrows"], list)
+        self.assertEqual(len(norm["stages"][0]["curved_arrows"]), 1)
+
+    def test_empty_stages_retry_guard(self) -> None:
+        calls = {"n": 0}
+
+        def fake_chat(msgs, k, m, tls):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "c1",
+                                        "type": "function",
+                                        "function": {"name": "draw_mechanism", "arguments": '{"stages": []}'},
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "已补全",
+                            "tool_calls": [
+                                {
+                                    "id": "c2",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "draw_mechanism",
+                                        "arguments": json.dumps(
+                                            {
+                                                "stages": [
+                                                    {
+                                                        "id": "s1",
+                                                        "species": [{"name": "Br2", "smiles": "[Br:1][Br:2]"}],
+                                                        "curved_arrows": [
+                                                            {"from": [1, 2], "to": 1, "electrons": 1},
+                                                            {"from": [1, 2], "to": 2, "electrons": 1},
+                                                        ],
+                                                    }
+                                                ]
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+
+        res = agent.plan("画溴均裂鱼钩箭头", api_key="sk-test", chat_fn=fake_chat)
+        self.assertEqual(calls["n"], 2)
+        self.assertIsNotNone(res["plan"])
+        self.assertEqual(len(res["plan"]["draw_mechanism"]["stages"]), 1)
+
+    def test_file_mode_and_memory_preservation(self) -> None:
+        plan_dict = {
+            "action": "draw_mechanism",
+            "draw_mechanism": {
+                "stages": [
+                    {
+                        "id": "s1",
+                        "kind": "species",
+                        "species": [
+                            {"name": "hydroxide", "smiles": "[OH-:1]"},
+                            {"name": "methyl bromide", "smiles": "[CH3:2][Br:3]"},
+                        ],
+                        "label": "Reactants",
+                        "curved_arrows": [
+                            {"from": {"atom_map": 1}, "to": {"atom_map": 2}, "electrons": 2},
+                            {"from": {"bond_maps": [2, 3]}, "to": {"atom_map": 3}, "electrons": 2},
+                        ],
+                    },
+                    {
+                        "id": "p1",
+                        "kind": "species",
+                        "species": [
+                            {"name": "methanol", "smiles": "[CH3:2][OH:1]"},
+                            {"name": "bromide", "smiles": "[Br-:3]"},
+                        ],
+                        "label": "Products",
+                    },
+                ],
+                "arrows": [{"from_stage": "s1", "to_stage": "p1", "reagents_above": ["acetone"]}],
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            def _no_live():
+                raise NotAvailable("no live")
+
+            mem = SessionMemory()
+            runner = Runner(
+                {"out_dir": tmp, "confidential_mode": True},
+                port_factory=_no_live,
+                plan_fn=lambda req, k, m, **kw: {"text": "", "plan": plan_dict},
+                session_memory=mem,
+            )
+            rr = runner.run("画 SN2 弯箭头", "")
+            self.assertTrue(rr.ok, repr(rr))
+            self.assertEqual(rr.mode, "file")
+            self.assertTrue(Path(rr.file).exists())
+            xml = Path(rr.file).read_text(encoding="utf-8")
+            self.assertEqual(len(_curved_arrows_in_xml(xml)), 2)
+
+            snap = mem.get_active_snapshot("mechanism")
+            self.assertIsNotNone(snap)
+            # Incremental condition edit preserves curved_arrows
+            rev_plan = {
+                "action": "draw_mechanism",
+                "draw_mechanism": {
+                    "revision_of": snap.uid,
+                    "arrows": [{"from_stage": "s1", "to_stage": "p1", "reagents_above": ["DMSO"]}],
+                },
+            }
+            merged, _ = backfill_mechanism_plan(rev_plan, mem, "把溶剂改成DMSO")
+            mir = mechanism_from_plan(merged)
+            self.assertEqual(len(mir.stages[0].curved_arrows), 2)
+            self.assertEqual(mir.arrows[0].reagents_above, ["DMSO"])
+
+    def test_panel_controller_undo_redo_with_curved_arrows(self) -> None:
+        plan_dict = {
+            "action": "draw_mechanism",
+            "draw_mechanism": {
+                "stages": [
+                    {
+                        "id": "s1",
+                        "kind": "species",
+                        "species": [{"name": "Br2", "smiles": "[Br:1][Br:2]"}],
+                        "curved_arrows": [
+                            {"from": [1, 2], "to": 1, "electrons": 1, "arrow_head": "half_left"},
+                            {"from": [1, 2], "to": 2, "electrons": 1, "arrow_head": "half_right"},
+                        ],
+                    }
+                ]
+            },
+        }
+        app = FakeApp()
+        with tempfile.TemporaryDirectory() as tmp:
+            view = FakeView()
+            ctrl = PanelController(
+                view,
+                cfg={
+                    "out_dir": tmp,
+                    "api_key": "",
+                    "api_base": "http://127.0.0.1:11434/v1",
+                    "model": "qwen2.5:7b",
+                    "confidential_mode": True,
+                },
+                runner_factory=lambda cfg, on_event=None: Runner(
+                    cfg,
+                    emit=on_event,
+                    port_factory=lambda: make_fake_port(app),
+                    plan_fn=lambda req, k, m, **kw2: {"text": "", "plan": plan_dict},
+                ),
+                thread_factory=SyncThread,
+                save_cfg=lambda c: None,
+            )
+            ctrl.submit("画Br2均裂弯箭头")
+            ctrl.pump()
+            self.assertEqual(len(ctrl.undo_stack), 1)
+            exported = app.docs[0]._export()
+            self.assertEqual(len(_curved_arrows_in_xml(exported)), 2)
+
+            ctrl.undo()
+            ctrl.pump()
+            self.assertEqual(len(ctrl.undo_stack), 0)
+            self.assertEqual(len(ctrl.redo_stack), 1)
+
+            ctrl.redo()
+            ctrl.pump()
+            self.assertEqual(len(ctrl.undo_stack), 1)
+            self.assertEqual(len(ctrl.redo_stack), 0)
+            exported_after = app.docs[0]._export()
+            self.assertEqual(len(_curved_arrows_in_xml(exported_after)), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
