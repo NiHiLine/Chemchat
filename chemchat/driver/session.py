@@ -60,6 +60,108 @@ def _page_frag_ids(cdxml: str) -> list[str]:
     return [str(f.get("id")) for f in top_fragments(root) if f.get("id")]
 
 
+def _group_elem_sig(grp) -> tuple[int, int, int, int, int]:
+    from ..selfcheck import top_fragments
+
+    drawable = ("group", "fragment", "t", "graphic", "arrow", "curve")
+    child_cnt = sum(1 for c in grp if c.tag in drawable)
+    text_cnt = sum(1 for _ in grp.iter("t"))
+    frag_cnt = len(top_fragments(grp))
+    graphic_cnt = sum(1 for _ in grp.iter("graphic"))
+    arrow_cnt = sum(1 for _ in grp.iter("arrow"))
+    return (child_cnt, text_cnt, frag_cnt, graphic_cnt, arrow_cnt)
+
+
+def _group_plus_and_frag_counts(grp) -> tuple[int, int]:
+    from ..selfcheck import top_fragments
+
+    plus_cnt = sum(1 for t in grp.findall("t") if "".join(t.itertext()).strip() == "+")
+    frag_cnt = len(top_fragments(grp))
+    return plus_cnt, frag_cnt
+
+
+def _page_group_snapshot(cdxml: str) -> tuple[list[tuple[str, tuple[int, int, int, int, int]]], dict[str, int], list]:
+    """采集文档顶层 `<group>` 签名快照与页面级游离直属元素计数。"""
+    import xml.etree.ElementTree as ET
+    from ..style_apply import extract_xml_header
+
+    loose_tags = ("t", "fragment", "graphic", "arrow", "curve")
+    loose_counts = {tag: 0 for tag in loose_tags}
+    _, body = extract_xml_header(cdxml or "")
+    if not body.strip():
+        return [], loose_counts, []
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError:
+        return [], loose_counts, []
+    page = root.find("page")
+    if page is None:
+        return [], loose_counts, []
+    top_groups = []
+    group_sigs: list[tuple[str, tuple[int, int, int, int, int]]] = []
+    for ch in page:
+        if ch.tag == "group":
+            top_groups.append(ch)
+            group_sigs.append((str(ch.get("id") or ""), _group_elem_sig(ch)))
+        elif ch.tag in loose_counts:
+            loose_counts[ch.tag] += 1
+    return group_sigs, loose_counts, top_groups
+
+
+def _detect_append_group_corruption(before_xml: str, after_xml: str, expected_block_xml: str) -> str | None:
+    """自检追加机理面板后是否出现旧组被污染、游离元素散落或新组残缺；正常返回 None，异常返回原因。"""
+    before_sigs, before_loose, _ = _page_group_snapshot(before_xml)
+    after_sigs, after_loose, after_groups = _page_group_snapshot(after_xml)
+    _, _, exp_groups = _page_group_snapshot(expected_block_xml)
+
+    # (a) 任一已有顶层 <group> 的子元素/文本/片段计数异常增加
+    before_id_counts: dict[str, int] = {}
+    for gid, _ in before_sigs:
+        if gid:
+            before_id_counts[gid] = before_id_counts.get(gid, 0) + 1
+    after_id_counts: dict[str, int] = {}
+    after_by_id: dict[str, tuple[int, int, int, int, int]] = {}
+    for gid, sig in after_sigs:
+        if gid:
+            after_id_counts[gid] = after_id_counts.get(gid, 0) + 1
+            after_by_id[gid] = sig
+
+    for idx, (gid, old_sig) in enumerate(before_sigs):
+        new_sig = None
+        if gid and before_id_counts.get(gid) == 1 and after_id_counts.get(gid) == 1:
+            new_sig = after_by_id.get(gid)
+        elif idx < len(after_sigs):
+            new_sig = after_sigs[idx][1]
+        if new_sig is None:
+            continue
+        if new_sig[0] > old_sig[0] or new_sig[1] > old_sig[1] or new_sig[2] > old_sig[2]:
+            return f"existing_group_polluted(id={gid or idx},before={old_sig},after={new_sig})"
+
+    # (b) 页面级是否新增游离直属元素
+    for tag, after_cnt in after_loose.items():
+        if after_cnt > before_loose.get(tag, 0):
+            return f"loose_page_{tag}(before={before_loose.get(tag, 0)},after={after_cnt})"
+
+    # (c) 新增顶层 <group> 数量必须恰好为 1，且内部 '+' 文本数和 <fragment> 数不少于预期
+    added_cnt = len(after_groups) - len(before_sigs)
+    if added_cnt != 1:
+        return f"new_group_count={added_cnt}"
+
+    before_unique_ids = {gid for gid, cnt in before_id_counts.items() if cnt == 1}
+    id_new_groups = [
+        g for g in after_groups
+        if (g.get("id") or "") and (g.get("id") or "") not in before_unique_ids
+    ]
+    new_grp = id_new_groups[0] if len(id_new_groups) == 1 else after_groups[-1]
+
+    if exp_groups:
+        exp_plus, exp_frag = _group_plus_and_frag_counts(exp_groups[0])
+        got_plus, got_frag = _group_plus_and_frag_counts(new_grp)
+        if got_plus < exp_plus or got_frag < exp_frag:
+            return f"incomplete_new_group(plus={got_plus}/{exp_plus},frag={got_frag}/{exp_frag})"
+    return None
+
+
 def _bbox_tuple_from_rect(rect) -> tuple[float, float, float, float] | None:
     if rect is None:
         return None
@@ -939,6 +1041,36 @@ class DrawSession:
         after_xml = ""
         try:
             after_xml = self.port.export_cdxml()
+            if existing is not None and after_xml:
+                corrupt_reason = _detect_append_group_corruption(before, after_xml, full_cdxml)
+                if corrupt_reason:
+                    _LOG.warning(
+                        "检测到机理图追加存在串组/散落异常 (%s)，启用原子 CDXML 合并自愈",
+                        corrupt_reason,
+                    )
+                    from ..memory import append_ir_block_to_cdxml
+                    from ..model import Rect
+
+                    app_res = append_ir_block_to_cdxml(
+                        before,
+                        full_cdxml,
+                        target_top=origin_y,
+                        target_cx=layout.rect.cx,
+                        margin=MARGIN,
+                        page_w=page_w,
+                        page_h=page_h,
+                    )
+                    if app_res.appended:
+                        healed_bounds = content_bounds(app_res.cdxml)
+                        if healed_bounds is not None:
+                            self.port.ensure_page_size(
+                                max(need_w, healed_bounds.right + MARGIN),
+                                max(need_h, healed_bounds.bottom + MARGIN),
+                            )
+                        self.port.restore_snapshot(app_res.cdxml)
+                        after_xml = self.port.export_cdxml()
+                        if app_res.new_bbox is not None:
+                            after_bounds = Rect(*app_res.new_bbox)
             if layout.drawn_units:
                 rep.checks = check_fn(layout.drawn_units, after_xml, frags_before)
         except ChemDrawError as e:

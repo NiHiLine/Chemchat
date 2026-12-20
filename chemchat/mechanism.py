@@ -196,7 +196,10 @@ def _atom_label_box(
     *,
     native_labels: bool = True,
     force_label: bool = False,
+    has_cov_nbr: bool | None = None,
 ) -> Rect | None:
+    if has_cov_nbr is None:
+        has_cov_nbr = has_nbr
     if not force_label:
         if not needs_label(a, has_nbr):
             return None
@@ -211,7 +214,8 @@ def _atom_label_box(
         # ChemDraw 原生标签对孤立多字符原子（如 OH-、NH2-、Br-、CH3•）按左对齐横向展开
         txt = f"{sym}H{a.h}" if a.h > 1 else (f"{sym}H" if a.h == 1 else sym)
         w = max(fs * 0.65, _label_text_width(txt, fs))
-        return Rect(ax - half, ay - h * 0.55, ax - half + w + pad_r, ay + h * 0.45)
+        sub_drop = fs * 0.16 if any(ch.isdigit() for ch in txt) else 0.0
+        return Rect(ax - half, ay - h * 0.55, ax - half + w + pad_r, ay + h * 0.45 + sub_drop)
 
     if label_info is not None:
         text, just, _ = label_info
@@ -219,12 +223,17 @@ def _atom_label_box(
         text = f"{sym}H{a.h}" if a.h > 1 else (f"{sym}H" if a.h == 1 else sym)
         just = "Left"
 
+    # ChemDraw 23.1.1 实测渲染律 A：无共价 <b> 键的原子强制按 Left 对齐渲染
+    if not has_cov_nbr:
+        just = "Left"
+
     w = max(fs * 0.65, _label_text_width(text, fs))
+    sub_drop = fs * 0.16 if any(ch.isdigit() for ch in text) else 0.0
     if just == "Right":
-        return Rect(ax + half - w - pad_r, ay - h * 0.55, ax + half, ay + h * 0.45)
+        return Rect(ax + half - w - pad_r, ay - h * 0.55, ax + half, ay + h * 0.45 + sub_drop)
     if just == "Center":
-        return Rect(ax - w / 2.0, ay - h * 0.55, ax + w / 2.0, ay + h * 0.45)
-    return Rect(ax - half, ay - h * 0.55, ax - half + w + pad_r, ay + h * 0.45)
+        return Rect(ax - w / 2.0, ay - h * 0.55, ax + w / 2.0, ay + h * 0.45 + sub_drop)
+    return Rect(ax - half, ay - h * 0.55, ax - half + w + pad_r, ay + h * 0.45 + sub_drop)
 
 
 def _explicit_carbon_labels(mol: Mol2D, fs: float) -> dict[int, tuple[str, str, float]]:
@@ -307,10 +316,11 @@ def _clip_partial_segment(
     box1: Rect | None,
     box2: Rect | None,
     *,
-    pad: float = 1.8,
+    pad: float = 3.0,
     bare_inset: float = 1.2,
+    min_pad: float = 2.0,
 ) -> tuple[tuple[float, float], tuple[float, float]]:
-    """按两端原子标签外框裁切虚线部分键的起止端点，避免穿入原子文字或零长退化。"""
+    """按两端原子标签外框裁切虚线部分键的起止端点，严禁将端点倒缩进标签外框内部。"""
     dx = p2[0] - p1[0]
     dy = p2[1] - p1[1]
     dist = math.hypot(dx, dy)
@@ -319,17 +329,115 @@ def _clip_partial_segment(
     ux, uy = dx / dist, dy / dist
     t1 = _box_exit_dist(p1[0], p1[1], ux, uy, box1, pad) if box1 is not None else bare_inset
     t2 = _box_exit_dist(p2[0], p2[1], -ux, -uy, box2, pad) if box2 is not None else bare_inset
+    eff_min_pad = min(pad, min_pad)
+    t1_floor = _box_exit_dist(p1[0], p1[1], ux, uy, box1, eff_min_pad) if box1 is not None else bare_inset
+    t2_floor = _box_exit_dist(p2[0], p2[1], -ux, -uy, box2, eff_min_pad) if box2 is not None else bare_inset
     min_seg = min(dist, max(3.0, dist * 0.28))
     if t1 + t2 > dist - min_seg:
-        avail = max(0.0, dist - min_seg)
-        total = t1 + t2
-        if total > 1e-6:
-            scale = avail / total
-            t1 *= scale
-            t2 *= scale
-        else:
-            t1 = t2 = 0.0
+        # 优先缩减 min_seg，不压缩已满足 pad 的端点净空
+        if dist - (t1 + t2) < 2.0:
+            target_seg = max(2.0, dist - (t1_floor + t2_floor))
+            slack1 = max(0.0, t1 - t1_floor)
+            slack2 = max(0.0, t2 - t2_floor)
+            need_trim = (t1 + t2) - (dist - target_seg)
+            if need_trim > 0.0 and (slack1 + slack2) > 1e-6:
+                ratio = min(1.0, need_trim / (slack1 + slack2))
+                t1 -= slack1 * ratio
+                t2 -= slack2 * ratio
+            t1 = max(t1, t1_floor)
+            t2 = max(t2, t2_floor)
+            if t1 + t2 > dist:
+                mid = max(0.0, min(dist, 0.5 * (t1 + (dist - t2))))
+                return (p1[0] + ux * mid, p1[1] + uy * mid), (p1[0] + ux * mid, p1[1] + uy * mid)
     return (p1[0] + ux * t1, p1[1] + uy * t1), (p2[0] - ux * t2, p2[1] - uy * t2)
+
+
+def _expand_partial_bond_spans(
+    work_mol: Mol2D,
+    dx: float,
+    dy: float,
+    atom_label_boxes: dict[int, Rect | None],
+    *,
+    inv_scale: float = 1.0,
+) -> None:
+    """对跨不同共价连通分量的部分键自适应拉宽跨度，保证真实标签外框净空与对称虚线长度。"""
+    n = len(work_mol.atoms)
+    partial_bonds = [b for b in work_mol.bonds if b.partial]
+    if not partial_bonds or n < 2:
+        return
+
+    cov_adj: list[list[int]] = [[] for _ in range(n)]
+    for b in work_mol.bonds:
+        if not b.partial:
+            cov_adj[b.a].append(b.b)
+            cov_adj[b.b].append(b.a)
+
+    comp_id = [-1] * n
+    comps: list[list[int]] = []
+    for i in range(n):
+        if comp_id[i] != -1:
+            continue
+        cid = len(comps)
+        members: list[int] = []
+        stack = [i]
+        comp_id[i] = cid
+        while stack:
+            cur = stack.pop()
+            members.append(cur)
+            for nb in cov_adj[cur]:
+                if comp_id[nb] == -1:
+                    comp_id[nb] = cid
+                    stack.append(nb)
+        comps.append(members)
+
+    comp_pb_deg = [0] * len(comps)
+    for b in partial_bonds:
+        ca, cb = comp_id[b.a], comp_id[b.b]
+        if ca != cb:
+            comp_pb_deg[ca] += 1
+            comp_pb_deg[cb] += 1
+
+    pad_cdxml = 3.0 * inv_scale
+    min_dash_cdxml = 11.0 * inv_scale
+    bare_exit = 1.2 * inv_scale
+
+    def _shift_comp(cid: int, sx: float, sy: float) -> None:
+        if abs(sx) < 1e-6 and abs(sy) < 1e-6:
+            return
+        for idx in comps[cid]:
+            work_mol.atoms[idx].x += sx
+            work_mol.atoms[idx].y += sy
+            lb = atom_label_boxes.get(idx)
+            if lb is not None:
+                atom_label_boxes[idx] = lb.moved(sx, sy)
+
+    for b in partial_bonds:
+        ca, cb = comp_id[b.a], comp_id[b.b]
+        if ca == cb:
+            continue
+        pa_x, pa_y = work_mol.atoms[b.a].x + dx, work_mol.atoms[b.a].y + dy
+        pb_x, pb_y = work_mol.atoms[b.b].x + dx, work_mol.atoms[b.b].y + dy
+        vx, vy = pb_x - pa_x, pb_y - pa_y
+        dist = math.hypot(vx, vy)
+        if dist < 1e-4:
+            continue
+        ux, uy = vx / dist, vy / dist
+        box_a = atom_label_boxes.get(b.a)
+        box_b = atom_label_boxes.get(b.b)
+        e_a = _box_exit_dist(pa_x, pa_y, ux, uy, box_a, 0.0) if box_a is not None else bare_exit
+        e_b = _box_exit_dist(pb_x, pb_y, -ux, -uy, box_b, 0.0) if box_b is not None else bare_exit
+        req_dist = e_a + e_b + 2.0 * pad_cdxml + min_dash_cdxml
+        if dist >= req_dist - 1e-4:
+            continue
+        delta = req_dist - dist
+        deg_a, deg_b = comp_pb_deg[ca], comp_pb_deg[cb]
+        if deg_a >= 2 and deg_b == 1:
+            _shift_comp(cb, ux * delta, uy * delta)
+        elif deg_b >= 2 and deg_a == 1:
+            _shift_comp(ca, -ux * delta, -uy * delta)
+        else:
+            _shift_comp(ca, -ux * delta * 0.5, -uy * delta * 0.5)
+            _shift_comp(cb, ux * delta * 0.5, uy * delta * 0.5)
 
 
 def _boxes_overlap(a: Rect, b: Rect, pad: float = 2.2) -> bool:
@@ -346,6 +454,12 @@ def _symbol_box(x: float, y: float, symbol_kind: str, fs: float, just: str = "Ce
     txt = "".join(t for t, _ in runs)
     w = max(7.0, text_width(txt, fs) + 2.0)
     h = max(8.0, fs * 1.1)
+    if symbol_kind in ("delta_plus", "delta_minus"):
+        if just == "Left":
+            return Rect(x, y - h * 0.82, x + w, y + h * 0.08)
+        if just == "Right":
+            return Rect(x - w, y - h * 0.82, x, y + h * 0.08)
+        return Rect(x - w / 2.0, y - h * 0.82, x + w / 2.0, y + h * 0.08)
     if just == "Left":
         return Rect(x, y - h * 0.75, x + w, y + h * 0.25)
     if just == "Right":
@@ -791,15 +905,35 @@ def _mech_fragment(
     show_formal_charges: bool = True,
     show_radicals: bool = True,
     extra_annotations: list[MechAnnotationSpec] | None = None,
+    inv_scale: float = 1.0,
 ) -> tuple[str, list[str], Rect, dict[int, tuple[float, float]]]:
     """生成带 ChemChat_Mech 标签的 <fragment>、虚线部分键与原语符号列表。"""
     n = len(mol.atoms)
+    label_fs = fs * inv_scale
+    work_atoms = [
+        Atom2D(
+            z=a.z,
+            symbol=a.symbol,
+            x=a.x,
+            y=a.y,
+            h=a.h,
+            charge=a.charge,
+            radical=a.radical,
+            atom_map=a.atom_map,
+        )
+        for a in mol.atoms
+    ]
+    work_mol = Mol2D(work_atoms, list(mol.bonds), name=mol.name, sub=mol.sub, formula=mol.formula)
+
     has_nbrs = [False] * n
-    for b in mol.bonds:
+    has_cov_nbrs = [False] * n
+    for b in work_mol.bonds:
         has_nbrs[b.a] = has_nbrs[b.b] = True
+        if not b.partial:
+            has_cov_nbrs[b.a] = has_cov_nbrs[b.b] = True
 
     per_atom, unmapped, suppressed_charge_atoms = _collect_atom_overlays(
-        mol,
+        work_mol,
         species_index=species_index,
         is_ts=is_ts,
         has_bracket_charge=has_bracket_charge,
@@ -808,12 +942,10 @@ def _mech_fragment(
         extra_annotations=list(extra_annotations or ()),
     )
 
-    labels = compute_labels(mol, fs)
-    explicit_c_labels = _explicit_carbon_labels(mol, fs)
-    x0, y0, x1, y1 = mol.bbox()
-    frag_bbox = Rect(x0 + dx, y0 + dy, x1 + dx, y1 + dy)
+    labels = compute_labels(work_mol, label_fs)
+    explicit_c_labels = _explicit_carbon_labels(work_mol, label_fs)
     atom_label_boxes: dict[int, Rect | None] = {}
-    for i, a in enumerate(mol.atoms):
+    for i, a in enumerate(work_mol.atoms):
         ax, ay = a.x + dx, a.y + dy
         if i in explicit_c_labels:
             lb = _atom_label_box(
@@ -822,21 +954,42 @@ def _mech_fragment(
                 a,
                 has_nbrs[i],
                 explicit_c_labels[i],
-                fs,
+                label_fs,
                 native_labels=native_labels,
                 force_label=True,
+                has_cov_nbr=has_cov_nbrs[i],
             )
         else:
-            lb = _atom_label_box(ax, ay, a, has_nbrs[i], labels.get(i), fs, native_labels=native_labels)
+            lb = _atom_label_box(
+                ax,
+                ay,
+                a,
+                has_nbrs[i],
+                labels.get(i),
+                label_fs,
+                native_labels=native_labels,
+                has_cov_nbr=has_cov_nbrs[i],
+            )
         atom_label_boxes[i] = lb
-        if lb is not None:
-            frag_bbox = frag_bbox.union(lb)
-    has_partial = any(b.partial for b in mol.bonds)
+
+    # 对跨不同共价连通分量的部分键自适应拉宽跨度（基于真实左对齐标签外框与跨 BondLength 有效字号）
+    _expand_partial_bond_spans(work_mol, dx, dy, atom_label_boxes, inv_scale=inv_scale)
+
+    # 改由真实渲染几何构建 frag_bbox，彻底消除 mol.bbox() 对孤立原子（如 Br-、OH-）的虚胖左缘
+    frag_bbox: Rect | None = None
+    for i, a in enumerate(work_mol.atoms):
+        ax, ay = a.x + dx, a.y + dy
+        lb = atom_label_boxes[i]
+        atom_rect = lb if lb is not None else Rect(ax - 1.5, ay - 1.5, ax + 1.5, ay + 1.5)
+        frag_bbox = atom_rect if frag_bbox is None else frag_bbox.union(atom_rect)
+    if frag_bbox is None:
+        frag_bbox = Rect(dx - 1.5, dy - 1.5, dx + 1.5, dy + 1.5)
+    has_partial = any(b.partial for b in work_mol.bonds)
 
     frag_tag = ""
     if is_ts or has_partial:
         frag_tag = _mech_tag(next(ids), "ts_fragment")
-    elif any(a.radical > 0 for a in mol.atoms) and n == 1:
+    elif any(a.radical > 0 for a in work_mol.atoms) and n == 1:
         frag_tag = _mech_tag(next(ids), "radical_fragment")
 
     atom_id: dict[int, int] = {}
@@ -846,7 +999,7 @@ def _mech_fragment(
         f'{_fmt(frag_bbox.right)} {_fmt(frag_bbox.bottom)}">'
     ]
 
-    for i, a in enumerate(mol.atoms):
+    for i, a in enumerate(work_mol.atoms):
         atom_id[i] = next(ids)
         ax, ay = a.x + dx, a.y + dy
         if a.atom_map > 0:
@@ -891,17 +1044,18 @@ def _mech_fragment(
             node_tags.append(_mech_tag(next(ids), f"radical_atom:{max(1, a.radical)}"))
 
         def _emit_explicit_label_node(text: str, just: str) -> str:
+            eff_just = "Left" if not has_cov_nbrs[i] else just
             t_attrs = attrs + f' NumHydrogens="{a.h}"'
             runs_xml = f'<s font="{FONT_ID}" size="{fs}" face="96">{escape(text)}</s>'
             if eff_charge and not (has_circled_charge and use_native_charge_sym):
                 sign = (str(abs(eff_charge)) if abs(eff_charge) > 1 else "") + ("+" if eff_charge > 0 else "-")
                 runs_xml += f'<s font="{FONT_ID}" size="{fs}" face="64">{sign}</s>'
             half = fs * 0.36
-            t_pdx = half if just == "Right" else (0.0 if just == "Center" else -half)
-            just_extra = f' Justification="{just}"' if just != "Left" else ""
+            t_pdx = half if eff_just == "Right" else (0.0 if eff_just == "Center" else -half)
+            just_extra = f' Justification="{eff_just}"' if eff_just != "Left" else ""
             return (
                 f'<n {t_attrs}><t id="{next(ids)}" p="{_fmt(ax + t_pdx)} {_fmt(ay + fs * 0.36)}" '
-                f'LabelJustification="{just}"{just_extra} LabelAlignment="{just}">{runs_xml}</t>{"".join(node_tags)}</n>'
+                f'LabelJustification="{eff_just}"{just_extra} LabelAlignment="{eff_just}">{runs_xml}</t>{"".join(node_tags)}</n>'
             )
 
         if native_labels:
@@ -949,15 +1103,18 @@ def _mech_fragment(
     overlay_xmls: list[str] = []
     combined_rect = frag_bbox
 
-    for b in mol.bonds:
+    for b in work_mol.bonds:
         if b.partial:
-            pa = mol.atoms[b.a]
-            pb = mol.atoms[b.b]
+            pa = work_mol.atoms[b.a]
+            pb = work_mol.atoms[b.b]
             q1, q2 = _clip_partial_segment(
                 (pa.x + dx, pa.y + dy),
                 (pb.x + dx, pb.y + dy),
                 atom_label_boxes.get(b.a),
                 atom_label_boxes.get(b.b),
+                pad=3.0 * inv_scale,
+                bare_inset=1.2 * inv_scale,
+                min_pad=2.0 * inv_scale,
             )
             pb_tag = _mech_tag(next(ids), f"partial_bond:{b.partial}")
             overlay_xmls.append(
@@ -972,15 +1129,27 @@ def _mech_fragment(
             parts.append(f'<b id="{next(ids)}" B="{atom_id[b.a]}" E="{atom_id[b.b]}" Order="{b.order}"{disp}/>')
 
     # 发射原子级原语叠加符号（⊕/⊖ 优先采用 ChemDraw 原生 <graphic GraphicType="Symbol">，自由基圆点用加粗放大 •，δ± 与非绑定符号使用 <t>）
+    placed_frag_boxes: list[Rect] = []
     for idx, ovs in per_atom.items():
-        a = mol.atoms[idx]
+        a = work_mol.atoms[idx]
         ax, ay = a.x + dx, a.y + dy
         eff_charge = 0 if idx in suppressed_charge_atoms else a.charge
         lbl_box = atom_label_boxes[idx]
-        ov_dirs = _overlay_directions(mol, idx, ovs, has_nbrs[idx], lbl_box, fs)
+        ov_dirs = _overlay_directions(work_mol, idx, ovs, has_nbrs[idx], lbl_box, label_fs)
         placed_atom_boxes: list[Rect] = []
         scale = fs / 10.0
-        for (sym, _), (dux, duy) in zip(ovs, ov_dirs):
+        geom_scale = label_fs / 10.0
+
+        all_nbr_dirs: list[tuple[float, float]] = []
+        for b in work_mol.bonds:
+            if b.a == idx or b.b == idx:
+                nb = work_mol.atoms[b.b if b.a == idx else b.a]
+                dx_nb, dy_nb = nb.x - a.x, nb.y - a.y
+                d_nb = math.hypot(dx_nb, dy_nb)
+                if d_nb > 1e-4:
+                    all_nbr_dirs.append((dx_nb / d_nb, dy_nb / d_nb))
+
+        for (sym, pos_hint), (dux, duy) in zip(ovs, ov_dirs):
             native_spec: tuple[str, float, str, str] | None = None
             if sym == "plus_circle" and eff_charge == 1:
                 native_spec = ("CirclePlus", 5.8 * scale, "Charge", "charge:plus_circle")
@@ -989,16 +1158,16 @@ def _mech_fragment(
 
             if native_spec is not None:
                 stype, sym_r, rep_attr, tag_val = native_spec
-                dist = 8.0 * scale if lbl_box is None else max(9.5 * scale, fs * 0.95)
-                clear_lbl = 5.5 * scale
-                sym_half = 3.4 * scale
-                step = 0.5 * scale
+                dist = 8.0 * geom_scale if lbl_box is None else max(9.5 * geom_scale, label_fs * 0.95)
+                clear_lbl = 5.5 * geom_scale
+                sym_half = 3.4 * geom_scale
+                step = 0.5 * geom_scale
                 ox = ax + dux * dist
                 oy = ay + duy * dist
                 for _ in range(40):
                     sbox = Rect(ox - sym_half, oy - sym_half, ox + sym_half, oy + sym_half)
                     hit_lbl = lbl_box is not None and _dist_to_rect(ox, oy, lbl_box) < clear_lbl
-                    hit_prev = any(_boxes_overlap(sbox, pb, pad=1.5) for pb in placed_atom_boxes)
+                    hit_prev = any(_boxes_overlap(sbox, pb, pad=1.5 * inv_scale) for pb in placed_atom_boxes)
                     if not hit_lbl and not hit_prev:
                         break
                     ox += dux * step
@@ -1016,38 +1185,39 @@ def _mech_fragment(
                         tag_value=tag_val,
                     )
                 )
-                placed_r = 4.2 * scale
+                placed_r = 4.2 * geom_scale
                 placed_box = Rect(ox - placed_r, oy - placed_r, ox + placed_r, oy + placed_r)
                 placed_atom_boxes.append(placed_box)
+                placed_frag_boxes.append(placed_box)
                 combined_rect = combined_rect.union(placed_box)
                 continue
 
             if sym == "radical":
                 rad_fs = round(fs + 4.0, 1)
-                dot_half = 2.2 * scale
-                if not has_nbrs[idx] and lbl_box is not None and lbl_box.width > fs * 1.3:
-                    cx_dot = lbl_box.right + 1.2 * scale
-                    cy_dot = lbl_box.top - 0.5 * scale
+                dot_half = 2.2 * geom_scale
+                if not has_nbrs[idx] and lbl_box is not None and lbl_box.width > label_fs * 1.3:
+                    cx_dot = lbl_box.right + 1.2 * geom_scale
+                    cy_dot = lbl_box.top - 0.5 * geom_scale
                     for _ in range(12):
                         dbox = Rect(cx_dot - dot_half, cy_dot - dot_half, cx_dot + dot_half, cy_dot + dot_half)
-                        if not any(_boxes_overlap(dbox, pb, pad=1.5) for pb in placed_atom_boxes):
+                        if not any(_boxes_overlap(dbox, pb, pad=1.5 * inv_scale) for pb in placed_atom_boxes):
                             break
-                        cx_dot += dux * 1.5 * scale
-                        cy_dot += duy * 1.5 * scale
+                        cx_dot += dux * 1.5 * geom_scale
+                        cy_dot += duy * 1.5 * geom_scale
                 else:
-                    dist = (8.0 if lbl_box is None else max(9.5, fs * 0.95)) * scale
+                    dist = (8.0 if lbl_box is None else max(9.5, fs * 0.95)) * geom_scale
                     cx_dot = ax + dux * dist
                     cy_dot = ay + duy * dist
                     for _ in range(16):
                         dbox = Rect(cx_dot - dot_half, cy_dot - dot_half, cx_dot + dot_half, cy_dot + dot_half)
-                        hit_lbl = lbl_box is not None and _boxes_overlap(dbox, lbl_box, pad=1.6)
-                        hit_prev = any(_boxes_overlap(dbox, pb, pad=1.5) for pb in placed_atom_boxes)
+                        hit_lbl = lbl_box is not None and _boxes_overlap(dbox, lbl_box, pad=1.6 * inv_scale)
+                        hit_prev = any(_boxes_overlap(dbox, pb, pad=1.5 * inv_scale) for pb in placed_atom_boxes)
                         if not hit_lbl and not hit_prev:
                             break
-                        cx_dot += dux * 1.5 * scale
-                        cy_dot += duy * 1.5 * scale
+                        cx_dot += dux * 1.5 * geom_scale
+                        cy_dot += duy * 1.5 * geom_scale
                 ox = cx_dot
-                oy = cy_dot + 0.34 * rad_fs
+                oy = cy_dot + 0.34 * rad_fs * inv_scale
                 if a.radical > 0:
                     frag_graphics.append(
                         _symbol_graphic_el(
@@ -1074,33 +1244,79 @@ def _mech_fragment(
                         just="Center",
                     )
                 )
-                placed_r = 3.0 * scale
+                placed_r = 3.0 * geom_scale
                 placed_box = Rect(cx_dot - placed_r, cy_dot - placed_r, cx_dot + placed_r, cy_dot + placed_r)
                 placed_atom_boxes.append(placed_box)
+                placed_frag_boxes.append(placed_box)
                 combined_rect = combined_rect.union(placed_box)
                 continue
 
             if sym in ("delta_plus", "delta_minus"):
-                dist = max(13.5, fs * 1.35)
                 tag_val = f"delta:{sym}"
-            elif sym in ("plus_circle", "minus_circle"):
-                dist = max(11.5, fs * 1.15)
+                ov_fs = max(7.5, fs - 1.0)
+                ov_geom_fs = ov_fs * inv_scale
+                push_x, push_y = dux, duy
+                top_clear = all((-ny) < 0.55 for _, ny in all_nbr_dirs)
+                bot_clear = all(ny < 0.55 for _, ny in all_nbr_dirs)
+                if pos_hint == "auto" and len(ovs) == 1 and top_clear:
+                    ox = lbl_box.cx if lbl_box is not None else ax
+                    top_anchor = lbl_box.top if lbl_box is not None else (ay - label_fs * 0.48)
+                    oy = top_anchor - 4.5 * inv_scale
+                    push_x, push_y = 0.0, -1.0
+                elif pos_hint == "auto" and len(ovs) == 1 and bot_clear:
+                    ox = lbl_box.cx if lbl_box is not None else ax
+                    bot_anchor = lbl_box.bottom if lbl_box is not None else (ay + label_fs * 0.48)
+                    oy = bot_anchor + (ov_fs + 3.5) * inv_scale
+                    push_x, push_y = 0.0, 1.0
+                else:
+                    dist = max(13.5, fs * 1.35) * inv_scale
+                    ox = ax + dux * dist
+                    oy = ay + duy * dist + label_fs * 0.32
+                for _ in range(12):
+                    sbox = _symbol_box(ox, oy, sym, ov_geom_fs, just="Center")
+                    hit_lbl = lbl_box is not None and _boxes_overlap(sbox, lbl_box, pad=2.0 * inv_scale)
+                    hit_prev = any(_boxes_overlap(sbox, pb, pad=2.0 * inv_scale) for pb in placed_frag_boxes)
+                    if not hit_lbl and not hit_prev:
+                        break
+                    ox += push_x * 2.5 * inv_scale
+                    oy += push_y * 2.5 * inv_scale
+                overlay_xmls.append(
+                    _mech_symbol_el(
+                        next(ids),
+                        ox,
+                        oy,
+                        sym,
+                        ov_fs,
+                        ids,
+                        tag_value=tag_val,
+                        just="Center",
+                    )
+                )
+                placed_box = _symbol_box(ox, oy, sym, ov_geom_fs, just="Center")
+                placed_atom_boxes.append(placed_box)
+                placed_frag_boxes.append(placed_box)
+                combined_rect = combined_rect.union(placed_box)
+                continue
+
+            if sym in ("plus_circle", "minus_circle"):
+                dist = max(11.5, fs * 1.15) * inv_scale
                 tag_val = f"charge:{sym}"
             else:
-                dist = max(11.5, fs * 1.15)
+                dist = max(11.5, fs * 1.15) * inv_scale
                 tag_val = f"annot:{sym}"
 
             ox = ax + dux * dist
-            oy = ay + duy * dist + fs * 0.32
-            ov_fs = max(7.5, fs - 1.0) if sym in ("delta_plus", "delta_minus") else fs
+            oy = ay + duy * dist + label_fs * 0.32
+            ov_fs = fs
+            ov_geom_fs = ov_fs * inv_scale
             for _ in range(12):
-                sbox = _symbol_box(ox, oy, sym, ov_fs, just="Center")
-                hit_lbl = lbl_box is not None and _boxes_overlap(sbox, lbl_box, pad=2.2)
-                hit_prev = any(_boxes_overlap(sbox, pb, pad=1.5) for pb in placed_atom_boxes)
+                sbox = _symbol_box(ox, oy, sym, ov_geom_fs, just="Center")
+                hit_lbl = lbl_box is not None and _boxes_overlap(sbox, lbl_box, pad=2.2 * inv_scale)
+                hit_prev = any(_boxes_overlap(sbox, pb, pad=1.5 * inv_scale) for pb in placed_frag_boxes)
                 if not hit_lbl and not hit_prev:
                     break
-                ox += dux * 2.5
-                oy += duy * 2.5
+                ox += dux * 2.5 * inv_scale
+                oy += duy * 2.5 * inv_scale
             overlay_xmls.append(
                 _mech_symbol_el(
                     next(ids),
@@ -1113,8 +1329,9 @@ def _mech_fragment(
                     just="Center",
                 )
             )
-            placed_box = _symbol_box(ox, oy, sym, ov_fs, just="Center")
+            placed_box = _symbol_box(ox, oy, sym, ov_geom_fs, just="Center")
             placed_atom_boxes.append(placed_box)
+            placed_frag_boxes.append(placed_box)
             combined_rect = combined_rect.union(placed_box)
 
     parts.extend(frag_graphics)
@@ -1124,8 +1341,8 @@ def _mech_fragment(
 
     # 未绑定 atom_map 的阶段级原语符号放置在分子右上角
     for k, an in enumerate(unmapped):
-        ox = frag_bbox.right + 7.0 + k * 11.0
-        oy = frag_bbox.top + fs * 0.45
+        ox = frag_bbox.right + (7.0 + k * 11.0) * inv_scale
+        oy = frag_bbox.top + label_fs * 0.45
         tag_val = (
             f"charge:{an.symbol}"
             if an.symbol in ("plus_circle", "minus_circle")
@@ -1143,7 +1360,7 @@ def _mech_fragment(
                 just="Center",
             )
         )
-        combined_rect = combined_rect.union(_symbol_box(ox, oy, an.symbol, fs, just="Center"))
+        combined_rect = combined_rect.union(_symbol_box(ox, oy, an.symbol, label_fs, just="Center"))
 
     return "".join(parts), overlay_xmls, combined_rect, atom_map_coords
 
@@ -1309,6 +1526,7 @@ def _measure_stage_units(
     routed_annots: dict[int, list[MechAnnotationSpec]],
     fs: float,
     native_labels: bool,
+    inv_scale: float = 1.0,
 ) -> tuple[list[Rect], list[Rect]]:
     unit_rects = [_unit_struct_rect(u) for u in stage.units]
     unit_boxes: list[Rect] = []
@@ -1329,12 +1547,19 @@ def _measure_stage_units(
                 show_formal_charges=stage.show_formal_charges,
                 show_radicals=stage.show_radicals,
                 extra_annotations=routed_annots.get(sp_idx, []),
+                inv_scale=inv_scale,
             )
             unit_boxes.append(lbox)
     return unit_rects, unit_boxes
 
 
-def _measure_stage(stage: MechStageSpec, fs: float, native_labels: bool = True) -> _StageMetrics:
+def _measure_stage(
+    stage: MechStageSpec,
+    fs: float,
+    native_labels: bool = True,
+    *,
+    inv_scale: float = 1.0,
+) -> _StageMetrics:
     """预计算单个机理阶段的净外框尺寸（基于真实局部包围盒，消除冗余膨胀与长标题撑宽）。"""
     kind = normalize_mech_stage_kind(stage.kind)
     has_bracket = kind in ("ts", "resonance")
@@ -1348,6 +1573,7 @@ def _measure_stage(stage: MechStageSpec, fs: float, native_labels: bool = True) 
         routed_annots=routed_annots,
         fs=fs,
         native_labels=native_labels,
+        inv_scale=inv_scale,
     )
 
     has_overlays = bool(
@@ -1356,8 +1582,8 @@ def _measure_stage(stage: MechStageSpec, fs: float, native_labels: bool = True) 
     )
     res_arrow_len = 36.0
     res_gap = 12.0 if has_overlays else 10.0
-    sep_pad = 8.0
-    plus_w = 8.0
+    sep_pad = 8.0 * inv_scale
+    plus_w = 7.0 * inv_scale
     plus_slot = 2.0 * sep_pad + plus_w
     item_gap = 12.0
 
@@ -1381,9 +1607,9 @@ def _measure_stage(stage: MechStageSpec, fs: float, native_labels: bool = True) 
             mid = (by0_rel + by1_rel) / 2.0
             by0_rel, by1_rel = mid - 18.0, mid + 18.0
         if has_ts_mark and eff_bchg:
-            right_mark_pad = 16.0
+            right_mark_pad = 18.0 * inv_scale
         elif has_ts_mark or eff_bchg:
-            right_mark_pad = 10.0
+            right_mark_pad = 10.0 * inv_scale
         else:
             right_mark_pad = 0.0
         top_span = max(18.0, -by0_rel) + 4.0
@@ -1433,6 +1659,8 @@ def _emit_stage(
     ids,
     fs: float,
     native_labels: bool,
+    *,
+    inv_scale: float = 1.0,
 ) -> tuple[str, Rect, dict[int, tuple[float, float]]]:
     """在页面坐标中心 (cx, yc) 渲染单个机理阶段，返回 (XML, 外框 Rect, atom_map 坐标)。"""
     stage = metrics.stage
@@ -1443,6 +1671,7 @@ def _emit_stage(
     routed_annots = metrics.routed_annots
     unit_rects = metrics.unit_rects
     unit_boxes = metrics.unit_boxes
+    label_fs = fs * inv_scale
 
     # 内容区域水平居中（若右侧有 ‡/电荷角标，稍微左偏以使整体视觉居中）
     content_cx = cx - metrics.right_mark_pad / 2.0
@@ -1453,8 +1682,8 @@ def _emit_stage(
     )
     res_arrow_len = 36.0
     res_gap = 12.0 if has_overlays else 10.0
-    sep_pad = 8.0
-    plus_w = 8.0
+    sep_pad = 8.0 * inv_scale
+    plus_w = 7.0 * inv_scale
     plus_slot = 2.0 * sep_pad + plus_w
     item_gap = 12.0
 
@@ -1498,6 +1727,7 @@ def _emit_stage(
                 show_formal_charges=stage.show_formal_charges,
                 show_radicals=stage.show_radicals,
                 extra_annotations=routed_annots.get(sp_idx, []),
+                inv_scale=inv_scale,
             )
             inner_parts.append(frag_xml)
             inner_parts.extend(ov_xmls)
@@ -1519,8 +1749,13 @@ def _emit_stage(
                 cur_x = ax1 + res_gap
             elif kind == "species":
                 plus_cx = cur_x + sep_pad + plus_w / 2.0
-                inner_parts.append(_text_el(next(ids), plus_cx, yc + 3.0, "+", fs + 2, face=1))
-                pbox = Rect(plus_cx - 4.0, yc - 5.0, plus_cx + 4.0, yc + 5.0)
+                inner_parts.append(_text_el(next(ids), plus_cx, yc + 3.0 * inv_scale, "+", fs + 2, face=1))
+                pbox = Rect(
+                    plus_cx - plus_w / 2.0,
+                    yc - 5.0 * inv_scale,
+                    plus_cx + plus_w / 2.0,
+                    yc + 5.0 * inv_scale,
+                )
                 inner_bbox = pbox if inner_bbox is None else inner_bbox.union(pbox)
                 cur_x += plus_slot
             else:
@@ -1554,8 +1789,8 @@ def _emit_stage(
         stage_bbox = stage_bbox.union(Rect(bx0, by0, bx1, by1))
 
         if is_ts:
-            ts_x = bx1 + 4.0
-            ts_y = by0 + fs * 0.65
+            ts_x = bx1 + 4.0 * inv_scale
+            ts_y = by0 + fs * 0.65 * inv_scale
             inner_parts.append(
                 _mech_symbol_el(
                     next(ids),
@@ -1568,11 +1803,11 @@ def _emit_stage(
                     just="Left",
                 )
             )
-            stage_bbox = stage_bbox.union(_symbol_box(ts_x, ts_y, "ts", fs, just="Left"))
+            stage_bbox = stage_bbox.union(_symbol_box(ts_x, ts_y, "ts", label_fs, just="Left"))
 
         if eff_bchg:
-            bc_x = (bx1 + 10.5) if is_ts else (bx1 + 4.0)
-            bc_y = by0 + fs * 0.65
+            bc_x = bx1 + (11.5 * inv_scale if is_ts else 4.0 * inv_scale)
+            bc_y = by0 + fs * 0.65 * inv_scale
             bc_tag = _mech_tag(next(ids), "bracket_charge")
             bc_xml = (
                 f'<t id="{next(ids)}" p="{_fmt(bc_x)} {_fmt(bc_y)}" Justification="Left" '
@@ -1581,8 +1816,8 @@ def _emit_stage(
                 f"{bc_tag}</t>"
             )
             inner_parts.append(bc_xml)
-            bc_w = max(8.0, text_width(eff_bchg, fs) + 2.0)
-            stage_bbox = stage_bbox.union(Rect(bc_x, bc_y - fs, bc_x + bc_w, bc_y + 2.0))
+            bc_w = max(8.0 * inv_scale, text_width(eff_bchg, label_fs) + 2.0 * inv_scale)
+            stage_bbox = stage_bbox.union(Rect(bc_x, bc_y - label_fs, bc_x + bc_w, bc_y + 2.0 * inv_scale))
 
     # 阶段下方标题/副标题（不打 ChemChat_Mech 豁免标签，交由 linter 核验无重叠）
     if metrics.caption_lines:
@@ -2260,8 +2495,13 @@ def plan_mechanism_layout(
             )
         else:
             ordered_stages.append(st)
+    bl_ratio = 1.0
+    if doc_bond_length is not None and doc_bond_length > 0.1 and preset.bond_length > 0.1:
+        bl_ratio = max(0.5, min(2.0, preset.bond_length / doc_bond_length))
+    inv_scale = bl_ratio
+
     metrics_map: dict[str, _StageMetrics] = {
-        st.id: _measure_stage(st, fs, native_labels=native_labels) for st in ordered_stages
+        st.id: _measure_stage(st, fs, native_labels=native_labels, inv_scale=inv_scale) for st in ordered_stages
     }
 
     arrow_specs_map: dict[tuple[str, str], tuple[MechArrowSpec, _ArrowSpec]] = {}
@@ -2285,9 +2525,6 @@ def plan_mechanism_layout(
     stage_centers: dict[str, tuple[float, float]] = {}
     arrow_pad = 8.0
     gap = max(8.0, scheme.gap)
-    bl_ratio = 1.0
-    if doc_bond_length is not None and doc_bond_length > 0.1 and preset.bond_length > 0.1:
-        bl_ratio = max(0.5, min(2.0, preset.bond_length / doc_bond_length))
     usable_w = max(240.0, (page_w - 2.0 * MARGIN) * bl_ratio)
 
     if mode == "linear":
@@ -2435,6 +2672,7 @@ def plan_mechanism_layout(
             ids,
             fs,
             native_labels,
+            inv_scale=inv_scale,
         )
         body_parts.append(st_xml)
         stage_boxes[st.id] = st_rect
@@ -2510,15 +2748,20 @@ def plan_mechanism_layout(
         }
 
     block_xml = (
-        f'<group id="{next(ids)}">'
+        f'<group id="{next(ids)}" BoundingBox="{_fmt(overall_rect.left)} {_fmt(overall_rect.top)} '
+        f'{_fmt(overall_rect.right)} {_fmt(overall_rect.bottom)}">'
         f'{"".join(body_parts)}'
         f'{_mech_tag(next(ids), "block")}'
         f"</group>"
     )
+    wrap_w = overall_rect.right + MARGIN
+    if bl_ratio > 1.0:
+        # 跨 BondLength 粘贴到更紧凑目标文档时（如 RSC 18.0 -> ACS 14.4），粘贴后会按 1/bl_ratio 等比缩小
+        wrap_w = max(overall_rect.right, (overall_rect.left + overall_rect.width / bl_ratio) + MARGIN)
     full_cdxml = _wrap_cdxml(
         block_xml,
         preset,
-        overall_rect.right + MARGIN,
+        wrap_w,
         overall_rect.bottom + MARGIN,
         ids,
         page_w=page_w,

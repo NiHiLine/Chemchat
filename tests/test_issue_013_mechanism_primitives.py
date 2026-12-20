@@ -237,7 +237,13 @@ class TestMechanismPrimitivesAndLayouts(unittest.TestCase):
 
         groups = list(root.iter("group"))
         self.assertEqual(len(groups), 1)
-        self.assertIsNone(groups[0].get("BoundingBox"))
+        grp_bb = groups[0].get("BoundingBox")
+        self.assertIsNotNone(grp_bb)
+        bb_vals = [float(v) for v in grp_bb.split()[:4]]
+        self.assertAlmostEqual(bb_vals[0], res.rect.left, delta=0.1)
+        self.assertAlmostEqual(bb_vals[1], res.rect.top, delta=0.1)
+        self.assertAlmostEqual(bb_vals[2], res.rect.right, delta=0.1)
+        self.assertAlmostEqual(bb_vals[3], res.rect.bottom, delta=0.1)
         mech_ots = [ot for ot in root.iter("objecttag") if ot.get("Name") == MECH_TAG_NAME]
         self.assertTrue(mech_ots)
         self.assertTrue(all(ot.get("TagType") == "String" and ot.get("Visible") == "no" for ot in mech_ots))
@@ -1857,15 +1863,15 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
             self.assertLess(cx, brx)
             self.assertLessEqual(abs(oy - cy), 0.5)
             self.assertLessEqual(abs(bry - cy), 0.5)
-            self.assertGreaterEqual(cx - ox, 20.0)
-            self.assertLessEqual(cx - ox, 30.0)
-            self.assertGreaterEqual(brx - cx, 20.0)
-            self.assertLessEqual(brx - cx, 30.0)
+            self.assertGreaterEqual(cx - ox, 25.0)
+            self.assertLessEqual(cx - ox, 45.0)
+            self.assertGreaterEqual(brx - cx, 25.0)
+            self.assertLessEqual(brx - cx, 45.0)
 
             self.assertEqual("".join(o_node.find("t").itertext()), "HO")
-            self.assertEqual(o_node.find("t").get("LabelJustification"), "Right")
+            self.assertEqual(o_node.find("t").get("LabelJustification"), "Left")
             self.assertEqual("".join(c_node.find("t").itertext()), "CH3")
-            self.assertEqual(c_node.find("t").get("LabelJustification"), "Center")
+            self.assertEqual(c_node.find("t").get("LabelJustification"), "Left")
 
             ts_marks = [
                 t for t in root.iter("t")
@@ -1892,9 +1898,9 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
             for idx, a in enumerate(u_ts.mol.atoms):
                 ax, ay = [float(v) for v in (o_node if a.z == 8 else (c_node if a.z == 6 else br_node)).get("p").split()[:2]]
                 if idx in exp_c:
-                    lb = _atom_label_box(ax, ay, a, True, exp_c[idx], 10.0, native_labels=True, force_label=True)
+                    lb = _atom_label_box(ax, ay, a, True, exp_c[idx], 10.0, native_labels=True, force_label=True, has_cov_nbr=False)
                 else:
-                    lb = _atom_label_box(ax, ay, a, True, lbls.get(idx), 10.0, native_labels=True)
+                    lb = _atom_label_box(ax, ay, a, True, lbls.get(idx), 10.0, native_labels=True, has_cov_nbr=False)
                 if lb is not None:
                     label_rects.append(lb)
             dash_gs = [g for g in root.iter("graphic") if g.get("GraphicType") == "Line" and g.get("LineType") == "Dashed"]
@@ -2201,6 +2207,328 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
         self.assertIn("50 °C", plain)
         self.assertIn("P1", plain)
         self.assertIn("P2", plain)
+
+    def test_sn2_ts_partial_bond_clearances_under_chemdraw_left_boxes_and_cross_bl(self):
+        """修复 1 回归：SN2 TS 在 ACS 14.4 / RSC 18.0 / RSC->ACS (0.8x) 下模拟真实左对齐外框，虚线净空 >= 2.0pt 且长度充足。"""
+        for style_name, bl, doc_bl in (("ACS 1996", 14.4, None), ("RSC", 18.0, None), ("RSC", 18.0, 14.4)):
+            dep = depict_mechanism_smiles(
+                "[OH-:1].[CH3:2][Br:3]",
+                partial_bonds=[(1, 2, "forming"), (2, 3, "breaking")],
+                name="SN2 TS",
+                bond_length=bl,
+            )
+            u_ts = Unit(dep.mol2d, smiles="[OH-:1].[CH3:2][Br:3]", source="test", query="SN2 TS")
+            orig_coords = [(a.x, a.y) for a in u_ts.mol.atoms]
+            sc = MechanismScheme(
+                stages=[
+                    MechStageSpec(
+                        id="ts1",
+                        kind="ts",
+                        units=[u_ts],
+                        label="TS",
+                        bracket_charge="-",
+                        annotations=[
+                            MechAnnotationSpec("delta_minus", 1),
+                            MechAnnotationSpec("delta_plus", 2),
+                            MechAnnotationSpec("delta_minus", 3),
+                        ],
+                    )
+                ]
+            )
+            res = plan_mechanism_layout(sc, style=style_name, doc_bond_length=doc_bl, native_labels=True)
+            # 确认未篡改调用方 Unit.mol 坐标
+            self.assertEqual([(a.x, a.y) for a in u_ts.mol.atoms], orig_coords)
+
+            root = ET.fromstring(extract_xml_header(res.cdxml)[1])
+            cscale = (doc_bl / bl) if doc_bl else 1.0
+            o_node = next(n for n in root.iter("n") if n.get("Element") == "8")
+            c_node = next(n for n in root.iter("n") if n.get("Element") == "6")
+            br_node = next(n for n in root.iter("n") if n.get("Element") == "35")
+            self.assertEqual(o_node.find("t").get("LabelJustification"), "Left")
+            self.assertEqual(c_node.find("t").get("LabelJustification"), "Left")
+
+            ox, oy = [float(v) * cscale for v in o_node.get("p").split()[:2]]
+            cx, cy = [float(v) * cscale for v in c_node.get("p").split()[:2]]
+            brx, bry = [float(v) * cscale for v in br_node.get("p").split()[:2]]
+            self.assertLess(ox, cx)
+            self.assertLess(cx, brx)
+            self.assertAlmostEqual(oy, cy, delta=0.5)
+            self.assertAlmostEqual(bry, cy, delta=0.5)
+
+            dashes = sorted(
+                (
+                    float(g.get("BoundingBox").split()[0]) * cscale,
+                    float(g.get("BoundingBox").split()[2]) * cscale,
+                )
+                for g in root.iter("graphic")
+                if g.get("GraphicType") == "Line" and g.get("LineType") == "Dashed"
+            )
+            self.assertEqual(len(dashes), 2)
+            # ChemDraw 23.1.1 实测 10pt 左对齐真实外框：HO=[ax-3.62, ax+11.38], CH3=[ax-3.62, ax+15.00], Br=[ax-3.34, ax+6.66]
+            ho_right = ox + 11.38
+            ch3_left, ch3_right = cx - 3.62, cx + 15.00
+            br_left = brx - 3.34
+
+            d1_l, d1_r = dashes[0]
+            d2_l, d2_r = dashes[1]
+            self.assertGreaterEqual(d1_r - d1_l, 9.5, (style_name, doc_bl, dashes[0]))
+            self.assertGreaterEqual(d2_r - d2_l, 9.5, (style_name, doc_bl, dashes[1]))
+            self.assertAlmostEqual(d1_r - d1_l, d2_r - d2_l, delta=0.5)
+            self.assertGreaterEqual(d1_l - ho_right, 2.0, (style_name, doc_bl, d1_l, ho_right))
+            self.assertGreaterEqual(ch3_left - d1_r, 2.0, (style_name, doc_bl, ch3_left, d1_r))
+            self.assertGreaterEqual(d2_l - ch3_right, 2.0, (style_name, doc_bl, d2_l, ch3_right))
+            self.assertGreaterEqual(br_left - d2_r, 2.0, (style_name, doc_bl, br_left, d2_r))
+
+            # 方括号 ‡ 与 − 角标在缩放后仍保持清晰间距
+            ts_mark_t = next(
+                t for t in root.iter("t")
+                if any(ot.get("Name") == MECH_TAG_NAME and ot.get("Value") == "ts_mark" for ot in t.findall("objecttag"))
+            )
+            bc_t = next(
+                t for t in root.iter("t")
+                if any(ot.get("Name") == MECH_TAG_NAME and ot.get("Value") == "bracket_charge" for ot in t.findall("objecttag"))
+            )
+            ts_mx = float(ts_mark_t.get("p").split()[0]) * cscale
+            bc_mx = float(bc_t.get("p").split()[0]) * cscale
+            self.assertGreaterEqual(bc_mx - ts_mx, 6.5, (style_name, doc_bl, ts_mx, bc_mx))
+            assert_valid_layout_cdxml(self, res.cdxml, style=style_name, expected_tags=(MECH_TAG_NAME,))
+
+    def test_multispecies_plus_sign_visually_centered_against_real_species_boxes(self):
+        """修复 2 回归：多物种 CH3OH + Br-、OH- + CH3Br、t-Bu+ + Br- 的 '+' 号在 14.4 与 18.0->14.4 下居中偏差 <= 1.0pt。"""
+        for style_name, bl, doc_bl in (("ACS 1996", 14.4, None), ("RSC", 18.0, 14.4)):
+            cscale = (doc_bl / bl) if doc_bl else 1.0
+
+            def _u(s: str, nm: str) -> Unit:
+                dep = depict_mechanism_smiles(s, name=nm, bond_length=bl)
+                return Unit(dep.mol2d, smiles=s, source="test", query=nm)
+
+            # 1. CH3—OH + Br-
+            sc1 = MechanismScheme(stages=[MechStageSpec("s1", "species", [_u("[CH3:2][OH:1]", "CH3OH"), _u("[Br-:3]", "Br-")])])
+            r1 = ET.fromstring(extract_xml_header(plan_mechanism_layout(sc1, style=style_name, doc_bond_length=doc_bl).cdxml)[1])
+            p1_x = next(float(t.get("p").split()[0]) * cscale for t in r1.iter("t") if "".join(t.itertext()).strip() == "+")
+            f1s = list(r1.iter("fragment"))
+            o_x = next(float(n.get("p").split()[0]) * cscale for n in f1s[0].findall("n") if n.get("Element") == "8")
+            br_x = next(float(n.get("p").split()[0]) * cscale for n in f1s[1].findall("n") if n.get("Element") == "35")
+            mid1 = ((o_x + 11.38) + (br_x - 3.34)) / 2.0
+            self.assertLessEqual(abs(p1_x - mid1), 1.0, (style_name, doc_bl, "CH3OH+Br-", p1_x, mid1))
+
+            # 2. OH- + CH3—Br
+            sc2 = MechanismScheme(stages=[MechStageSpec("s2", "species", [_u("[OH-:1]", "OH-"), _u("[CH3:2][Br:3]", "CH3Br")])])
+            r2 = ET.fromstring(extract_xml_header(plan_mechanism_layout(sc2, style=style_name, doc_bond_length=doc_bl).cdxml)[1])
+            p2_x = next(float(t.get("p").split()[0]) * cscale for t in r2.iter("t") if "".join(t.itertext()).strip() == "+")
+            f2s = list(r2.iter("fragment"))
+            cm_x = next(
+                float(g.get("BoundingBox").split()[0]) * cscale
+                for g in f2s[0].findall("graphic")
+                if g.get("SymbolType") == "CircleMinus"
+            )
+            c_x = next(float(n.get("p").split()[0]) * cscale for n in f2s[1].findall("n") if n.get("Element") == "6")
+            mid2 = ((cm_x + 3.0) + (c_x - 15.84)) / 2.0
+            self.assertLessEqual(abs(p2_x - mid2), 1.0, (style_name, doc_bl, "OH-+CH3Br", p2_x, mid2))
+
+            # 3. t-Bu+ + Br-
+            sc3 = MechanismScheme(stages=[MechStageSpec("s3", "species", [_u("C[C+](C)C", "t-Bu+"), _u("[Br-]", "Br-")])])
+            r3 = ET.fromstring(extract_xml_header(plan_mechanism_layout(sc3, style=style_name, doc_bond_length=doc_bl).cdxml)[1])
+            p3_x = next(float(t.get("p").split()[0]) * cscale for t in r3.iter("t") if "".join(t.itertext()).strip() == "+")
+            f3s = list(r3.iter("fragment"))
+            tbu_right = max(float(n.get("p").split()[0]) * cscale for n in f3s[0].findall("n")) + 1.5
+            br3_x = next(float(n.get("p").split()[0]) * cscale for n in f3s[1].findall("n") if n.get("Element") == "35")
+            mid3 = (tbu_right + (br3_x - 3.34)) / 2.0
+            self.assertLessEqual(abs(p3_x - mid3), 1.0, (style_name, doc_bl, "tBu++Br-", p3_x, mid3))
+
+    def test_dipole_deltas_centered_on_atom_visual_centers_and_horizontally_aligned(self):
+        """修复 3 回归：CH3Br 与 SN2 TS 的 δ+/δ- 对齐对应原子视觉中心（偏差 <= 1.0pt）且同水平线纵坐标齐平（差值 <= 1.0pt）。"""
+        for style_name, bl, doc_bl in (("ACS 1996", 14.4, None), ("RSC", 18.0, None), ("RSC", 18.0, 14.4)):
+            cscale = (doc_bl / bl) if doc_bl else 1.0
+
+            def _u(s: str, nm: str, pb=None) -> Unit:
+                dep = depict_mechanism_smiles(s, partial_bonds=pb, name=nm, bond_length=bl)
+                return Unit(dep.mol2d, smiles=s, source="test", query=nm)
+
+            sc = MechanismScheme(
+                stages=[
+                    MechStageSpec(
+                        "s1",
+                        "species",
+                        [_u("[CH3:2][Br:3]", "CH3Br")],
+                        annotations=[
+                            MechAnnotationSpec("delta_plus", 2),
+                            MechAnnotationSpec("delta_minus", 3),
+                        ],
+                    ),
+                    MechStageSpec(
+                        "ts",
+                        "ts",
+                        [_u("[OH-:1].[CH3:2][Br:3]", "TS", [(1, 2, "forming"), (2, 3, "breaking")])],
+                        bracket_charge="-",
+                        annotations=[
+                            MechAnnotationSpec("delta_minus", 1),
+                            MechAnnotationSpec("delta_plus", 2),
+                            MechAnnotationSpec("delta_minus", 3),
+                        ],
+                    ),
+                ],
+                arrows=[MechArrowSpec("s1", "ts")],
+            )
+            res = plan_mechanism_layout(sc, style=style_name, doc_bond_length=doc_bl, native_labels=True)
+            root = ET.fromstring(extract_xml_header(res.cdxml)[1])
+            frags = list(root.iter("fragment"))
+            f_ch3br, f_ts = frags[0], frags[1]
+
+            # CH3Br 实测视觉中心：H3C = ax + (-15.84+2.78)/2 = ax - 6.53, Br = ax + (-3.34+6.66)/2 = ax + 1.66
+            c1_x = next(float(n.get("p").split()[0]) * cscale for n in f_ch3br.findall("n") if n.get("Element") == "6")
+            br1_x = next(float(n.get("p").split()[0]) * cscale for n in f_ch3br.findall("n") if n.get("Element") == "35")
+            h3c_cx = c1_x - 6.53
+            br1_cx = br1_x + 1.66
+
+            # TS 实测视觉中心：HO = ax + 3.88, CH3 = ax + 5.69, Br = ax + 1.66
+            o2_x = next(float(n.get("p").split()[0]) * cscale for n in f_ts.findall("n") if n.get("Element") == "8")
+            c2_x = next(float(n.get("p").split()[0]) * cscale for n in f_ts.findall("n") if n.get("Element") == "6")
+            br2_x = next(float(n.get("p").split()[0]) * cscale for n in f_ts.findall("n") if n.get("Element") == "35")
+            ho_cx = o2_x + 3.88
+            ch3_cx = c2_x + 5.69
+            br2_cx = br2_x + 1.66
+
+            deltas = [
+                (
+                    float(t.get("p").split()[0]) * cscale,
+                    float(t.get("p").split()[1]) * cscale,
+                    next(ot.get("Value") for ot in t.findall("objecttag") if ot.get("Name") == MECH_TAG_NAME),
+                )
+                for t in root.iter("t")
+                if any(
+                    ot.get("Name") == MECH_TAG_NAME and (ot.get("Value") or "").startswith("delta:")
+                    for ot in t.findall("objecttag")
+                )
+            ]
+            self.assertEqual(len(deltas), 5)
+            d_s1 = sorted(deltas[:2], key=lambda item: item[0])
+            d_ts = sorted(deltas[2:], key=lambda item: item[0])
+
+            # 1. CH3Br: 水平居中偏差 <= 1.0pt 且纵坐标齐平 <= 1.0pt
+            self.assertLessEqual(abs(d_s1[0][0] - h3c_cx), 1.0, (style_name, doc_bl, d_s1[0], h3c_cx))
+            self.assertLessEqual(abs(d_s1[1][0] - br1_cx), 1.0, (style_name, doc_bl, d_s1[1], br1_cx))
+            self.assertLessEqual(abs(d_s1[0][1] - d_s1[1][1]), 1.0, (style_name, doc_bl, d_s1))
+
+            # 2. SN2 TS: HO/CH3/Br 水平居中偏差 <= 1.0pt 且三者纵坐标齐平 <= 1.0pt
+            self.assertLessEqual(abs(d_ts[0][0] - ho_cx), 1.0, (style_name, doc_bl, d_ts[0], ho_cx))
+            self.assertLessEqual(abs(d_ts[1][0] - ch3_cx), 1.0, (style_name, doc_bl, d_ts[1], ch3_cx))
+            self.assertLessEqual(abs(d_ts[2][0] - br2_cx), 1.0, (style_name, doc_bl, d_ts[2], br2_cx))
+            ts_ys = [item[1] for item in d_ts]
+            self.assertLessEqual(max(ts_ys) - min(ts_ys), 1.0, (style_name, doc_bl, d_ts))
+            assert_valid_layout_cdxml(self, res.cdxml, style=style_name, expected_tags=(MECH_TAG_NAME,))
+
+    def test_append_ir_block_and_draw_mechanism_cross_group_self_healing(self):
+        """修复 4 回归：append_ir_block_to_cdxml 严格隔离旧组，且 DrawSession.draw_mechanism 检测到 COM 串组/散落时自动原子自愈。"""
+        from chemchat.driver.port import InsertResult
+        from chemchat.driver.session import DrawSession
+        from chemchat.memory import append_ir_block_to_cdxml
+        from chemchat.style_apply import element_bbox
+
+        # 构造 Panel 1（SN2）、Panel 2（CH3• -> Acetate 共振）、Panel 3（含 '+' 的 SN1 物种阶段）
+        p1_sc = _sn2_scheme()
+        p2_sc = MechanismScheme(
+            stages=[
+                MechStageSpec("rad", "species", [_mech_unit("[CH3]", "CH3")], label="CH3•"),
+                MechStageSpec(
+                    "res",
+                    "resonance",
+                    [_mech_unit("CC(=O)[O-]", ""), _mech_unit("CC([O-])=O", "")],
+                    label="Acetate",
+                    bracket_charge="-",
+                ),
+            ],
+            arrows=[MechArrowSpec("rad", "res")],
+        )
+        p3_sc = MechanismScheme(
+            stages=[
+                MechStageSpec("s1", "species", [_mech_unit("CC(C)(C)Br", "t-BuBr")], label="SM"),
+                MechStageSpec("int1", "species", [_mech_unit("C[C+](C)C", "t-Bu+"), _mech_unit("[Br-]", "Br-")], label="INT-1"),
+            ],
+            arrows=[MechArrowSpec("s1", "int1")],
+        )
+
+        # 1. 直接验证 append_ir_block_to_cdxml（跨 BondLength 18.0 -> 14.4 + 旧组字节级零污染）
+        doc_p1 = plan_mechanism_layout(p1_sc, style="ACS 1996").cdxml
+        p2_rsc = plan_mechanism_layout(p2_sc, style="RSC", doc_bond_length=14.4).cdxml
+        app2 = append_ir_block_to_cdxml(doc_p1, p2_rsc, target_top=180.0, target_cx=270.0)
+        self.assertTrue(app2.appended)
+        r_doc2 = ET.fromstring(extract_xml_header(app2.cdxml)[1])
+        top_g2 = [c for c in r_doc2.find("page") if c.tag == "group"]
+        self.assertEqual(len(top_g2), 2)
+        orig_g1 = [c for c in ET.fromstring(extract_xml_header(doc_p1)[1]).find("page") if c.tag == "group"][0]
+        self.assertEqual(ET.tostring(top_g2[0], encoding="unicode"), ET.tostring(orig_g1, encoding="unicode"))
+        self.assertIsNotNone(element_bbox(top_g2[1]))
+
+        # 2. 用带串组/散落故障注入的 FakePort 测试 DrawSession.draw_mechanism 自动自愈
+        for mode in ("suck_plus_into_panel2", "loose_plus_on_page"):
+            app = FakeApp(preload_cdxml=app2.cdxml, page=(540.0, 719.75))
+            base_port = make_fake_port(app)
+            restore_calls: list[str] = []
+
+            class _CorruptingPort:
+                def __init__(self, inner, corrupt_mode: str):
+                    self._inner = inner
+                    self._mode = corrupt_mode
+                    self._corrupted = False
+
+                def __getattr__(self, name):
+                    return getattr(self._inner, name)
+
+                def insert(self, payload: str, mime: str) -> InsertResult:
+                    return self._inner.insert(payload, mime)
+
+                def export_cdxml(self) -> str:
+                    xml = self._inner.export_cdxml()
+                    # 在第 3 个面板刚插入后的首次 export 中模拟 ChemDraw 串组/游离 '+' 异常
+                    root = ET.fromstring(extract_xml_header(xml)[1])
+                    page = root.find("page")
+                    top_gs = [c for c in page if c.tag == "group"]
+                    if not self._corrupted and len(top_gs) == 3:
+                        self._corrupted = True
+                        plus_el = next(
+                            (t for t in top_gs[2].findall("t") if "".join(t.itertext()).strip() == "+"),
+                            None,
+                        )
+                        if plus_el is not None:
+                            top_gs[2].remove(plus_el)
+                            if self._mode == "suck_plus_into_panel2":
+                                top_gs[1].append(plus_el)
+                            else:
+                                page.append(plus_el)
+                        return ET.tostring(root, encoding="unicode")
+                    return xml
+
+                def restore_snapshot(self, snapshot: str) -> None:
+                    restore_calls.append(snapshot)
+                    return self._inner.restore_snapshot(snapshot)
+
+            corrupt_port = _CorruptingPort(base_port, mode)
+            session = DrawSession(corrupt_port)
+            before_g1_xml = ET.tostring(app.docs[0].groups[0].el, encoding="unicode")
+            before_g2_xml = ET.tostring(app.docs[0].groups[1].el, encoding="unicode")
+            before_g2_t_cnt = sum(1 for _ in app.docs[0].groups[1].el.iter("t"))
+
+            rep = session.draw_mechanism(p3_sc, RenderOptions(style="ACS 1996"), ir_uid="ir-3")
+            self.assertEqual(len(restore_calls), 1, f"{mode}: expected 1 self-heal restore_snapshot")
+            self.assertTrue(all(c["status"] == "ok" for c in rep.checks), (mode, rep.checks))
+
+            final_xml = app.docs[0]._export()
+            final_root = ET.fromstring(extract_xml_header(final_xml)[1])
+            final_page = final_root.find("page")
+            final_groups = [c for c in final_page if c.tag == "group"]
+            loose_els = [c for c in final_page if c.tag in ("t", "fragment", "graphic", "arrow", "curve")]
+
+            # 恢复为 3 个独立完整 <group>、页面级游离元素 = 0、Panel 1 & 2 零污染、Panel 3 保留 '+' 与 3 个 fragment
+            self.assertEqual(len(final_groups), 3, mode)
+            self.assertEqual(loose_els, [], mode)
+            self.assertEqual(ET.tostring(final_groups[0], encoding="unicode"), before_g1_xml, mode)
+            self.assertEqual(ET.tostring(final_groups[1], encoding="unicode"), before_g2_xml, mode)
+            self.assertEqual(sum(1 for _ in final_groups[1].iter("t")), before_g2_t_cnt, mode)
+            p3_plus = [t for t in final_groups[2].findall("t") if "".join(t.itertext()).strip() == "+"]
+            self.assertEqual(len(p3_plus), 1, mode)
+            self.assertEqual(len(list(final_groups[2].iter("fragment"))), 3, mode)
+            assert_valid_layout_cdxml(self, final_xml, style="ACS 1996", expected_tags=(MECH_TAG_NAME,))
 
 
 if __name__ == "__main__":

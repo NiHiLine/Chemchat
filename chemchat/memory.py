@@ -320,6 +320,18 @@ class IRReplaceResult:
     warnings: list[str] = field(default_factory=list)
 
 
+@dataclass
+class IRAppendResult:
+    """CDXML 文档内原子化追加独立 IR 图块的结果。"""
+
+    appended: bool
+    cdxml: str
+    new_group_ids: list[str] = field(default_factory=list)
+    new_fragment_ids: list[str] = field(default_factory=list)
+    new_bbox: tuple[float, float, float, float] | None = None
+    warnings: list[str] = field(default_factory=list)
+
+
 # ------------------------------------------------------------ 本地离线缩写解析与 SMILES 拼接
 
 def _looks_like_smiles(text: str) -> bool:
@@ -1939,6 +1951,159 @@ def replace_ir_block_in_cdxml(
         replaced=True,
         cdxml=out_cdxml,
         matched_by=matched_by,
+        new_group_ids=new_group_ids,
+        new_fragment_ids=new_frag_ids,
+        new_bbox=bb_tuple,
+    )
+
+
+def append_ir_block_to_cdxml(
+    doc_cdxml: str,
+    new_block_cdxml: str,
+    *,
+    target_top: float,
+    target_cx: float,
+    margin: float = 36.0,
+    page_w: float = 540.0,
+    page_h: float = 719.75,
+) -> IRAppendResult:
+    """将新 IR 图块原子化追加为现有 CDXML `<page>` 的独立顶层 `<group>`（零修改已有面板）。"""
+    import math
+
+    header, doc_body = extract_xml_header(doc_cdxml or "")
+    _, new_body = extract_xml_header(new_block_cdxml or "")
+    if not doc_body.strip() or not new_body.strip():
+        return IRAppendResult(appended=False, cdxml=doc_cdxml, warnings=["空文档无法追加图块。"])
+    try:
+        doc_root = ET.fromstring(doc_body)
+        new_root = ET.fromstring(new_body)
+    except ET.ParseError as e:
+        return IRAppendResult(appended=False, cdxml=doc_cdxml, warnings=[f"CDXML 解析失败：{e}"])
+
+    doc_page = doc_root.find("page")
+    new_page = new_root.find("page")
+    if doc_page is None or new_page is None:
+        return IRAppendResult(appended=False, cdxml=doc_cdxml, warnings=["缺少 <page> 节点。"])
+
+    drawable_tags = ("group", "fragment", "t", "arrow", "graphic", "curve")
+    new_children = [copy.deepcopy(c) for c in new_page if c.tag in drawable_tags]
+    if not new_children:
+        return IRAppendResult(appended=False, cdxml=doc_cdxml, warnings=["新 IR 未生成可追加图块。"])
+
+    new_bbox: Rect | None = None
+    for ch in new_children:
+        bb = element_bbox(ch)
+        if bb is not None:
+            new_bbox = bb if new_bbox is None else new_bbox.union(bb)
+
+    doc_bl = _parse_pos_float(doc_root.get("BondLength"))
+    new_bl = _parse_pos_float(new_root.get("BondLength"))
+    if (
+        doc_bl is not None
+        and new_bl is not None
+        and new_bbox is not None
+        and abs(doc_bl / new_bl - 1.0) > 1e-3
+    ):
+        scale = doc_bl / new_bl
+        if 0.25 <= scale <= 4.0:
+            scx, scy = new_bbox.cx, new_bbox.cy
+            for ch in new_children:
+                _scale_element(ch, scx, scy, scale)
+            new_bbox = None
+            for ch in new_children:
+                bb = element_bbox(ch)
+                if bb is not None:
+                    new_bbox = bb if new_bbox is None else new_bbox.union(bb)
+
+    if new_bbox is not None:
+        from .mechanism import snap_origin_y_away_from_page_break
+
+        eff_cx = float(target_cx)
+        if new_bbox.width <= page_w - 2.0 * margin and eff_cx + new_bbox.width / 2.0 > page_w - margin:
+            eff_cx = page_w / 2.0
+        dx = eff_cx - new_bbox.cx
+        if new_bbox.left + dx < margin:
+            dx = margin - new_bbox.left
+        eff_top = snap_origin_y_away_from_page_break(float(target_top), new_bbox.height, page_h, margin)
+        dy = eff_top - new_bbox.top
+        if abs(dx) > 1e-6 or abs(dy) > 1e-6:
+            for ch in new_children:
+                _shift_element(ch, dx, dy)
+            new_bbox = new_bbox.moved(dx, dy)
+
+    next_id_box = [max_numeric_id(doc_root) + 1]
+    font_map: dict[str, str] = {}
+    new_ft = new_root.find("fonttable")
+    if new_ft is not None:
+        for f in new_ft.findall("font"):
+            old_fid = f.get("id")
+            fname = f.get("name") or "Arial"
+            if old_fid:
+                font_map[old_fid] = _ensure_font_in_table(doc_root, fname, next_id_box)
+    if font_map:
+        for ch in new_children:
+            for s in ch.iter("s"):
+                of = s.get("font")
+                if of in font_map:
+                    s.set("font", font_map[of])
+
+    id_map: dict[str, str] = {}
+    for ch in new_children:
+        for el in ch.iter():
+            old_eid = el.get("id")
+            if old_eid:
+                new_eid = str(next_id_box[0])
+                next_id_box[0] += 1
+                id_map[old_eid] = new_eid
+                el.set("id", new_eid)
+
+    for ch in new_children:
+        for el in ch.iter():
+            if el.tag == "b":
+                for ep in ("B", "E"):
+                    ev = el.get(ep)
+                    if ev in id_map:
+                        el.set(ep, id_map[ev])
+            elif el.tag == "graphic":
+                sup = el.get("SupersededBy")
+                if sup in id_map:
+                    el.set("SupersededBy", id_map[sup])
+            elif el.tag == "represent":
+                obj = el.get("object")
+                if obj in id_map:
+                    el.set("object", id_map[obj])
+
+    for new_el in new_children:
+        doc_page.append(new_el)
+
+    if new_bbox is not None and page_w > 1.0 and page_h > 1.0:
+        pbb = parse_floats(doc_page.get("BoundingBox"), 4)
+        cur_pw = pbb[2] if pbb else page_w
+        cur_ph = pbb[3] if pbb else page_h
+        need_w = max(cur_pw, new_bbox.right + margin)
+        need_h = max(cur_ph, new_bbox.bottom + margin)
+        wp = max(int(doc_page.get("WidthPages") or "1"), int(math.ceil(need_w / page_w)))
+        hp = max(int(doc_page.get("HeightPages") or "1"), int(math.ceil(need_h / page_h)))
+        doc_page.set("WidthPages", str(wp))
+        doc_page.set("HeightPages", str(hp))
+        doc_page.set("BoundingBox", f"0 0 {_fmt(wp * page_w)} {_fmt(hp * page_h)}")
+
+    new_group_ids = [str(el.get("id")) for el in new_children if el.tag == "group" and el.get("id")]
+    new_frag_ids: list[str] = []
+    for el in new_children:
+        for frag in top_fragments(el) if el.tag != "fragment" else [el]:
+            if frag.get("id"):
+                new_frag_ids.append(str(frag.get("id")))
+
+    bb_tuple = (
+        (round(new_bbox.left, 2), round(new_bbox.top, 2), round(new_bbox.right, 2), round(new_bbox.bottom, 2))
+        if new_bbox is not None
+        else None
+    )
+    out_cdxml = serialize_cdxml(doc_root, header=header, ensure_header=True)
+    return IRAppendResult(
+        appended=True,
+        cdxml=out_cdxml,
         new_group_ids=new_group_ids,
         new_fragment_ids=new_frag_ids,
         new_bbox=bb_tuple,
