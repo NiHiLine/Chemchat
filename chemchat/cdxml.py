@@ -19,11 +19,24 @@ from .richtext import Run, rich_runs, runs_to_cdxml
 from .styles import DEFAULT_STYLE, StylePreset, get_style
 from .tidy import text_width
 
-__all__ = ["FONT_ID", "GREEK_FONT_ID", "GREEK_FONT_NAME", "Atom2D", "Bond2D", "Mol2D", "write_cdxml", "build_cdxml"]
+__all__ = [
+    "FONT_ID",
+    "GREEK_FONT_ID",
+    "GREEK_FONT_NAME",
+    "CJK_FONT_ID",
+    "CJK_FONT_NAME",
+    "Atom2D",
+    "Bond2D",
+    "Mol2D",
+    "write_cdxml",
+    "build_cdxml",
+]
 
 FONT_ID = 3          # 对应 fonttable 里的主正文字体（默认 Arial）
 GREEK_FONT_ID = 4    # 对应 fonttable 里的衬线希腊字体（用于斜体 ν 呈现弧形右笔）
 GREEK_FONT_NAME = "Times New Roman"
+CJK_FONT_ID = 5      # 对应 fonttable 里的无衬线中文字体（避免宋体伪粗体粘连糊字）
+CJK_FONT_NAME = "Microsoft YaHei"
 
 
 def _fmt(v: float) -> str:
@@ -174,6 +187,12 @@ def write_cdxml(layout: Layout, native_labels: bool = True, style: str | StylePr
             grp.append(_text_el(next(ids), c.cx, c.formula_y, m.formula, fs - 1, face=96))
         grp.append("</group>")
         body.append("".join(grp))
+    body_str = "\n".join(body)
+    cjk_font_xml = (
+        f'<font id="{CJK_FONT_ID}" charset="gb2312" name="{CJK_FONT_NAME}"/>'
+        if (f'font="{CJK_FONT_ID}"' in body_str or any("\u4e00" <= ch <= "\u9fff" for ch in body_str))
+        else ""
+    )
     pw, ph = _fmt(layout.width), _fmt(layout.height)
     head = ('<?xml version="1.0" encoding="UTF-8" ?>\n'
             '<!DOCTYPE CDXML SYSTEM "http://www.cambridgesoft.com/xml/cdxml.dtd" >\n'
@@ -182,10 +201,10 @@ def write_cdxml(layout: Layout, native_labels: bool = True, style: str | StylePr
             f'HashSpacing="{preset.hash_spacing}" LabelFont="{FONT_ID}" LabelSize="{preset.label_size}" LabelFace="96" '
             f'CaptionFont="{FONT_ID}" CaptionSize="{preset.caption_size}">\n'
             f'<fonttable><font id="{FONT_ID}" charset="iso-8859-1" name="{preset.font_name}"/>'
-            f'<font id="{GREEK_FONT_ID}" charset="iso-8859-1" name="{GREEK_FONT_NAME}"/></fonttable>\n'
+            f'<font id="{GREEK_FONT_ID}" charset="iso-8859-1" name="{GREEK_FONT_NAME}"/>{cjk_font_xml}</fonttable>\n'
             f'<page id="{next(ids)}" BoundingBox="0 0 {pw} {ph}" HeightPages="{layout.hp}" '
             f'WidthPages="{layout.wp}" DrawingSpace="poster">\n')
-    return head + "\n".join(body) + "\n</page>\n</CDXML>\n"
+    return head + body_str + "\n</page>\n</CDXML>\n"
 
 
 def build_cdxml(mols: list[Mol2D], native_labels: bool = True, style: str | StylePreset | None = None, **layout_kwargs) -> tuple[str, dict]:

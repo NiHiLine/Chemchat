@@ -20,11 +20,14 @@ import xml.etree.ElementTree as ET
 from .ir import (
     CatalyticCycleIR,
     CycleBranchIR,
+    CycleBridgeIR,
     CycleEdgeIR,
     CycleNodeIR,
+    CycleSubLoopIR,
     MechArrowIR,
     MechanismIR,
     MechStageIR,
+    OffCycleBranchIR,
     ReactionPathwayIR,
     ReactionStepIR,
     SpeciesIR,
@@ -583,16 +586,22 @@ _NEW_DRAW_OVERRIDE_RE = re.compile(
     r"(?:新画一个|另画一个|再画一个全新的|重新画一个全新的|draw\s+a\s+new|new\s+reaction|new\s+cycle)",
     re.IGNORECASE,
 )
+_FRESH_DRAW_START_RE = re.compile(
+    r"^\s*(?:请|帮我|麻烦)?\s*(?:画一个|绘制一个|做一个|画一张|绘制一张|画一套|绘制一套|画个|绘制个|"
+    r"draw\s+an?\b|plot\s+an?\b|sketch\s+an?\b|create\s+an?\b|generate\s+an?\b)",
+    re.IGNORECASE,
+)
 _ANAPHORIC_CUE_RE = re.compile(
     r"(?:刚才|刚刚|上一步|上一张|上一个|上面那个|原来|那张|这张|那个反应|这个反应|该反应|那个循环|这个循环|该循环|"
-    r"previous|last\s+reaction|last\s+cycle)",
+    r"\bprevious\b|\blast\s+(?:reaction|cycle|scheme|mechanism|one|diagram|figure|plot|drawing)\b)",
     re.IGNORECASE,
 )
 _STEP_CUE_RE = re.compile(r"(?:第\s*[一二三四五六七八九十\d]+\s*步|\bstep\s*\d+\b)", re.IGNORECASE)
 _CYCLE_EDIT_CUE_RE = re.compile(
     r"(?:改[成为]?逆时针|改[成为]?顺时针|换[成为]?逆时针|换[成为]?顺时针|"
     r"逆时针|顺时针|counterclockwise|clockwise|\bccw\b|\bcw\b|"
-    r"循环里|循环中|这个循环|那个循环)",
+    r"循环里|循环中|这个循环|那个循环|双循环|左环|右环|子环|桥接|失活|静息态|副平衡|"
+    r"off[-_\s]?cycle|dual[-_\s]?cycle|bridge|photoredox)",
     re.IGNORECASE,
 )
 _MECH_EDIT_CUE_RE = re.compile(
@@ -626,7 +635,7 @@ def detect_revision_intent(raw_text: str, memory: "SessionMemory | None" = None)
         return False
     if _IR_UID_RE.search(s):
         return True
-    if _NEW_DRAW_OVERRIDE_RE.search(s) and not _ANAPHORIC_CUE_RE.search(s):
+    if (_NEW_DRAW_OVERRIDE_RE.search(s) or _FRESH_DRAW_START_RE.search(s)) and not _ANAPHORIC_CUE_RE.search(s):
         return False
     if _STEP_CUE_RE.search(s) or _ANAPHORIC_CUE_RE.search(s):
         return True
@@ -995,11 +1004,36 @@ def _compact_ir_json_for_budget(snap: IRSnapshot, avail: int) -> str:
                 for sp in st.get(key) or []:
                     if isinstance(sp, dict) and len(str(sp.get("smiles") or "")) > 24:
                         sp.pop("smiles", None)
-    elif snap.kind == "cycle" and isinstance(d.get("nodes"), list):
-        for nd in d["nodes"]:
-            sp = nd.get("species")
-            if isinstance(sp, dict) and len(str(sp.get("smiles") or "")) > 24:
-                sp.pop("smiles", None)
+    elif snap.kind == "cycle":
+        def _trim_cycle_nodes(node_list: list | None) -> None:
+            for nd in node_list or []:
+                if isinstance(nd, dict):
+                    sp = nd.get("species")
+                    if isinstance(sp, dict) and len(str(sp.get("smiles") or "")) > 24:
+                        sp.pop("smiles", None)
+
+        def _trim_off_cycle(oc_list: list | None) -> None:
+            for oc in oc_list or []:
+                if isinstance(oc, dict):
+                    for sp in oc.get("species") or []:
+                        if isinstance(sp, dict) and len(str(sp.get("smiles") or "")) > 24:
+                            sp.pop("smiles", None)
+
+        if isinstance(d.get("nodes"), list):
+            _trim_cycle_nodes(d["nodes"])
+        if isinstance(d.get("off_cycle"), list):
+            _trim_off_cycle(d["off_cycle"])
+        if isinstance(d.get("cycles"), list):
+            for sub in d["cycles"]:
+                if isinstance(sub, dict):
+                    _trim_cycle_nodes(sub.get("nodes"))
+                    _trim_off_cycle(sub.get("off_cycle"))
+        if isinstance(d.get("bridges"), list):
+            for br in d["bridges"]:
+                if isinstance(br, dict):
+                    for sp in br.get("species") or []:
+                        if isinstance(sp, dict) and len(str(sp.get("smiles") or "")) > 24:
+                            sp.pop("smiles", None)
     elif snap.kind == "mechanism" and isinstance(d.get("stages"), list):
         for st in d["stages"]:
             for sp in st.get("species") or []:
@@ -1022,6 +1056,51 @@ _TEMP_TOKEN_RE = re.compile(r"(?:^\s*(?:rt|r\.t\.|room\s*temp(?:erature)?|常温
 _HEAT_TOKEN_RE = re.compile(r"(?:加热|回流|reflux|heat(?:ing)?|[Δ△]|°\s*C)", re.IGNORECASE)
 _AMBIENT_TEMP_RE = re.compile(r"^(?:rt|r\.t\.|room\s*temp(?:erature)?|常温|室温)$", re.IGNORECASE)
 _METALS_IN_NAME_RE = re.compile(r"\b(?:Pd|Ni|Cu|Rh|Ru|Ir|Pt|Au|Fe|Co|Mn|Ti|Zr|Cr|Mo|W|Zn)\b")
+_CYCLE_CORE_METALS_RE = re.compile(
+    r"(?<![A-Za-z])(Sc|Ti|Cr|Mn|Fe|Co|Ni|Cu|Zn|Zr|Nb|Mo|Tc|Ru|Rh|Pd|Ag|Cd|La|Hf|Ta|Re|Os|Ir|Pt|Au|Hg)(?![a-z])"
+)
+_GROUP_EXCHANGE_CUE_RE = re.compile(
+    r"(?:transmetal|sonogashira|suzuki|stille|negishi|hama|金属转移|基团交换|group[\s_-]?exchange)",
+    re.IGNORECASE,
+)
+_METAL_SWAP_CUE_RE = re.compile(
+    r"(?:换成|替换[成为]?|\b(?:replace|swap|switch)\b)",
+    re.IGNORECASE,
+)
+
+
+def _extract_cycle_metals(ir: CatalyticCycleIR) -> set[str]:
+    """提取催化循环（节点与中心标签）中的核心过渡金属集合，用于防跨体系记忆串台。"""
+    texts: list[str] = [ir.title, ir.center_label, ir.center_sublabel]
+    if ir.is_dual:
+        for sub in ir.cycles:
+            texts.extend([sub.center_label, sub.center_sublabel])
+            for nd in sub.nodes:
+                texts.extend([nd.species.name, nd.label, nd.sublabel])
+    else:
+        for nd in ir.nodes:
+            texts.extend([nd.species.name, nd.label, nd.sublabel])
+    metals: set[str] = set()
+    for t in texts:
+        if t:
+            metals.update(_CYCLE_CORE_METALS_RE.findall(t))
+    return metals
+
+
+def _is_set_bridge(br: CycleBridgeIR) -> bool:
+    if br.coupling_mode == "electron_transfer":
+        return True
+    return bool(re.search(r"\bSET\b|单电子|电子转移|e-", br.label or "", re.IGNORECASE))
+
+
+def _is_group_exchange_cycle(ir: CatalyticCycleIR, raw_request: str = "") -> bool:
+    if raw_request and _GROUP_EXCHANGE_CUE_RE.search(raw_request):
+        return True
+    texts = [ir.title, ir.center_label, ir.center_sublabel]
+    for sub in ir.cycles:
+        texts.extend([sub.center_label, sub.center_sublabel])
+        texts.extend(ed.label for ed in sub.edges)
+    return any(_GROUP_EXCHANGE_CUE_RE.search(t) for t in texts if t)
 
 
 def _species_match_keys(sp: SpeciesIR) -> list[str]:
@@ -1218,12 +1297,127 @@ def _expand_branch_species(br: CycleBranchIR, memory: SessionMemory | None) -> C
     )
 
 
+def _expand_off_cycle_branch(oc: OffCycleBranchIR, memory: SessionMemory | None) -> OffCycleBranchIR:
+    return OffCycleBranchIR(
+        node_index=oc.node_index,
+        species=[expand_species_with_aliases(sp, memory) for sp in oc.species],
+        label=oc.label,
+        sublabel=oc.sublabel,
+        arrow_type=oc.arrow_type,
+        reagents=list(oc.reagents),
+        kind=oc.kind,
+        side=oc.side,
+    )
+
+
+def _expand_bridge_species(br: CycleBridgeIR, memory: SessionMemory | None) -> CycleBridgeIR:
+    return CycleBridgeIR(
+        kind=br.kind,
+        from_cycle=br.from_cycle,
+        from_node=br.from_node,
+        from_edge=br.from_edge,
+        to_cycle=br.to_cycle,
+        to_node=br.to_node,
+        to_edge=br.to_edge,
+        label=br.label,
+        reagents=list(br.reagents),
+        arrow_type=br.arrow_type,
+        species=[expand_species_with_aliases(sp, memory) for sp in br.species],
+        coupling_mode=br.coupling_mode,
+    )
+
+
+def _backfill_cycle_loop_parts(
+    new_nodes: list[CycleNodeIR],
+    new_edges: list[CycleEdgeIR],
+    new_off_cycle: list[OffCycleBranchIR],
+    base_nodes: list[CycleNodeIR] | None,
+    base_edges: list[CycleEdgeIR] | None,
+    base_off_cycle: list[OffCycleBranchIR] | None,
+    memory: SessionMemory | None,
+    raw_request: str,
+) -> tuple[list[CycleNodeIR], list[CycleEdgeIR], list[OffCycleBranchIR]]:
+    req = raw_request or ""
+    if base_nodes is not None and len(new_nodes) == len(base_nodes):
+        out_nodes: list[CycleNodeIR] = []
+        for nd, bnd in zip(new_nodes, base_nodes):
+            sp = SpeciesIR(
+                name=nd.species.name,
+                smiles=nd.species.smiles,
+                label=nd.species.label,
+                sublabel=nd.species.sublabel,
+                placeholder=nd.species.placeholder,
+            )
+            same_name = sp.name.strip().lower() == bnd.species.name.strip().lower()
+            if same_name and not sp.smiles and bnd.species.smiles and not sp.placeholder:
+                sp.smiles = bnd.species.smiles
+            sp = expand_species_with_aliases(sp, memory)
+            outer_lbl = nd.label or bnd.label
+            old_metals = set(_METALS_IN_NAME_RE.findall(bnd.species.name))
+            new_metals = set(_METALS_IN_NAME_RE.findall(sp.name))
+            metal_changed = bool(old_metals and new_metals and old_metals != new_metals)
+            outer_sub = nd.sublabel
+            if not outer_sub and bnd.sublabel and not metal_changed:
+                outer_sub = bnd.sublabel
+            out_nodes.append(CycleNodeIR(species=sp, label=outer_lbl, sublabel=outer_sub))
+    else:
+        out_nodes = [
+            CycleNodeIR(
+                species=expand_species_with_aliases(nd.species, memory),
+                label=nd.label,
+                sublabel=nd.sublabel,
+            )
+            for nd in new_nodes
+        ]
+
+    if base_edges is not None and len(new_edges) == len(base_edges):
+        out_edges: list[CycleEdgeIR] = []
+        for ed, bed in zip(new_edges, base_edges):
+            entering = [_expand_branch_species(b, memory) for b in ed.entering] or copy.deepcopy(bed.entering)
+            leaving = [_expand_branch_species(b, memory) for b in ed.leaving] or copy.deepcopy(bed.leaving)
+            arrow_t = (
+                bed.arrow_type
+                if (ed.arrow_type == "single" and bed.arrow_type != "single" and not _ARROW_CUE_RE.search(req))
+                else ed.arrow_type
+            )
+            out_edges.append(
+                CycleEdgeIR(
+                    label=ed.label or bed.label,
+                    reagents=list(ed.reagents) if ed.reagents else list(bed.reagents),
+                    arrow_type=arrow_t,
+                    entering=entering,
+                    leaving=leaving,
+                )
+            )
+    else:
+        out_edges = [
+            CycleEdgeIR(
+                label=ed.label,
+                reagents=list(ed.reagents),
+                arrow_type=ed.arrow_type,
+                entering=[_expand_branch_species(b, memory) for b in ed.entering],
+                leaving=[_expand_branch_species(b, memory) for b in ed.leaving],
+            )
+            for ed in new_edges
+        ]
+
+    drop_off = bool(re.search(r"(?:去掉|删除|移除).*(?:失活|静息态|副平衡|off[-_\s]?cycle)", req, re.IGNORECASE))
+    if new_off_cycle:
+        out_off = [_expand_off_cycle_branch(oc, memory) for oc in new_off_cycle]
+    elif base_off_cycle and not drop_off and len(out_nodes) == len(base_nodes or []):
+        out_off = [_expand_off_cycle_branch(copy.deepcopy(oc), memory) for oc in base_off_cycle]
+    else:
+        out_off = []
+
+    return out_nodes, out_edges, out_off
+
+
 def backfill_cycle_plan(
     plan: dict,
     memory: SessionMemory | None,
     raw_request: str = "",
 ) -> tuple[dict, IRSnapshot | None]:
-    """基于最近催化循环 IR 快照与会话缩写，补全增量编辑返回的催化循环参数。"""
+    """基于最近催化循环 IR 快照与会话缩写，补全增量编辑返回的单/双催化循环参数。"""
     if not isinstance(plan, dict):
         return plan, None
     out = copy.deepcopy(plan)
@@ -1247,61 +1441,91 @@ def backfill_cycle_plan(
 
     if target_snap is not None:
         base_ir = CatalyticCycleIR.from_dict(target_snap.ir_dict)
+        if not explicit_uid:
+            new_metals = _extract_cycle_metals(new_ir)
+            base_metals = _extract_cycle_metals(base_ir)
+            if new_metals and base_metals and new_metals.isdisjoint(base_metals):
+                # 仅当用户明确要求将原金属替换/切换为新金属（且提及原金属或处于单环替换语境）时允许回填；
+                # 跨体系双循环（如 Ir/Ni -> Pd/Cu）或非替换语句直接放弃回填，严防记忆串台。
+                req_text = raw_request or ""
+                is_explicit_metal_swap = bool(
+                    _METAL_SWAP_CUE_RE.search(req_text)
+                    and any(m in req_text for m in base_metals)
+                )
+                if not is_explicit_metal_swap:
+                    target_snap = None
+
+    if target_snap is not None:
+        base_ir = CatalyticCycleIR.from_dict(target_snap.ir_dict)
         if not new_ir.title and base_ir.title:
             new_ir.title = base_ir.title
         if not new_ir.center_label and base_ir.center_label:
             new_ir.center_label = base_ir.center_label
+        if not new_ir.center_sublabel and base_ir.center_sublabel:
+            new_ir.center_sublabel = base_ir.center_sublabel
         if not new_ir.style and base_ir.style:
             new_ir.style = base_ir.style
 
-        if len(new_ir.nodes) == len(base_ir.nodes):
-            new_nodes: list[CycleNodeIR] = []
-            for nd, bnd in zip(new_ir.nodes, base_ir.nodes):
-                sp = SpeciesIR(
-                    name=nd.species.name,
-                    smiles=nd.species.smiles,
-                    label=nd.species.label,
-                    sublabel=nd.species.sublabel,
-                    placeholder=nd.species.placeholder,
+        if new_ir.is_dual:
+            base_loops = base_ir.cycles if base_ir.is_dual else []
+            new_cycles: list[CycleSubLoopIR] = []
+            for idx, sub in enumerate(new_ir.cycles):
+                bsub = base_loops[idx] if idx < len(base_loops) else None
+                nn, ne, noc = _backfill_cycle_loop_parts(
+                    sub.nodes,
+                    sub.edges,
+                    sub.off_cycle,
+                    bsub.nodes if bsub is not None else None,
+                    bsub.edges if bsub is not None else None,
+                    bsub.off_cycle if bsub is not None else None,
+                    memory,
+                    raw_request,
                 )
-                same_name = sp.name.strip().lower() == bnd.species.name.strip().lower()
-                if same_name and not sp.smiles and bnd.species.smiles and not sp.placeholder:
-                    sp.smiles = bnd.species.smiles
-                sp = expand_species_with_aliases(sp, memory)
-                outer_lbl = nd.label or bnd.label
-                old_metals = set(_METALS_IN_NAME_RE.findall(bnd.species.name))
-                new_metals = set(_METALS_IN_NAME_RE.findall(sp.name))
-                metal_changed = bool(old_metals and new_metals and old_metals != new_metals)
-                outer_sub = nd.sublabel
-                if not outer_sub and bnd.sublabel and not metal_changed:
-                    outer_sub = bnd.sublabel
-                new_nodes.append(CycleNodeIR(species=sp, label=outer_lbl, sublabel=outer_sub))
-            new_ir.nodes = new_nodes
-        else:
-            for nd in new_ir.nodes:
-                nd.species = expand_species_with_aliases(nd.species, memory)
-
-        if len(new_ir.edges) == len(base_ir.edges):
-            req = raw_request or ""
-            new_edges: list[CycleEdgeIR] = []
-            for ed, bed in zip(new_ir.edges, base_ir.edges):
-                entering = [_expand_branch_species(b, memory) for b in ed.entering] or copy.deepcopy(bed.entering)
-                leaving = [_expand_branch_species(b, memory) for b in ed.leaving] or copy.deepcopy(bed.leaving)
-                arrow_t = bed.arrow_type if (ed.arrow_type == "single" and bed.arrow_type != "single" and not _ARROW_CUE_RE.search(req)) else ed.arrow_type
-                new_edges.append(
-                    CycleEdgeIR(
-                        label=ed.label or bed.label,
-                        reagents=list(ed.reagents) if ed.reagents else list(bed.reagents),
-                        arrow_type=arrow_t,
-                        entering=entering,
-                        leaving=leaving,
+                new_cycles.append(
+                    CycleSubLoopIR(
+                        id=sub.id or (bsub.id if bsub is not None else f"cycle_{idx + 1}"),
+                        nodes=nn,
+                        edges=ne,
+                        direction=sub.direction,
+                        center_label=sub.center_label or (bsub.center_label if bsub is not None else ""),
+                        center_sublabel=sub.center_sublabel or (bsub.center_sublabel if bsub is not None else ""),
+                        off_cycle=noc,
+                        start_angle_deg=(
+                            sub.start_angle_deg
+                            if sub.start_angle_deg is not None
+                            else (bsub.start_angle_deg if bsub is not None else None)
+                        ),
                     )
                 )
-            new_ir.edges = new_edges
+            new_ir.cycles = new_cycles
+            drop_bridge = bool(re.search(r"(?:去掉|删除|移除).*(?:桥接|bridge)", raw_request or "", re.IGNORECASE))
+            if new_ir.bridges:
+                new_ir.bridges = [_expand_bridge_species(br, memory) for br in new_ir.bridges]
+            elif base_ir.is_dual and base_ir.bridges and not drop_bridge:
+                is_ge_target = _is_group_exchange_cycle(new_ir, raw_request)
+                inherited = [
+                    _expand_bridge_species(copy.deepcopy(br), memory)
+                    for br in base_ir.bridges
+                    if not (is_ge_target and _is_set_bridge(br))
+                ]
+                new_ir.bridges = inherited
         else:
-            for ed in new_ir.edges:
-                ed.entering = [_expand_branch_species(b, memory) for b in ed.entering]
-                ed.leaving = [_expand_branch_species(b, memory) for b in ed.leaving]
+            b_nodes = base_ir.nodes if not base_ir.is_dual else None
+            b_edges = base_ir.edges if not base_ir.is_dual else None
+            b_off = base_ir.off_cycle if not base_ir.is_dual else None
+            nn, ne, noc = _backfill_cycle_loop_parts(
+                new_ir.nodes,
+                new_ir.edges,
+                new_ir.off_cycle,
+                b_nodes,
+                b_edges,
+                b_off,
+                memory,
+                raw_request,
+            )
+            new_ir.nodes = nn
+            new_ir.edges = ne
+            new_ir.off_cycle = noc
 
         new_ir.revision_of = target_snap.uid
         ir_dict = new_ir.to_dict()
@@ -1312,11 +1536,23 @@ def backfill_cycle_plan(
             out.update(ir_dict)
         return out, target_snap
 
-    for nd in new_ir.nodes:
-        nd.species = expand_species_with_aliases(nd.species, memory)
-    for ed in new_ir.edges:
-        ed.entering = [_expand_branch_species(b, memory) for b in ed.entering]
-        ed.leaving = [_expand_branch_species(b, memory) for b in ed.leaving]
+    if new_ir.is_dual:
+        for sub in new_ir.cycles:
+            for nd in sub.nodes:
+                nd.species = expand_species_with_aliases(nd.species, memory)
+            for ed in sub.edges:
+                ed.entering = [_expand_branch_species(b, memory) for b in ed.entering]
+                ed.leaving = [_expand_branch_species(b, memory) for b in ed.leaving]
+            sub.off_cycle = [_expand_off_cycle_branch(oc, memory) for oc in sub.off_cycle]
+        new_ir.bridges = [_expand_bridge_species(br, memory) for br in new_ir.bridges]
+    else:
+        for nd in new_ir.nodes:
+            nd.species = expand_species_with_aliases(nd.species, memory)
+        for ed in new_ir.edges:
+            ed.entering = [_expand_branch_species(b, memory) for b in ed.entering]
+            ed.leaving = [_expand_branch_species(b, memory) for b in ed.leaving]
+        new_ir.off_cycle = [_expand_off_cycle_branch(oc, memory) for oc in new_ir.off_cycle]
+
     ir_dict = new_ir.to_dict()
     if key:
         out[key] = ir_dict

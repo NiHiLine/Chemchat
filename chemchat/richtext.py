@@ -94,6 +94,14 @@ _FORMULA_BODY_RE = re.compile(
 _ION_CHARGE_RE = re.compile(
     r"^(?P<body>.+?)(?:\^(?P<c1>[+-]?\d*[+-])|(?P<c2>\d*[+-]))$"
 )
+_SINGLE_ELEMENT_RE = re.compile(
+    r"^(?:He|Li|Be|Ne|Na|Mg|Al|Si|Cl|Ar|Ca|Sc|Ti|Cr|Mn|Fe|Co|Ni|Cu|Zn|Ga|Ge|As|Se|Br|Kr|"
+    r"Rb|Sr|Zr|Nb|Mo|Tc|Ru|Rh|Pd|Ag|Cd|In|Sn|Sb|Te|Xe|Cs|Ba|La|Ce|Pr|Nd|Pm|Sm|Eu|Gd|Tb|Dy|"
+    r"Ho|Er|Tm|Yb|Lu|Hf|Ta|Re|Os|Ir|Pt|Au|Hg|Tl|Pb|Bi|Po|At|Rn|Fr|Ra|Ac|Th|Pa|Np|Pu|"
+    r"[BCNOFPSIWKUVYH])$"
+)
+_UNICODE_SUB_TRANS = str.maketrans("₀₁₂₃₄₅₆₇₈₉⁺⁻\u2212", "0123456789+--")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+")
 _SUBSCRIPT_DIGIT_RE = re.compile(r"(?<=[A-Za-z)\]])(\d+)")
 
 _CATALYST_SLASH_RE = re.compile(
@@ -164,19 +172,31 @@ def split_formula_token(
     """
     if not token or _NON_FORMULA_TOKEN_RE.match(token):
         return None
-    if not any(ch.isalpha() for ch in token):
+    norm_tok = token.translate(_UNICODE_SUB_TRANS)
+    if norm_tok == "e-":
+        return [("e", base_face), ("-", base_face | FACE_SUPERSCRIPT)]
+    if not any(ch.isalpha() for ch in norm_tok):
         return None
-    if token.count("(") != token.count(")") or token.count("[") != token.count("]"):
+    if norm_tok.count("(") != norm_tok.count(")") or norm_tok.count("[") != norm_tok.count("]"):
         return None
-    if not any(ch.isdigit() for ch in token) and not (token.endswith("+") or token.endswith("-")):
+    if not any(ch.isdigit() for ch in norm_tok) and not (norm_tok.endswith("+") or norm_tok.endswith("-")):
         return None
-    if re.fullmatch(r"\d+(?:\.\d+)?", token):
+    if re.fullmatch(r"\d+(?:\.\d+)?", norm_tok):
         return None
 
-    m_ion = _ION_CHARGE_RE.match(token)
+    m_ion = _ION_CHARGE_RE.match(norm_tok)
     if m_ion:
         body = m_ion.group("body")
-        charge = m_ion.group("c1") or m_ion.group("c2") or ""
+        c1 = m_ion.group("c1")
+        c2 = m_ion.group("c2")
+        charge = c1 or c2 or ""
+        # 多原子无 ^ 离子（如 NH4+, BF4-, PF6-, NO3-）：末尾数字是原子下标，仅 +/- 为电荷上标；
+        # 单元素阳/阴离子（Fe3+, Cu2+, O2-）或配位括号尾（[Ru(bpy)3]2+）保留数字电荷。
+        if c2 and len(c2) > 1 and not (
+            _SINGLE_ELEMENT_RE.fullmatch(body) or body.endswith("]") or body.endswith(")")
+        ):
+            body = body + c2[:-1]
+            charge = c2[-1]
         if body and charge and _FORMULA_BODY_RE.match(body):
             if any(ch.isalpha() for ch in body):
                 if formula_mode == "formula":
@@ -186,10 +206,10 @@ def split_formula_token(
                 ]
         return None
 
-    if any(ch.isdigit() for ch in token) and _FORMULA_BODY_RE.match(token):
+    if any(ch.isdigit() for ch in norm_tok) and _FORMULA_BODY_RE.match(norm_tok):
         if formula_mode == "formula":
-            return [(token, base_face | FACE_FORMULA)]
-        return formula_body_to_runs(token, base_face=base_face)
+            return [(norm_tok, base_face | FACE_FORMULA)]
+        return formula_body_to_runs(norm_tok, base_face=base_face)
     return None
 
 
@@ -561,24 +581,36 @@ def _expand_greek_nu_runs(
     runs: list[Run],
     font_id: int | str,
     greek_font_id: int | str | None,
+    cjk_font_id: int | str | None = None,
 ) -> list[tuple[str, int, int | str]]:
-    """若提供 greek_font_id，将希腊字母 ν 切至衬线斜体（避免 Arial 无衬线 ν 与拉丁 v 混淆）。"""
-    out: list[tuple[str, int, int | str]] = []
+    """按需将希腊字母 ν 切至衬线斜体，并将中文字符切至无衬线中文字体（避免伪粗体粘连糊字）。"""
+    greek_expanded: list[tuple[str, int, int | str]] = []
     for txt, face in runs:
         if not txt:
             continue
         if greek_font_id is None or "\u03bd" not in txt:
-            out.append((txt, face, font_id))
+            greek_expanded.append((txt, face, font_id))
             continue
         pos = 0
         for idx, ch in enumerate(txt):
             if ch == "\u03bd":
                 if idx > pos:
-                    out.append((txt[pos:idx], face, font_id))
-                out.append(("\u03bd", face | FACE_ITALIC, greek_font_id))
+                    greek_expanded.append((txt[pos:idx], face, font_id))
+                greek_expanded.append(("\u03bd", face | FACE_ITALIC, greek_font_id))
                 pos = idx + 1
         if pos < len(txt):
-            out.append((txt[pos:], face, font_id))
+            greek_expanded.append((txt[pos:], face, font_id))
+
+    if cjk_font_id is None:
+        return greek_expanded
+
+    out: list[tuple[str, int, int | str]] = []
+    for txt, face, eff_font in greek_expanded:
+        if eff_font == font_id and _CJK_RUN_RE.search(txt):
+            # 含中文的整个 run 统一绑定无衬线中文字体（Microsoft YaHei 完整兼容拉丁/数字基线，同时避免不必要切分破坏单 run 文本完整度）
+            out.append((txt, face, cjk_font_id))
+        else:
+            out.append((txt, face, eff_font))
     return out
 
 
@@ -589,11 +621,14 @@ def runs_to_cdxml(
     *,
     color: str | None = None,
     greek_font_id: int | str | None = None,
+    cjk_font_id: int | str | None = None,
 ) -> str:
     """将 [(text, face), ...] 序列化为 CDXML <s> 标签序列。"""
     color_attr = f' color="{escape(str(color))}"' if color is not None else ""
     parts: list[str] = []
-    for txt, face, eff_font in _expand_greek_nu_runs(runs, font_id, greek_font_id):
+    for txt, face, eff_font in _expand_greek_nu_runs(
+        runs, font_id, greek_font_id, cjk_font_id=cjk_font_id
+    ):
         parts.append(
             f'<s font="{eff_font}" size="{size}" face="{face}"{color_attr}>{escape(txt)}</s>'
         )
@@ -608,10 +643,13 @@ def runs_to_elements(
     *,
     color: str | None = None,
     greek_font_id: int | str | None = None,
+    cjk_font_id: int | str | None = None,
 ) -> list[ET.Element]:
     """将 [(text, face), ...] 作为 <s> 子节点写入 ET.Element 父节点。"""
     created: list[ET.Element] = []
-    for txt, face, eff_font in _expand_greek_nu_runs(runs, font_id, greek_font_id):
+    for txt, face, eff_font in _expand_greek_nu_runs(
+        runs, font_id, greek_font_id, cjk_font_id=cjk_font_id
+    ):
         attrs = {
             "font": str(eff_font),
             "size": str(size),

@@ -16,10 +16,14 @@ import re
 import statistics
 import xml.etree.ElementTree as ET
 
+from .cdxml import CJK_FONT_NAME
 from .model import Rect
 from .richtext import (
     FACE_BOLD,
+    FACE_ITALIC,
     FACE_PLAIN,
+    _CJK_RUN_RE,
+    _expand_greek_nu_runs,
     formula_body_to_runs,
     rich_runs_detailed,
     runs_to_elements,
@@ -219,7 +223,13 @@ def _fmt_num(v: float) -> str:
     return f"{v:g}"
 
 
-def _ensure_font_in_table(root: ET.Element, font_name: str, next_id_box: list[int]) -> str:
+def _ensure_font_in_table(
+    root: ET.Element,
+    font_name: str,
+    next_id_box: list[int],
+    *,
+    charset: str = "iso-8859-1",
+) -> str:
     """在 <fonttable> 中查找或新增目标字体，新增时严格使用全局递增 id。"""
     ft = root.find("fonttable")
     if ft is None:
@@ -231,7 +241,7 @@ def _ensure_font_in_table(root: ET.Element, font_name: str, next_id_box: list[in
             return str(f.get("id"))
     new_id = str(next_id_box[0])
     next_id_box[0] += 1
-    ET.SubElement(ft, "font", {"id": new_id, "charset": "iso-8859-1", "name": font_name})
+    ET.SubElement(ft, "font", {"id": new_id, "charset": charset, "name": font_name})
     return new_id
 
 
@@ -598,8 +608,10 @@ def _scale_mechanism_group(
             )
 
     if do_scale:
-        # 缩放后字宽保持固定，对夹在两同行物种片段之间的 '+' 号按真实视觉外框重新居中
-        _recenter_group_plus_signs(grp, preset.label_size, scale)
+        is_cycle_block = _has_mech_tag(grp, ("cycle_block",))
+        # 缩放后字宽保持固定，对夹在两同行物种片段之间的 '+' 号按真实视觉外框重新居中（cycle_block 跳过以防误移支路 '+'）
+        if not is_cycle_block:
+            _recenter_group_plus_signs(grp, preset.label_size, scale)
         child_bb = _children_bbox(grp)
         final_bb = child_bb
         if orig_grp_bb is not None:
@@ -615,6 +627,8 @@ def _scale_mechanism_group(
                 "BoundingBox",
                 f"{_fmt(final_bb.left)} {_fmt(final_bb.top)} {_fmt(final_bb.right)} {_fmt(final_bb.bottom)}",
             )
+        if is_cycle_block and final_bb is not None and final_bb.left < 36.0 - 0.1:
+            _shift_element(grp, 36.0 - final_bb.left, 0.0)
 
     return fragments_styled
 
@@ -802,6 +816,70 @@ def _style_fragment(
     return bool(nodes), old_bbox, new_bbox, applied_scale
 
 
+def _apply_font_to_runs(
+    t: ET.Element,
+    font_id: str,
+    *,
+    target_size: float | None = None,
+    greek_font_id: str | None = None,
+    cjk_font_id: str | None = None,
+) -> None:
+    """原地更新 <t> 内所有 <s> 的字体（同步保留 Times New Roman 斜体 ν 与 Microsoft YaHei 中文）。"""
+    runs = t.findall("s")
+    if not runs:
+        return
+    needs_split = any(
+        greek_font_id is not None
+        and "\u03bd" in (s.text or "")
+        and (s.text or "") != "\u03bd"
+        for s in runs
+    )
+    if not needs_split:
+        for s in runs:
+            txt = s.text or ""
+            if greek_font_id is not None and "\u03bd" in txt:
+                s.set("font", greek_font_id)
+                try:
+                    cur_f = int(s.get("face") or "0")
+                except ValueError:
+                    cur_f = 0
+                s.set("face", str(cur_f | FACE_ITALIC))
+            elif cjk_font_id is not None and _CJK_RUN_RE.search(txt):
+                s.set("font", cjk_font_id)
+            else:
+                s.set("font", font_id)
+            if target_size is not None:
+                s.set("size", _fmt_num(target_size))
+        return
+
+    # 保留非 <s> 子元素（如 <objecttag>）在末尾，将混合文本 <s> 拆分为独立字体 run
+    other_children = [ch for ch in list(t) if ch.tag != "s"]
+    orig_specs: list[tuple[str, int, str, str | None]] = []
+    for s in runs:
+        txt = s.text or ""
+        try:
+            f_val = int(s.get("face") or "0")
+        except ValueError:
+            f_val = 0
+        sz = _fmt_num(target_size) if target_size is not None else (s.get("size") or "10")
+        orig_specs.append((txt, f_val, sz, s.get("color")))
+        t.remove(s)
+    for ch in other_children:
+        t.remove(ch)
+
+    for txt, f_val, sz, col in orig_specs:
+        for seg_txt, seg_face, eff_font in _expand_greek_nu_runs(
+            [(txt, f_val)], font_id, greek_font_id, cjk_font_id=cjk_font_id
+        ):
+            attrs = {"font": str(eff_font), "size": sz, "face": str(seg_face)}
+            if col is not None:
+                attrs["color"] = col
+            el = ET.SubElement(t, "s", attrs)
+            el.text = seg_txt
+    for ch in other_children:
+        t.append(ch)
+
+
 def _style_text_element(
     t: ET.Element,
     font_id: str,
@@ -813,6 +891,7 @@ def _style_text_element(
     format_italics: bool,
     reset_all_text: bool,
     greek_font_id: str | None = None,
+    cjk_font_id: str | None = None,
 ) -> tuple[bool, bool, bool]:
     """格式化单个 <t> 元素，返回 (是否保留大字号标题, 是否格式化了化学式, 是否斜体化了构型前缀)。"""
     runs = t.findall("s")
@@ -831,11 +910,13 @@ def _style_text_element(
 
     if not reset_all_text and max_run_size >= max(base_caption_size + 1.5, 13.0):
         # 保护自定义大字号标题（保留字号与内容，仅同步字体名称）
-        for s in runs:
-            if greek_font_id is not None and (s.text or "") == "\u03bd":
-                s.set("font", greek_font_id)
-            else:
-                s.set("font", font_id)
+        _apply_font_to_runs(
+            t,
+            font_id,
+            target_size=None,
+            greek_font_id=greek_font_id,
+            cjk_font_id=cjk_font_id,
+        )
         return True, False, False
 
     raw_text = "".join(s.text or "" for s in runs) if runs else (t.text or "")
@@ -869,24 +950,28 @@ def _style_text_element(
                 _fmt_num(target_size),
                 color=orig_color,
                 greek_font_id=greek_font_id,
+                cjk_font_id=cjk_font_id,
             )
             return False, res.has_formula, res.has_italic
 
     if runs:
-        for s in runs:
-            if greek_font_id is not None and (s.text or "") == "\u03bd":
-                s.set("font", greek_font_id)
-            else:
-                s.set("font", font_id)
-            s.set("size", _fmt_num(target_size))
+        _apply_font_to_runs(
+            t,
+            font_id,
+            target_size=target_size,
+            greek_font_id=greek_font_id,
+            cjk_font_id=cjk_font_id,
+        )
     elif raw_text:
         t.text = None
-        el = ET.SubElement(t, "s", {
-            "font": font_id,
-            "size": _fmt_num(target_size),
-            "face": "0",
-        })
-        el.text = raw_text
+        runs_to_elements(
+            t,
+            [(raw_text, FACE_PLAIN)],
+            font_id,
+            _fmt_num(target_size),
+            greek_font_id=greek_font_id,
+            cjk_font_id=cjk_font_id,
+        )
     return False, False, False
 
 
@@ -1242,13 +1327,24 @@ def apply_style_to_cdxml(
     next_id_box = [max_numeric_id(root) + 1]
     font_id = _ensure_font_in_table(root, preset.font_name, next_id_box)
     has_greek_nu = any(
-        "\u03bd" in ("".join(t.itertext()))
+        "\u03bd" in (txt := "".join(t.itertext()))
+        or bool(re.search(r"(?<![A-Za-z0-9])h[v\u03bd](?![A-Za-z0-9])", txt))
         for t in root.iter("t")
         if t in targets
     )
     greek_font_id = (
         _ensure_font_in_table(root, "Times New Roman", next_id_box)
         if has_greek_nu
+        else None
+    )
+    has_cjk = any(
+        bool(_CJK_RUN_RE.search("".join(t.itertext())))
+        for t in root.iter("t")
+        if t in targets
+    )
+    cjk_font_id = (
+        _ensure_font_in_table(root, CJK_FONT_NAME, next_id_box, charset="gb2312")
+        if has_cjk
         else None
     )
 
@@ -1478,8 +1574,13 @@ def apply_style_to_cdxml(
         if t not in targets:
             continue
         if _has_mech_tag(t):
-            for s in t.findall("s"):
-                s.set("font", font_id)
+            _apply_font_to_runs(
+                t,
+                font_id,
+                target_size=None,
+                greek_font_id=greek_font_id,
+                cjk_font_id=cjk_font_id,
+            )
             texts_styled += 1
             continue
         parent = parent_map.get(t)
@@ -1500,6 +1601,7 @@ def apply_style_to_cdxml(
             format_italics=format_italics,
             reset_all_text=reset_all_text,
             greek_font_id=greek_font_id,
+            cjk_font_id=cjk_font_id,
         )
         texts_styled += 1
         if kept_title:

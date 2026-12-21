@@ -189,19 +189,19 @@ TOOLS = [
          "notes": {"type": "string", "description": "简要说明"}
      }}},
     {"name": "draw_catalytic_cycle",
-     "description": "绘制催化循环或环形反应机理（3–8 节点顺/逆时针环形布局、节点级 Trim Angle 防弧形箭头穿透结构、外切支路箭头与外偏移物种标签；>8 节点自动放大半径并提示）。",
+     "description": "绘制单催化循环或双循环协同催化机理（支持 3–8+ 节点单环、左右双循环协同桥接 SET/转金属化/公共中间体、节点挂载环外静息态/失活分支 off_cycle、中心两层标题与沿弧基元步名）。",
      "input_schema": {"type": "object", "properties": {
          "nodes": {
              "type": "array",
-             "description": "按循环顺序排列的节点列表（至少 3 个；有机金属配合物或通式中间体可设 placeholder=true 并填可读化学式如 Pd(0)L2、Ar-Pd(II)-Br）",
+             "description": "单循环按顺序排列的节点列表（至少 3 个；有机金属配合物或通式中间体可设 placeholder=true 并填可读化学式如 Pd(0)L2、Ar-Pd(II)-Br）",
              "items": {
                  "type": "object",
                  "properties": {
-                     "name": {"type": "string", "description": "物种可读名称或化学式（必须填物种本身如 Pd(0)L2、Ar-Pd(II)-Br，严禁只填 I/II/III 或原始 SMILES）"},
-                     "smiles": {"type": "string", "description": "可选 2D 结构 SMILES（仅当需要画出完整二维结构时填写）"},
-                     "label": {"type": "string", "description": "可选的环外编号徽标（如 I、II、1），不要用来替代 name 里的化学式"},
+                     "name": {"type": "string", "description": "物种可读名称或化学式（如 Pd(0)L2、Ar-Pd(II)-Br，严禁只填 I/II/III 或原始 SMILES）"},
+                     "smiles": {"type": "string", "description": "可选 2D 结构 SMILES"},
+                     "label": {"type": "string", "description": "可选环外编号徽标（如 I、II、1）"},
                      "sublabel": {"type": "string", "description": "环外副标签（如氧化态 Pd(II)）"},
-                     "placeholder": {"type": "boolean", "description": "纯化学式/文字节点设为 true；需渲染 2D 结构设为 false"},
+                     "placeholder": {"type": "boolean", "description": "纯化学式/文字节点设为 true；2D 结构设为 false"},
                  },
              },
          },
@@ -211,8 +211,8 @@ TOOLS = [
              "items": {
                  "type": "object",
                  "properties": {
-                     "label": {"type": "string", "description": "机理步骤名称（保持简短且单语种，如 Oxidative addition 或 氧化加成，避免中英双语混排过长）"},
-                     "reagents": {"type": "array", "items": {"type": "string"}, "description": "可选条件或试剂文本"},
+                     "label": {"type": "string", "description": "沿弧基元步名称（简短单语种，如 OA / MI / RE / β-HE / SET 或 氧化加成）"},
+                     "reagents": {"type": "array", "items": {"type": "string"}, "description": "可选条件或试剂文本（如 hν）"},
                      "arrow_type": {"type": "string", "enum": ["single", "equilibrium", "resonance", "dashed", "retrosynthesis"]},
                      "entering": {
                          "type": "array",
@@ -241,11 +241,65 @@ TOOLS = [
          },
          "direction": {"type": "string", "enum": ["cw", "ccw"], "description": "循环方向：cw（顺时针，默认）或 ccw（逆时针）"},
          "title": {"type": "string", "description": "可选催化循环标题"},
-         "center_label": {"type": "string", "description": "可选环中心文字（如 Suzuki-Miyaura Cycle）"},
+         "center_label": {"type": "string", "description": "可选环中心主标（如 Suzuki-Miyaura Cycle）"},
+         "center_sublabel": {"type": "string", "description": "可选环中心副标（如 Pd(0)/Pd(II) 或 [Ir(ppy)2(dtbbpy)]+）"},
+         "off_cycle": {
+             "type": "array",
+             "description": "挂载在指定节点上的环外静息态/失活/预催化剂活化分支（含 node_index, kind=resting|deactivation|precatalyst|off_cycle, species, label, reagents, arrow_type, side）",
+             "items": {
+                 "type": "object",
+                 "properties": {
+                     "node_index": {"type": "integer"},
+                     "kind": {"type": "string", "enum": ["resting", "deactivation", "precatalyst", "off_cycle"]},
+                     "species": {"type": "array", "items": _ITEM},
+                     "label": {"type": "string"},
+                     "sublabel": {"type": "string"},
+                     "reagents": {"type": "array", "items": {"type": "string"}},
+                     "arrow_type": {"type": "string", "enum": ["single", "equilibrium", "resonance", "dashed", "retrosynthesis"]},
+                     "side": {"type": "string", "enum": ["auto", "top", "bottom", "left", "right", "outer"]},
+                 },
+             },
+         },
+         "cycles": {
+             "type": "array",
+             "description": "双催化循环的子环数组（长度 2：左环 index 0、右环 index 1；每环含 id, nodes(>=2), edges, direction, center_label, center_sublabel, off_cycle）",
+             "items": {
+                 "type": "object",
+                 "properties": {
+                     "id": {"type": "string"},
+                     "nodes": {"type": "array", "items": {"type": "object"}},
+                     "edges": {"type": "array", "items": {"type": "object"}},
+                     "direction": {"type": "string", "enum": ["cw", "ccw"]},
+                     "center_label": {"type": "string"},
+                     "center_sublabel": {"type": "string"},
+                     "off_cycle": {"type": "array", "items": {"type": "object"}},
+                 },
+             },
+         },
+         "bridges": {
+             "type": "array",
+             "description": "双循环间的协同桥接数组（区分 electron_transfer/SET 电子转移 与 group_exchange/transmetallation 基团交换/金属转移，以及 HAT / EnT / shared_node）",
+             "items": {
+                 "type": "object",
+                 "properties": {
+                     "kind": {"type": "string", "enum": ["electron_transfer", "group_exchange", "transfer", "set", "transmetallation", "hat", "ent", "shared_node"]},
+                     "from_cycle": {"description": "源子环索引 (0/1) 或子环 id"},
+                     "from_node": {"type": "integer"},
+                     "from_edge": {"type": "integer"},
+                     "to_cycle": {"description": "目标子环索引 (0/1) 或子环 id"},
+                     "to_node": {"type": "integer"},
+                     "to_edge": {"type": "integer"},
+                     "label": {"type": "string"},
+                     "reagents": {"type": "array", "items": {"type": "string"}},
+                     "arrow_type": {"type": "string", "enum": ["single", "equilibrium", "resonance", "dashed", "retrosynthesis"]},
+                     "species": {"type": "array", "items": _ITEM},
+                 },
+             },
+         },
          "style": {"type": "string", "description": "期刊排版样式预设，如 ACS 1996, RSC, Wiley, Nature"},
          "revision_of": {"type": "string", "description": "基于[会话记忆]修改最近催化循环 IR 快照时填对应 IR ID（如 \"ir-1\"）；全新绘图留空"},
          "notes": {"type": "string", "description": "简要说明"}
-     }, "required": ["nodes"]}},
+     }}},
     {"name": "edit_canvas",
      "description": "对 ChemDraw 当前画布或选中对象执行原地差量局部微调（不重排其他对象）：替换选中/指定分子片段（质心锚定）、修改反应条件/标签/标题文本（支持化学式自动上下标）、或按倍率/长度/增量缩放反应箭头。当用户要求把某结构换成另一个结构、修改某段文字/温度/收率/试剂、或拉长/缩短箭头时调用此工具。",
      "input_schema": {"type": "object", "properties": {
@@ -397,7 +451,16 @@ SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用�
    - 当用户粘贴多行 SMILES / InChI / CSV / TSV 或给出本地文件路径（.smi/.csv/.tsv/.txt）要求批量导入画图时，调用 import_structures（kind="structures"），**原样**把内容传入 content 或把路径传入 path，严禁自行删除或改写疑似非法的行（由程序逐行校验并报告行号）；
    - 当用户粘贴英文 Experimental Section 实验描述段落要求转为反应式时，调用 import_structures（kind="experimental"），同时在 content 中保留原文并在 reaction_steps 中抽取出 reactants/products（名称）、reagents_above、conditions_below 与 yield。
 13. 多格式导出（含 3D 构象）：当用户要求导出当前画布或选中结构的 SMILES、InChI、InChIKey、IUPAC 名称、SVG、PNG、MOL、SDF、XYZ 或 3D 构象时，调用 export_structures 工具；用户明确说“选中/选区”时设 scope="selection"，说“全画布/全部”时设 scope="all"，否则默认 scope="auto"。
-14. 催化循环与环形反应机理：当用户要求绘制催化循环（如 Suzuki-Miyaura、Heck、Buchwald-Hartwig、Sonogashira、光催化/电催化循环等）或环形机理时，调用 draw_catalytic_cycle 工具。环上有机金属中间体或通式（如 Pd(0)L2、Ar-Pd(II)-X）必须将化学式写在 nodes[i].name 并设 placeholder=true（可选用 label="I"/"II" 作环外编号徽标）；edges[i].label 保持简短单语种（与用户语言一致，避免冗长双语拼接）；H2、CO、C2H6 等 1–2 重原子小分子气体优先用 placeholder=true 化学式文本展示；严禁把原始 SMILES 串当作节点或支路标签展示。
+14. 催化循环与双循环协同机理：当用户要求绘制单催化循环（如 Suzuki-Miyaura、Heck、Buchwald-Hartwig、Sonogashira）或双循环协同催化（如光氧化还原/镍 Photoredox/Ni 协同、Pd/Cu 双金属接力、SET/金属转移/公共中间体共享）时，调用 draw_catalytic_cycle 工具：
+   - 单循环用 nodes（>=3）+ edges，双循环用 cycles（2 个子环，每环 >=2 节点，配 center_label/center_sublabel）+ bridges，严格区分两类跨环耦合原语：
+     * electron_transfer（别名 set）：用于单电子转移（如光氧化还原/Ni），精确连接两环面对面的氧化/还原弧段（from_edge -> to_edge），严禁对闭壳层双电子反应（如 Pd/Cu Sonogashira）错标 SET；
+     * group_exchange（别名 transmetallation）：用于双电子基团交换/金属转移（如 Pd/Cu Sonogashira），使两环耦合弧段直接贴合交互，严禁在桥接处重复画已在子环节点出现过的同一物种（如 Ph-C≡C-Cu 或 R•）。
+   - 先定耦合面，再定两环转向（面对面耦合，消除悬空与错指）：
+     * Ir/Ni 光氧化还原双循环：左环 Ir 用 direction="ccw"（Ir(III) -> *Ir(III) -> Ir(II) 使 Ir(II) -> Ir(III) 的 SET 再生弧在右侧），右环 Ni 用 direction="cw"（使 Ni(I)(Br)L2 -> Ni(0)L2 的 SET 还原弧在左侧），Ni 环 center_sublabel 须完整标注 `Ni(0)/Ni(I)/Ni(II)/Ni(III)`（不可省略 `Ni(I)` 或 `Ni(III)`）；bridges 用 kind="electron_transfer" 精确连接两对应弧段（from_edge -> to_edge），严禁指向失活旁路，严禁在桥接与主环重复画两次自由基；
+     * Pd/Cu Sonogashira 双循环：左环 Pd 用 direction="cw"，右环 Cu 用 direction="cw"（去质子化在右环外侧，Ph-C≡C-Cu -> CuI 金属转移在右环左侧内缘），两环用 kind="group_exchange" + reagents=["I- 返回 CuI"] 面对面耦合即可自动渲染上下反向平行交换箭（严禁标 SET），严禁把 Ph-C≡C-Cu 在 Cu 环节点和桥接处重复画两次。
+   - 预催化剂活化 vs 静息态（严禁氧化态错误平衡）：氧化态不同或脱除卤素配体的预催化剂活化（如 Ni(II)Br2 -> Ni(0)L2）必须用 kind="precatalyst"、arrow_type="single"，并在 reagents 中写明还原条件与配体/卤素守恒（如 ["+ 2 e-, 还原活化", "+ 2 L, - 2 Br-"]，标“预催化剂”），绝不可标为“静息态”或用 + L / - L 可逆平衡；仅同价态配体解离（如 Pd(0)L4 ⇌ Pd(0)L2 标 - 2 L / + 2 L，或 Ni(0)Ln ⇌ Ni(0)L2）才用 kind="resting"、arrow_type="equilibrium" 标静息态；失活途径用 kind="deactivation"、arrow_type="single"。
+   - 质量、配体与自由基-产物严格守恒：主催化环所有金属中间体必须统一保留配体（如全环统一 L2：Pd(0)L2 -> Ph-Pd(II)(I)L2 -> Ph-Pd(II)(C≡CPh)L2 或 Ni(0)L2 -> Ph-Ni(II)(Br)L2 -> Ph-Ni(III)(Me)(Br)L2 -> Ni(I)(Br)L2）；自由基符号必须与最终产物严格化学一致（若产物画 2D 甲苯 Ph-Me，自由基必须写 `•CH3` 或 `Me•`、Ni(III) 中间体写 `Ph-Ni(III)(Me)(Br)L2`；若自由基写通式 `R•`，则产物也必须用通式占位符 `Ph-R`，严禁 `R•` 配具体 2D 甲苯）；每步进出物严格守恒（Ni(I)(Br)L2 -> Ni(0)L2 必标离去 - Br-；Cu 环去质子化必同时输入 PhC≡CH 与碱 Et3N 才生成 Et3NH+ I-；Pd/Cu 金属转移必体现 I- 返回 Cu 环再生 CuI；Ir/Ni 还原猝灭弧段直接体现 D 进、对应自由基出）。
+   - 标签、结构与语种一致性：环上有机金属/光敏剂配合物将化学式写在 nodes[i].name 并设 placeholder=true（可选 label="I"/"II" 作环外徽标）；画具体 2D 分子结构（如溴苯）时须配具体标签（Ph-Br 或 溴苯），严禁画具体结构却标通式 Ar-Br；严禁将用户指令中的括号元要求抄入 center_label / center_sublabel / title（如 Pd 环仅写 `Pd(0)/Pd(II) 循环` 与 `Sonogashira 偶联`，绝不写 `Pd 催化循环（全环统一 L2）`）；统一用短连字符 -（不用 –），光解条件写 hν；单图内标题/底物/步骤名保持语种一致（可使用国际通用缩写 OA/RE/SET）；小分子气体优先 placeholder=true；严禁把原始 SMILES 串当作节点或支路标签展示。
 15. 原地局部微调与多步历史控制：
    - 当用户要求原地修改当前画布或选区中的某个部分（如“把选中的结构换成萘”“把反应条件里的 20 °C 改成 80 °C”“把箭头拉长 30%”），必须调用 edit_canvas 工具（不要用 draw 重新画整张图）。若上下文中有 `[ChemDraw 选区: ...]` 提供的 `fragment#ID`、`text#ID`、`arrow#ID`，优先把对应 ID 填入 `target_id`；替换结构时可先 lookup_compound/check_smiles 再填 `new_smiles` 与 `new_name`。若上下文没有 `[ChemDraw 选区: ...]` 且用户未指明具体要改哪一个对象（如只说“把结构换成萘”），请将 `target_id`/`target_name`/`target_smiles`/`target_text` 全部留空，由程序自动列出候选对象向用户确认，严禁自行猜测目标。
    - 当用户用自然语言要求撤销/撤回/回退 N 步、重做 N 步或查看操作历史时，调用 history_control 工具。
@@ -713,6 +776,9 @@ _JSON_CONTAINER_FIELDS = (
     "reaction_steps",
     "nodes",
     "edges",
+    "off_cycle",
+    "cycles",
+    "bridges",
     "stages",
     "arrows",
     "partial_bonds",
@@ -819,6 +885,39 @@ def normalize_tool_args(name: str, args: dict, request: str = "") -> dict:
             out["nodes"] = [out["nodes"]]
         if isinstance(out.get("edges"), dict):
             out["edges"] = [out["edges"]]
+        if isinstance(out.get("off_cycle"), (dict, str)):
+            out["off_cycle"] = [out["off_cycle"]]
+        if isinstance(out.get("cycles"), dict):
+            out["cycles"] = [out["cycles"]]
+        if isinstance(out.get("cycles"), list):
+            norm_cycles = []
+            for cyc in out["cycles"]:
+                if isinstance(cyc, dict):
+                    cc = dict(cyc)
+                    for ck in ("nodes", "edges", "off_cycle"):
+                        if ck in cc:
+                            cc[ck] = _decode_json_container(cc[ck])
+                            if isinstance(cc[ck], dict) or (ck == "off_cycle" and isinstance(cc[ck], str)):
+                                cc[ck] = [cc[ck]]
+                    norm_cycles.append(cc)
+                else:
+                    norm_cycles.append(cyc)
+            out["cycles"] = norm_cycles
+        if isinstance(out.get("bridges"), dict):
+            out["bridges"] = [out["bridges"]]
+        if isinstance(out.get("bridges"), list):
+            norm_bridges = []
+            for br in out["bridges"]:
+                if isinstance(br, dict):
+                    bc = dict(br)
+                    if "reagents" in bc:
+                        bc["reagents"] = _as_str_list(bc["reagents"])
+                    if "species" in bc:
+                        bc["species"] = _as_species_list(bc["species"])
+                    norm_bridges.append(bc)
+                else:
+                    norm_bridges.append(br)
+            out["bridges"] = norm_bridges
         if "revision_of" in out:
             out["revision_of"] = str(out.get("revision_of") or "").strip().lstrip("#")
     elif name == "draw_mechanism":

@@ -14,7 +14,17 @@ import itertools
 import math
 import re
 
-from .cdxml import FONT_ID, GREEK_FONT_ID, GREEK_FONT_NAME, _fmt, _fragment, _rich_text_el, _text_el
+from .cdxml import (
+    CJK_FONT_ID,
+    CJK_FONT_NAME,
+    FONT_ID,
+    GREEK_FONT_ID,
+    GREEK_FONT_NAME,
+    _fmt,
+    _fragment,
+    _rich_text_el,
+    _text_el,
+)
 from .ir import normalize_arrow_type, normalize_yield, split_condition_items
 from .model import Rect
 from .prepare import Unit
@@ -207,6 +217,11 @@ def _wrap_cdxml(
     wp = max(1, math.ceil(pw_val / max(1.0, page_w)))
     hp = max(1, math.ceil(ph_val / max(1.0, page_h)))
     pw, ph = _fmt(wp * page_w), _fmt(hp * page_h)
+    cjk_font_xml = (
+        f'<font id="{CJK_FONT_ID}" charset="gb2312" name="{CJK_FONT_NAME}"/>'
+        if (f'font="{CJK_FONT_ID}"' in body or any("\u4e00" <= ch <= "\u9fff" for ch in body))
+        else ""
+    )
     head = (
         f'<CDXML CreationProgram="ChemChat" '
         f'BondLength="{preset.bond_length}" BoldWidth="{preset.bold_width}" '
@@ -215,7 +230,7 @@ def _wrap_cdxml(
         f'LabelSize="{preset.label_size}" LabelFace="96" '
         f'CaptionFont="{FONT_ID}" CaptionSize="{preset.caption_size}">\n'
         f'<fonttable><font id="{FONT_ID}" charset="iso-8859-1" name="{preset.font_name}"/>'
-        f'<font id="{GREEK_FONT_ID}" charset="iso-8859-1" name="{GREEK_FONT_NAME}"/></fonttable>\n'
+        f'<font id="{GREEK_FONT_ID}" charset="iso-8859-1" name="{GREEK_FONT_NAME}"/>{cjk_font_xml}</fonttable>\n'
         f'<page id="{next(ids)}" BoundingBox="0 0 {pw} {ph}" HeightPages="{hp}" WidthPages="{wp}">\n'
     )
     return head + body + "\n</page>\n</CDXML>\n"

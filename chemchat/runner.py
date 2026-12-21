@@ -1395,11 +1395,21 @@ class Runner:
         from .cycle import (
             CatalyticCycleScheme,
             CycleBranchSpec,
+            CycleBridgeSpec,
             CycleEdgeSpec,
             CycleNodeSpec,
+            CycleSubLoopSpec,
+            OffCycleBranchSpec,
             cycle_drawn_units,
         )
-        from .ir import CycleBranchIR, CycleEdgeIR, CycleNodeIR
+        from .ir import (
+            CycleBranchIR,
+            CycleBridgeIR,
+            CycleEdgeIR,
+            CycleNodeIR,
+            CycleSubLoopIR,
+            OffCycleBranchIR,
+        )
         from .model import Mol2D
 
         unique_species: list[SpeciesIR] = []
@@ -1411,12 +1421,25 @@ class Runner:
                 seen_keys[k] = len(unique_species)
                 unique_species.append(sp)
 
-        for node in cycle_ir.nodes:
-            _collect(node.species)
-        for edge in cycle_ir.edges:
-            for br in edge.entering + edge.leaving:
-                for sp in br.species:
+        def _collect_loop(nodes: list[CycleNodeIR], edges: list[CycleEdgeIR], off_cycles: list[OffCycleBranchIR]) -> None:
+            for node in nodes:
+                _collect(node.species)
+            for edge in edges:
+                for br in edge.entering + edge.leaving:
+                    for sp in br.species:
+                        _collect(sp)
+            for oc in off_cycles:
+                for sp in oc.species:
                     _collect(sp)
+
+        if cycle_ir.is_dual:
+            for sub in cycle_ir.cycles:
+                _collect_loop(sub.nodes, sub.edges, sub.off_cycle)
+            for bridge in cycle_ir.bridges:
+                for sp in bridge.species:
+                    _collect(sp)
+        else:
+            _collect_loop(cycle_ir.nodes, cycle_ir.edges, cycle_ir.off_cycle)
 
         self._emit("resolving", total=len(unique_species))
         resolved_map: dict[tuple[str, str, bool, str], Unit] = {}
@@ -1457,83 +1480,217 @@ class Runner:
                              elapsed=time.monotonic() - t0)
 
         unit_to_sp: dict[int, tuple[SpeciesIR, str]] = {}
+
+        def _build_loop_specs(
+            nodes_ir: list[CycleNodeIR],
+            edges_ir: list[CycleEdgeIR],
+            off_ir: list[OffCycleBranchIR],
+        ) -> tuple[
+            list[CycleNodeSpec],
+            list[CycleEdgeSpec],
+            list[OffCycleBranchSpec],
+            list[CycleNodeIR],
+            list[CycleEdgeIR],
+            list[OffCycleBranchIR],
+        ]:
+            res_nodes: list[CycleNodeIR] = []
+            node_specs: list[CycleNodeSpec] = []
+            for nd in nodes_ir:
+                u = resolved_map[self._species_key(nd.species)]
+                unit_to_sp[id(u)] = (nd.species, nd.label)
+                res_nodes.append(
+                    CycleNodeIR(
+                        species=self._resolved_species(nd.species, u),
+                        label=nd.label,
+                        sublabel=nd.sublabel,
+                    )
+                )
+                node_specs.append(
+                    CycleNodeSpec(
+                        unit=u,
+                        outer_label=nd.label,
+                        outer_sublabel=nd.sublabel,
+                    )
+                )
+
+            res_edges: list[CycleEdgeIR] = []
+            edge_specs: list[CycleEdgeSpec] = []
+            for edge in edges_ir:
+                entering_specs: list[CycleBranchSpec] = []
+                resolved_entering: list[CycleBranchIR] = []
+                for br in edge.entering:
+                    br_units = [resolved_map[self._species_key(sp)] for sp in br.species]
+                    for sp, u in zip(br.species, br_units):
+                        unit_to_sp.setdefault(id(u), (sp, ""))
+                    entering_specs.append(CycleBranchSpec(direction="in", units=br_units, text=br.text))
+                    resolved_entering.append(
+                        CycleBranchIR(
+                            direction="in",
+                            species=[self._resolved_species(sp, u) for sp, u in zip(br.species, br_units)],
+                            text=br.text,
+                        )
+                    )
+                leaving_specs: list[CycleBranchSpec] = []
+                resolved_leaving: list[CycleBranchIR] = []
+                for br in edge.leaving:
+                    br_units = [resolved_map[self._species_key(sp)] for sp in br.species]
+                    for sp, u in zip(br.species, br_units):
+                        unit_to_sp.setdefault(id(u), (sp, ""))
+                    leaving_specs.append(CycleBranchSpec(direction="out", units=br_units, text=br.text))
+                    resolved_leaving.append(
+                        CycleBranchIR(
+                            direction="out",
+                            species=[self._resolved_species(sp, u) for sp, u in zip(br.species, br_units)],
+                            text=br.text,
+                        )
+                    )
+                edge_specs.append(
+                    CycleEdgeSpec(
+                        label=edge.label,
+                        reagents=list(edge.reagents),
+                        arrow_type=edge.arrow_type,
+                        entering=entering_specs,
+                        leaving=leaving_specs,
+                    )
+                )
+                res_edges.append(
+                    CycleEdgeIR(
+                        label=edge.label,
+                        reagents=list(edge.reagents),
+                        arrow_type=edge.arrow_type,
+                        entering=resolved_entering,
+                        leaving=resolved_leaving,
+                    )
+                )
+
+            res_off: list[OffCycleBranchIR] = []
+            off_specs: list[OffCycleBranchSpec] = []
+            for oc in off_ir:
+                oc_units = [resolved_map[self._species_key(sp)] for sp in oc.species]
+                for sp, u in zip(oc.species, oc_units):
+                    unit_to_sp.setdefault(id(u), (sp, oc.label))
+                off_specs.append(
+                    OffCycleBranchSpec(
+                        node_index=int(oc.node_index),
+                        units=oc_units,
+                        label=oc.label,
+                        sublabel=oc.sublabel,
+                        arrow_type=oc.arrow_type,
+                        reagents=list(oc.reagents),
+                        kind=oc.kind,
+                        side=oc.side,
+                    )
+                )
+                res_off.append(
+                    OffCycleBranchIR(
+                        node_index=int(oc.node_index),
+                        species=[self._resolved_species(sp, u) for sp, u in zip(oc.species, oc_units)],
+                        label=oc.label,
+                        sublabel=oc.sublabel,
+                        arrow_type=oc.arrow_type,
+                        reagents=list(oc.reagents),
+                        kind=oc.kind,
+                        side=oc.side,
+                    )
+                )
+
+            return node_specs, edge_specs, off_specs, res_nodes, res_edges, res_off
+
+        all_resolved_nodes: list[CycleNodeIR] = []
         resolved_nodes: list[CycleNodeIR] = []
-        node_specs: list[CycleNodeSpec] = []
-        for nd in cycle_ir.nodes:
-            u = resolved_map[self._species_key(nd.species)]
-            unit_to_sp[id(u)] = (nd.species, nd.label)
-            resolved_nodes.append(
-                CycleNodeIR(
-                    species=self._resolved_species(nd.species, u),
-                    label=nd.label,
-                    sublabel=nd.sublabel,
-                )
-            )
-            node_specs.append(
-                CycleNodeSpec(
-                    unit=u,
-                    outer_label=nd.label,
-                    outer_sublabel=nd.sublabel,
-                )
-            )
-
         resolved_edges: list[CycleEdgeIR] = []
-        edge_specs: list[CycleEdgeSpec] = []
-        for edge in cycle_ir.edges:
-            entering_specs: list[CycleBranchSpec] = []
-            resolved_entering: list[CycleBranchIR] = []
-            for br in edge.entering:
-                br_units = [resolved_map[self._species_key(sp)] for sp in br.species]
-                for sp, u in zip(br.species, br_units):
-                    unit_to_sp.setdefault(id(u), (sp, ""))
-                entering_specs.append(CycleBranchSpec(direction="in", units=br_units, text=br.text))
-                resolved_entering.append(
-                    CycleBranchIR(
-                        direction="in",
-                        species=[self._resolved_species(sp, u) for sp, u in zip(br.species, br_units)],
-                        text=br.text,
+        resolved_off: list[OffCycleBranchIR] = []
+        resolved_cycles: list[CycleSubLoopIR] = []
+        resolved_bridges: list[CycleBridgeIR] = []
+
+        if cycle_ir.is_dual:
+            sub_specs: list[CycleSubLoopSpec] = []
+            for sub in cycle_ir.cycles:
+                ns, es, ocs, rn, re_l, roc = _build_loop_specs(sub.nodes, sub.edges, sub.off_cycle)
+                all_resolved_nodes.extend(rn)
+                sub_specs.append(
+                    CycleSubLoopSpec(
+                        id=sub.id,
+                        nodes=ns,
+                        edges=es,
+                        direction=sub.direction,
+                        center_label=sub.center_label,
+                        center_sublabel=sub.center_sublabel,
+                        off_cycle=ocs,
+                        start_angle_deg=sub.start_angle_deg,
                     )
                 )
-            leaving_specs: list[CycleBranchSpec] = []
-            resolved_leaving: list[CycleBranchIR] = []
-            for br in edge.leaving:
-                br_units = [resolved_map[self._species_key(sp)] for sp in br.species]
-                for sp, u in zip(br.species, br_units):
-                    unit_to_sp.setdefault(id(u), (sp, ""))
-                leaving_specs.append(CycleBranchSpec(direction="out", units=br_units, text=br.text))
-                resolved_leaving.append(
-                    CycleBranchIR(
-                        direction="out",
-                        species=[self._resolved_species(sp, u) for sp, u in zip(br.species, br_units)],
-                        text=br.text,
+                resolved_cycles.append(
+                    CycleSubLoopIR(
+                        id=sub.id,
+                        nodes=rn,
+                        edges=re_l,
+                        direction=sub.direction,
+                        center_label=sub.center_label,
+                        center_sublabel=sub.center_sublabel,
+                        off_cycle=roc,
+                        start_angle_deg=sub.start_angle_deg,
                     )
                 )
-            edge_specs.append(
-                CycleEdgeSpec(
-                    label=edge.label,
-                    reagents=list(edge.reagents),
-                    arrow_type=edge.arrow_type,
-                    entering=entering_specs,
-                    leaving=leaving_specs,
+            bridge_specs: list[CycleBridgeSpec] = []
+            for br in cycle_ir.bridges:
+                br_units = [resolved_map[self._species_key(sp)] for sp in br.species]
+                for sp, u in zip(br.species, br_units):
+                    unit_to_sp.setdefault(id(u), (sp, br.label))
+                bridge_specs.append(
+                    CycleBridgeSpec(
+                        kind=br.kind,
+                        from_cycle=int(br.from_cycle),
+                        from_node=int(br.from_node) if br.from_node is not None else None,
+                        from_edge=br.from_edge,
+                        to_cycle=int(br.to_cycle),
+                        to_node=int(br.to_node) if br.to_node is not None else None,
+                        to_edge=br.to_edge,
+                        label=br.label,
+                        reagents=list(br.reagents),
+                        arrow_type=br.arrow_type,
+                        units=br_units,
+                        coupling_mode=br.coupling_mode,
+                    )
                 )
+                resolved_bridges.append(
+                    CycleBridgeIR(
+                        kind=br.kind,
+                        from_cycle=int(br.from_cycle),
+                        from_node=int(br.from_node) if br.from_node is not None else None,
+                        from_edge=br.from_edge,
+                        to_cycle=int(br.to_cycle),
+                        to_node=int(br.to_node) if br.to_node is not None else None,
+                        to_edge=br.to_edge,
+                        label=br.label,
+                        reagents=list(br.reagents),
+                        arrow_type=br.arrow_type,
+                        species=[self._resolved_species(sp, u) for sp, u in zip(br.species, br_units)],
+                        coupling_mode=br.coupling_mode,
+                    )
+                )
+            scheme = CatalyticCycleScheme(
+                title=cycle_ir.title,
+                center_label=cycle_ir.center_label,
+                center_sublabel=cycle_ir.center_sublabel,
+                cycles=sub_specs,
+                bridges=bridge_specs,
             )
-            resolved_edges.append(
-                CycleEdgeIR(
-                    label=edge.label,
-                    reagents=list(edge.reagents),
-                    arrow_type=edge.arrow_type,
-                    entering=resolved_entering,
-                    leaving=resolved_leaving,
-                )
+        else:
+            ns, es, ocs, resolved_nodes, resolved_edges, resolved_off = _build_loop_specs(
+                cycle_ir.nodes, cycle_ir.edges, cycle_ir.off_cycle
+            )
+            all_resolved_nodes.extend(resolved_nodes)
+            scheme = CatalyticCycleScheme(
+                nodes=ns,
+                edges=es,
+                direction=cycle_ir.direction,
+                title=cycle_ir.title,
+                center_label=cycle_ir.center_label,
+                center_sublabel=cycle_ir.center_sublabel,
+                off_cycle=ocs,
             )
 
-        scheme = CatalyticCycleScheme(
-            nodes=node_specs,
-            edges=edge_specs,
-            direction=cycle_ir.direction,
-            title=cycle_ir.title,
-            center_label=cycle_ir.center_label,
-        )
         drawn_units = cycle_drawn_units(scheme)
         for u in resolved_map.values():
             for w in u.warnings:
@@ -1559,7 +1716,7 @@ class Runner:
             else None
         )
 
-        self._emit("drawing", total=len(scheme.nodes))
+        self._emit("drawing", total=len(scheme.all_nodes))
         file_meta: dict = {}
         try:
             res = self._draw_cycle_live(
@@ -1621,7 +1778,7 @@ class Runner:
                         placeholder=False,
                     )
                 )
-            for nd in resolved_nodes:
+            for nd in all_resolved_nodes:
                 code = (nd.label or nd.species.label or nd.species.name).strip()
                 if code and code.lower() not in seen_codes:
                     seen_codes.add(code.lower())
@@ -1644,6 +1801,10 @@ class Runner:
                 direction=cycle_ir.direction,
                 title=cycle_ir.title,
                 center_label=cycle_ir.center_label,
+                center_sublabel=cycle_ir.center_sublabel,
+                off_cycle=resolved_off,
+                cycles=resolved_cycles,
+                bridges=resolved_bridges,
                 style=cycle_ir.style,
             )
             snap_obj = IRSnapshot(
@@ -1714,7 +1875,14 @@ class Runner:
         elapsed = time.monotonic() - t0
         rep.elapsed = elapsed
         dir_text = "顺时针" if scheme.direction == "cw" else "逆时针"
-        if isinstance(rep.meta, dict) and rep.meta.get("replaced_in_place"):
+        replaced = isinstance(rep.meta, dict) and rep.meta.get("replaced_in_place")
+        if getattr(scheme, "is_dual", False):
+            n0 = len(scheme.cycles[0].nodes)
+            n1 = len(scheme.cycles[1].nodes)
+            nb = len(scheme.bridges)
+            action_txt = "原地更新" if replaced else "成功绘制"
+            summary = f"双催化循环已{action_txt}到 ChemDraw（{n0}+{n1} 节点 · {nb} 桥接）"
+        elif replaced:
             summary = f"催化循环已原地更新到 ChemDraw（{len(scheme.nodes)} 节点 · {dir_text}）"
         else:
             summary = f"催化循环已成功绘制到 ChemDraw（{len(scheme.nodes)} 节点 · {dir_text}）"
@@ -1766,7 +1934,13 @@ class Runner:
         warnings = warnings + layout.warnings
         if not opened:
             warnings.append(f"请手动用 ChemDraw 打开：{path}")
-        summary = f"已生成催化循环文件 · {len(scheme.nodes)} 节点" + (f" · 自检 {ok}/{checked}" if checked else "")
+        total_nodes = len(scheme.all_nodes)
+        if getattr(scheme, "is_dual", False):
+            n0 = len(scheme.cycles[0].nodes)
+            n1 = len(scheme.cycles[1].nodes)
+            summary = f"已生成双催化循环文件 · {n0}+{n1} 节点" + (f" · 自检 {ok}/{checked}" if checked else "")
+        else:
+            summary = f"已生成催化循环文件 · {total_nodes} 节点" + (f" · 自检 {ok}/{checked}" if checked else "")
         grp_ids, frag_ids, bbox = extract_canvas_ids(xml, ir_uid=ir_uid)
         file_meta = {
             "ir_uid": ir_uid,
@@ -1780,8 +1954,8 @@ class Runner:
                 True,
                 summary,
                 "file",
-                len(scheme.nodes),
-                len(scheme.nodes),
+                total_nodes,
+                total_nodes,
                 ok,
                 checked,
                 time.monotonic() - t0,

@@ -799,7 +799,10 @@ class DrawSession:
     ) -> DrawReport:
         """规划催化循环几何排版并以单顶层 <group> full_cdxml 原子化写入 ChemDraw。"""
         t0 = time.monotonic()
-        rep = DrawReport(expected=len(scheme.nodes))
+        all_nodes = getattr(scheme, "all_nodes", None)
+        if all_nodes is None:
+            all_nodes = list(scheme.nodes)
+        rep = DrawReport(expected=len(all_nodes))
         self._emit("attach")
         self.port.attach()
         rep.document = self.port.ensure_document()
@@ -824,6 +827,24 @@ class DrawSession:
             font_size=self.fs,
             native_labels=self.native,
         )
+        effective_origin_y = origin_y
+        # 追加绘制时防横跨单页水平分页虚线：若当前页剩余高度不足以完整容纳新图，自动推到下一页安全顶部
+        if existing is not None and not replace_target and page_h > 2.0 * MARGIN:
+            diag_h = layout.rect.height
+            page_idx = int(origin_y // page_h)
+            page_safe_bottom = (page_idx + 1) * page_h - MARGIN
+            if diag_h <= (page_h - 2.0 * MARGIN) and (origin_y + diag_h) > page_safe_bottom:
+                next_origin_y = (page_idx + 1) * page_h + MARGIN
+                effective_origin_y = next_origin_y
+                layout = plan_catalytic_cycle(
+                    scheme,
+                    page_w=page_w,
+                    page_h=page_h,
+                    origin_y=next_origin_y,
+                    style=getattr(opts, "style", None),
+                    font_size=self.fs,
+                    native_labels=self.native,
+                )
         rep.warnings.extend(layout.warnings)
         full_cdxml = layout.cdxml
         if ir_uid:
@@ -846,10 +867,10 @@ class DrawSession:
                     self.port.ensure_page_size(new_bounds.right + MARGIN, new_bounds.bottom + MARGIN)
                 self._emit("fixing")
                 self.port.restore_snapshot(rep_res.cdxml)
-                rep.drawn = len(scheme.nodes)
+                rep.drawn = len(all_nodes)
                 rep.mime, rep.kind = "text/xml", "cdxml"
-                for k, node in enumerate(scheme.nodes):
-                    self._emit("drawn", index=k + 1, total=len(scheme.nodes), name=node.unit.name or node.outer_label)
+                for k, node in enumerate(all_nodes):
+                    self._emit("drawn", index=k + 1, total=len(all_nodes), name=node.unit.name or node.outer_label)
                 self._emit("verifying")
                 after_xml = ""
                 try:
@@ -862,7 +883,8 @@ class DrawSession:
                         rep.checks = [dict(status="unverified", detail=str(e)) for _ in layout.drawn_units]
                 grp_ids, frag_ids, bbox = extract_canvas_ids(after_xml, ir_uid=ir_uid) if after_xml else ([], [], None)
                 rep.meta = {
-                    "node_count": len(scheme.nodes),
+                    "node_count": len(all_nodes),
+                    "is_dual": bool(getattr(scheme, "is_dual", False)),
                     "direction": scheme.direction,
                     "radius": layout.radius,
                     "warnings": list(layout.warnings),
@@ -889,10 +911,10 @@ class DrawSession:
         except InsertFailed:
             raise LiveUnavailable("ChemDraw 没有接受催化循环 CDXML 插入格式") from None
 
-        rep.drawn = len(scheme.nodes)
+        rep.drawn = len(all_nodes)
         rep.mime, rep.kind = mime, kind
-        for k, node in enumerate(scheme.nodes):
-            self._emit("drawn", index=k + 1, total=len(scheme.nodes), name=node.unit.name or node.outer_label)
+        for k, node in enumerate(all_nodes):
+            self._emit("drawn", index=k + 1, total=len(all_nodes), name=node.unit.name or node.outer_label)
 
         after_bounds = None
         if res.group_index is not None:
@@ -904,10 +926,14 @@ class DrawSession:
                     self._move_by(res.group_index, dx, dy)
                     rep.moves += 1
                 after_bounds = self.port.bounds_of(res.group_index)
-                if after_bounds is not None and after_bounds.left < MARGIN - 0.5:
-                    self._move_by(res.group_index, MARGIN - after_bounds.left, 0.0)
-                    rep.moves += 1
-                    after_bounds = self.port.bounds_of(res.group_index)
+                if after_bounds is not None:
+                    min_top = max(MARGIN, effective_origin_y)
+                    fix_dx = (MARGIN - after_bounds.left) if after_bounds.left < MARGIN - 0.5 else 0.0
+                    fix_dy = (min_top - after_bounds.top) if after_bounds.top < min_top - 0.5 else 0.0
+                    if fix_dx > 0.0 or fix_dy > 0.0:
+                        self._move_by(res.group_index, fix_dx, fix_dy)
+                        rep.moves += 1
+                        after_bounds = self.port.bounds_of(res.group_index)
                 if after_bounds is not None:
                     real_w = max(need_w, after_bounds.right + MARGIN)
                     real_h = max(need_h, after_bounds.bottom + MARGIN)
@@ -948,7 +974,8 @@ class DrawSession:
                 fallback_rect=after_bounds or layout.rect,
             )
         meta.update({
-            "node_count": len(scheme.nodes),
+            "node_count": len(all_nodes),
+            "is_dual": bool(getattr(scheme, "is_dual", False)),
             "direction": scheme.direction,
             "radius": layout.radius,
             "warnings": list(layout.warnings),
