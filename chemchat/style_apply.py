@@ -19,6 +19,7 @@ import xml.etree.ElementTree as ET
 from .model import Rect
 from .richtext import (
     FACE_BOLD,
+    FACE_ITALIC,
     FACE_PLAIN,
     formula_body_to_runs,
     rich_runs_detailed,
@@ -598,8 +599,10 @@ def _scale_mechanism_group(
             )
 
     if do_scale:
-        # 缩放后字宽保持固定，对夹在两同行物种片段之间的 '+' 号按真实视觉外框重新居中
-        _recenter_group_plus_signs(grp, preset.label_size, scale)
+        is_cycle_block = _has_mech_tag(grp, ("cycle_block",))
+        # 缩放后字宽保持固定，对夹在两同行物种片段之间的 '+' 号按真实视觉外框重新居中（cycle_block 跳过以防误移支路 '+'）
+        if not is_cycle_block:
+            _recenter_group_plus_signs(grp, preset.label_size, scale)
         child_bb = _children_bbox(grp)
         final_bb = child_bb
         if orig_grp_bb is not None:
@@ -615,6 +618,8 @@ def _scale_mechanism_group(
                 "BoundingBox",
                 f"{_fmt(final_bb.left)} {_fmt(final_bb.top)} {_fmt(final_bb.right)} {_fmt(final_bb.bottom)}",
             )
+        if is_cycle_block and final_bb is not None and final_bb.left < 36.0 - 0.1:
+            _shift_element(grp, 36.0 - final_bb.left, 0.0)
 
     return fragments_styled
 
@@ -832,8 +837,13 @@ def _style_text_element(
     if not reset_all_text and max_run_size >= max(base_caption_size + 1.5, 13.0):
         # 保护自定义大字号标题（保留字号与内容，仅同步字体名称）
         for s in runs:
-            if greek_font_id is not None and (s.text or "") == "\u03bd":
+            if greek_font_id is not None and "\u03bd" in (s.text or ""):
                 s.set("font", greek_font_id)
+                try:
+                    cur_f = int(s.get("face") or "0")
+                except ValueError:
+                    cur_f = 0
+                s.set("face", str(cur_f | FACE_ITALIC))
             else:
                 s.set("font", font_id)
         return True, False, False
@@ -874,8 +884,13 @@ def _style_text_element(
 
     if runs:
         for s in runs:
-            if greek_font_id is not None and (s.text or "") == "\u03bd":
+            if greek_font_id is not None and "\u03bd" in (s.text or ""):
                 s.set("font", greek_font_id)
+                try:
+                    cur_f = int(s.get("face") or "0")
+                except ValueError:
+                    cur_f = 0
+                s.set("face", str(cur_f | FACE_ITALIC))
             else:
                 s.set("font", font_id)
             s.set("size", _fmt_num(target_size))
@@ -1242,7 +1257,8 @@ def apply_style_to_cdxml(
     next_id_box = [max_numeric_id(root) + 1]
     font_id = _ensure_font_in_table(root, preset.font_name, next_id_box)
     has_greek_nu = any(
-        "\u03bd" in ("".join(t.itertext()))
+        "\u03bd" in (txt := "".join(t.itertext()))
+        or bool(re.search(r"(?<![A-Za-z0-9])h[v\u03bd](?![A-Za-z0-9])", txt))
         for t in root.iter("t")
         if t in targets
     )
@@ -1479,7 +1495,15 @@ def apply_style_to_cdxml(
             continue
         if _has_mech_tag(t):
             for s in t.findall("s"):
-                s.set("font", font_id)
+                if greek_font_id is not None and "\u03bd" in (s.text or ""):
+                    s.set("font", greek_font_id)
+                    try:
+                        cur_f = int(s.get("face") or "0")
+                    except ValueError:
+                        cur_f = 0
+                    s.set("face", str(cur_f | FACE_ITALIC))
+                else:
+                    s.set("font", font_id)
             texts_styled += 1
             continue
         parent = parent_map.get(t)

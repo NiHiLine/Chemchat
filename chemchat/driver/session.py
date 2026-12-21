@@ -799,7 +799,10 @@ class DrawSession:
     ) -> DrawReport:
         """规划催化循环几何排版并以单顶层 <group> full_cdxml 原子化写入 ChemDraw。"""
         t0 = time.monotonic()
-        rep = DrawReport(expected=len(scheme.nodes))
+        all_nodes = getattr(scheme, "all_nodes", None)
+        if all_nodes is None:
+            all_nodes = list(scheme.nodes)
+        rep = DrawReport(expected=len(all_nodes))
         self._emit("attach")
         self.port.attach()
         rep.document = self.port.ensure_document()
@@ -846,10 +849,10 @@ class DrawSession:
                     self.port.ensure_page_size(new_bounds.right + MARGIN, new_bounds.bottom + MARGIN)
                 self._emit("fixing")
                 self.port.restore_snapshot(rep_res.cdxml)
-                rep.drawn = len(scheme.nodes)
+                rep.drawn = len(all_nodes)
                 rep.mime, rep.kind = "text/xml", "cdxml"
-                for k, node in enumerate(scheme.nodes):
-                    self._emit("drawn", index=k + 1, total=len(scheme.nodes), name=node.unit.name or node.outer_label)
+                for k, node in enumerate(all_nodes):
+                    self._emit("drawn", index=k + 1, total=len(all_nodes), name=node.unit.name or node.outer_label)
                 self._emit("verifying")
                 after_xml = ""
                 try:
@@ -862,7 +865,8 @@ class DrawSession:
                         rep.checks = [dict(status="unverified", detail=str(e)) for _ in layout.drawn_units]
                 grp_ids, frag_ids, bbox = extract_canvas_ids(after_xml, ir_uid=ir_uid) if after_xml else ([], [], None)
                 rep.meta = {
-                    "node_count": len(scheme.nodes),
+                    "node_count": len(all_nodes),
+                    "is_dual": bool(getattr(scheme, "is_dual", False)),
                     "direction": scheme.direction,
                     "radius": layout.radius,
                     "warnings": list(layout.warnings),
@@ -889,10 +893,10 @@ class DrawSession:
         except InsertFailed:
             raise LiveUnavailable("ChemDraw 没有接受催化循环 CDXML 插入格式") from None
 
-        rep.drawn = len(scheme.nodes)
+        rep.drawn = len(all_nodes)
         rep.mime, rep.kind = mime, kind
-        for k, node in enumerate(scheme.nodes):
-            self._emit("drawn", index=k + 1, total=len(scheme.nodes), name=node.unit.name or node.outer_label)
+        for k, node in enumerate(all_nodes):
+            self._emit("drawn", index=k + 1, total=len(all_nodes), name=node.unit.name or node.outer_label)
 
         after_bounds = None
         if res.group_index is not None:
@@ -948,7 +952,8 @@ class DrawSession:
                 fallback_rect=after_bounds or layout.rect,
             )
         meta.update({
-            "node_count": len(scheme.nodes),
+            "node_count": len(all_nodes),
+            "is_dual": bool(getattr(scheme, "is_dual", False)),
             "direction": scheme.direction,
             "radius": layout.radius,
             "warnings": list(layout.warnings),
