@@ -178,17 +178,17 @@ class TestStyleApplyDOM(unittest.TestCase):
         self.assertIn("<!DOCTYPE CDXML", header)
 
         root = ET.fromstring(body)
-        # 全画布模式同步更新 <CDXML> 根节点属性
-        self.assertEqual(root.get("BondLength"), "18")
-        self.assertEqual(root.get("LineWidth"), "0.7")
+        # 全画布模式同步更新 <CDXML> 根节点属性（RSC 原生 .cds 基准：12.2pt / 0.45pt）
+        self.assertEqual(root.get("BondLength"), "12.2")
+        self.assertEqual(root.get("LineWidth"), "0.45")
         self.assertEqual(root.get("CustomAttr"), "keep_me")
 
         # 保留未知属性与 <objecttag>
         frag1 = next(f for f in root.iter("fragment") if f.get("id") == "21")
         self.assertEqual(frag1.get("Z"), "1")
         self.assertIsNotNone(frag1.find("objecttag"))
-        self.assertAlmostEqual(_bond_len(frag1, 0), 18.0, places=2)
-        self.assertAlmostEqual(_bond_len(frag1, 1), 18.0, places=2)
+        self.assertAlmostEqual(_bond_len(frag1, 0), 12.2, places=2)
+        self.assertAlmostEqual(_bond_len(frag1, 1), 12.2, places=2)
 
         # 立体键与拓扑完全保留
         bonds = frag1.findall("b")
@@ -223,7 +223,7 @@ class TestStyleApplyDOM(unittest.TestCase):
         self.assertAlmostEqual(bb_new[1] - bb_orig[1], n_dy, places=2)
 
     def test_selection_mode_root_isolation_and_non_target_untouched(self):
-        # 仅选中 group id="40" (Product B)，对它应用 Wiley (Times New Roman, 15pt)
+        # 仅选中 group id="40" (Product B)，对它应用 Adv. Synth. Catal. (17.0pt, Times New Roman 标题)
         sel_xml = (
             '<CDXML><page>'
             '<group id="40"><fragment id="41"><n id="42" p="180.00 118.00"/>'
@@ -231,7 +231,7 @@ class TestStyleApplyDOM(unittest.TestCase):
             '</page></CDXML>'
         )
         orig_max_id = max_numeric_id(ET.fromstring(extract_xml_header(SAMPLE_ROUNDTRIP_CDXML)[1]))
-        report = apply_style_to_cdxml(SAMPLE_ROUNDTRIP_CDXML, "wiley", selection_cdxml=sel_xml, scope="selection")
+        report = apply_style_to_cdxml(SAMPLE_ROUNDTRIP_CDXML, "adv_synth_catal", selection_cdxml=sel_xml, scope="selection")
         self.assertEqual(report.scope_applied, "selection")
 
         root = ET.fromstring(extract_xml_header(report.cdxml)[1])
@@ -241,18 +241,18 @@ class TestStyleApplyDOM(unittest.TestCase):
         self.assertEqual(root.get("CaptionSize"), "10")
 
         # 新增 <font>（Times New Roman）必须使用 max_id + 1
-        wiley_font = next(f for f in root.find("fonttable").findall("font") if f.get("name") == "Times New Roman")
-        self.assertGreater(int(wiley_font.get("id")), orig_max_id)
+        asc_cap_font = next(f for f in root.find("fonttable").findall("font") if f.get("name") == "Times New Roman")
+        self.assertGreater(int(asc_cap_font.get("id")), orig_max_id)
 
         # 未选中的 fragment id="21" 保持原键长 14.4pt 与原属性，零改动
         frag1 = next(f for f in root.iter("fragment") if f.get("id") == "21")
         self.assertAlmostEqual(_bond_len(frag1, 0), 14.4, places=2)
 
-        # 选中的 fragment id="41" 变为 15.0pt 且文本字体变为 Times New Roman
+        # 选中的 fragment id="41" 变为 17.0pt 且标题文本字体变为 Times New Roman
         frag2 = next(f for f in root.iter("fragment") if f.get("id") == "41")
-        self.assertAlmostEqual(_bond_len(frag2, 0), 15.0, places=2)
+        self.assertAlmostEqual(_bond_len(frag2, 0), 17.0, places=2)
         t45 = next(t for t in root.iter("t") if t.get("id") == "45")
-        self.assertEqual(t45.find("s").get("font"), wiley_font.get("id"))
+        self.assertEqual(t45.find("s").get("font"), asc_cap_font.get("id"))
 
     def test_formula_formatting_and_negative_exclusions(self):
         # 细节防坑 #2：化学式上下标 + 非化学式反例保护
@@ -271,7 +271,7 @@ class TestStyleApplyDOM(unittest.TestCase):
         runs32 = [(s.text, s.get("face")) for s in t32.findall("s")]
         self.assertIn(("SO", "0"), runs32)
         self.assertIn(("4", "32"), runs32)
-        self.assertIn(("2-", "64"), runs32)
+        self.assertIn(("2\u2212", "64"), runs32)
         self.assertTrue(any("Fe" in txt and fc == "0" for txt, fc in runs32))
         self.assertIn(("3+", "64"), runs32)
         # Step 1 与 3a 严禁被误标为 face="32" / "64" / "96"
@@ -305,9 +305,9 @@ class TestStyleApplyDOM(unittest.TestCase):
         cond_runs = [(s.text, s.get("face")) for s in cond_root.find(".//t").findall("s")]
         subscripts = [txt for txt, fc in cond_runs if fc == "32"]
         self.assertEqual(subscripts, ["2", "2", "3", "3", "2", "3", "4", "2"])
-        tail = cond_runs[-1]
-        self.assertEqual(tail[1], "0")
-        self.assertIn("0 °C, 96% ee, 2.0 equiv", tail[0])
+        self.assertIn(("ee", "2"), cond_runs)
+        non_formula_tail = "".join(txt for txt, fc in cond_runs[-3:] if fc in ("0", "2"))
+        self.assertIn("0 °C, 96% ee, 2.0 equiv", non_formula_tail)
 
     def test_title_protection_and_row_alignment_with_arrow_clearance(self):
         # 默认保留大字号标题 16pt；对齐同行并确保箭头左右 >= 8pt 间距
@@ -331,11 +331,11 @@ class TestStyleApplyDOM(unittest.TestCase):
         self.assertGreaterEqual(frag2_left - arrow_right, 7.9)
         self.assertAlmostEqual(frag2_cy, arrow_cy, places=1)
 
-        # reset_all_text=True 时覆盖大字号标题
+        # reset_all_text=True 时覆盖大字号标题（Nature Research 原生基准 6pt）
         rep_reset = apply_style_to_cdxml(SAMPLE_ROUNDTRIP_CDXML, "nature", reset_all_text=True)
         root_reset = ET.fromstring(extract_xml_header(rep_reset.cdxml)[1])
         title_reset = next(t for t in root_reset.iter("t") if t.get("id") == "15")
-        self.assertEqual(title_reset.find("s").get("size"), "9")
+        self.assertEqual(title_reset.find("s").get("size"), "6")
 
     def test_multistep_reaction_group_preserves_rows_and_excludes_mol_percent(self):
         # 复现真实 ChemDraw 23 导出的 5 步反应路线（单 <group> 内含多行 <fragment>/<arrow>/<graphic>/<t>）
@@ -506,7 +506,7 @@ class TestComPortAndEndToEndUndo(unittest.TestCase):
             self.assertIn("已应用于全画布", ctrl.last_result.summary)
             self.assertEqual(len(ctrl.undo_stack), 1)
             styled_export = fake_app.docs[0]._export()
-            self.assertIn('BondLength="18"', styled_export)
+            self.assertIn('BondLength="12.2"', styled_export)
 
             # 单步 Undo 完整恢复到规范化前状态
             self.assertTrue(ctrl.undo())

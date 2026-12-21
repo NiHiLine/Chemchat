@@ -1,0 +1,897 @@
+{
+  "schema_version": "1.0",
+  "bond_length_pt": 14.4,
+  "frozen_rdkit_version": "2026.03.6",
+  "molecules": {
+    "salicylic_acid": {
+      "name": "Salicylic acid",
+      "smiles": "O=C(O)c1ccccc1O",
+      "cip": "",
+      "rendered_cip": "",
+      "num_atoms": 10,
+      "num_bonds": 10,
+      "bbox_size_pt": [
+        50.3997,
+        37.4137
+      ],
+      "sorted_bond_angles_mod180": [
+        0.0,
+        0.0,
+        60.0,
+        60.0,
+        60.01,
+        60.01,
+        120.0,
+        120.0,
+        120.0,
+        179.99
+      ],
+      "atoms": [
+        {
+          "idx": 0,
+          "z": 8,
+          "symbol": "O",
+          "x": -24.4802,
+          "y": -9.9756
+        },
+        {
+          "idx": 1,
+          "z": 6,
+          "symbol": "C",
+          "x": -17.2795,
+          "y": 2.4939
+        },
+        {
+          "idx": 2,
+          "z": 8,
+          "symbol": "O",
+          "x": -24.4795,
+          "y": 14.965
+        },
+        {
+          "idx": 3,
+          "z": 6,
+          "symbol": "C",
+          "x": -2.8803,
+          "y": 2.4949
+        },
+        {
+          "idx": 4,
+          "z": 6,
+          "symbol": "C",
+          "x": 4.3203,
+          "y": 14.9644
+        },
+        {
+          "idx": 5,
+          "z": 6,
+          "symbol": "C",
+          "x": 18.7195,
+          "y": 14.9654
+        },
+        {
+          "idx": 6,
+          "z": 6,
+          "symbol": "C",
+          "x": 25.9195,
+          "y": 2.4943
+        },
+        {
+          "idx": 7,
+          "z": 6,
+          "symbol": "C",
+          "x": 18.7203,
+          "y": -9.9778
+        },
+        {
+          "idx": 8,
+          "z": 6,
+          "symbol": "C",
+          "x": 4.3196,
+          "y": -9.9762
+        },
+        {
+          "idx": 9,
+          "z": 8,
+          "symbol": "O",
+          "x": -2.8796,
+          "y": -22.4483
+        }
+      ],
+      "bonds": [
+        {
+          "a": 0,
+          "b": 1,
+          "order": 2,
+          "stereo": null,
+          "angle_deg": 59.995,
+          "length_pt": 14.3993
+        },
+        {
+          "a": 1,
+          "b": 2,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": 119.999,
+          "length_pt": 14.4003
+        },
+        {
+          "a": 1,
+          "b": 3,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": 0.004,
+          "length_pt": 14.3992
+        },
+        {
+          "a": 3,
+          "b": 4,
+          "order": 2,
+          "stereo": null,
+          "angle_deg": 59.995,
+          "length_pt": 14.3993
+        },
+        {
+          "a": 4,
+          "b": 5,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": 0.004,
+          "length_pt": 14.3992
+        },
+        {
+          "a": 5,
+          "b": 6,
+          "order": 2,
+          "stereo": null,
+          "angle_deg": -60.001,
+          "length_pt": 14.4003
+        },
+        {
+          "a": 6,
+          "b": 7,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": -119.995,
+          "length_pt": 14.4007
+        },
+        {
+          "a": 7,
+          "b": 8,
+          "order": 2,
+          "stereo": null,
+          "angle_deg": 179.994,
+          "length_pt": 14.4006
+        },
+        {
+          "a": 8,
+          "b": 9,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": -119.995,
+          "length_pt": 14.4007
+        },
+        {
+          "a": 8,
+          "b": 3,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": 119.999,
+          "length_pt": 14.4003
+        }
+      ]
+    },
+    "aspirin": {
+      "name": "Aspirin",
+      "smiles": "CC(=O)Oc1ccccc1C(=O)O",
+      "cip": "",
+      "rendered_cip": "",
+      "num_atoms": 13,
+      "num_bonds": 13,
+      "bbox_size_pt": [
+        62.3527,
+        50.4011
+      ],
+      "sorted_bond_angles_mod180": [
+        30.0,
+        30.0,
+        30.0,
+        30.0,
+        30.01,
+        89.99,
+        90.0,
+        90.0,
+        90.01,
+        149.99,
+        149.99,
+        150.0,
+        150.0
+      ],
+      "atoms": [
+        {
+          "idx": 0,
+          "z": 6,
+          "symbol": "C",
+          "x": -38.3703,
+          "y": -4.4303
+        },
+        {
+          "idx": 1,
+          "z": 6,
+          "symbol": "C",
+          "x": -25.8997,
+          "y": 2.7705
+        },
+        {
+          "idx": 2,
+          "z": 8,
+          "symbol": "O",
+          "x": -25.9023,
+          "y": 17.1706
+        },
+        {
+          "idx": 3,
+          "z": 8,
+          "symbol": "O",
+          "x": -13.4294,
+          "y": -4.4316
+        },
+        {
+          "idx": 4,
+          "z": 6,
+          "symbol": "C",
+          "x": -0.9617,
+          "y": 2.7692
+        },
+        {
+          "idx": 5,
+          "z": 6,
+          "symbol": "C",
+          "x": -0.9585,
+          "y": 17.1693
+        },
+        {
+          "idx": 6,
+          "z": 6,
+          "symbol": "C",
+          "x": 11.5121,
+          "y": 24.3701
+        },
+        {
+          "idx": 7,
+          "z": 6,
+          "symbol": "C",
+          "x": 23.9824,
+          "y": 17.1679
+        },
+        {
+          "idx": 8,
+          "z": 6,
+          "symbol": "C",
+          "x": 23.9821,
+          "y": 2.7678
+        },
+        {
+          "idx": 9,
+          "z": 6,
+          "symbol": "C",
+          "x": 11.5116,
+          "y": -4.433
+        },
+        {
+          "idx": 10,
+          "z": 6,
+          "symbol": "C",
+          "x": 11.5113,
+          "y": -18.8302
+        },
+        {
+          "idx": 11,
+          "z": 8,
+          "symbol": "O",
+          "x": -0.9593,
+          "y": -26.031
+        },
+        {
+          "idx": 12,
+          "z": 8,
+          "symbol": "O",
+          "x": 23.9817,
+          "y": -26.0294
+        }
+      ],
+      "bonds": [
+        {
+          "a": 0,
+          "b": 1,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": 30.003,
+          "length_pt": 14.4002
+        },
+        {
+          "a": 1,
+          "b": 2,
+          "order": 2,
+          "stereo": null,
+          "angle_deg": 90.01,
+          "length_pt": 14.4001
+        },
+        {
+          "a": 1,
+          "b": 3,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": -30.008,
+          "length_pt": 14.4007
+        },
+        {
+          "a": 3,
+          "b": 4,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": 30.009,
+          "length_pt": 14.3978
+        },
+        {
+          "a": 4,
+          "b": 5,
+          "order": 2,
+          "stereo": null,
+          "angle_deg": 89.988,
+          "length_pt": 14.4001
+        },
+        {
+          "a": 5,
+          "b": 6,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": 30.003,
+          "length_pt": 14.4002
+        },
+        {
+          "a": 6,
+          "b": 7,
+          "order": 2,
+          "stereo": null,
+          "angle_deg": -30.008,
+          "length_pt": 14.4007
+        },
+        {
+          "a": 7,
+          "b": 8,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": -90.001,
+          "length_pt": 14.4001
+        },
+        {
+          "a": 8,
+          "b": 9,
+          "order": 2,
+          "stereo": null,
+          "angle_deg": -149.997,
+          "length_pt": 14.4002
+        },
+        {
+          "a": 9,
+          "b": 10,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": -90.001,
+          "length_pt": 14.3972
+        },
+        {
+          "a": 10,
+          "b": 11,
+          "order": 2,
+          "stereo": null,
+          "angle_deg": -149.997,
+          "length_pt": 14.4002
+        },
+        {
+          "a": 10,
+          "b": 12,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": -29.998,
+          "length_pt": 14.3993
+        },
+        {
+          "a": 9,
+          "b": 4,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": 149.997,
+          "length_pt": 14.4032
+        }
+      ]
+    },
+    "tert_butyl_bromide": {
+      "name": "tert-Butyl bromide",
+      "smiles": "CC(C)(C)Br",
+      "cip": "",
+      "rendered_cip": "",
+      "num_atoms": 5,
+      "num_bonds": 4,
+      "bbox_size_pt": [
+        24.9413,
+        19.6711
+      ],
+      "sorted_bond_angles_mod180": [
+        30.0,
+        60.0,
+        120.0,
+        150.0
+      ],
+      "atoms": [
+        {
+          "idx": 0,
+          "z": 6,
+          "symbol": "C",
+          "x": -7.2002,
+          "y": -10.3626
+        },
+        {
+          "idx": 1,
+          "z": 6,
+          "symbol": "C",
+          "x": 0.0001,
+          "y": 2.1082
+        },
+        {
+          "idx": 2,
+          "z": 6,
+          "symbol": "C",
+          "x": 12.4706,
+          "y": 9.3083
+        },
+        {
+          "idx": 3,
+          "z": 6,
+          "symbol": "C",
+          "x": -12.4707,
+          "y": 9.3085
+        },
+        {
+          "idx": 4,
+          "z": 35,
+          "symbol": "Br",
+          "x": 7.2002,
+          "y": -10.3623
+        }
+      ],
+      "bonds": [
+        {
+          "a": 0,
+          "b": 1,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": 59.999,
+          "length_pt": 14.4002
+        },
+        {
+          "a": 1,
+          "b": 2,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": 30.001,
+          "length_pt": 14.3998
+        },
+        {
+          "a": 1,
+          "b": 3,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": 149.999,
+          "length_pt": 14.4002
+        },
+        {
+          "a": 1,
+          "b": 4,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": -59.999,
+          "length_pt": 14.3998
+        }
+      ]
+    },
+    "r_2_bromobutane": {
+      "name": "(R)-2-bromobutane",
+      "smiles": "CC[C@H](C)Br",
+      "cip": "S",
+      "rendered_cip": "S",
+      "num_atoms": 5,
+      "num_bonds": 4,
+      "bbox_size_pt": [
+        37.4124,
+        21.6005
+      ],
+      "sorted_bond_angles_mod180": [
+        30.0,
+        30.0,
+        89.99,
+        150.0
+      ],
+      "atoms": [
+        {
+          "idx": 0,
+          "z": 6,
+          "symbol": "C",
+          "x": 19.953,
+          "y": 0.0006
+        },
+        {
+          "idx": 1,
+          "z": 6,
+          "symbol": "C",
+          "x": 7.4825,
+          "y": -7.1994
+        },
+        {
+          "idx": 2,
+          "z": 6,
+          "symbol": "C",
+          "x": -4.9889,
+          "y": -0.0005
+        },
+        {
+          "idx": 3,
+          "z": 6,
+          "symbol": "C",
+          "x": -17.4594,
+          "y": -7.2006
+        },
+        {
+          "idx": 4,
+          "z": 35,
+          "symbol": "Br",
+          "x": -4.9872,
+          "y": 14.3999
+        }
+      ],
+      "bonds": [
+        {
+          "a": 0,
+          "b": 1,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": -149.999,
+          "length_pt": 14.3998
+        },
+        {
+          "a": 1,
+          "b": 2,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": 150.005,
+          "length_pt": 14.4
+        },
+        {
+          "a": 2,
+          "b": 3,
+          "order": 1,
+          "stereo": "wedge",
+          "angle_deg": -149.999,
+          "length_pt": 14.3998
+        },
+        {
+          "a": 2,
+          "b": 4,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": 89.994,
+          "length_pt": 14.4004
+        }
+      ]
+    },
+    "4_bromobenzaldehyde": {
+      "name": "4-Bromobenzaldehyde",
+      "smiles": "O=Cc1ccc(Br)cc1",
+      "cip": "",
+      "rendered_cip": "",
+      "num_atoms": 10,
+      "num_bonds": 10,
+      "bbox_size_pt": [
+        64.7991,
+        24.9435
+      ],
+      "sorted_bond_angles_mod180": [
+        0.01,
+        0.01,
+        60.0,
+        60.0,
+        60.0,
+        119.99,
+        119.99,
+        120.0,
+        180.0,
+        180.0
+      ],
+      "atoms": [
+        {
+          "idx": 0,
+          "z": 8,
+          "symbol": "O",
+          "x": 28.7992,
+          "y": -12.471
+        },
+        {
+          "idx": 1,
+          "z": 6,
+          "symbol": "C",
+          "x": 21.6,
+          "y": 0.001
+        },
+        {
+          "idx": 2,
+          "z": 6,
+          "symbol": "C",
+          "x": 7.1995,
+          "y": -0.0005
+        },
+        {
+          "idx": 3,
+          "z": 6,
+          "symbol": "C",
+          "x": -0.0004,
+          "y": -12.4715
+        },
+        {
+          "idx": 4,
+          "z": 6,
+          "symbol": "C",
+          "x": -14.3995,
+          "y": -12.4705
+        },
+        {
+          "idx": 5,
+          "z": 6,
+          "symbol": "C",
+          "x": -21.6,
+          "y": -0.001
+        },
+        {
+          "idx": 6,
+          "z": 35,
+          "symbol": "Br",
+          "x": -35.9991,
+          "y": -0.0
+        },
+        {
+          "idx": 7,
+          "z": 6,
+          "symbol": "C",
+          "x": -14.4001,
+          "y": 12.47
+        },
+        {
+          "idx": 8,
+          "z": 6,
+          "symbol": "C",
+          "x": 0.0004,
+          "y": 12.4715
+        },
+        {
+          "idx": 9,
+          "z": 1,
+          "symbol": "H",
+          "x": 28.8,
+          "y": 12.472
+        }
+      ],
+      "bonds": [
+        {
+          "a": 0,
+          "b": 1,
+          "order": 2,
+          "stereo": null,
+          "angle_deg": 119.995,
+          "length_pt": 14.4006
+        },
+        {
+          "a": 1,
+          "b": 2,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": -179.994,
+          "length_pt": 14.4005
+        },
+        {
+          "a": 2,
+          "b": 3,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": -119.999,
+          "length_pt": 14.4002
+        },
+        {
+          "a": 3,
+          "b": 4,
+          "order": 2,
+          "stereo": null,
+          "angle_deg": 179.996,
+          "length_pt": 14.3991
+        },
+        {
+          "a": 4,
+          "b": 5,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": 120.005,
+          "length_pt": 14.3992
+        },
+        {
+          "a": 5,
+          "b": 6,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": 179.996,
+          "length_pt": 14.3991
+        },
+        {
+          "a": 5,
+          "b": 7,
+          "order": 2,
+          "stereo": null,
+          "angle_deg": 60.001,
+          "length_pt": 14.4002
+        },
+        {
+          "a": 7,
+          "b": 8,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": 0.006,
+          "length_pt": 14.4005
+        },
+        {
+          "a": 8,
+          "b": 2,
+          "order": 2,
+          "stereo": null,
+          "angle_deg": -60.005,
+          "length_pt": 14.4006
+        },
+        {
+          "a": 1,
+          "b": 9,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": 60.001,
+          "length_pt": 14.4002
+        }
+      ]
+    },
+    "bromobenzene": {
+      "name": "Bromobenzene",
+      "smiles": "Brc1ccccc1",
+      "cip": "",
+      "rendered_cip": "",
+      "num_atoms": 7,
+      "num_bonds": 7,
+      "bbox_size_pt": [
+        43.2,
+        24.9429
+      ],
+      "sorted_bond_angles_mod180": [
+        0.01,
+        60.0,
+        60.01,
+        120.0,
+        120.0,
+        180.0,
+        180.0
+      ],
+      "atoms": [
+        {
+          "idx": 0,
+          "z": 35,
+          "symbol": "Br",
+          "x": -24.6857,
+          "y": 0.0006
+        },
+        {
+          "idx": 1,
+          "z": 6,
+          "symbol": "C",
+          "x": -10.2852,
+          "y": -0.0006
+        },
+        {
+          "idx": 2,
+          "z": 6,
+          "symbol": "C",
+          "x": -3.085,
+          "y": -12.4714
+        },
+        {
+          "idx": 3,
+          "z": 6,
+          "symbol": "C",
+          "x": 11.314,
+          "y": -12.4701
+        },
+        {
+          "idx": 4,
+          "z": 6,
+          "symbol": "C",
+          "x": 18.5143,
+          "y": -0.0005
+        },
+        {
+          "idx": 5,
+          "z": 6,
+          "symbol": "C",
+          "x": 11.3141,
+          "y": 12.4703
+        },
+        {
+          "idx": 6,
+          "z": 6,
+          "symbol": "C",
+          "x": -3.0864,
+          "y": 12.4715
+        }
+      ],
+      "bonds": [
+        {
+          "a": 0,
+          "b": 1,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": -0.005,
+          "length_pt": 14.4005
+        },
+        {
+          "a": 1,
+          "b": 2,
+          "order": 2,
+          "stereo": null,
+          "angle_deg": -59.999,
+          "length_pt": 14.4001
+        },
+        {
+          "a": 2,
+          "b": 3,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": 0.005,
+          "length_pt": 14.399
+        },
+        {
+          "a": 3,
+          "b": 4,
+          "order": 2,
+          "stereo": null,
+          "angle_deg": 59.997,
+          "length_pt": 14.3991
+        },
+        {
+          "a": 4,
+          "b": 5,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": 120.001,
+          "length_pt": 14.4001
+        },
+        {
+          "a": 5,
+          "b": 6,
+          "order": 2,
+          "stereo": null,
+          "angle_deg": 179.995,
+          "length_pt": 14.4005
+        },
+        {
+          "a": 6,
+          "b": 1,
+          "order": 1,
+          "stereo": null,
+          "angle_deg": -119.993,
+          "length_pt": 14.4006
+        }
+      ]
+    }
+  }
+}

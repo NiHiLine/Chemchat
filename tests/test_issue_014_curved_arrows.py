@@ -289,7 +289,7 @@ class TestCurvedArrowLayoutAndCDXML(unittest.TestCase):
                 parse_floats(a.get("Head3D"), 2)[0] - parse_floats(a.get("Center3D"), 2)[0],
                 parse_floats(a.get("Head3D"), 2)[1] - parse_floats(a.get("Center3D"), 2)[1],
             )
-            self.assertAlmostEqual(new_r / o_r, 18.0 / 14.4, delta=0.05)
+            self.assertAlmostEqual(new_r / o_r, 12.2 / 14.4, delta=0.05)
 
         # Linter still clean after RSC restyle
         lint_after = lint_cdxml(styled.cdxml, scope="all")
@@ -885,11 +885,11 @@ class TestAgentRunnerUndoAndMemory(unittest.TestCase):
             tail = parse_floats(a.get("Tail3D"), 2)
             self.assertLess(bb[1], tail[1] - 2.0)
 
-        # 3. Italic hv -> italic h + Greek nu
+        # 3. Italic hv -> unified italic hν
         for raw_hv in ("hv", "h\u03bd"):
             rr = rich_runs_detailed(raw_hv, base_face=FACE_PLAIN)
             self.assertTrue(rr.has_italic)
-            self.assertEqual(rr.runs, [("h", FACE_ITALIC), ("\u03bd", FACE_PLAIN)])
+            self.assertEqual(rr.runs, [("h\u03bd", FACE_ITALIC)])
 
         # 4. co_bond SMARTS matches anionic enolate C-O- bond
         en_mol = depict_mechanism_smiles("[CH2:1]=[C:2]([O-:3])[CH3:4]").mol2d
@@ -1062,15 +1062,14 @@ class TestAgentRunnerUndoAndMemory(unittest.TestCase):
         self.assertEqual(font_map.get(str(GREEK_FONT_ID)), "Times New Roman")
         hv_t = next(t for t in hv_root.iter("t") if "".join(t.itertext()).strip() == "h\u03bd")
         hv_runs = hv_t.findall("s")
-        self.assertEqual(len(hv_runs), 2)
-        self.assertEqual((hv_runs[0].text, hv_runs[0].get("font"), hv_runs[0].get("face")), ("h", str(FONT_ID), "2"))
-        self.assertEqual((hv_runs[1].text, hv_runs[1].get("font"), hv_runs[1].get("face")), ("\u03bd", str(GREEK_FONT_ID), "2"))
+        self.assertEqual(len(hv_runs), 1)
+        self.assertEqual((hv_runs[0].text, hv_runs[0].get("font"), hv_runs[0].get("face")), ("h\u03bd", str(GREEK_FONT_ID), "2"))
 
         styled_hv = apply_style_to_cdxml(res_hv.cdxml, "RSC", scope="all")
         shv_root = ET.fromstring(styled_hv.cdxml)
         s_fonts = {f.get("id"): f.get("name") for f in shv_root.findall("./fonttable/font")}
         shv_t = next(t for t in shv_root.iter("t") if "".join(t.itertext()).strip() == "h\u03bd")
-        nu_s = next(s for s in shv_t.findall("s") if s.text == "\u03bd")
+        nu_s = next(s for s in shv_t.findall("s") if "\u03bd" in (s.text or ""))
         self.assertEqual(s_fonts.get(nu_s.get("font")), "Times New Roman")
         self.assertEqual(int(nu_s.get("face") or "0") & 2, 2)
         self.assertEqual(lint_cdxml(styled_hv.cdxml, scope="all").error_count, 0)

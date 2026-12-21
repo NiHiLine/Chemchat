@@ -100,7 +100,8 @@ class Live(unittest.TestCase):
         res = r.run("x", "k")
         self.assertEqual(res.report.cols, 2)                                  # 用户明确指定的列数
         xml = app.docs[0]._export()
-        self.assertNotIn("LabelJustification", xml)                           # native_labels 来自配置，模型改不了
+        import xml.etree.ElementTree as ET
+        self.assertEqual(ET.fromstring(xml).findall(".//n/t"), [])            # native_labels 来自配置，模型改不了（无手写原子标签）
 
     def test_partial_resolution_failures_are_reported_not_fatal(self):
         app = FakeApp()

@@ -238,9 +238,12 @@ class SettingsDialog(tk.Toplevel):
 
     def save(self):
         style_val = self.var_style.get().strip()
-        for sep in ("（", "("):
-            if sep in style_val:
-                style_val = style_val.split(sep)[0].strip()
+        if "（" in style_val:
+            style_val = style_val.split("（")[0].strip()
+        elif "(" in style_val:
+            from ..styles import resolve_style
+            if resolve_style(style_val) is None:
+                style_val = style_val.split("(")[0].strip()
         self.panel.controller.apply_settings(
             api_key=self.var_key.get(),
             model=self.var_model.get(),

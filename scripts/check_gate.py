@@ -1,11 +1,12 @@
-"""One-click Gate 1/3 preflight check script for ChemChat.
+"""One-click Gate 1-6 preflight check script for ChemChat.
 
 Checks:
-  1. Full headless unit tests (count >= 384, all green)
+  1. Full headless unit tests (count >= 473, all green)
   2. docs/ is neither tracked nor staged in git
   3. len(agent.TOOLS) <= 15
   4. Local compact prompt + tools JSON < 15000 chars (and < 0.5 * full)
   5. docs/AI_HANDOFF.md <= 150 lines (when present locally)
+  6. Golden benchmark & RDKit layout guard (tests/test_golden_benchmark.py + tests/test_layout_guard.py)
 """
 from __future__ import annotations
 
@@ -26,7 +27,7 @@ def _ensure_repo_on_path(repo_root: Path = REPO_ROOT) -> None:
         sys.path.insert(0, root_str)
 
 
-def check_unittests(repo_root: Path = REPO_ROOT, min_tests: int = 384) -> tuple[bool, str]:
+def check_unittests(repo_root: Path = REPO_ROOT, min_tests: int = 473) -> tuple[bool, str]:
     """Run full headless unit tests and verify pass + minimum count."""
     env = dict(os.environ)
     env["PYTHONPATH"] = str(repo_root)
@@ -42,6 +43,28 @@ def check_unittests(repo_root: Path = REPO_ROOT, min_tests: int = 384) -> tuple[
     if ran < min_tests:
         return False, f"unittest count {ran} < minimum {min_tests}"
     return True, f"Ran {ran} tests (>= {min_tests}), all OK"
+
+
+def check_golden_benchmark(repo_root: Path = REPO_ROOT) -> tuple[bool, str]:
+    """Gate 6: run independent golden benchmark and RDKit layout guard suites."""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{repo_root / 'tests'}"
+    env["CHEMCHAT_DISABLE_FILE_LOG"] = "1"
+    cmd = [
+        sys.executable,
+        "-m",
+        "unittest",
+        "test_golden_benchmark",
+        "test_layout_guard",
+    ]
+    proc = subprocess.run(cmd, cwd=str(repo_root), env=env, capture_output=True, text=True)
+    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    m = re.search(r"Ran\s+(\d+)\s+tests?\b", combined)
+    ran = int(m.group(1)) if m else 0
+    if proc.returncode != 0 or ran == 0:
+        tail = "\n".join(combined.strip().splitlines()[-12:])
+        return False, f"golden benchmark failed (rc={proc.returncode}, ran={ran}):\n{tail}"
+    return True, f"Ran {ran} Gate 6 golden & layout-guard tests, all OK"
 
 
 def check_docs_untracked(repo_root: Path = REPO_ROOT) -> tuple[bool, str]:
@@ -121,6 +144,8 @@ def main(argv: list[str] | None = None) -> int:
         ("compact_budget", lambda: check_compact_budget(15000, REPO_ROOT)),
         ("handoff_lines", lambda: check_handoff_lines(REPO_ROOT, 150)),
     ])
+    if not args.skip_tests:
+        checks.append(("golden_benchmark", lambda: check_golden_benchmark(REPO_ROOT)))
 
     all_ok = True
     for name, fn in checks:

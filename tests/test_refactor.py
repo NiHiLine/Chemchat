@@ -77,7 +77,7 @@ class TestLocalUrlAndSecretStorage(unittest.TestCase):
 
 class TestStyleBondLengthLinkage(unittest.TestCase):
     def test_prepare_units_scales_bond_length_to_style_preset(self):
-        for style_name, expected_len in (("acs", 14.4), ("rsc", 18.0), ("wiley", 15.0)):
+        for style_name, expected_len in (("acs", 14.4), ("rsc", 12.2), ("wiley", 17.0), ("nature", 10.8)):
             units, errs = prepare_units(
                 [Compound(smiles="CC", display="Ethane")],
                 RenderOptions(style=style_name, use_pubchem=False),

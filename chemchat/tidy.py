@@ -158,11 +158,18 @@ def separate_fragments(atoms, bonds, gap: float = 18.0) -> int:
     return len(comps)
 
 
+from .geom.metrics import measure_run_width, measure_text_block
+
+
 def char_width(ch: str, size: float) -> float:
-    """原子标签里单个字符的估算宽度（pt）：数字窄、字母宽。"""
-    return size * (0.56 if ch.isdigit() else 0.72)
+    """原子标签里单个字符的精确宽度（pt），委托给 geom.metrics 单一真值。"""
+    if not ch or size <= 0:
+        return 0.0
+    return measure_run_width(ch, font_name="Arial", font_size=float(size))
 
 
 def text_width(t: str, size: float) -> float:
-    """名称、英文名、分子式等说明文字的估算宽度（pt）；中日韩字符按全角计。"""
-    return sum(size if ord(ch) > 0x2E80 else size * 0.58 for ch in t)
+    """名称、英文名、分子式与中英混排说明文字的精确宽度（pt，多行取最宽行），委托给 geom.metrics 单一真值。"""
+    if not t or size <= 0:
+        return 0.0
+    return measure_text_block(t, font_size=float(size), font_name="Arial")[0]

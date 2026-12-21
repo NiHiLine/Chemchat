@@ -54,8 +54,10 @@ class Happy(unittest.TestCase):
         run(app, make_units([4, 6], sub="Eng"))
         names = [t.text for t in app.docs[0].groups[0].el.iter("{*}t")] if False else None
         xml = app.docs[0]._export()
-        self.assertIn("化合物0", xml)
-        self.assertIn("化合物1", xml)
+        import xml.etree.ElementTree as ET
+        all_t_texts = ["".join(t.itertext()) for t in ET.fromstring(xml).iter("t")]
+        self.assertIn("化合物0", all_t_texts)
+        self.assertIn("化合物1", all_t_texts)
         for g in app.docs[0].groups:                                   # 名称在同一个组里，不是游离对象
             self.assertTrue(any("化合物" in "".join(s.itertext()) for s in g.el.iter("t")))
 

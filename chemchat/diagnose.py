@@ -314,7 +314,17 @@ def run_diagnosis(port_factory, *, confirm=lambda q: False, report_path=None) ->
         geo["group_created"] = gi is not None
         try:
             after = port.export_cdxml()
-            geo["caption_in_export"] = PROBE_NAME in html.unescape(after)
+            plain_after = html.unescape(after)
+            try:
+                _, after_body = extract_xml_header(after)
+                after_root = ET.fromstring(after_body)
+                text_chunks = ["".join(t.itertext()) for t in after_root.iter("t")]
+            except Exception:                                      # noqa: BLE001
+                text_chunks = []
+            geo["caption_in_export"] = (
+                PROBE_NAME in plain_after
+                or any(PROBE_NAME in chunk for chunk in text_chunks)
+            )
             cents = fragment_centroids(after)[frags_before:]
             if cents:
                 c = placed.cell
@@ -347,7 +357,20 @@ def run_diagnosis(port_factory, *, confirm=lambda q: False, report_path=None) ->
                         b_out = port.bounds_of(gi)
                         after_out = port.export_cdxml()
                         geo["off_page_readable"] = b_out is not None and (b_out.left > pw or b_out.top > ph)
-                        geo["off_page_in_export"] = (c.mol.name in after_out) if (c and c.mol) else False
+                        if c and c.mol and c.mol.name:
+                            off_plain = html.unescape(after_out)
+                            try:
+                                _, off_body = extract_xml_header(after_out)
+                                off_root = ET.fromstring(off_body)
+                                off_texts = ["".join(t.itertext()) for t in off_root.iter("t")]
+                            except Exception:                      # noqa: BLE001
+                                off_texts = []
+                            geo["off_page_in_export"] = (
+                                c.mol.name in off_plain
+                                or any(c.mol.name in chunk for chunk in off_texts)
+                            )
+                        else:
+                            geo["off_page_in_export"] = False
                         port.move_group(gi, -pw * s[0], -ph * s[1])          # 恢复原位
                     except Exception as e:
                         geo["off_page_error"] = str(e)

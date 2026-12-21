@@ -822,7 +822,7 @@ class TestDualCycleLayoutAndGeometry(unittest.TestCase):
             by_text.setdefault(txt, []).append(bb)
 
         set_up = by_text["SET-up"][0]
-        e_minus = by_text["e-"][0]
+        e_minus = by_text["e\u2212"][0]
         set_down = by_text["SET-down"][0]
         # 上桥 SET-up 在 e- 上方且均位于桥上方外侧；下桥 SET-down 位于下方外侧，三者两两零重叠且间距充足
         self.assertLess(set_up.bottom, e_minus.top)
@@ -998,13 +998,10 @@ class TestCycleRichTextAndPrimitives(unittest.TestCase):
             )
             self.assertIsNotNone(hv_t, f"输入 {token!r} 未渲染为 hν")
             runs = hv_t.findall("s")
-            h_run = next((s for s in runs if s.text == "h"), None)
-            nu_run = next((s for s in runs if s.text == "\u03bd"), None)
-            self.assertIsNotNone(h_run)
-            self.assertIsNotNone(nu_run)
-            self.assertTrue(int(h_run.get("face") or "0") & FACE_ITALIC)
-            self.assertEqual(nu_run.get("font"), str(GREEK_FONT_ID))
-            self.assertTrue(int(nu_run.get("face") or "0") & FACE_ITALIC)
+            hv_run = next((s for s in runs if s.text == "h\u03bd"), None)
+            self.assertIsNotNone(hv_run)
+            self.assertEqual(hv_run.get("font"), str(GREEK_FONT_ID))
+            self.assertTrue(int(hv_run.get("face") or "0") & FACE_ITALIC)
 
     def test_excited_states_charges_radicals_and_electron_runs(self):
         self.assertEqual(_cycle_rich_runs("*PC"), [("*", FACE_SUPERSCRIPT), ("PC", FACE_PLAIN)])
@@ -1018,7 +1015,7 @@ class TestCycleRichTextAndPrimitives(unittest.TestCase):
             _cycle_rich_runs("PC•-"),
             [("PC", FACE_PLAIN), ("•", FACE_BOLD), ("-", FACE_SUPERSCRIPT)],
         )
-        self.assertEqual(_cycle_rich_runs("e-"), [("e", FACE_PLAIN), ("-", FACE_SUPERSCRIPT)])
+        self.assertEqual(_cycle_rich_runs("e-"), [("e", FACE_PLAIN), ("\u2212", FACE_SUPERSCRIPT)])
 
         # 端到端渲染检查 CDXML 中存在对应 face="64" 上标和自由基点
         scheme = CatalyticCycleScheme(
@@ -1780,15 +1777,15 @@ class TestDualCycleRefactorRegressions(unittest.TestCase):
         self.assertGreaterEqual(clamp_bounds.top, 36.0 - 0.5)
 
     def test_p2_ion_superscripts_hyphen_normalization_and_cjk_font_preservation(self):
-        # 1. 所有带电荷离子与括号电子 e- 均渲染为真正的 FACE_SUPERSCRIPT (64) 上标
+        # 1. 所有带电荷离子与括号电子 e- 均渲染为真正的 FACE_SUPERSCRIPT (64) 上标（真减号 −）
         for text, expected_sup in (
-            ("Et3NH+ I-", ["+", "-"]),
-            ("Et₃NH+ I-", ["+", "-"]),
-            ("SET (e-)", ["-"]),
-            ("- 2 Br-", ["-"]),
-            ("- Br-", ["-"]),
-            ("- I-", ["-"]),
-            ("+ 2 L, - 2 Br-", ["-"]),
+            ("Et3NH+ I-", ["+", "\u2212"]),
+            ("Et₃NH+ I-", ["+", "\u2212"]),
+            ("SET (e-)", ["\u2212"]),
+            ("- 2 Br-", ["\u2212"]),
+            ("- Br-", ["\u2212"]),
+            ("- I-", ["\u2212"]),
+            ("+ 2 L, - 2 Br-", ["\u2212"]),
             ("NH4+", ["+"]),
         ):
             runs = _cycle_rich_runs(text)
@@ -2098,9 +2095,9 @@ class TestDualCycleRefactorRegressions(unittest.TestCase):
         self.assertEqual(_cycle_rich_runs("•R"), [("•", FACE_BOLD), ("R", FACE_PLAIN)])
         self.assertEqual(_cycle_rich_runs("•CF3"), [("•", FACE_BOLD), ("CF3", FACE_FORMULA)])
         e_runs = _cycle_rich_runs("+ 2 e-, 还原活化")
-        self.assertIn(("-", FACE_SUPERSCRIPT), e_runs)
+        self.assertIn(("\u2212", FACE_SUPERSCRIPT), e_runs)
         br_runs = _cycle_rich_runs("+ 2 L, - 2 Br-")
-        self.assertIn(("-", FACE_SUPERSCRIPT), br_runs)
+        self.assertIn(("\u2212", FACE_SUPERSCRIPT), br_runs)
 
         # 2. 中心标题提示词元注释自动清洗（IR 层与排版层均生效，保留合法化学式括号）
         self.assertEqual(_clean_cycle_meta_label("Pd 催化循环（全环统一 L2）"), "Pd 催化循环")
@@ -2250,7 +2247,7 @@ class TestDualCycleRefactorRegressions(unittest.TestCase):
         # 中央文字距左右环弧线水平净空 >= 6.0 pt
         left_arc_r = res_pd.cycle_centers[0][0] + res_pd.cycle_radii[0]
         right_arc_l = res_pd.cycle_centers[1][0] - res_pd.cycle_radii[1]
-        for lbl_c in ("金属转移", "I- 返回 CuI"):
+        for lbl_c in ("金属转移", "I\u2212 返回 CuI"):
             bb_c = next(bb for txt, bb in pd_t_items if txt == lbl_c)
             self.assertGreaterEqual(bb_c.left - left_arc_r, 6.0, f"{lbl_c} 距左环弧净空不足")
             self.assertGreaterEqual(right_arc_l - bb_c.right, 6.0, f"{lbl_c} 距右环弧净空不足")

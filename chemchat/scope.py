@@ -12,15 +12,17 @@ from rdkit import Chem
 from rdkit.Chem import rdDepictor
 from rdkit.Geometry import Point2D
 
-from .cdxml import FONT_ID, _fmt, _fragment, _text_el, _wrap_width
+from .cdxml import CJK_FONT_ID, FONT_ID, GREEK_FONT_ID, _fmt, _fragment, _text_el, _wrap_width
 from .chem2d import _depict, _mean_bond_len, _orient, depict_mol
 from .compounds import is_raw_smiles_label
 from .ir import IRValidationError
 from .options import RenderOptions
 from .placement import Plan, plan_grid
 from .prepare import Unit, _verify_rendered_cip
+from .richtext import runs_to_cdxml
 from .selfcheck import cdxml_to_core
 from .styles import get_style
+from .xml_emit.doc import caption_font_id_for_preset, wrap_cdxml_document
 
 MARGIN = 36.0
 
@@ -823,9 +825,15 @@ def _format_sublabel_runs(text: str) -> list[tuple[str, int]]:
     return merged
 
 
-def _scope_sublabel_el(tid: int, x: float, y: float, text: str, size: float) -> str:
+def _scope_sublabel_el(tid: int, x: float, y: float, text: str, size: float, *, font_id: int = FONT_ID) -> str:
     runs = _format_sublabel_runs(text)
-    s_xml = "".join(f'<s font="{FONT_ID}" size="{size}" face="{face}">{escape(seg)}</s>' for seg, face in runs)
+    s_xml = runs_to_cdxml(
+        runs,
+        font_id,
+        size,
+        greek_font_id=GREEK_FONT_ID,
+        cjk_font_id=CJK_FONT_ID,
+    )
     return (
         f'<t id="{tid}" p="{_fmt(x)} {_fmt(y)}" Justification="Center" '
         f'WordWrapWidth="{_wrap_width(text, size)}" InterpretChemically="no">{s_xml}</t>'
@@ -848,6 +856,7 @@ def build_scope_cdxml(
     if not units:
         raise ValueError("没有可排版的底物单元")
     preset = get_style(style)
+    cap_fid = caption_font_id_for_preset(preset)
     title_clean = (title or "").strip()
     if title_clean and is_raw_smiles_label(title_clean):
         title_clean = ""
@@ -870,34 +879,35 @@ def build_scope_cdxml(
     if title_clean:
         title_cx = plan.content.cx
         title_y = origin_y + font_size + 4.0
-        outer_parts.append(_text_el(next(ids), title_cx, title_y, title_clean, font_size + 2, face=1))
+        outer_parts.append(
+            _text_el(next(ids), title_cx, title_y, title_clean, font_size + 2, face=1, font_id=cap_fid)
+        )
 
     for pl in plan.placed:
         c = pl.cell
         m = c.mol
         grp = [f'<group id="{next(ids)}">', _fragment(m, c.dx, c.dy, ids, font_size, native_labels)]
         if m.name and m.name.strip():
-            grp.append(_text_el(next(ids), c.cx, c.name_y, m.name.strip(), font_size, face=1))
+            grp.append(_text_el(next(ids), c.cx, c.name_y, m.name.strip(), font_size, face=1, font_id=cap_fid))
         if m.sub and m.sub.strip() not in ("·", ".", "-", "_"):
-            grp.append(_scope_sublabel_el(next(ids), c.cx, c.sub_y, m.sub.strip(), font_size - 1))
+            grp.append(_scope_sublabel_el(next(ids), c.cx, c.sub_y, m.sub.strip(), font_size - 1, font_id=cap_fid))
         grp.append("</group>")
         outer_parts.append("".join(grp))
     outer_parts.append("</group>")
 
     wp = max(1, math.ceil((plan.content.right + MARGIN) / page_w))
     hp = max(1, math.ceil((plan.content.bottom + MARGIN) / page_h))
-    pw, ph = _fmt(wp * page_w), _fmt(hp * page_h)
-
-    head = (
-        '<?xml version="1.0" encoding="UTF-8" ?>\n'
-        '<!DOCTYPE CDXML SYSTEM "http://www.cambridgesoft.com/xml/cdxml.dtd" >\n'
-        f'<CDXML CreationProgram="chemdraw_agent" BoundingBox="0 0 {pw} {ph}" '
-        f'BondLength="{preset.bond_length}" BoldWidth="{preset.bold_width}" LineWidth="{preset.line_width}" MarginWidth="{preset.margin_width}" '
-        f'HashSpacing="{preset.hash_spacing}" LabelFont="{FONT_ID}" LabelSize="{preset.label_size}" LabelFace="96" '
-        f'CaptionFont="{FONT_ID}" CaptionSize="{preset.caption_size}">\n'
-        f'<fonttable><font id="{FONT_ID}" charset="iso-8859-1" name="{preset.font_name}"/></fonttable>\n'
-        f'<page id="{next(ids)}" BoundingBox="0 0 {pw} {ph}" HeightPages="{hp}" '
-        f'WidthPages="{wp}" DrawingSpace="poster">\n'
+    full_cdxml = wrap_cdxml_document(
+        "".join(outer_parts),
+        preset,
+        wp * page_w,
+        hp * page_h,
+        width_pages=wp,
+        height_pages=hp,
+        drawing_space="poster",
+        include_cjk=None,
+        include_xml_header=True,
+        page_id=next(ids),
+        creation_program="chemdraw_agent",
     )
-    full_cdxml = head + "".join(outer_parts) + "\n</page>\n</CDXML>\n"
     return full_cdxml, plan

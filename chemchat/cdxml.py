@@ -3,7 +3,7 @@
 坐标约定：CDXML 单位 pt，y 轴向下。
 
 原子标签有两种写法：
-  · native_labels=True（默认）：节点只写元素、电荷、氢数这些化学属性，不写文字标签，
+  · native_labels=True（默认）：节点只写元素、电荷、氢数、同位素与自由基等化学属性，不写文字标签，
     由 ChemDraw 自己生成并排版标签（H 放哪一侧、怎样避开键，用的是它自己的算法）。
     此时编辑结构，标签会跟着重新计算。
   · native_labels=False：自己手写标签文字和对齐方式（HN / NH、上下标电荷）。
@@ -18,6 +18,16 @@ from .model import BOND_LEN, Atom2D, Bond2D, Mol2D          # noqa: F401  （Ato
 from .richtext import Run, rich_runs, runs_to_cdxml
 from .styles import DEFAULT_STYLE, StylePreset, get_style
 from .tidy import text_width
+from .xml_emit.doc import (
+    CAPTION_FONT_ID,
+    CJK_FONT_ID,
+    CJK_FONT_NAME,
+    FONT_ID,
+    GREEK_FONT_ID,
+    GREEK_FONT_NAME,
+    caption_font_id_for_preset,
+    wrap_cdxml_document,
+)
 
 __all__ = [
     "FONT_ID",
@@ -25,18 +35,13 @@ __all__ = [
     "GREEK_FONT_NAME",
     "CJK_FONT_ID",
     "CJK_FONT_NAME",
+    "CAPTION_FONT_ID",
     "Atom2D",
     "Bond2D",
     "Mol2D",
     "write_cdxml",
     "build_cdxml",
 ]
-
-FONT_ID = 3          # 对应 fonttable 里的主正文字体（默认 Arial）
-GREEK_FONT_ID = 4    # 对应 fonttable 里的衬线希腊字体（用于斜体 ν 呈现弧形右笔）
-GREEK_FONT_NAME = "Times New Roman"
-CJK_FONT_ID = 5      # 对应 fonttable 里的无衬线中文字体（避免宋体伪粗体粘连糊字）
-CJK_FONT_NAME = "Microsoft YaHei"
 
 
 def _fmt(v: float) -> str:
@@ -52,10 +57,19 @@ def _wrap_width(s: str, size: float) -> int:
     return int(max(80.0, 1.6 * text_width(s, size) + 24.0) + 0.999)
 
 
-def _text_el(tid, x, y, s, size, face=0, just="Center", extra="") -> str:
-    return (f'<t id="{tid}" p="{_fmt(x)} {_fmt(y)}" Justification="{just}" '
-            f'WordWrapWidth="{_wrap_width(s, size)}" InterpretChemically="no"{extra}>'
-            f'<s font="{FONT_ID}" size="{size}" face="{face}">{escape(s)}</s></t>')
+def _text_el(tid, x, y, s, size, face=0, just="Center", extra="", font_id=FONT_ID) -> str:
+    inner = runs_to_cdxml(
+        [(s, face)],
+        font_id,
+        size,
+        greek_font_id=GREEK_FONT_ID,
+        cjk_font_id=CJK_FONT_ID,
+    )
+    return (
+        f'<t id="{tid}" p="{_fmt(x)} {_fmt(y)}" Justification="{just}" '
+        f'WordWrapWidth="{_wrap_width(s, size)}" InterpretChemically="no"{extra}>'
+        f'{inner}</t>'
+    )
 
 
 def _rich_text_el(
@@ -72,6 +86,7 @@ def _rich_text_el(
     italics: bool = True,
     formula_mode: str = "explicit",
     runs: list[Run] | None = None,
+    font_id: int = FONT_ID,
 ) -> str:
     resolved = runs if runs is not None else rich_runs(
         s,
@@ -81,8 +96,14 @@ def _rich_text_el(
         formula_mode=formula_mode,
     )
     if not resolved:
-        return _text_el(tid, x, y, s, size, face=base_face, just=just, extra=extra)
-    inner = runs_to_cdxml(resolved, FONT_ID, size, greek_font_id=GREEK_FONT_ID)
+        return _text_el(tid, x, y, s, size, face=base_face, just=just, extra=extra, font_id=font_id)
+    inner = runs_to_cdxml(
+        resolved,
+        font_id,
+        size,
+        greek_font_id=GREEK_FONT_ID,
+        cjk_font_id=CJK_FONT_ID,
+    )
     return (
         f'<t id="{tid}" p="{_fmt(x)} {_fmt(y)}" Justification="{just}" '
         f'WordWrapWidth="{_wrap_width(s, size)}" InterpretChemically="no"{extra}>'
@@ -108,12 +129,22 @@ def _fragment(mol: Mol2D, dx: float, dy: float, ids, size: float, native_labels:
             attrs += f' Element="{a.z}"'
         if a.charge:
             attrs += f' Charge="{a.charge}"'
+        iso = int(getattr(a, "isotope", 0) or 0)
+        if iso > 0:
+            attrs += f' Isotope="{iso}"'
+        rad = int(getattr(a, "radical", 0) or 0)
+        if rad == 1:
+            attrs += ' Radical="Doublet"'
+        elif rad >= 2:
+            attrs += ' Radical="Triplet"'
         if native_labels:                               # 只写化学属性，标签交给 ChemDraw
-            if needs_label(a, has_nbrs[i]):
+            if needs_label(a, has_nbrs[i]) or rad > 0 or iso > 0:
                 attrs += f' NumHydrogens="{a.h}"'
             parts.append(f"<n {attrs}/>")
             continue
         if i not in labels:
+            if rad > 0 or iso > 0:
+                attrs += f' NumHydrogens="{a.h}"'
             parts.append(f"<n {attrs}/>")
             continue
         text, just, pdx = labels[i]
@@ -136,6 +167,7 @@ def _fragment(mol: Mol2D, dx: float, dy: float, ids, size: float, native_labels:
 def write_cdxml(layout: Layout, native_labels: bool = True, style: str | StylePreset | None = None) -> str:
     preset = style if isinstance(style, StylePreset) else get_style(style)
     fs = layout.font_size
+    cap_fid = caption_font_id_for_preset(preset)
     ids = itertools.count(100)
     body = []
     if layout.title:
@@ -150,6 +182,7 @@ def write_cdxml(layout: Layout, native_labels: bool = True, style: str | StylePr
                 formulas=True,
                 italics=True,
                 formula_mode="explicit",
+                font_id=cap_fid,
             )
         )
     for c in layout.cells:
@@ -167,6 +200,7 @@ def write_cdxml(layout: Layout, native_labels: bool = True, style: str | StylePr
                     formulas=True,
                     italics=True,
                     formula_mode="explicit",
+                    font_id=cap_fid,
                 )
             )
         if m.sub and m.sub.strip() not in ("·", ".", "-", "_"):
@@ -181,30 +215,27 @@ def write_cdxml(layout: Layout, native_labels: bool = True, style: str | StylePr
                     formulas=True,
                     italics=True,
                     formula_mode="explicit",
+                    font_id=cap_fid,
                 )
             )
         if m.formula:
-            grp.append(_text_el(next(ids), c.cx, c.formula_y, m.formula, fs - 1, face=96))
+            grp.append(_text_el(next(ids), c.cx, c.formula_y, m.formula, fs - 1, face=96, font_id=cap_fid))
         grp.append("</group>")
         body.append("".join(grp))
     body_str = "\n".join(body)
-    cjk_font_xml = (
-        f'<font id="{CJK_FONT_ID}" charset="gb2312" name="{CJK_FONT_NAME}"/>'
-        if (f'font="{CJK_FONT_ID}"' in body_str or any("\u4e00" <= ch <= "\u9fff" for ch in body_str))
-        else ""
+    return wrap_cdxml_document(
+        body_str,
+        preset,
+        layout.width,
+        layout.height,
+        width_pages=layout.wp,
+        height_pages=layout.hp,
+        drawing_space="poster",
+        include_cjk=None,
+        include_xml_header=True,
+        page_id=next(ids),
+        creation_program="chemdraw_agent",
     )
-    pw, ph = _fmt(layout.width), _fmt(layout.height)
-    head = ('<?xml version="1.0" encoding="UTF-8" ?>\n'
-            '<!DOCTYPE CDXML SYSTEM "http://www.cambridgesoft.com/xml/cdxml.dtd" >\n'
-            f'<CDXML CreationProgram="chemdraw_agent" BoundingBox="0 0 {pw} {ph}" '
-            f'BondLength="{preset.bond_length}" BoldWidth="{preset.bold_width}" LineWidth="{preset.line_width}" MarginWidth="{preset.margin_width}" '
-            f'HashSpacing="{preset.hash_spacing}" LabelFont="{FONT_ID}" LabelSize="{preset.label_size}" LabelFace="96" '
-            f'CaptionFont="{FONT_ID}" CaptionSize="{preset.caption_size}">\n'
-            f'<fonttable><font id="{FONT_ID}" charset="iso-8859-1" name="{preset.font_name}"/>'
-            f'<font id="{GREEK_FONT_ID}" charset="iso-8859-1" name="{GREEK_FONT_NAME}"/>{cjk_font_xml}</fonttable>\n'
-            f'<page id="{next(ids)}" BoundingBox="0 0 {pw} {ph}" HeightPages="{layout.hp}" '
-            f'WidthPages="{layout.wp}" DrawingSpace="poster">\n')
-    return head + body_str + "\n</page>\n</CDXML>\n"
 
 
 def build_cdxml(mols: list[Mol2D], native_labels: bool = True, style: str | StylePreset | None = None, **layout_kwargs) -> tuple[str, dict]:
