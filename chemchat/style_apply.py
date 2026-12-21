@@ -812,6 +812,7 @@ def _style_text_element(
     format_formulas: bool,
     format_italics: bool,
     reset_all_text: bool,
+    greek_font_id: str | None = None,
 ) -> tuple[bool, bool, bool]:
     """格式化单个 <t> 元素，返回 (是否保留大字号标题, 是否格式化了化学式, 是否斜体化了构型前缀)。"""
     runs = t.findall("s")
@@ -831,7 +832,10 @@ def _style_text_element(
     if not reset_all_text and max_run_size >= max(base_caption_size + 1.5, 13.0):
         # 保护自定义大字号标题（保留字号与内容，仅同步字体名称）
         for s in runs:
-            s.set("font", font_id)
+            if greek_font_id is not None and (s.text or "") == "\u03bd":
+                s.set("font", greek_font_id)
+            else:
+                s.set("font", font_id)
         return True, False, False
 
     raw_text = "".join(s.text or "" for s in runs) if runs else (t.text or "")
@@ -864,12 +868,16 @@ def _style_text_element(
                 font_id,
                 _fmt_num(target_size),
                 color=orig_color,
+                greek_font_id=greek_font_id,
             )
             return False, res.has_formula, res.has_italic
 
     if runs:
         for s in runs:
-            s.set("font", font_id)
+            if greek_font_id is not None and (s.text or "") == "\u03bd":
+                s.set("font", greek_font_id)
+            else:
+                s.set("font", font_id)
             s.set("size", _fmt_num(target_size))
     elif raw_text:
         t.text = None
@@ -1233,6 +1241,16 @@ def apply_style_to_cdxml(
 
     next_id_box = [max_numeric_id(root) + 1]
     font_id = _ensure_font_in_table(root, preset.font_name, next_id_box)
+    has_greek_nu = any(
+        "\u03bd" in ("".join(t.itertext()))
+        for t in root.iter("t")
+        if t in targets
+    )
+    greek_font_id = (
+        _ensure_font_in_table(root, "Times New Roman", next_id_box)
+        if has_greek_nu
+        else None
+    )
 
     try:
         orig_doc_bl = float(root.get("BondLength") or 0.0)
@@ -1481,6 +1499,7 @@ def apply_style_to_cdxml(
             format_formulas=format_formulas,
             format_italics=format_italics,
             reset_all_text=reset_all_text,
+            greek_font_id=greek_font_id,
         )
         texts_styled += 1
         if kept_title:

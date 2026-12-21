@@ -939,6 +939,7 @@ class _PlacedUnitGeom:
     is_placeholder: bool = False
     overlay_owners: list[tuple[Rect, tuple[int, int] | None]] = field(default_factory=list)
     ho_left_atoms: set[int] = field(default_factory=set)
+    charge_sym_centers: dict[int, tuple[float, float]] = field(default_factory=dict)
 
 
 def _mech_fragment(
@@ -1225,6 +1226,7 @@ def _mech_fragment_ex(
     # 发射原子级原语叠加符号（⊕/⊖ 优先采用 ChemDraw 原生 <graphic GraphicType="Symbol">，自由基圆点用加粗放大 •，δ± 与非绑定符号使用 <t>）
     placed_frag_boxes: list[Rect] = []
     placed_frag_owners: list[tuple[Rect, tuple[int, int] | None]] = []
+    charge_sym_centers: dict[int, tuple[float, float]] = {}
     for idx, ovs in per_atom.items():
         a = work_mol.atoms[idx]
         ax, ay = a.x + dx, a.y + dy
@@ -1257,7 +1259,7 @@ def _mech_fragment_ex(
                 if lbl_box is None:
                     dist = 6.2 * geom_scale
                 elif is_single_char_lbl:
-                    dist = 7.4 * geom_scale
+                    dist = 6.0 * geom_scale
                 else:
                     dist = max(9.5 * geom_scale, label_fs * 0.95)
                 sym_half = 3.4 * geom_scale
@@ -1270,7 +1272,7 @@ def _mech_fragment_ex(
                     if lbl_box is None:
                         hit_lbl = False
                     elif is_single_char_lbl:
-                        hit_lbl = _dist_to_rect(ox, oy, lbl_box) < 4.0 * geom_scale
+                        hit_lbl = _dist_to_rect(ox, oy, lbl_box) < 2.6 * geom_scale
                     else:
                         hit_lbl = _dist_to_rect(ox, oy, lbl_box) < 5.5 * geom_scale
                     hit_prev = any(_boxes_overlap(sbox, pb, pad=1.5 * inv_scale) for pb in placed_atom_boxes)
@@ -1291,6 +1293,7 @@ def _mech_fragment_ex(
                         tag_value=tag_val,
                     )
                 )
+                charge_sym_centers[idx] = (ox, oy)
                 placed_r = 4.2 * geom_scale
                 placed_box = Rect(ox - placed_r, oy - placed_r, ox + placed_r, oy + placed_r)
                 placed_atom_boxes.append(placed_box)
@@ -1505,6 +1508,7 @@ def _mech_fragment_ex(
         is_placeholder=False,
         overlay_owners=list(placed_frag_owners),
         ho_left_atoms=set(ho_left_atoms),
+        charge_sym_centers=dict(charge_sym_centers),
     )
     return "".join(parts), overlay_xmls, combined_rect, atom_map_coords, placed_geom
 
@@ -1518,6 +1522,7 @@ class _ResolvedCurvedEndpoint:
     label_box: Rect | None
     incident_atoms: set[tuple[int, int]]  # {(species_index, atom_idx), ...}
     bond_normal_hint: tuple[float, float] | None = None
+    charge_center: tuple[float, float] | None = None
 
 
 @dataclass
@@ -1707,6 +1712,7 @@ def _resolve_stage_endpoint(
                 pt=(pt_x, pt_y),
                 label_box=lbl_b,
                 incident_atoms={(pu.species_index, ai)},
+                charge_center=pu.charge_sym_centers.get(ai),
             )
         i1, i2 = idxs[0], idxs[1]
         a1, a2 = pu.mol.atoms[i1], pu.mol.atoms[i2]
@@ -1761,8 +1767,15 @@ def _pick_curved_arrow_arc(
     existing_arcs: list[_PlacedArcInfo],
     inv_scale: float,
 ) -> _ArcCandidate | None:
-    vx = dst.pt[0] - src.pt[0]
-    vy = dst.pt[1] - src.pt[1]
+    is_charge_atom_to_bond = (
+        src.kind == "atom"
+        and dst.kind == "bond"
+        and src.charge_center is not None
+        and math.hypot(dst.pt[0] - src.pt[0], dst.pt[1] - src.pt[1]) < 15.0 * inv_scale
+    )
+    eff_src_pt = src.charge_center if is_charge_atom_to_bond else src.pt
+    vx = dst.pt[0] - eff_src_pt[0]
+    vy = dst.pt[1] - eff_src_pt[1]
     chord_raw = math.hypot(vx, vy)
     if chord_raw < 2.0:
         return None
@@ -1796,9 +1809,9 @@ def _pick_curved_arrow_arc(
                 ((pa.x, pa.y), (pb.x, pb.y), (pu.species_index, b.a), (pu.species_index, b.b))
             )
 
-    cx_mol = (sum(p[0] for p in all_pts) / len(all_pts)) if all_pts else ((src.pt[0] + dst.pt[0]) * 0.5)
-    cy_mol = (sum(p[1] for p in all_pts) / len(all_pts)) if all_pts else ((src.pt[1] + dst.pt[1]) * 0.5)
-    mid_raw = ((src.pt[0] + dst.pt[0]) * 0.5, (src.pt[1] + dst.pt[1]) * 0.5)
+    cx_mol = (sum(p[0] for p in all_pts) / len(all_pts)) if all_pts else ((eff_src_pt[0] + dst.pt[0]) * 0.5)
+    cy_mol = (sum(p[1] for p in all_pts) / len(all_pts)) if all_pts else ((eff_src_pt[1] + dst.pt[1]) * 0.5)
+    mid_raw = ((eff_src_pt[0] + dst.pt[0]) * 0.5, (eff_src_pt[1] + dst.pt[1]) * 0.5)
 
     norm_side = normalize_curved_arrow_side(side_hint)
     side_vec_map = {
@@ -1826,8 +1839,10 @@ def _pick_curved_arrow_arc(
         for r in ratios:
             if all(abs(r - prev) > 1e-3 for prev in k_cands):
                 k_cands.append(r)
-    elif src.kind == "bond" and dst.kind == "atom" and chord_raw < 11.5 * inv_scale:
+    elif is_charge_atom_to_bond:
         k_cands = [0.34, 0.40]
+    elif src.kind == "bond" and dst.kind == "atom" and chord_raw < 11.5 * inv_scale:
+        k_cands = [0.38, 0.42] if electrons == 2 else [0.34, 0.40]
     else:
         k_cands = [0.24, 0.30, 0.36, 0.42]
 
@@ -1840,7 +1855,7 @@ def _pick_curved_arrow_arc(
     ov_clr = 2.0 * inv_scale
     bond_clr = 2.5 * inv_scale
     arc_clr = 4.5 * inv_scale
-    bb_pad = 4.5 * inv_scale
+    bb_pad = 3.2 * inv_scale
 
     shared_src_arcs = [
         pa for pa in existing_arcs
@@ -1858,19 +1873,28 @@ def _pick_curved_arrow_arc(
         *,
         is_tail: bool,
     ) -> tuple[float, float]:
+        if is_tail and is_charge_atom_to_bond and ep.charge_center is not None:
+            r_chg = 3.5 * inv_scale
+            return (ep.charge_center[0] + dep_dir[0] * r_chg, ep.charge_center[1] + dep_dir[1] * r_chg)
         if ep.kind == "bond":
             off = bond_off if is_tail else (bond_off * 0.72)
-            along = (0.75 * inv_scale) if (is_tail and shared_src_arcs and electrons == 1) else 0.0
+            if is_tail and shared_src_arcs and electrons == 1:
+                along = 0.75 * inv_scale
+            elif is_tail and is_short_bond_to_atom and electrons == 2:
+                along = -1.2 * inv_scale
+            else:
+                along = 0.0
             return (ep.pt[0] + normal[0] * off + ux * along, ep.pt[1] + normal[1] * off + uy * along)
         if not is_tail and is_short_bond_to_atom:
-            outer_dx = normal[0] * 0.96 + ux * 0.15
-            outer_dy = normal[1] * 0.96 + uy * 0.15
+            outer_dx = normal[0] * 0.94 + ux * (0.24 if electrons == 2 else 0.15)
+            outer_dy = normal[1] * 0.94 + uy * (0.24 if electrons == 2 else 0.15)
             onorm = math.hypot(outer_dx, outer_dy) or 1.0
             odx, ody = outer_dx / onorm, outer_dy / onorm
             if ep.label_box is not None:
-                d_exit = _box_exit_dist(ep.pt[0], ep.pt[1], odx, ody, ep.label_box, 1.5 * inv_scale)
+                d_exit = _box_exit_dist(ep.pt[0], ep.pt[1], odx, ody, ep.label_box, 1.4 * inv_scale)
                 return (ep.pt[0] + odx * d_exit, ep.pt[1] + ody * d_exit)
-            return (ep.pt[0] + odx * bare_head, ep.pt[1] + ody * bare_head)
+            head_r = (2.1 * inv_scale) if electrons == 2 else bare_head
+            return (ep.pt[0] + odx * head_r, ep.pt[1] + ody * head_r)
         if ep.label_box is not None:
             pad = pad_tail_lbl if is_tail else pad_head_lbl
             d_exit = _box_exit_dist(ep.pt[0], ep.pt[1], dep_dir[0], dep_dir[1], ep.label_box, pad)
@@ -1899,7 +1923,12 @@ def _pick_curved_arrow_arc(
                 eff_chord = math.hypot(pt_h[0] - pt_t[0], pt_h[1] - pt_t[1])
                 if eff_chord < 2.0:
                     continue
-            sagitta = min(eff_chord * 0.42, max(1.8 * inv_scale, k * eff_chord))
+            min_sag = (
+                3.2 * inv_scale
+                if (is_charge_atom_to_bond or (is_short_bond_to_atom and electrons == 2))
+                else 1.8 * inv_scale
+            )
+            sagitta = min(eff_chord * 0.42, max(min_sag, k * eff_chord))
             arc = _build_circular_arc(pt_t, pt_h, normal, sagitta, bb_pad, n_samples=15)
             if arc is None:
                 continue
@@ -1915,6 +1944,12 @@ def _pick_curved_arrow_arc(
                 if owner is not None and owner in incident_union:
                     if is_short_bond_to_atom:
                         continue
+                    if is_charge_atom_to_bond:
+                        for s_pt in samples[1:-1]:
+                            d_own = _dist_to_rect(s_pt[0], s_pt[1], lb)
+                            if d_own < 1.3 * inv_scale:
+                                hard_pen += 320.0 + (1.3 * inv_scale - d_own) * 60.0
+                        continue
                     inner_samples = samples[2:-3] if dst.kind == "atom" else samples[2:-2]
                     for s_pt in inner_samples:
                         if _dist_to_rect(s_pt[0], s_pt[1], lb) < 0.8 * inv_scale:
@@ -1928,7 +1963,7 @@ def _pick_curved_arrow_arc(
             # 2. 检测压到电荷/偶极/自由基/加号等叠加框（起点原子自身电荷圆圈 ⊖ 允许弧线从其旁/上方光滑越过）
             for ob, ob_owner in overlay_boxes:
                 is_src_own_ov = ob_owner is not None and ob_owner in src.incident_atoms
-                chk_samples = samples[2:] if is_src_own_ov else samples
+                chk_samples = samples[3:] if (is_src_own_ov and is_charge_atom_to_bond) else (samples[2:] if is_src_own_ov else samples)
                 for s_pt in chk_samples:
                     d_ov = _dist_to_rect(s_pt[0], s_pt[1], ob)
                     if d_ov < ov_clr:
@@ -2471,8 +2506,8 @@ def _measure_stage(
             inner_w = max(inner_w, ca_box.right - (-inner_w / 2.0), (inner_w / 2.0) - ca_box.left)
 
     if has_bracket:
-        pad_x = 8.0
-        pad_y = 5.5
+        pad_x = 7.0 if kind == "resonance" else 8.0
+        pad_y = 3.6 if kind == "resonance" else 5.5
         box_w = max(38.0, inner_w + 2.0 * pad_x)
         by0_rel = inner_top - pad_y
         by1_rel = inner_bot + pad_y
@@ -2480,9 +2515,9 @@ def _measure_stage(
             mid = (by0_rel + by1_rel) / 2.0
             by0_rel, by1_rel = mid - 13.0, mid + 13.0
         if has_ts_mark and eff_bchg:
-            right_mark_pad = 18.0 * inv_scale
+            right_mark_pad = 16.2 * inv_scale
         elif has_ts_mark or eff_bchg:
-            right_mark_pad = 10.0 * inv_scale
+            right_mark_pad = 9.5 * inv_scale
         else:
             right_mark_pad = 0.0
         top_span = max(14.0, -by0_rel) + 4.0
@@ -2700,8 +2735,8 @@ def _emit_stage_ex(
 
     stage_bbox = inner_bbox
     if has_bracket:
-        pad_x = 8.0
-        pad_y = 5.5
+        pad_x = 7.0 if kind == "resonance" else 8.0
+        pad_y = 3.6 if kind == "resonance" else 5.5
         bx0 = inner_bbox.left - pad_x
         by0 = inner_bbox.top - pad_y
         bx1 = inner_bbox.right + pad_x
@@ -2723,7 +2758,7 @@ def _emit_stage_ex(
         stage_bbox = stage_bbox.union(Rect(bx0, by0, bx1, by1))
 
         if is_ts:
-            ts_x = bx1 + 4.0 * inv_scale
+            ts_x = bx1 + 2.8 * inv_scale
             ts_y = by0 + fs * 0.65 * inv_scale
             inner_parts.append(
                 _mech_symbol_el(
@@ -2740,18 +2775,20 @@ def _emit_stage_ex(
             stage_bbox = stage_bbox.union(_symbol_box(ts_x, ts_y, "ts", label_fs, just="Left"))
 
         if eff_bchg:
-            bc_x = bx1 + (11.5 * inv_scale if is_ts else 4.0 * inv_scale)
+            bc_x = bx1 + (9.4 * inv_scale if is_ts else 3.2 * inv_scale)
             bc_y = by0 + fs * 0.65 * inv_scale
+            bc_fs = round(fs + 1.0, 1) if eff_bchg in ("\u2212", "+") else fs
+            bc_face = 65 if eff_bchg in ("\u2212", "+") else 64
             bc_tag = _mech_tag(next(ids), "bracket_charge")
             bc_xml = (
                 f'<t id="{next(ids)}" p="{_fmt(bc_x)} {_fmt(bc_y)}" Justification="Left" '
-                f'WordWrapWidth="{_wrap_width(eff_bchg, fs)}" InterpretChemically="no">'
-                f'<s font="{FONT_ID}" size="{fs}" face="64">{escape(eff_bchg)}</s>'
+                f'WordWrapWidth="{_wrap_width(eff_bchg, bc_fs)}" InterpretChemically="no">'
+                f'<s font="{FONT_ID}" size="{bc_fs}" face="{bc_face}">{escape(eff_bchg)}</s>'
                 f"{bc_tag}</t>"
             )
             inner_parts.append(bc_xml)
-            bc_w = max(8.0 * inv_scale, text_width(eff_bchg, label_fs) + 2.0 * inv_scale)
-            stage_bbox = stage_bbox.union(Rect(bc_x, bc_y - label_fs, bc_x + bc_w, bc_y + 2.0 * inv_scale))
+            bc_w = max(8.0 * inv_scale, text_width(eff_bchg, bc_fs * inv_scale) + 2.0 * inv_scale)
+            stage_bbox = stage_bbox.union(Rect(bc_x, bc_y - bc_fs * inv_scale, bc_x + bc_w, bc_y + 2.0 * inv_scale))
 
     # 阶段下方标题/副标题（同行统一水平基线，不打 ChemChat_Mech 豁免标签，交由 linter 核验无重叠）
     if metrics.caption_lines:

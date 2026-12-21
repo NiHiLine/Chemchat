@@ -949,6 +949,136 @@ class TestAgentRunnerUndoAndMemory(unittest.TestCase):
         }
         self.assertEqual(agent._find_mechanism_curved_arrow_errors(good_enolate), [])
 
+    def test_final_polish_enolate_arc_ts_mark_greek_nu_and_language_rule(self) -> None:
+        from chemchat.cdxml import FONT_ID, GREEK_FONT_ID
+
+        # 1. Enolate resonance: O- -> C-O starts near CircleMinus with clear sweeping arc;
+        #    C=C -> CH2 has generous arc; resonance bracket compact & enclosing arrows
+        u_en1 = _mech_unit("[CH2:1]=[C:2]([O-:3])[CH3:4]", "enolate-O")
+        u_en2 = _mech_unit("[CH2-:1][C:2](=[O:3])[CH3:4]", "enolate-C")
+        en_scheme = MechanismScheme(
+            stages=[
+                MechStageSpec(
+                    id="r1",
+                    kind="resonance",
+                    units=[u_en1, u_en2],
+                    label="丙酮烯醇负离子共振",
+                    curved_arrows=[
+                        MechCurvedArrowSpec(
+                            from_ep=MechCurvedArrowEndpoint(atom_map=3, species_index=0),
+                            to_ep=MechCurvedArrowEndpoint(kind="bond", bond_maps=(2, 3), species_index=0),
+                            electrons=2,
+                        ),
+                        MechCurvedArrowSpec(
+                            from_ep=MechCurvedArrowEndpoint(kind="bond", bond_maps=(1, 2), species_index=0),
+                            to_ep=MechCurvedArrowEndpoint(atom_map=1, species_index=0),
+                            electrons=2,
+                        ),
+                    ],
+                )
+            ]
+        )
+        res_en = plan_mechanism_layout(en_scheme)
+        assert_valid_layout_cdxml(self, res_en.cdxml)
+        en_root = ET.fromstring(res_en.cdxml)
+        en_ars = _curved_arrows_in_xml(res_en.cdxml)
+        self.assertEqual(len(en_ars), 2)
+        ar_o, ar_cc = en_ars[0], en_ars[1]
+        for ar in en_ars:
+            _assert_valid_circle_arrow(self, ar)
+            self.assertLessEqual(abs(float(ar.get("AngularSize") or "0")), 165.0)
+
+        # O- -> C-O starts right outside CircleMinus and spans a clear chord (>= 7.0 pt)
+        first_frag = next(en_root.iter("fragment"))
+        cm_g = next(
+            g for g in first_frag.findall("graphic")
+            if g.get("GraphicType") == "Symbol" and g.get("SymbolType") == "CircleMinus"
+        )
+        cm_xy = parse_floats(cm_g.get("BoundingBox"), 2)
+        tail_o = parse_floats(ar_o.get("Tail3D"), 2)
+        head_o = parse_floats(ar_o.get("Head3D"), 2)
+        self.assertLessEqual(math.hypot(tail_o[0] - cm_xy[0], tail_o[1] - cm_xy[1]), 5.2)
+        self.assertGreaterEqual(math.hypot(head_o[0] - tail_o[0], head_o[1] - tail_o[1]), 7.0)
+
+        # C=C -> CH2 has clear, readable chord (>= 7.5 pt)
+        tail_cc = parse_floats(ar_cc.get("Tail3D"), 2)
+        head_cc = parse_floats(ar_cc.get("Head3D"), 2)
+        self.assertGreaterEqual(math.hypot(head_cc[0] - tail_cc[0], head_cc[1] - tail_cc[1]), 7.5)
+
+        # Single-char O CircleMinus distance stays tight (< 9.2 pt from O center)
+        o_node = next(n for n in first_frag.findall("n") if n.get("Element") == "8")
+        o_xy = parse_floats(o_node.get("p"), 2)
+        self.assertLess(math.hypot(cm_xy[0] - o_xy[0], cm_xy[1] - o_xy[1]), 9.2)
+
+        # Resonance bracket encloses curved arrows tightly
+        br_g = next(g for g in en_root.iter("graphic") if g.get("GraphicType") == "Bracket")
+        bb_br = parse_floats(br_g.get("BoundingBox"), 4)
+        for ar in en_ars:
+            bb_ar = parse_floats(ar.get("BoundingBox"), 4)
+            self.assertLessEqual(bb_br[0], bb_ar[0] + 0.5)
+            self.assertLessEqual(bb_br[1], bb_ar[1] + 0.5)
+            self.assertGreaterEqual(bb_br[2], bb_ar[2] - 0.5)
+            self.assertGreaterEqual(bb_br[3], bb_ar[3] - 0.5)
+
+        # 2. TS ‡ and bracket_charge spacing tightened & styled boldly, retaining "\u2212"
+        u_ts = _mech_unit(
+            "[OH-:1].[CH3:2][Br:3]",
+            "过渡态",
+            partial_bonds=[(1, 2, "forming"), (2, 3, "breaking")],
+        )
+        res_ts = plan_mechanism_layout(
+            MechanismScheme(stages=[MechStageSpec(id="ts1", kind="ts", units=[u_ts], label="过渡态")])
+        )
+        ts_root = ET.fromstring(res_ts.cdxml)
+        ts_t = next(
+            t for t in ts_root.iter("t")
+            if any(ot.get("Name") == MECH_TAG_NAME and ot.get("Value") == "ts_mark" for ot in t.findall("objecttag"))
+        )
+        bc_t = next(
+            t for t in ts_root.iter("t")
+            if any(ot.get("Name") == MECH_TAG_NAME and ot.get("Value") == "bracket_charge" for ot in t.findall("objecttag"))
+        )
+        ts_x = parse_floats(ts_t.get("p"), 2)[0]
+        bc_x = parse_floats(bc_t.get("p"), 2)[0]
+        self.assertGreaterEqual(bc_x - ts_x, 6.5)
+        self.assertLessEqual(bc_x - ts_x, 6.8)
+        bc_s = bc_t.find("s")
+        self.assertEqual(bc_s.text, "\u2212")
+        self.assertEqual(bc_s.get("face"), "65")
+
+        # 3. Greek ν in hv uses Times New Roman italic and survives RSC style_apply
+        u_br2 = _mech_unit("[Br:1][Br:2]", "Br2")
+        u_br = _mech_unit("[Br:1]", "Br•")
+        hv_scheme = MechanismScheme(
+            stages=[
+                MechStageSpec(id="s1", kind="species", units=[u_br2]),
+                MechStageSpec(id="p1", kind="species", units=[u_br, _mech_unit("[Br:2]", "Br•")]),
+            ],
+            arrows=[MechArrowSpec(from_stage="s1", to_stage="p1", reagents_above=["hv"])],
+        )
+        res_hv = plan_mechanism_layout(hv_scheme)
+        hv_root = ET.fromstring(res_hv.cdxml)
+        font_map = {f.get("id"): f.get("name") for f in hv_root.findall("./fonttable/font")}
+        self.assertEqual(font_map.get(str(GREEK_FONT_ID)), "Times New Roman")
+        hv_t = next(t for t in hv_root.iter("t") if "".join(t.itertext()).strip() == "h\u03bd")
+        hv_runs = hv_t.findall("s")
+        self.assertEqual(len(hv_runs), 2)
+        self.assertEqual((hv_runs[0].text, hv_runs[0].get("font"), hv_runs[0].get("face")), ("h", str(FONT_ID), "2"))
+        self.assertEqual((hv_runs[1].text, hv_runs[1].get("font"), hv_runs[1].get("face")), ("\u03bd", str(GREEK_FONT_ID), "2"))
+
+        styled_hv = apply_style_to_cdxml(res_hv.cdxml, "RSC", scope="all")
+        shv_root = ET.fromstring(styled_hv.cdxml)
+        s_fonts = {f.get("id"): f.get("name") for f in shv_root.findall("./fonttable/font")}
+        shv_t = next(t for t in shv_root.iter("t") if "".join(t.itertext()).strip() == "h\u03bd")
+        nu_s = next(s for s in shv_t.findall("s") if s.text == "\u03bd")
+        self.assertEqual(s_fonts.get(nu_s.get("font")), "Times New Roman")
+        self.assertEqual(int(nu_s.get("face") or "0") & 2, 2)
+        self.assertEqual(lint_cdxml(styled_hv.cdxml, scope="all").error_count, 0)
+
+        # 4. SYSTEM rule 17 enforces consistent stage label language
+        self.assertIn("过渡态", agent.SYSTEM)
+        self.assertIn("中英混排", agent.SYSTEM)
+
 
 if __name__ == "__main__":
     unittest.main()

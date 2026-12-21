@@ -557,19 +557,45 @@ def rich_runs(
     return res.runs
 
 
+def _expand_greek_nu_runs(
+    runs: list[Run],
+    font_id: int | str,
+    greek_font_id: int | str | None,
+) -> list[tuple[str, int, int | str]]:
+    """若提供 greek_font_id，将希腊字母 ν 切至衬线斜体（避免 Arial 无衬线 ν 与拉丁 v 混淆）。"""
+    out: list[tuple[str, int, int | str]] = []
+    for txt, face in runs:
+        if not txt:
+            continue
+        if greek_font_id is None or "\u03bd" not in txt:
+            out.append((txt, face, font_id))
+            continue
+        pos = 0
+        for idx, ch in enumerate(txt):
+            if ch == "\u03bd":
+                if idx > pos:
+                    out.append((txt[pos:idx], face, font_id))
+                out.append(("\u03bd", face | FACE_ITALIC, greek_font_id))
+                pos = idx + 1
+        if pos < len(txt):
+            out.append((txt[pos:], face, font_id))
+    return out
+
+
 def runs_to_cdxml(
     runs: list[Run],
     font_id: int | str,
     size: float | str,
     *,
     color: str | None = None,
+    greek_font_id: int | str | None = None,
 ) -> str:
     """将 [(text, face), ...] 序列化为 CDXML <s> 标签序列。"""
     color_attr = f' color="{escape(str(color))}"' if color is not None else ""
     parts: list[str] = []
-    for txt, face in runs:
+    for txt, face, eff_font in _expand_greek_nu_runs(runs, font_id, greek_font_id):
         parts.append(
-            f'<s font="{font_id}" size="{size}" face="{face}"{color_attr}>{escape(txt)}</s>'
+            f'<s font="{eff_font}" size="{size}" face="{face}"{color_attr}>{escape(txt)}</s>'
         )
     return "".join(parts)
 
@@ -581,12 +607,13 @@ def runs_to_elements(
     size: float | str,
     *,
     color: str | None = None,
+    greek_font_id: int | str | None = None,
 ) -> list[ET.Element]:
     """将 [(text, face), ...] 作为 <s> 子节点写入 ET.Element 父节点。"""
     created: list[ET.Element] = []
-    for txt, face in runs:
+    for txt, face, eff_font in _expand_greek_nu_runs(runs, font_id, greek_font_id):
         attrs = {
-            "font": str(font_id),
+            "font": str(eff_font),
             "size": str(size),
             "face": str(face),
         }
