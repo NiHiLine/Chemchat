@@ -1034,7 +1034,7 @@ class DrawSession:
             style=getattr(opts, "style", None),
             font_size=self.fs,
             native_labels=self.native,
-            doc_bond_length=doc_bl,
+            doc_bond_length=(doc_bl if existing is not None else None),
             snap_page_break=not is_replace,
             start_id=start_id,
         )

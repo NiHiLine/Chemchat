@@ -19,6 +19,7 @@ class Atom2D:
     charge: int = 0
     radical: int = 0       # 未成对电子数（0=闭壳层，1=自由基，2=卡宾/双自由基）
     atom_map: int = 0      # SMILES 原子映射号（供机理局部键与电荷/偶极标注定位）
+    isotope: int = 0       # 同位素质量数（0=自然丰度，如 2=氘 D、13=13C）
 
 
 @dataclass

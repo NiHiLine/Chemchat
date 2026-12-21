@@ -30,6 +30,8 @@ from .model import Rect
 from .prepare import Unit
 from .styles import StylePreset, get_style
 from .tidy import text_width
+from .xml_emit.arrows import build_reaction_arrow_xml
+from .xml_emit.doc import wrap_cdxml_document
 
 _PAGE_MARGIN = 36.0
 
@@ -216,24 +218,19 @@ def _wrap_cdxml(
     ph_val = max(total_h + pad, page_h)
     wp = max(1, math.ceil(pw_val / max(1.0, page_w)))
     hp = max(1, math.ceil(ph_val / max(1.0, page_h)))
-    pw, ph = _fmt(wp * page_w), _fmt(hp * page_h)
-    cjk_font_xml = (
-        f'<font id="{CJK_FONT_ID}" charset="gb2312" name="{CJK_FONT_NAME}"/>'
-        if (f'font="{CJK_FONT_ID}"' in body or any("\u4e00" <= ch <= "\u9fff" for ch in body))
-        else ""
+    return wrap_cdxml_document(
+        body,
+        preset,
+        wp * page_w,
+        hp * page_h,
+        width_pages=wp,
+        height_pages=hp,
+        drawing_space="poster",
+        include_cjk=None,
+        include_xml_header=True,
+        page_id=next(ids),
+        creation_program="ChemChat",
     )
-    head = (
-        f'<CDXML CreationProgram="ChemChat" '
-        f'BondLength="{preset.bond_length}" BoldWidth="{preset.bold_width}" '
-        f'LineWidth="{preset.line_width}" MarginWidth="{preset.margin_width}" '
-        f'HashSpacing="{preset.hash_spacing}" LabelFont="{FONT_ID}" '
-        f'LabelSize="{preset.label_size}" LabelFace="96" '
-        f'CaptionFont="{FONT_ID}" CaptionSize="{preset.caption_size}">\n'
-        f'<fonttable><font id="{FONT_ID}" charset="iso-8859-1" name="{preset.font_name}"/>'
-        f'<font id="{GREEK_FONT_ID}" charset="iso-8859-1" name="{GREEK_FONT_NAME}"/>{cjk_font_xml}</fonttable>\n'
-        f'<page id="{next(ids)}" BoundingBox="0 0 {pw} {ph}" HeightPages="{hp}" WidthPages="{wp}">\n'
-    )
-    return head + body + "\n</page>\n</CDXML>\n"
 
 
 def _canonical_smiles(smiles: str) -> str:
@@ -557,63 +554,11 @@ def _build_arrow_xml(
     arrow_y: float,
     arrow_type: str,
     ids,
+    *,
+    preset: StylePreset | None = None,
 ) -> list[str]:
-    """根据 arrow_type 生成 5 种规范 CDXML <arrow> 元素。"""
-    if arrow_type == "equilibrium":
-        y_top = arrow_y - 2.2
-        y_bot = arrow_y + 2.2
-        return [
-            (
-                f'<arrow id="{next(ids)}" '
-                f'BoundingBox="{_fmt(arrow_x0)} {_fmt(y_top - 3.0)} {_fmt(arrow_x1)} {_fmt(y_top + 1.0)}" '
-                f'ArrowheadType="Solid" ArrowheadHead="HalfLeft" HeadSize="1000" ArrowheadWidth="250" '
-                f'Head3D="{_fmt(arrow_x1)} {_fmt(y_top)} 0.0" Tail3D="{_fmt(arrow_x0)} {_fmt(y_top)} 0.0"/>'
-            ),
-            (
-                f'<arrow id="{next(ids)}" '
-                f'BoundingBox="{_fmt(arrow_x0)} {_fmt(y_bot - 1.0)} {_fmt(arrow_x1)} {_fmt(y_bot + 3.0)}" '
-                f'ArrowheadType="Solid" ArrowheadHead="HalfLeft" HeadSize="1000" ArrowheadWidth="250" '
-                f'Head3D="{_fmt(arrow_x0)} {_fmt(y_bot)} 0.0" Tail3D="{_fmt(arrow_x1)} {_fmt(y_bot)} 0.0"/>'
-            ),
-        ]
-    if arrow_type == "resonance":
-        return [
-            (
-                f'<arrow id="{next(ids)}" '
-                f'BoundingBox="{_fmt(arrow_x0)} {_fmt(arrow_y - 4.0)} {_fmt(arrow_x1)} {_fmt(arrow_y + 4.0)}" '
-                f'ArrowheadType="Solid" ArrowheadHead="Full" ArrowheadTail="Full" '
-                f'HeadSize="1000" ArrowheadWidth="250" '
-                f'Head3D="{_fmt(arrow_x1)} {_fmt(arrow_y)} 0.0" Tail3D="{_fmt(arrow_x0)} {_fmt(arrow_y)} 0.0"/>'
-            )
-        ]
-    if arrow_type == "dashed":
-        return [
-            (
-                f'<arrow id="{next(ids)}" LineType="Dashed" '
-                f'BoundingBox="{_fmt(arrow_x0)} {_fmt(arrow_y - 4.0)} {_fmt(arrow_x1)} {_fmt(arrow_y + 4.0)}" '
-                f'ArrowheadType="Solid" ArrowheadHead="Full" HeadSize="1000" ArrowheadWidth="250" '
-                f'Head3D="{_fmt(arrow_x1)} {_fmt(arrow_y)} 0.0" Tail3D="{_fmt(arrow_x0)} {_fmt(arrow_y)} 0.0"/>'
-            )
-        ]
-    if arrow_type == "retrosynthesis":
-        return [
-            (
-                f'<arrow id="{next(ids)}" '
-                f'BoundingBox="{_fmt(arrow_x0)} {_fmt(arrow_y - 5.0)} {_fmt(arrow_x1)} {_fmt(arrow_y + 5.0)}" '
-                f'ArrowheadType="Hollow" ArrowheadHead="Full" ArrowShaftSpacing="300" '
-                f'HeadSize="1200" ArrowheadWidth="350" '
-                f'Head3D="{_fmt(arrow_x1)} {_fmt(arrow_y)} 0.0" Tail3D="{_fmt(arrow_x0)} {_fmt(arrow_y)} 0.0"/>'
-            )
-        ]
-    # default: single
-    return [
-        (
-            f'<arrow id="{next(ids)}" '
-            f'BoundingBox="{_fmt(arrow_x0)} {_fmt(arrow_y - 4.0)} {_fmt(arrow_x1)} {_fmt(arrow_y + 4.0)}" '
-            f'ArrowheadType="Solid" ArrowheadHead="Full" HeadSize="1000" ArrowheadWidth="250" '
-            f'Head3D="{_fmt(arrow_x1)} {_fmt(arrow_y)} 0.0" Tail3D="{_fmt(arrow_x0)} {_fmt(arrow_y)} 0.0"/>'
-        )
-    ]
+    """根据 arrow_type 生成规范 CDXML <arrow> 元素（统一委托 xml_emit.arrows）。"""
+    return build_reaction_arrow_xml(arrow_x0, arrow_x1, arrow_y, arrow_type, ids, preset=preset)
 
 
 def _wrap_compound_name(name: str, fs: float, struct_w: float) -> list[str]:

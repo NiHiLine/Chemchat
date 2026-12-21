@@ -305,7 +305,8 @@ def depict_mol(mol: Chem.Mol, name: str = "", sub: str = "", align_backbone: boo
     s = target_bl / (sum(lens) / len(lens)) if lens else target_bl / 1.5
     atoms = [Atom2D(z=a.GetAtomicNum(), symbol=a.GetSymbol(), x=pos[a.GetIdx()][0] * s,
                     y=pos[a.GetIdx()][1] * s, h=a.GetTotalNumHs(), charge=a.GetFormalCharge(),
-                    radical=a.GetNumRadicalElectrons(), atom_map=a.GetAtomMapNum())
+                    radical=a.GetNumRadicalElectrons(), atom_map=a.GetAtomMapNum(),
+                    isotope=a.GetIsotope())
              for a in mol.GetAtoms()]
     bonds = []
     for b in mol.GetBonds():
@@ -667,6 +668,8 @@ def mol2d_to_rdmol(mol2d: Mol2D) -> Chem.Mol:
             ra.SetNumExplicitHs(int(a.h))
         if a.atom_map > 0:
             ra.SetAtomMapNum(int(a.atom_map))
+        if getattr(a, "isotope", 0) > 0:
+            ra.SetIsotope(int(a.isotope))
         rw.AddAtom(ra)
     for b in mol2d.bonds:
         if b.partial:

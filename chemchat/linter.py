@@ -20,6 +20,8 @@ import re
 import statistics
 import xml.etree.ElementTree as ET
 
+from .geom.metrics import measure_runs, measure_text_block, text_bbox_from_baseline
+from .geom.primitives import segment_intersects_rect as _geom_segment_intersects_rect
 from .model import Rect
 from .selfcheck import _SYMBOLS, _detect_site_label, _node_text, top_fragments
 from .style_apply import (
@@ -746,53 +748,92 @@ def _segment_intersects_rect(
     p2: tuple[float, float],
     rect: Rect,
 ) -> bool:
-    if max(p1[0], p2[0]) < rect.left or min(p1[0], p2[0]) > rect.right:
-        return False
-    if max(p1[1], p2[1]) < rect.top or min(p1[1], p2[1]) > rect.bottom:
-        return False
-    if rect.left <= p1[0] <= rect.right and rect.top <= p1[1] <= rect.bottom:
-        return True
-    if rect.left <= p2[0] <= rect.right and rect.top <= p2[1] <= rect.bottom:
-        return True
-    corners = [
-        (rect.left, rect.top),
-        (rect.right, rect.top),
-        (rect.right, rect.bottom),
-        (rect.left, rect.bottom),
-    ]
-    for k in range(4):
-        hit, _ = _segments_intersect(p1, p2, corners[k], corners[(k + 1) % 4])
-        if hit:
+    return _geom_segment_intersects_rect(p1, p2, rect)
+
+
+_MECH_OVERLAY_TEXT_TAGS: tuple[str, ...] = (
+    "delta",
+    "charge",
+    "radical",
+    "annot",
+    "ts_mark",
+    "bracket_charge",
+    "curved_arrow_label",
+)
+
+
+def _is_embedded_text(t: ET.Element, parent_map: dict[ET.Element, ET.Element]) -> bool:
+    """Return True if <t> is embedded inside an atom <n> or hidden <objecttag>."""
+    cur = parent_map.get(t)
+    while cur is not None:
+        if cur.tag in ("n", "objecttag"):
             return True
+        cur = parent_map.get(cur)
     return False
 
 
-def _estimate_text_bbox(t: ET.Element) -> Rect | None:
+def _estimate_text_bbox(
+    t: ET.Element,
+    font_map: dict[str, str] | None = None,
+    default_font: str = "Arial",
+    default_size: float = 10.0,
+    *,
+    shrink_bbox: float = 1.0,
+) -> Rect | None:
     bb = element_bbox(t)
     if bb is not None and (bb.width > 1.0 or bb.height > 1.0):
-        if bb.width > 4.0 and bb.height > 4.0:
-            return Rect(bb.left + 1.0, bb.top + 1.0, bb.right - 1.0, bb.bottom - 1.0)
+        if shrink_bbox > 0.0 and bb.width > 4.0 and bb.height > 4.0:
+            return Rect(
+                bb.left + shrink_bbox,
+                bb.top + shrink_bbox,
+                bb.right - shrink_bbox,
+                bb.bottom - shrink_bbox,
+            )
         return bb
     tp = parse_floats(t.get("p"), 2)
     if tp is None:
         return None
-    txt = "".join(t.itertext()).strip()
-    if not txt:
+    raw_txt = "".join(t.itertext())
+    if not raw_txt.strip():
         return None
-    font_sz = 10.0
-    for s in t.findall("s"):
-        try:
-            font_sz = max(font_sz, float(s.get("size") or 10.0))
-        except ValueError:
-            pass
-    w = max(8.0, len(txt) * font_sz * 0.55)
-    h = max(8.0, font_sz * 1.1)
-    just = (t.get("Justification") or "").strip().lower()
-    if just == "center":
-        return Rect(tp[0] - w / 2.0, tp[1] - h / 2.0, tp[0] + w / 2.0, tp[1] + h / 2.0)
-    if just == "right":
-        return Rect(tp[0] - w, tp[1] - h / 2.0, tp[0], tp[1] + h / 2.0)
-    return Rect(tp[0], tp[1] - h / 2.0, tp[0] + w, tp[1] + h / 2.0)
+
+    fmap = font_map or {}
+    s_els = t.findall("s")
+    max_fs = 0.0
+    if s_els:
+        run_specs: list[tuple] = []
+        for s in s_els:
+            stxt = s.text or ""
+            if not stxt:
+                continue
+            try:
+                sz = float(s.get("size") or default_size)
+            except ValueError:
+                sz = default_size
+            try:
+                face = int(s.get("face") or "0")
+            except ValueError:
+                face = 0
+            max_fs = max(max_fs, sz)
+            fid = s.get("font")
+            fname = fmap.get(fid) if fid else None
+            if fname:
+                run_specs.append((stxt, face, fname, sz))
+            else:
+                run_specs.append((stxt, face, None, sz))
+        font_sz = max_fs if max_fs > 0.0 else default_size
+        w, _ = measure_runs(run_specs, default_font=default_font, font_size=font_sz)
+    else:
+        font_sz = default_size
+        w, _ = measure_text_block(raw_txt, font_size=font_sz, font_name=default_font)
+
+    w = max(2.0, w)
+    n_lines = max(1, raw_txt.count("\n") + 1)
+    just = (t.get("Justification") or "Left").strip()
+    l, top, r, bot = text_bbox_from_baseline(
+        tp[0], tp[1], w, font_sz, justification=just, n_lines=n_lines
+    )
+    return Rect(l, top, r, bot)
 
 
 def _check_overlaps(
@@ -804,7 +845,7 @@ def _check_overlaps(
 ) -> None:
     bonds_info: list[tuple[str, str, str, tuple[float, float], tuple[float, float]]] = []
     for frag in frags:
-        if frag not in targets or _in_mech_ts_scope(frag, parent_map):
+        if frag not in targets:
             continue
         pos_map: dict[str, tuple[float, float]] = {}
         for n in frag.findall("n"):
@@ -846,14 +887,43 @@ def _check_overlaps(
                 )
 
     # 2. 非原子标签文本压键
+    font_map = {
+        str(f.get("id")): str(f.get("name") or "Arial")
+        for f in root.findall("./fonttable/font")
+        if f.get("id")
+    }
+    default_font = font_map.get(str(root.get("CaptionFont") or "3"), "Arial")
+    try:
+        default_size = float(root.get("CaptionSize") or 10.0)
+    except ValueError:
+        default_size = 10.0
     pmap = parent_map if parent_map is not None else {child: parent for parent in root.iter() for child in parent}
+    standalone_texts: list[tuple[ET.Element, Rect, str]] = []
     for t in root.iter("t"):
-        if t not in targets or _has_mech_tag(t):
+        if t not in targets or _is_embedded_text(t, pmap):
             continue
-        parent = pmap.get(t)
-        if parent is not None and parent.tag == "n":
+        raw_txt = "".join(t.itertext()).strip()
+        if not raw_txt:
             continue
-        tbox = _estimate_text_bbox(t)
+        tbox_exact = _estimate_text_bbox(
+            t,
+            font_map=font_map,
+            default_font=default_font,
+            default_size=default_size,
+            shrink_bbox=0.0,
+        )
+        if tbox_exact is not None:
+            standalone_texts.append((t, tbox_exact, raw_txt))
+
+        if _has_mech_tag(t, _MECH_OVERLAY_TEXT_TAGS):
+            continue
+        tbox = _estimate_text_bbox(
+            t,
+            font_map=font_map,
+            default_font=default_font,
+            default_size=default_size,
+            shrink_bbox=1.0,
+        )
         if tbox is None:
             continue
         hit_bids: list[str] = []
@@ -862,8 +932,7 @@ def _check_overlaps(
                 hit_bids.append(bid or "?")
         if hit_bids:
             tid = t.get("id") or ""
-            txt = "".join(t.itertext()).strip()
-            preview = txt[:16] + ("…" if len(txt) > 16 else "")
+            preview = raw_txt[:16] + ("…" if len(raw_txt) > 16 else "")
             issues.append(
                 LintIssue(
                     rule="overlap",
@@ -875,6 +944,33 @@ def _check_overlaps(
                     fixable=False,
                 )
             )
+
+    # 3. 独立文本两两视觉重叠（含 ChemChat_Mech 标注，不盲目跳过）
+    for i in range(len(standalone_texts)):
+        t1, b1, txt1 = standalone_texts[i]
+        for j in range(i + 1, len(standalone_texts)):
+            t2, b2, txt2 = standalone_texts[j]
+            ox = min(b1.right, b2.right) - max(b1.left, b2.left)
+            oy = min(b1.bottom, b2.bottom) - max(b1.top, b2.top)
+            if ox > 0.8 and oy > 2.0 and (ox * oy) > 1.0:
+                area = ox * oy
+                id1 = t1.get("id") or ""
+                id2 = t2.get("id") or ""
+                p1 = txt1[:16] + ("…" if len(txt1) > 16 else "")
+                p2 = txt2[:16] + ("…" if len(txt2) > 16 else "")
+                cx = 0.5 * (max(b1.left, b2.left) + min(b1.right, b2.right))
+                cy = 0.5 * (max(b1.top, b2.top) + min(b1.bottom, b2.bottom))
+                issues.append(
+                    LintIssue(
+                        rule="overlap",
+                        code="text_text_overlap",
+                        severity="warning",
+                        message=f"文本「{p1}」(#{id1 or '?'}) 与「{p2}」(#{id2 or '?'}) 发生重叠（约 {area:.1f} pt²）",
+                        element_ids=[x for x in (id1, id2) if x],
+                        pos=(round(cx, 2), round(cy, 2)),
+                        fixable=False,
+                    )
+                )
 
 
 # ------------------------------------------------------------ 公开检查入口

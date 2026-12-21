@@ -17,11 +17,13 @@ import statistics
 import xml.etree.ElementTree as ET
 
 from .cdxml import CJK_FONT_NAME
+from .geom.metrics import measure_runs, text_bbox_from_baseline
 from .model import Rect
 from .richtext import (
     FACE_BOLD,
     FACE_ITALIC,
     FACE_PLAIN,
+    FACE_UNDERLINE,
     _CJK_RUN_RE,
     _expand_greek_nu_runs,
     formula_body_to_runs,
@@ -816,6 +818,109 @@ def _style_fragment(
     return bool(nodes), old_bbox, new_bbox, applied_scale
 
 
+def _fmt_rgb_attr(v: float) -> str:
+    s = f"{float(v):.4f}".rstrip("0").rstrip(".")
+    return s if s else "0"
+
+
+def _sync_colortable_for_preset(root: ET.Element, preset: StylePreset) -> None:
+    """全画布模式下同步自定义色板（如 nature_research_17），同时严禁破坏文档既有元素的显式 color 索引。"""
+    if (preset.color_palette_id or "standard_8") == "standard_8":
+        return
+    palette = preset.get_color_palette()
+    if not palette:
+        return
+
+    used_colors = {el.get("color") for el in root.iter() if el.get("color") is not None}
+    ct = root.find("colortable")
+    if ct is None:
+        ct = ET.Element("colortable")
+        root.insert(0, ct)
+
+    if not used_colors:
+        for ch in list(ct):
+            ct.remove(ch)
+        for c in palette:
+            ET.SubElement(
+                ct,
+                "color",
+                {"r": _fmt_rgb_attr(c["r"]), "g": _fmt_rgb_attr(c["g"]), "b": _fmt_rgb_attr(c["b"])},
+            )
+        return
+
+    existing_rgb: list[tuple[float, float, float]] = []
+    for cel in ct.findall("color"):
+        try:
+            existing_rgb.append(
+                (float(cel.get("r") or 0.0), float(cel.get("g") or 0.0), float(cel.get("b") or 0.0))
+            )
+        except ValueError:
+            pass
+    for c in palette:
+        rgb = (float(c["r"]), float(c["g"]), float(c["b"]))
+        already = any(
+            abs(rgb[0] - e[0]) < 1e-3 and abs(rgb[1] - e[1]) < 1e-3 and abs(rgb[2] - e[2]) < 1e-3
+            for e in existing_rgb
+        )
+        if not already:
+            ET.SubElement(
+                ct,
+                "color",
+                {"r": _fmt_rgb_attr(rgb[0]), "g": _fmt_rgb_attr(rgb[1]), "b": _fmt_rgb_attr(rgb[2])},
+            )
+            existing_rgb.append(rgb)
+
+
+def _refresh_text_bbox(
+    t: ET.Element,
+    font_map: dict[str, str],
+    default_font: str,
+    default_size: float,
+) -> None:
+    """根据更新后的 <s> runs 与字体度量重算独立 <t BoundingBox>（保留原基线 p）。"""
+    if t.get("BoundingBox") is None:
+        return
+    tp = _floats(t.get("p"), 2)
+    if tp is None:
+        return
+    s_els = t.findall("s")
+    if not s_els:
+        return
+    raw_txt = "".join(s.text or "" for s in s_els)
+    if not raw_txt.strip():
+        return
+
+    run_specs: list[tuple] = []
+    max_fs = 0.0
+    for s in s_els:
+        stxt = s.text or ""
+        if not stxt:
+            continue
+        try:
+            sz = float(s.get("size") or default_size)
+        except ValueError:
+            sz = default_size
+        try:
+            face = int(s.get("face") or "0")
+        except ValueError:
+            face = 0
+        max_fs = max(max_fs, sz)
+        fid = s.get("font")
+        fname = font_map.get(fid) if fid else None
+        run_specs.append((stxt, face, fname or default_font, sz))
+
+    if not run_specs:
+        return
+    eff_fs = max_fs if max_fs > 0.0 else default_size
+    w, _ = measure_runs(run_specs, default_font=default_font, font_size=eff_fs)
+    n_lines = max(1, raw_txt.count("\n") + 1)
+    just = (t.get("Justification") or "Left").strip()
+    l, top, r, bot = text_bbox_from_baseline(
+        tp[0], tp[1], max(4.0, w), eff_fs, justification=just, n_lines=n_lines
+    )
+    t.set("BoundingBox", f"{_fmt(l)} {_fmt(top)} {_fmt(r)} {_fmt(bot)}")
+
+
 def _apply_font_to_runs(
     t: ET.Element,
     font_id: str,
@@ -824,27 +929,39 @@ def _apply_font_to_runs(
     greek_font_id: str | None = None,
     cjk_font_id: str | None = None,
 ) -> None:
-    """原地更新 <t> 内所有 <s> 的字体（同步保留 Times New Roman 斜体 ν 与 Microsoft YaHei 中文）。"""
+    """原地更新 <t> 内所有 <s> 的字体（字符级 CJK 分片 + 统一 Times New Roman 斜体 hν，完整保留每段 color 与字号）。"""
     runs = t.findall("s")
     if not runs:
         return
-    needs_split = any(
-        greek_font_id is not None
-        and "\u03bd" in (s.text or "")
-        and (s.text or "") != "\u03bd"
-        for s in runs
-    )
+
+    def _run_needs_split(txt: str) -> bool:
+        if greek_font_id is not None and "\u03bd" in txt and txt not in ("\u03bd", "h\u03bd"):
+            return True
+        if cjk_font_id is not None and _CJK_RUN_RE.search(txt) and not _CJK_RUN_RE.fullmatch(txt):
+            return True
+        return False
+
+    has_adj_hv = False
+    if greek_font_id is not None and len(runs) >= 2:
+        for idx in range(len(runs) - 1):
+            t1 = runs[idx].text or ""
+            t2 = runs[idx + 1].text or ""
+            if t1.endswith("h") and t2.startswith("\u03bd"):
+                has_adj_hv = True
+                break
+
+    needs_split = has_adj_hv or any(_run_needs_split(s.text or "") for s in runs)
     if not needs_split:
         for s in runs:
             txt = s.text or ""
-            if greek_font_id is not None and "\u03bd" in txt:
+            if greek_font_id is not None and txt in ("\u03bd", "h\u03bd"):
                 s.set("font", greek_font_id)
                 try:
                     cur_f = int(s.get("face") or "0")
                 except ValueError:
                     cur_f = 0
                 s.set("face", str(cur_f | FACE_ITALIC))
-            elif cjk_font_id is not None and _CJK_RUN_RE.search(txt):
+            elif cjk_font_id is not None and _CJK_RUN_RE.fullmatch(txt):
                 s.set("font", cjk_font_id)
             else:
                 s.set("font", font_id)
@@ -852,7 +969,7 @@ def _apply_font_to_runs(
                 s.set("size", _fmt_num(target_size))
         return
 
-    # 保留非 <s> 子元素（如 <objecttag>）在末尾，将混合文本 <s> 拆分为独立字体 run
+    # 保留非 <s> 子元素（如 <objecttag>）在末尾，将混合文本 <s> 按脚本边界拆分为独立字体 run
     other_children = [ch for ch in list(t) if ch.tag != "s"]
     orig_specs: list[tuple[str, int, str, str | None]] = []
     for s in runs:
@@ -867,9 +984,17 @@ def _apply_font_to_runs(
     for ch in other_children:
         t.remove(ch)
 
+    # 先按同 (sz, col) 合并相邻 runs 以便跨 run 的 h + ν 也能正确合并为 Times New Roman 斜体
+    grouped_specs: list[tuple[list[tuple[str, int]], str, str | None]] = []
     for txt, f_val, sz, col in orig_specs:
+        if grouped_specs and grouped_specs[-1][1] == sz and grouped_specs[-1][2] == col:
+            grouped_specs[-1][0].append((txt, f_val))
+        else:
+            grouped_specs.append(([(txt, f_val)], sz, col))
+
+    for run_list, sz, col in grouped_specs:
         for seg_txt, seg_face, eff_font in _expand_greek_nu_runs(
-            [(txt, f_val)], font_id, greek_font_id, cjk_font_id=cjk_font_id
+            run_list, font_id, greek_font_id, cjk_font_id=cjk_font_id
         ):
             attrs = {"font": str(eff_font), "size": sz, "face": str(seg_face)}
             if col is not None:
@@ -893,7 +1018,11 @@ def _style_text_element(
     greek_font_id: str | None = None,
     cjk_font_id: str | None = None,
 ) -> tuple[bool, bool, bool]:
-    """格式化单个 <t> 元素，返回 (是否保留大字号标题, 是否格式化了化学式, 是否斜体化了构型前缀)。"""
+    """格式化单个 <t> 元素，返回 (是否保留大字号标题, 是否格式化了化学式, 是否斜体化了构型前缀)。
+
+    完整保留多段混合颜色与局部粗体（如 `<s color="2" face="1">Cat: </s><s color="4">Pd(PPh3)4</s>`），
+    并按字符脚本边界拆分 CJK 与拉丁字符。
+    """
     runs = t.findall("s")
     if is_atom_label:
         for s in runs:
@@ -909,7 +1038,7 @@ def _style_text_element(
             pass
 
     if not reset_all_text and max_run_size >= max(base_caption_size + 1.5, 13.0):
-        # 保护自定义大字号标题（保留字号与内容，仅同步字体名称）
+        # 保护自定义大字号标题（保留字号与内容，仅同步字体名称与脚本分片）
         _apply_font_to_runs(
             t,
             font_id,
@@ -920,39 +1049,73 @@ def _style_text_element(
         return True, False, False
 
     raw_text = "".join(s.text or "" for s in runs) if runs else (t.text or "")
-    orig_color = next((s.get("color") for s in runs if s.get("color") is not None), None)
-    run_faces: list[int] = []
-    for s in runs:
-        try:
-            run_faces.append(int(s.get("face") or "0"))
-        except ValueError:
-            run_faces.append(0)
-    orig_base_face = (
-        FACE_BOLD if run_faces and all(f & FACE_BOLD for f in run_faces) else FACE_PLAIN
-    )
 
     if (format_formulas or format_italics) and raw_text:
-        res = rich_runs_detailed(
-            raw_text,
-            base_face=orig_base_face,
-            formulas=format_formulas,
-            italics=format_italics,
-            formula_mode="explicit",
-        )
-        if res.has_formula or res.has_italic:
+        if runs:
+            # 按 (color, is_bold, is_underline) 分组连续 runs，既兼容已拆分的上下标/斜体幂等性，又完整保留混合颜色与局部粗体
+            groups: list[tuple[str | None, int, list[tuple[str, int]]]] = []
+            for s in runs:
+                stxt = s.text or ""
+                col = s.get("color")
+                try:
+                    f_val = int(s.get("face") or "0")
+                except ValueError:
+                    f_val = 0
+                base_mask = (FACE_BOLD if (f_val & FACE_BOLD) else 0) | (
+                    FACE_UNDERLINE if (f_val & FACE_UNDERLINE) else 0
+                )
+                if groups and groups[-1][0] == col and groups[-1][1] == base_mask:
+                    groups[-1][2].append((stxt, f_val))
+                else:
+                    groups.append((col, base_mask, [(stxt, f_val)]))
+        else:
+            groups = [(None, FACE_PLAIN, [(raw_text, FACE_PLAIN)])]
+
+        any_formula = False
+        any_italic = False
+        any_changed_text = False
+        rebuilt_groups: list[tuple[str | None, list[tuple[str, int]]]] = []
+        for grp_col, grp_base_face, grp_orig_runs in groups:
+            grp_text = "".join(txt for txt, _ in grp_orig_runs)
+            if not grp_text:
+                continue
+            res = rich_runs_detailed(
+                grp_text,
+                base_face=grp_base_face,
+                formulas=format_formulas,
+                italics=format_italics,
+                formula_mode="explicit",
+            )
+            res_joined = "".join(txt for txt, _ in res.runs)
+            if res.has_formula or res.has_italic or res_joined != grp_text:
+                any_formula = any_formula or res.has_formula
+                any_italic = any_italic or res.has_italic
+                any_changed_text = any_changed_text or (res_joined != grp_text)
+                rebuilt_groups.append((grp_col, res.runs))
+            else:
+                rebuilt_groups.append((grp_col, grp_orig_runs))
+
+        if any_formula or any_italic or any_changed_text:
+            other_children = [ch for ch in list(t) if ch.tag != "s"]
             for s in list(runs):
                 t.remove(s)
+            for ch in other_children:
+                t.remove(ch)
             t.text = None
-            runs_to_elements(
-                t,
-                res.runs,
-                font_id,
-                _fmt_num(target_size),
-                color=orig_color,
-                greek_font_id=greek_font_id,
-                cjk_font_id=cjk_font_id,
-            )
-            return False, res.has_formula, res.has_italic
+            sz_str = _fmt_num(target_size)
+            for grp_col, grp_runs in rebuilt_groups:
+                runs_to_elements(
+                    t,
+                    grp_runs,
+                    font_id,
+                    sz_str,
+                    color=grp_col,
+                    greek_font_id=greek_font_id,
+                    cjk_font_id=cjk_font_id,
+                )
+            for ch in other_children:
+                t.append(ch)
+            return False, any_formula, any_italic
 
     if runs:
         _apply_font_to_runs(
@@ -1250,7 +1413,7 @@ def _align_rows_and_arrows(
 
     rows_aligned = 0
     arrows_adjusted = 0
-    min_gap = 8.0
+    min_gap = max(8.0, preset.ratio("reaction_arrow_min_gap_bl", 0.65) * preset.bond_length)
 
     for row in rows:
         if len(row) < 2:
@@ -1325,7 +1488,8 @@ def apply_style_to_cdxml(
         )
 
     next_id_box = [max_numeric_id(root) + 1]
-    font_id = _ensure_font_in_table(root, preset.font_name, next_id_box)
+    label_font_id = _ensure_font_in_table(root, preset.label_font, next_id_box)
+    caption_font_id = _ensure_font_in_table(root, preset.caption_font, next_id_box)
     has_greek_nu = any(
         "\u03bd" in (txt := "".join(t.itertext()))
         or bool(re.search(r"(?<![A-Za-z0-9])h[v\u03bd](?![A-Za-z0-9])", txt))
@@ -1359,7 +1523,7 @@ def apply_style_to_cdxml(
     except ValueError:
         base_caption_size = 10.0
 
-    # 细节防坑 #1：仅全画布模式同步更新 <CDXML> 根节点样式属性；选区模式严禁触碰根节点属性
+    # 细节防坑 #1：仅全画布模式同步更新 <CDXML> 根节点样式属性与自定义色板；选区模式严禁触碰根节点属性
     if not is_selection_mode:
         root.set("BondLength", _fmt_num(preset.bond_length))
         root.set("LineWidth", _fmt_num(preset.line_width))
@@ -1367,10 +1531,24 @@ def apply_style_to_cdxml(
         root.set("BondSpacing", _fmt_num(preset.bond_spacing))
         root.set("HashSpacing", _fmt_num(preset.hash_spacing))
         root.set("MarginWidth", _fmt_num(preset.margin_width))
-        root.set("LabelFont", font_id)
+        root.set("ChainAngle", _fmt_num(preset.chain_angle))
+        root.set("LabelFont", label_font_id)
         root.set("LabelSize", _fmt_num(preset.label_size))
-        root.set("CaptionFont", font_id)
+        root.set("LabelFace", str(preset.label_face))
+        root.set("LabelJustification", preset.label_justification or "Auto")
+        root.set("CaptionFont", caption_font_id)
         root.set("CaptionSize", _fmt_num(preset.caption_size))
+        if preset.caption_face:
+            root.set("CaptionFace", str(preset.caption_face))
+        else:
+            root.attrib.pop("CaptionFace", None)
+        root.set("CaptionJustification", preset.caption_justification or "Left")
+        cdxml_extra = preset.cdxml_attrs or {}
+        root.set("FractionalWidths", "yes" if cdxml_extra.get("fractional_widths", True) else "no")
+        root.set("InterpretChemically", "yes" if cdxml_extra.get("interpret_chemically", True) else "no")
+        if preset.magnification is not None:
+            root.set("Magnification", str(int(preset.magnification)))
+        _sync_colortable_for_preset(root, preset)
 
     parent_map = {child: parent for parent in root.iter() for child in parent}
 
@@ -1520,16 +1698,24 @@ def apply_style_to_cdxml(
                             content_bb = cur_bb if content_bb is None else content_bb.union(cur_bb)
             if content_bb is None:
                 continue
-            bx0 = content_bb.left - 10.0
-            by0 = content_bb.top - 9.0
-            bx1 = content_bb.right + 10.0
-            by1 = content_bb.bottom + 9.0
-            if by1 - by0 < 36.0:
+            if _has_mech_tag(gr, ("resonance_bracket",)):
+                pad_x = preset.ratio("res_bracket_pad_x_bl", 0.49) * preset.bond_length
+                pad_y = preset.ratio("res_bracket_pad_y_bl", 0.25) * preset.bond_length
+            else:
+                pad_x = preset.ratio("ts_bracket_pad_x_bl", 0.56) * preset.bond_length
+                pad_y = preset.ratio("ts_bracket_pad_y_bl", 0.38) * preset.bond_length
+            bx0 = content_bb.left - pad_x
+            by0 = content_bb.top - pad_y
+            bx1 = content_bb.right + pad_x
+            by1 = content_bb.bottom + pad_y
+            min_bh = 2.50 * preset.bond_length
+            min_bw = 2.78 * preset.bond_length
+            if by1 - by0 < min_bh:
                 my = (by0 + by1) / 2.0
-                by0, by1 = my - 18.0, my + 18.0
-            if bx1 - bx0 < 40.0:
+                by0, by1 = my - min_bh * 0.5, my + min_bh * 0.5
+            if bx1 - bx0 < min_bw:
                 mx = (bx0 + bx1) / 2.0
-                bx0, bx1 = mx - 20.0, mx + 20.0
+                bx0, bx1 = mx - min_bw * 0.5, mx + min_bw * 0.5
             gr.set("BoundingBox", f"{_fmt(bx0)} {_fmt(by0)} {_fmt(bx1)} {_fmt(by1)}")
             dx_m = bx1 - old_gr.right
             dy_m = by0 - old_gr.top
@@ -1565,7 +1751,12 @@ def apply_style_to_cdxml(
                 for ct in _arrow_attached_texts(container, arrow, targets):
                     cond_texts.add(ct)
 
-    # 4. 格式化文本（原子标签 / 条件文本 / 标题保护 / 化学式上下标 / ACS 斜体构型）
+    # 4. 格式化文本（原子标签 / 条件文本 / 标题保护 / 化学式上下标 / ACS 斜体构型 / <t BoundingBox> 同步刷新）
+    font_map = {
+        str(f.get("id")): str(f.get("name") or preset.font_name)
+        for f in root.findall("./fonttable/font")
+        if f.get("id")
+    }
     texts_styled = 0
     formulas_formatted = 0
     titles_preserved = 0
@@ -1576,7 +1767,7 @@ def apply_style_to_cdxml(
         if _has_mech_tag(t):
             _apply_font_to_runs(
                 t,
-                font_id,
+                caption_font_id,
                 target_size=None,
                 greek_font_id=greek_font_id,
                 cjk_font_id=cjk_font_id,
@@ -1586,14 +1777,20 @@ def apply_style_to_cdxml(
         parent = parent_map.get(t)
         is_atom_label = parent is not None and parent.tag == "n"
         if is_atom_label:
+            eff_font_id = label_font_id
+            eff_font_name = preset.label_font
             target_sz = preset.label_size
         elif t in cond_texts:
+            eff_font_id = caption_font_id
+            eff_font_name = preset.caption_font
             target_sz = preset.condition_size
         else:
+            eff_font_id = caption_font_id
+            eff_font_name = preset.caption_font
             target_sz = preset.caption_size
         kept_title, did_formula, did_italic = _style_text_element(
             t,
-            font_id,
+            eff_font_id,
             target_sz,
             base_caption_size,
             is_atom_label=is_atom_label,
@@ -1603,6 +1800,8 @@ def apply_style_to_cdxml(
             greek_font_id=greek_font_id,
             cjk_font_id=cjk_font_id,
         )
+        if not is_atom_label and t.get("BoundingBox") is not None:
+            _refresh_text_bbox(t, font_map, eff_font_name, target_sz)
         texts_styled += 1
         if kept_title:
             titles_preserved += 1

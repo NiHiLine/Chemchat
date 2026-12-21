@@ -13,12 +13,21 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 import itertools
 import math
 import re
-import xml.etree.ElementTree as ET
 
-from .cdxml import CJK_FONT_ID, FONT_ID, GREEK_FONT_ID, _fmt, _fragment, _wrap_width
+from .cdxml import _fmt, _fragment, _wrap_width
+from .geom.metrics import measure_runs, text_bbox_from_baseline
+from .geom.primitives import (
+    BBox,
+    arc_bbox as _prim_arc_bbox,
+    arc_points as _prim_arc_points,
+    point_to_segment_dist as _prim_point_to_segment_dist,
+    segment_intersects_rect as _prim_segment_intersects_rect,
+    segments_intersect as _prim_segments_intersect,
+)
 from .ir import (
     clean_cycle_meta_label,
     normalize_arrow_type,
@@ -27,7 +36,7 @@ from .ir import (
 )
 from .model import Rect
 from .prepare import Unit
-from .reactions import _format_chem_label, _wrap_cdxml
+from .reactions import _format_chem_label
 from .richtext import (
     FACE_BOLD,
     FACE_FORMULA,
@@ -38,8 +47,9 @@ from .richtext import (
     rich_runs_detailed,
     runs_to_cdxml,
 )
-from .styles import StylePreset, get_style
+from .styles import AESTHETIC_DEFAULTS, StylePreset, get_style
 from .tidy import text_width
+from .xml_emit.doc import CJK_FONT_ID, FONT_ID, GREEK_FONT_ID, wrap_cdxml_document
 
 MARGIN = 36.0
 MECH_TAG_NAME = "ChemChat_Mech"
@@ -539,7 +549,7 @@ def _cycle_text_el(
         greek_font_id=GREEK_FONT_ID,
         cjk_font_id=CJK_FONT_ID,
     )
-    bbox = _text_rect(x, y, norm_text, fs, just)
+    bbox = _text_rect(x, y, norm_text, fs, just, bold=bold)
     tag_xml = ""
     if mech_tag:
         tag_xml = (
@@ -759,15 +769,9 @@ def _compute_trim_angle(
 
 
 def _arc_bbox(cx: float, cy: float, radius: float, start_rad: float, sweep_rad: float, pad: float) -> Rect:
-    """采样圆弧并外扩 pad，得到精确 CDXML BoundingBox。"""
-    n_samples = 18
-    xs: list[float] = []
-    ys: list[float] = []
-    for k in range(n_samples + 1):
-        ang = start_rad + sweep_rad * (k / n_samples)
-        xs.append(cx + radius * math.cos(ang))
-        ys.append(cy + radius * math.sin(ang))
-    return Rect(min(xs) - pad, min(ys) - pad, max(xs) + pad, max(ys) + pad)
+    """计算圆弧精确包围盒并外扩 pad（统一复用 chemchat.geom.primitives.arc_bbox）。"""
+    bb = _prim_arc_bbox((cx, cy), radius, start_rad, sweep_rad).expand(pad)
+    return Rect(bb.left, bb.top, bb.right, bb.bottom)
 
 
 def _arrow_head_attr(arrow_type: str) -> tuple[str, float]:
@@ -981,14 +985,20 @@ def _line_height(fs: float) -> float:
     return fs + 4.8
 
 
-def _text_rect(x: float, y: float, text: str, fs: float, just: str) -> Rect:
-    w = max(8.0, text_width(text, fs))
-    h = fs + 2.5
-    if just == "Left":
-        return Rect(x, y - h + 2.0, x + w, y + 2.0)
-    if just == "Right":
-        return Rect(x - w, y - h + 2.0, x, y + 2.0)
-    return Rect(x - w / 2.0, y - h + 2.0, x + w / 2.0, y + 2.0)
+@lru_cache(maxsize=4096)
+def _cached_cycle_text_width(norm: str, fs: float, bold: bool) -> float:
+    runs = _cycle_rich_runs(norm, bold=bold)
+    raw_w, _ = measure_runs(runs, font_size=fs)
+    return max(8.0, raw_w)
+
+
+def _text_rect(x: float, y: float, text: str, fs: float, just: str, *, bold: bool = False) -> Rect:
+    """基于 chemchat.geom.metrics 计算精确文本包围盒（支持 CJK、加粗、化学式上下标与多行）。"""
+    norm = _normalize_cycle_text(text)
+    w = _cached_cycle_text_width(norm, round(float(fs), 3), bool(bold))
+    n_lines = max(1, norm.count("\n") + 1)
+    l, t, r, b = text_bbox_from_baseline(x, y, w, fs, justification=just, n_lines=n_lines)
+    return Rect(l, t, r, b)
 
 
 def _multiline_rect(x: float, cy: float, lines: list[str], fs: float, just: str) -> Rect:
@@ -1074,11 +1084,8 @@ def _arc_sample_points(
     cx: float, cy: float, radius: float, start_rad: float, sweep_rad: float, steps: int = 16
 ) -> list[tuple[float, float]]:
     return [
-        (
-            cx + radius * math.cos(start_rad + sweep_rad * (k / steps)),
-            cy + radius * math.sin(start_rad + sweep_rad * (k / steps)),
-        )
-        for k in range(steps + 1)
+        (p.x, p.y)
+        for p in _prim_arc_points((cx, cy), radius, start_rad, sweep_rad, steps=steps)
     ]
 
 
@@ -1094,12 +1101,7 @@ def _seg_sample_points(
 def _dist_point_to_segment(
     px: float, py: float, ax: float, ay: float, bx: float, by: float
 ) -> float:
-    dx, dy = bx - ax, by - ay
-    seg_len_sq = dx * dx + dy * dy
-    if seg_len_sq <= 1e-12:
-        return math.hypot(px - ax, py - ay)
-    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / seg_len_sq))
-    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+    return _prim_point_to_segment_dist((px, py), (ax, ay), (bx, by))
 
 
 def _segments_intersect(
@@ -1108,33 +1110,7 @@ def _segments_intersect(
     q0: tuple[float, float],
     q1: tuple[float, float],
 ) -> bool:
-    def _orient(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> float:
-        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
-
-    def _on_seg(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> bool:
-        return (
-            min(a[0], b[0]) - 1e-9 <= c[0] <= max(a[0], b[0]) + 1e-9
-            and min(a[1], b[1]) - 1e-9 <= c[1] <= max(a[1], b[1]) + 1e-9
-        )
-
-    o1 = _orient(p0, p1, q0)
-    o2 = _orient(p0, p1, q1)
-    o3 = _orient(q0, q1, p0)
-    o4 = _orient(q0, q1, p1)
-
-    if ((o1 > 1e-9 and o2 < -1e-9) or (o1 < -1e-9 and o2 > 1e-9)) and (
-        (o3 > 1e-9 and o4 < -1e-9) or (o3 < -1e-9 and o4 > 1e-9)
-    ):
-        return True
-    if abs(o1) <= 1e-9 and _on_seg(p0, p1, q0):
-        return True
-    if abs(o2) <= 1e-9 and _on_seg(p0, p1, q1):
-        return True
-    if abs(o3) <= 1e-9 and _on_seg(q0, q1, p0):
-        return True
-    if abs(o4) <= 1e-9 and _on_seg(q0, q1, p1):
-        return True
-    return False
+    return _prim_segments_intersect(p0, p1, q0, q1)
 
 
 def _segment_to_segment_dist(
@@ -1194,16 +1170,7 @@ def _segment_intersects_rect(
     pad: float = 0.0,
 ) -> bool:
     """精确判定 2D 线段 (p0, p1) 是否与外扩 pad 后的矩形 r 相交或落入其中。"""
-    x0, y0, x1, y1 = r.left - pad, r.top - pad, r.right + pad, r.bottom + pad
-    if (x0 <= p0[0] <= x1 and y0 <= p0[1] <= y1) or (x0 <= p1[0] <= x1 and y0 <= p1[1] <= y1):
-        return True
-    if max(p0[0], p1[0]) < x0 or min(p0[0], p1[0]) > x1 or max(p0[1], p1[1]) < y0 or min(p0[1], p1[1]) > y1:
-        return False
-    corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
-    for idx in range(4):
-        if _segments_intersect(p0, p1, corners[idx], corners[(idx + 1) % 4]):
-            return True
-    return False
+    return _prim_segment_intersects_rect(p0, p1, BBox(r.left, r.top, r.right, r.bottom), pad=pad)
 
 
 def _rect_clears_polylines(
@@ -1243,9 +1210,7 @@ def _rects_overlap(a: Rect, b: Rect, pad: float = 0.0) -> bool:
 
 def _point_to_rect_dist(px: float, py: float, r: Rect) -> float:
     """计算二维点 (px, py) 到矩形 r 边缘的最短欧氏距离（点在矩形内返回 0.0）。"""
-    dx = max(r.left - px, 0.0, px - r.right)
-    dy = max(r.top - py, 0.0, py - r.bottom)
-    return math.hypot(dx, dy)
+    return BBox(r.left, r.top, r.right, r.bottom).distance_to_rect(BBox(px, py, px, py))
 
 
 def _rect_outside_circle(r: Rect, min_radius: float) -> bool:
@@ -1519,6 +1484,7 @@ def _solve_single_loop(
     forbidden_bridge_y_signs: set[int] | None = None,
     compact_dual: bool = False,
     tight_dual: bool = False,
+    compact_single: bool = False,
     squeeze_branches: bool = False,
     start_angle_rad: float | None = None,
     r_floor_override: float | None = None,
@@ -1554,13 +1520,13 @@ def _solve_single_loop(
         else:
             node_main_lines.append([main_disp] if main_disp else [])
     core_sizes = [
-        _node_core_size(nd, fs, compact=compact_dual, main_lines=mlines)
+        _node_core_size(nd, fs, compact=(compact_dual or compact_single), main_lines=mlines)
         for nd, mlines in zip(loop.nodes, node_main_lines)
     ]
     half_diags = [0.5 * math.hypot(w, h) for w, h in core_sizes]
 
-    center_wrap_w = (68.0 if tight_dual else 84.0) if compact_dual else 118.0
-    edge_wrap_w = (58.0 if tight_dual else 72.0) if compact_dual else 96.0
+    center_wrap_w = (68.0 if tight_dual else 84.0) if compact_dual else (88.0 if compact_single else 118.0)
+    edge_wrap_w = (58.0 if tight_dual else 72.0) if compact_dual else (76.0 if compact_single else 96.0)
     clean_center_lbl = _clean_cycle_meta_label(loop.center_label)
     clean_center_sub = _clean_cycle_meta_label(loop.center_sublabel)
     center_lines = _wrap_cycle_text(_normalize_cycle_text(clean_center_lbl), fs, center_wrap_w) if clean_center_lbl else []
@@ -1601,7 +1567,7 @@ def _solve_single_loop(
     if compact_dual:
         if tight_dual:
             g_arc = 14.0
-            r_floor = 38.0 if n == 2 else (48.0 if n == 3 else (54.0 if n == 4 else 62.0))
+            r_floor = 44.0 if n == 2 else (48.0 if n == 3 else (54.0 if n == 4 else 62.0))
             if center_rect is not None:
                 r_floor = max(
                     r_floor,
@@ -1626,6 +1592,16 @@ def _solve_single_loop(
                     0.5 * math.hypot(center_rect.width, center_rect.height) + 18.0,
                 )
             min_arc_len = 20.0
+    elif compact_single:
+        g_arc = 22.0
+        r_floor = 64.0 if n <= 4 else 74.0
+        if center_rect is not None:
+            r_floor = max(
+                r_floor,
+                0.5 * center_rect.width + 24.0,
+                0.5 * math.hypot(center_rect.width, center_rect.height) + 20.0,
+            )
+        min_arc_len = 24.0
     else:
         g_arc = 44.0
         r_floor = 115.0 if (has_edge_extras or center_rect is not None) else 90.0
@@ -1653,22 +1629,22 @@ def _solve_single_loop(
 
     radius = r_floor
     sin_half = max(0.05, math.sin(math.pi / n))
-    diag_weight = 0.42 if tight_dual else (0.80 if compact_dual else 1.0)
+    diag_weight = 0.42 if tight_dual else (0.80 if compact_dual else (0.72 if compact_single else 1.0))
     for i in range(n):
         j = (i + 1) % n
         need_r = (diag_weight * (half_diags[i] + half_diags[j]) + g_arc) / (2.0 * sin_half)
         radius = max(radius, need_r)
 
-    trim_pad = (6.0 if tight_dual else 7.0) if compact_dual else 10.0
-    pair_pad = (7.0 if tight_dual else 8.0) if compact_dual else 12.0
+    trim_pad = (6.0 if tight_dual else 7.0) if compact_dual else (7.0 if compact_single else 10.0)
+    pair_pad = (7.0 if tight_dual else 8.0) if compact_dual else (8.0 if compact_single else 12.0)
     delta_out = [0.0] * n
     delta_in = [0.0] * n
     core_boxes: list[Rect] = []
     edge_label_layouts: list[tuple[float, float, str, Rect] | None] = []
     max_trim = step_angle * (0.42 if n == 2 else 0.85)
 
-    max_iters = 56 if tight_dual else (36 if compact_dual else 26)
-    growth_factor = 1.03 if tight_dual else (1.06 if compact_dual else 1.12)
+    max_iters = 56 if tight_dual else (36 if (compact_dual or compact_single) else 26)
+    growth_factor = 1.03 if tight_dual else (1.06 if (compact_dual or compact_single) else 1.12)
     for _ in range(max_iters):
         core_boxes = []
         for i in range(n):
@@ -2014,7 +1990,11 @@ def _solve_single_loop(
                 _rotate_dir(ex, ey, -20.0),
                 _rotate_dir(ex, ey, 40.0),
                 _rotate_dir(ex, ey, -40.0),
+                _rotate_dir(ex, ey, 60.0),
+                _rotate_dir(ex, ey, -60.0),
             ]
+            if compact_dual:
+                cand_dirs.extend([_rotate_dir(ex, ey, 75.0), _rotate_dir(ex, ey, -75.0)])
             best_txt: tuple[float, float, str, Rect] | None = None
             best_txt_score = float("inf")
             for dx_c, dy_c in cand_dirs:
@@ -2119,7 +2099,11 @@ def _solve_single_loop(
                         else 0.0
                     )
                 )
-                far_pen = 0.0 if squeeze_branches else (3.5 * max(0.0, end_gap - 18.0) if tight_dual else 0.0)
+                far_pen = (
+                    (2.8 * max(0.0, end_gap - 19.0))
+                    if squeeze_branches
+                    else (3.5 * max(0.0, end_gap - 18.0) if tight_dual else 0.0)
+                )
                 dir_pen = 0.4 * (1.0 - (dx_ref * ex + dy_ref * ey))
                 sc = end_gap + far_pen + corr_pen + width_pen + dir_pen
                 if sc < best_2d_score:
@@ -2374,24 +2358,40 @@ def _solve_single_loop(
                     )
                     rh = len(reagent_lines) * _line_height(cfs)
                     chosen_r = None
-                    for npx, npy in side_order:
-                        r_just = "Left" if npx > 0.35 else ("Right" if npx < -0.35 else "Center")
-                        r_off = 12.0 + (0.5 * rh if r_just == "Center" else 0.0)
-                        rx = amx + npx * r_off
-                        ry = amy + npy * r_off
-                        rbox = _multiline_rect(rx, ry, reagent_lines, cfs, r_just)
-                        r_bad = (
-                            any(_rects_overlap(rbox, ob, pad=5.0) for ob in obstacles)
-                            or _rects_overlap(rbox, oc_box, pad=4.0)
-                            or not _rect_outside_circle(rbox, radius + 6.0)
-                            or not _rect_clears_polylines(rbox, branch_arc_pts_list, pad=6.0)
-                            or not _rect_clears_polylines(rbox, main_arc_pts_list, pad=6.0)
-                            or not _rect_clears_polylines(rbox, placed_off_cycle_segs, pad=6.0)
-                        )
-                        if chosen_r is None:
-                            chosen_r = (rx, ry, r_just, rbox, r_bad)
-                        if not r_bad:
-                            chosen_r = (rx, ry, r_just, rbox, False)
+                    found_clean_r = False
+                    for t_frac, extra_off in (
+                        (0.5, 0.0),
+                        (0.80, 0.0),
+                        (0.20, 0.0),
+                        (0.5, 16.0),
+                        (0.5, 32.0),
+                        (0.5, 48.0),
+                        (0.85, 16.0),
+                        (0.15, 16.0),
+                    ):
+                        ax_f = tx + (hx - tx) * t_frac
+                        ay_f = ty + (hy - ty) * t_frac
+                        for npx, npy in side_order:
+                            r_just = "Left" if npx > 0.35 else ("Right" if npx < -0.35 else "Center")
+                            r_off = 12.0 + extra_off + (0.5 * rh if r_just == "Center" else 0.0)
+                            rx = ax_f + npx * r_off
+                            ry = ay_f + npy * r_off
+                            rbox = _multiline_rect(rx, ry, reagent_lines, cfs, r_just)
+                            r_bad = (
+                                any(_rects_overlap(rbox, ob, pad=5.0) for ob in obstacles)
+                                or _rects_overlap(rbox, oc_box, pad=4.0)
+                                or not _rect_outside_circle(rbox, radius + 6.0)
+                                or not _rect_clears_polylines(rbox, branch_arc_pts_list, pad=6.0)
+                                or not _rect_clears_polylines(rbox, main_arc_pts_list, pad=6.0)
+                                or not _rect_clears_polylines(rbox, placed_off_cycle_segs, pad=6.0)
+                            )
+                            if chosen_r is None:
+                                chosen_r = (rx, ry, r_just, rbox, r_bad)
+                            if not r_bad:
+                                chosen_r = (rx, ry, r_just, rbox, False)
+                                found_clean_r = True
+                                break
+                        if found_clean_r:
                             break
                     if chosen_r is not None:
                         reag_pos = (chosen_r[0], chosen_r[1], chosen_r[2], reagent_lines)
@@ -2775,10 +2775,12 @@ def _push_past_band_obstacles(
     skip_edge_idx: int | None = None,
     band_y_min: float | None = None,
     band_y_max: float | None = None,
+    off_cycle_band_y: tuple[float, float] | None = None,
 ) -> float:
     """仅当源/目标环内在桥接纵向带内确有阻挡盒时，将锚点推出该阻挡外缘 7~9.5 pt（绝不被无关纵向区域的 local_bounds 推停在半空）。"""
     y_lo = (ay - 5.0) if band_y_min is None else band_y_min
     y_hi = (ay + 5.0) if band_y_max is None else band_y_max
+    oc_y_lo, oc_y_hi = off_cycle_band_y if off_cycle_band_y is not None else (y_lo, y_hi)
     obs_rects: list[Rect] = []
     for idx_n, cb in enumerate(loop.core_boxes):
         if idx_n != skip_node_idx:
@@ -2787,8 +2789,6 @@ def _push_past_band_obstacles(
         if idx_n != skip_node_idx:
             for nr in nrs:
                 obs_rects.append(nr.moved(ox, oy))
-    for oc in loop.off_cycle_boxes:
-        obs_rects.append(oc.moved(ox, oy))
     for idx_e, meta in enumerate(loop.branch_meta):
         if idx_e == skip_edge_idx:
             continue
@@ -2803,7 +2803,7 @@ def _push_past_band_obstacles(
                 ax = min(ax, r.left - 7.5)
     for oc in loop.off_cycle_boxes:
         r = oc.moved(ox, oy)
-        if r.bottom >= y_lo - 3.0 and r.top <= y_hi + 3.0:
+        if r.bottom >= oc_y_lo - 3.0 and r.top <= oc_y_hi + 3.0:
             if facing_x > 0 and r.right + 9.5 > ax and r.left > ox - 10.0:
                 ax = max(ax, r.right + 9.5)
             elif facing_x < 0 and r.left - 9.5 < ax and r.right < ox + 10.0:
@@ -2948,10 +2948,11 @@ def _plan_dual_bridges(
             edge_idx=br.to_edge,
             cfs=cfs,
         )
-        # 面向通道的弧段/节点锚点紧贴其外缘 8~10 pt，仅避开该桥接所在纵向带 [min(sy, ey)-18, max(sy, ey)+18] 内的实际障碍物；
+        # 面向通道的弧段/节点锚点紧贴其外缘 8~10 pt，仅避开该端点自身附近纵向带内的实际障碍物；
         # 仅当锚点背向通道（flank=False）或桥接含中央物种盒时才使用全局通道边界，彻底消除箭尖被无关区域的 local_bounds 推停在半空。
-        band_y_lo = min(sy, ey) - 18.0
-        band_y_hi = max(sy, ey) + 18.0
+        s_band_lo, s_band_hi = sy - 18.0, sy + 18.0
+        e_band_lo, e_band_hi = ey - 18.0, ey + 18.0
+        oc_full_band = (min(sy, ey) - 18.0, max(sy, ey) + 18.0)
         if s_flank and not has_center_box:
             sx = _push_past_band_obstacles(
                 sx,
@@ -2963,8 +2964,9 @@ def _plan_dual_bridges(
                 cfs=cfs,
                 skip_node_idx=br.from_node,
                 skip_edge_idx=br.from_edge,
-                band_y_min=band_y_lo,
-                band_y_max=band_y_hi,
+                band_y_min=s_band_lo,
+                band_y_max=s_band_hi,
+                off_cycle_band_y=oc_full_band,
             )
         if e_flank and not has_center_box:
             ex = _push_past_band_obstacles(
@@ -2977,8 +2979,9 @@ def _plan_dual_bridges(
                 cfs=cfs,
                 skip_node_idx=br.to_node,
                 skip_edge_idx=br.to_edge,
-                band_y_min=band_y_lo,
-                band_y_max=band_y_hi,
+                band_y_min=e_band_lo,
+                band_y_max=e_band_hi,
+                off_cycle_band_y=oc_full_band,
             )
         if fc == 0 and tc == 1:
             if not s_flank or has_center_box:
@@ -3517,148 +3520,6 @@ def _emit_dual_bridges(
     return shifted_boxes
 
 
-def _scale_cycle_group_xml(
-    group_xml: str,
-    ax0: float,
-    ay0: float,
-    scale: float,
-    *,
-    shift_x: float = 0.0,
-    min_font_size: float = 6.5,
-) -> tuple[str, Rect | None]:
-    """以 (ax0, ay0) 为锚点对 cycle_block 顶层 <group> 执行温和等比缩放，同步缩放 fragment/arrow/t 坐标与字号。"""
-    grp = ET.fromstring(group_xml)
-
-    def _sx(x: float) -> float:
-        return ax0 + (x - ax0) * scale + shift_x
-
-    def _sy(y: float) -> float:
-        return ay0 + (y - ay0) * scale
-
-    def _parse_f(raw: str | None, need: int) -> list[float] | None:
-        if not raw:
-            return None
-        try:
-            vals = [float(v) for v in raw.split()]
-            return vals if len(vals) >= need else None
-        except ValueError:
-            return None
-
-    def _scale_bb_attr(el: ET.Element) -> Rect | None:
-        bb = _parse_f(el.get("BoundingBox"), 4)
-        if not bb:
-            return None
-        nx0, ny0, nx1, ny1 = _sx(bb[0]), _sy(bb[1]), _sx(bb[2]), _sy(bb[3])
-        r = Rect(min(nx0, nx1), min(ny0, ny1), max(nx0, nx1), max(ny0, ny1))
-        el.set("BoundingBox", f"{_fmt(r.left)} {_fmt(r.top)} {_fmt(r.right)} {_fmt(r.bottom)}")
-        return r
-
-    def _scale_frag(frag: ET.Element) -> Rect | None:
-        for n in frag.findall("n"):
-            p = _parse_f(n.get("p"), 2)
-            if p:
-                nx, ny = _sx(p[0]), _sy(p[1])
-                dx_a, dy_a = nx - p[0], ny - p[1]
-                n.set("p", f"{_fmt(nx)} {_fmt(ny)}")
-                for t in n.findall("t"):
-                    tp = _parse_f(t.get("p"), 2)
-                    if tp:
-                        t.set("p", f"{_fmt(tp[0] + dx_a)} {_fmt(tp[1] + dy_a)}")
-                    tbb = _parse_f(t.get("BoundingBox"), 4)
-                    if tbb:
-                        t.set(
-                            "BoundingBox",
-                            f"{_fmt(tbb[0] + dx_a)} {_fmt(tbb[1] + dy_a)} "
-                            f"{_fmt(tbb[2] + dx_a)} {_fmt(tbb[3] + dy_a)}",
-                        )
-                    for s_el in t.findall("s"):
-                        sz_vals = _parse_f(s_el.get("size"), 1)
-                        if sz_vals:
-                            nsz = max(min_font_size, round(sz_vals[0] * scale, 2))
-                            s_el.set("size", f"{nsz:g}")
-            for sub_frag in n.findall("fragment"):
-                _scale_frag(sub_frag)
-        return _scale_bb_attr(frag)
-
-    def _scale_container(container: ET.Element) -> Rect | None:
-        union_bb: Rect | None = None
-        for child in container:
-            cbb: Rect | None = None
-            if child.tag == "fragment":
-                cbb = _scale_frag(child)
-            elif child.tag == "arrow":
-                for attr in ("Head3D", "Tail3D", "Center3D", "MajorAxisEnd3D", "MinorAxisEnd3D"):
-                    raw_attr = child.get(attr)
-                    coords = _parse_f(raw_attr, 2)
-                    if coords and raw_attr is not None:
-                        rest = raw_attr.split()[2:]
-                        tail = (" " + " ".join(rest)) if rest else ""
-                        child.set(attr, f"{_fmt(_sx(coords[0]))} {_fmt(_sy(coords[1]))}{tail}")
-                cbb = _scale_bb_attr(child)
-            elif child.tag == "t":
-                tp = _parse_f(child.get("p"), 2)
-                new_px = new_py = 0.0
-                if tp:
-                    new_px, new_py = _sx(tp[0]), _sy(tp[1])
-                    child.set("p", f"{_fmt(new_px)} {_fmt(new_py)}")
-                max_new_sz = min_font_size
-                clamped = False
-                for s_el in child.findall("s"):
-                    sz_vals = _parse_f(s_el.get("size"), 1)
-                    if sz_vals:
-                        raw_sz = sz_vals[0] * scale
-                        nsz = max(min_font_size, round(raw_sz, 2))
-                        if raw_sz < min_font_size - 0.05:
-                            clamped = True
-                        max_new_sz = max(max_new_sz, nsz)
-                        s_el.set("size", f"{nsz:g}")
-                txt = "".join(child.itertext())
-                if child.get("WordWrapWidth") is not None:
-                    child.set("WordWrapWidth", str(_wrap_width(txt, max_new_sz)))
-                if clamped and tp:
-                    just = child.get("Justification") or "Center"
-                    w = max(8.0, text_width(txt, max_new_sz))
-                    h = max_new_sz + 2.5 * scale
-                    base_pad = 2.0 * scale
-                    if just == "Left":
-                        cbb = Rect(new_px, new_py - h + base_pad, new_px + w, new_py + base_pad)
-                    elif just == "Right":
-                        cbb = Rect(new_px - w, new_py - h + base_pad, new_px, new_py + base_pad)
-                    else:
-                        cbb = Rect(new_px - w / 2.0, new_py - h + base_pad, new_px + w / 2.0, new_py + base_pad)
-                    child.set("BoundingBox", f"{_fmt(cbb.left)} {_fmt(cbb.top)} {_fmt(cbb.right)} {_fmt(cbb.bottom)}")
-                else:
-                    cbb = _scale_bb_attr(child)
-            elif child.tag == "curve":
-                cpts = _parse_f(child.get("CurvePoints"), 4)
-                if cpts and len(cpts) % 2 == 0:
-                    scaled_pts: list[str] = []
-                    for k in range(0, len(cpts), 2):
-                        scaled_pts.append(_fmt(_sx(cpts[k])))
-                        scaled_pts.append(_fmt(_sy(cpts[k + 1])))
-                    child.set("CurvePoints", " ".join(scaled_pts))
-                cbb = _scale_bb_attr(child)
-            elif child.tag == "graphic":
-                cbb = _scale_bb_attr(child)
-            elif child.tag == "group":
-                cbb = _scale_container(child)
-            if cbb is not None:
-                union_bb = cbb if union_bb is None else union_bb.union(cbb)
-
-        scaled_self = _scale_bb_attr(container)
-        if scaled_self is not None:
-            union_bb = scaled_self if union_bb is None else union_bb.union(scaled_self)
-        if union_bb is not None:
-            container.set(
-                "BoundingBox",
-                f"{_fmt(union_bb.left)} {_fmt(union_bb.top)} {_fmt(union_bb.right)} {_fmt(union_bb.bottom)}",
-            )
-        return union_bb
-
-    final_bb = _scale_container(grp)
-    return ET.tostring(grp, encoding="unicode"), final_bb
-
-
 # ------------------------------------------------------------ 公开主入口
 
 def plan_catalytic_cycle(
@@ -3676,6 +3537,15 @@ def plan_catalytic_cycle(
     fs = min(font_size, 9.0) if (scheme.is_dual and font_size >= 10.0) else font_size
     cfs = max(6.0, fs - 1.0)
     warnings: list[str] = []
+
+    pc = preset.publisher_constraints or {}
+    min_final_font = float(pc.get("min_final_font_pt", 4.5))
+    nom_scale = max(0.3, float(pc.get("nominal_scale", 0.75)))
+    # 出版推荐字号下限：ACS (10pt) 优先维持 >= 8.0pt，绝不无故压至 6.5pt
+    pref_font_floor = min(fs, max(min_final_font / nom_scale, min(8.0, preset.label_size * 0.80)))
+    abs_font_floor = min(pref_font_floor, max(6.5, min_final_font / nom_scale))
+    sc_pt = float(pc.get("single_col_pt", 240.0))
+    single_col_target_w = max(sc_pt / nom_scale, 340.0 * (preset.bond_length / 14.4))
 
     if scheme.is_dual:
         if len(scheme.cycles) != 2:
@@ -3729,7 +3599,6 @@ def plan_catalytic_cycle(
                         forbidden_bridge_y_signs_by_loop[cyc_idx].add(-1)
                     elif sy_val > 0.15:
                         forbidden_bridge_y_signs_by_loop[cyc_idx].add(1)
-                # 金属转移/基团交换桥接：无论是否显式填 edge_idx，两环面向中央通道的内侧耦合边同义步名（转金属/金属转移/Transmetallation）一律自动去重隐藏
                 if cmode == "group_exchange" and n_l > 0:
                     facing_l = 1.0 if cyc_idx == 0 else -1.0
                     for e_i in range(n_l):
@@ -3771,7 +3640,6 @@ def plan_catalytic_cycle(
                 ),
             ]
 
-            # 平衡两环视觉比例：保证 2 节点子环不大于 3+ 节点子环，且节点数相近的 3+/3+ 环比例协调
             n0, n1 = len(scheme.cycles[0].nodes), len(scheme.cycles[1].nodes)
             r0, r1 = sls[0].radius, sls[1].radius
             if n0 == 2 and n1 >= 3 and r0 > r1:
@@ -3840,7 +3708,6 @@ def plan_catalytic_cycle(
                         redundant_edge_labels=redundant_labels_by_loop[1],
                     )
 
-            # 按耦合原语区分通道宽度：基团交换/金属转移保证两环弧间净空 >= max(bridge_text_w + 32, 68) 且不因外探节点过度拉宽单页
             bridge_channel = 36.0 if tight else 46.0
             arc_gap_floor = 0.0
             has_ge_only = bool(scheme.bridges)
@@ -3911,14 +3778,24 @@ def plan_catalytic_cycle(
         usable_h = max(120.0, page_h - 2.0 * MARGIN)
         title_h_0 = (fs + 18.0) if scheme.title else 0.0
         if pass_w > usable_w or (pass_h + title_h_0) > usable_h:
-            # 纯原生 BondLength=14.40 pt（绝不缩放 2D <fragment> 键长）逐档收紧纯文本字号与紧凑几何常数，避免 ChemDraw 23.1.1 回弹
-            tight_candidates: list[tuple[float, float, float, float, list[_SolvedLoop], list[tuple[float, float]], list[dict], list[Rect]]] = []
-            for fs_try, cfs_try, sq_try in (
+            # 严格遵守出版字号下限：先在 >= pref_font_floor（ACS >= 8.0pt）下优先保持紧贴支路（squeeze=False），再尝试 squeeze=True，仅万不得已才回退至 abs_font_floor
+            raw_tiers = [
                 (fs, cfs, False),
-                (min(fs, 8.0), min(cfs, 7.0), False),
-                (min(fs, 7.5), min(cfs, 6.5), False),
-                (min(fs, 7.5), min(cfs, 6.5), True),
-            ):
+                (min(fs, pref_font_floor), min(cfs, pref_font_floor), False),
+                (fs, cfs, True),
+                (min(fs, pref_font_floor), min(cfs, pref_font_floor), True),
+                (min(fs, max(abs_font_floor, 7.5)), min(cfs, max(abs_font_floor, 7.0)), False),
+                (min(fs, max(abs_font_floor, 7.5)), min(cfs, abs_font_floor), False),
+                (min(fs, max(abs_font_floor, 7.5)), min(cfs, abs_font_floor), True),
+            ]
+            tiers: list[tuple[float, float, bool]] = []
+            for t in raw_tiers:
+                key = (round(t[0], 2), round(t[1], 2), t[2])
+                if all((round(x[0], 2), round(x[1], 2), x[2]) != key for x in tiers):
+                    tiers.append(t)
+
+            tight_candidates: list[tuple[float, float, float, float, list[_SolvedLoop], list[tuple[float, float]], list[dict], list[Rect]]] = []
+            for fs_try, cfs_try, sq_try in tiers:
                 t_sls, t_offs, t_bps, t_rects = _solve_dual_pass(fs_try, cfs_try, tight=True, squeeze=sq_try)
                 t_w = max(r.right for r in t_rects) - min(r.left for r in t_rects)
                 t_h = max(r.bottom for r in t_rects) - min(r.top for r in t_rects)
@@ -3930,8 +3807,9 @@ def plan_catalytic_cycle(
                     pass_w, pass_h = t_w, t_h
                     break
             else:
-                # 若所有紧凑档位仍超极窄页宽（如 page_w=320），取最窄紧凑方案并保持原生 14.40 pt 键长，由 _wrap_cdxml 自动扩页
-                best_cand = min(tight_candidates, key=lambda c: (c[2], c[3]))
+                # 极窄页宽（如 page_w=320）：优先保留 >= pref_font_floor 的最窄方案并由 wrap_cdxml_document 自动扩页
+                floor_cands = [c for c in tight_candidates if c[0] >= pref_font_floor - 1e-3 and c[1] >= pref_font_floor - 1e-3]
+                best_cand = min(floor_cands or tight_candidates, key=lambda c: (c[2], c[3]))
                 fs, cfs = best_cand[0], best_cand[1]
                 solved_loops, offsets, bridge_plans, all_rects = best_cand[4], best_cand[5], best_cand[6], best_cand[7]
                 pass_w, pass_h = best_cand[2], best_cand[3]
@@ -3940,11 +3818,30 @@ def plan_catalytic_cycle(
             warnings.extend(sl.warnings)
     else:
         loops = _iter_scheme_loops(scheme)
-        solved_loops = [_solve_single_loop(loops[0], min_nodes=3, fs=fs, cfs=cfs, forbidden_x_dir=0.0)]
-        warnings.extend(solved_loops[0].warnings)
+        sl_main = _solve_single_loop(loops[0], min_nodes=3, fs=fs, cfs=cfs, forbidden_x_dir=0.0)
+        def_w = max(r.right for r in sl_main.all_rects) - min(r.left for r in sl_main.all_rects)
+        # 单栏紧凑优先策略（Q2）：单催化循环（<= 5 节点）在不缩字号、零重叠前提下优先贴合单栏目标宽（<= 340 pt @ ACS）
+        if (
+            def_w > single_col_target_w
+            and len(loops[0].nodes) <= 5
+            and AESTHETIC_DEFAULTS.get("prefer_single_col_for_compact", True)
+        ):
+            sl_compact = _solve_single_loop(
+                loops[0],
+                min_nodes=3,
+                fs=fs,
+                cfs=cfs,
+                forbidden_x_dir=0.0,
+                compact_single=True,
+            )
+            comp_w = max(r.right for r in sl_compact.all_rects) - min(r.left for r in sl_compact.all_rects)
+            if comp_w < def_w and (comp_w <= single_col_target_w or def_w > page_w - 2.0 * MARGIN):
+                sl_main = sl_compact
+        solved_loops = [sl_main]
+        warnings.extend(sl_main.warnings)
         offsets = [(0.0, 0.0)]
         bridge_plans = []
-        all_rects = list(solved_loops[0].all_rects)
+        all_rects = list(sl_main.all_rects)
 
     clean_title = _clean_cycle_meta_label(scheme.title) if scheme.title else ""
     title_offset = (fs + 18.0) if clean_title else 0.0
@@ -4013,18 +3910,28 @@ def plan_catalytic_cycle(
 
     parts.append("</group>")
     group_xml = "".join(parts)
-    # 始终保持原生 BondLength=14.40 pt（fit_scale=1.0），严禁后置缩放 <fragment> 键长以防 ChemDraw 23.1.1 回弹放大
+    # 始终保持原生 BondLength（fit_scale=1.0），严禁后置缩放 <fragment> 键长以防 ChemDraw 23.1.1 回弹放大
     applied_fit_scale = 1.0
 
-    full_cdxml = _wrap_cdxml(
+    if full_rect.width <= page_w - 2.0 * MARGIN + 0.5 and full_rect.right <= page_w - MARGIN + 0.5:
+        width_pages = 1
+    else:
+        need_w = max(full_rect.right + MARGIN, page_w)
+        width_pages = max(1, math.ceil((need_w - 0.5) / max(1.0, page_w)))
+    doc_page_w = width_pages * page_w
+
+    need_h = max(full_rect.bottom + MARGIN, page_h)
+    height_pages = max(1, math.ceil((need_h - 0.5) / max(1.0, page_h)))
+    doc_page_h = height_pages * page_h
+
+    full_cdxml = wrap_cdxml_document(
         group_xml,
         preset,
-        full_rect.right,
-        full_rect.bottom,
-        ids,
-        page_w=page_w,
-        page_h=page_h,
-        pad=MARGIN,
+        doc_page_w,
+        doc_page_h,
+        width_pages=width_pages,
+        height_pages=height_pages,
+        drawing_space="poster",
     )
 
     if len(cycle_centers) == 1:

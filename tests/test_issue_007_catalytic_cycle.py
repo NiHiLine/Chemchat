@@ -311,8 +311,8 @@ class TestCatalyticCycleLayout(unittest.TestCase):
 
         def _find_text_pos(txt: str) -> tuple[float, float, str]:
             for t in root.findall(".//t"):
-                s = t.find("s")
-                if s is not None and s.text == txt:
+                full_txt = "".join(t.itertext())
+                if full_txt == txt:
                     px, py = (float(v) for v in t.get("p", "0 0").split()[:2])
                     return px, py, t.get("Justification", "Center")
             self.fail(f"未找到文本元素: {txt}")

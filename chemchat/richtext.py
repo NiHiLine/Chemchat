@@ -1,6 +1,7 @@
-"""统一富文本引擎（ChemDraw CDXML <s> runs：化学式下标、电荷上标、ACS 1996 斜体构型与机理符号）。
+"""统一富文本引擎（ChemDraw CDXML <s> runs：化学式下标、电荷上标、机理/核素/配位记号、ACS 1996 斜体、字符级 CJK 分片）。
 
-纯 Python 标准库实现，零项目内模块导入，供 reactions.py、style_apply.py 与后续机理/标注模块统一复用。
+纯 Python 标准库实现，零项目内模块导入，供 cdxml.py、reactions.py、scope.py、
+cycle.py、mechanism.py 与 style_apply.py 统一复用。
 """
 from __future__ import annotations
 
@@ -31,7 +32,7 @@ MECH_SYMBOLS: dict[str, str] = {
     "plus_circle": "\u2295",
     "minus_circle": "\u2296",
     "delta_plus": "\u03b4+",
-    "delta_minus": "\u03b4-",
+    "delta_minus": "\u03b4\u2212",
     "radical": "\u2022",
     "ts": "\u2021",
 }
@@ -46,8 +47,8 @@ def mech_symbol_runs(kind: str, *, base_face: int = FACE_PLAIN) -> list[Run]:
         return [("\u2296", base_face)]
     if k in ("delta_plus", "\u03b4+"):
         return [("\u03b4", base_face), ("+", base_face | FACE_SUPERSCRIPT)]
-    if k in ("delta_minus", "\u03b4-"):
-        return [("\u03b4", base_face), ("-", base_face | FACE_SUPERSCRIPT)]
+    if k in ("delta_minus", "\u03b4-", "\u03b4\u2212"):
+        return [("\u03b4", base_face), ("\u2212", base_face | FACE_SUPERSCRIPT)]
     if k in ("radical", "\u2022"):
         return [("\u2022", base_face | FACE_BOLD)]
     if k in ("ts", "ddagger", "\u2021"):
@@ -61,21 +62,56 @@ _LABEL_PHRASE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# 机理代号与物理化学记号例外（禁止盲目数字下标，修复 SN₁ 等错误）
+_SN_MECH_RE = re.compile(r"^S(?:_?N|\u2099)(?P<suf>1'?|2'?|i|Ar)$")
+_SE_MECH_RE = re.compile(r"^S_?E(?P<suf>Ar|1|2)$")
+_ELIM_MECH_RE = re.compile(r"^(?:E1(?:cb|cB|')?|E2'?)$")
+_PK_PARAM_RE = re.compile(r"^pK(?P<sub>[abw])(?P<num>\d*)$")
+
+# 常见核素白名单（用于 13C / 15N / 2H / 31P / 1H / 18O 上标质量数，避免误伤 3a 等编号）
+_KNOWN_ISOTOPES: frozenset[tuple[str, str]] = frozenset({
+    ("1", "H"), ("2", "H"), ("3", "H"),
+    ("6", "Li"), ("7", "Li"),
+    ("10", "B"), ("11", "B"),
+    ("13", "C"), ("14", "C"),
+    ("15", "N"),
+    ("17", "O"), ("18", "O"),
+    ("19", "F"),
+    ("23", "Na"),
+    ("29", "Si"),
+    ("31", "P"),
+    ("33", "S"),
+    ("35", "Cl"), ("37", "Cl"),
+    ("77", "Se"),
+    ("79", "Br"), ("81", "Br"),
+    ("119", "Sn"),
+    ("125", "Te"),
+    ("195", "Pt"),
+})
+_ISOTOPE_TOKEN_RE = re.compile(
+    r"^(?P<mass>\d{1,3})(?P<elem>[A-Z][a-z]?)(?P<tail>-(?:labeled|labelled|enriched))?$"
+)
+_HAPTICITY_TOKEN_RE = re.compile(
+    r"^(?P<sym>[\u03b7\u03bc\u03ba])(?P<num>\d+)(?P<rest>-[A-Za-z0-9()\[\],]+)?$"
+)
+
 # 数量/单位/编号类反例（严禁被误判为化学式）
 _NON_FORMULA_TOKEN_RE = re.compile(
     r"^(?:"
-    r"-?\d+(?:\.\d+)?\s*(?:°C|℃|K|h|hr|hrs|min|s|ms|d|days?|weeks?|%|mol%|wt%|v/v|w/w|equiv|eq|atm|bar|psi|M|mM|µM|uM|nM|mg|g|kg|µg|ug|mL|L|µL|uL|mmol|mol|nm|ppm|ppb|Hz|MHz)\b"
+    r"[-\u2212]?\d+(?:\.\d+)?\s*(?:°C|℃|°F|K|h|hr|hrs|min|s|ms|d|days?|weeks?|%|mol%|wt%|v/v|w/w|equiv|eq|atm|bar|psi|M|mM|µM|uM|nM|mg|g|kg|µg|ug|mL|L|µL|uL|mmol|mol|nm|ppm|ppb|Hz|MHz)\b"
     r"|\d+(?:\.\d+)?%"
     r"|\d+[A-Za-z]{1,2}"
     r"|\d+(?:[,–-]\d+)*-[A-Za-z].*"
-    r"|(?:rt|r\.t\.|reflux|heat|hv|hν|Δ|delta|cat\.|conc\.|dil\.|aq\.|sat\.|anhyd\.|brsm|ee|dr|de)"
+    r"|(?:rt|r\.t\.|reflux|heat|hv|hν|Δ|delta|cat\.|conc\.|dil\.|aq\.|sat\.|anhyd\.|brsm|ee|dr|de|pH)"
     r")$",
     re.IGNORECASE,
 )
 
 _UNIT_PHRASE_RE = re.compile(
-    r"-?\d+(?:\.\d+)?\s*(?:(?:°C|℃|mol%|wt%|%)(?![A-Za-z0-9])|(?:h|hr|hrs|min|s|equiv|eq|atm|bar|M|mM|mg|g|mL|L|mmol|mol)\b)",
-    re.IGNORECASE,
+    r"[-\u2212]?\d+(?:\.\d+)?\s*(?:"
+    r"(?:°C|℃|°F|(?i:mol%|wt%)|%)(?![A-Za-z0-9])"
+    r"|(?:h|hr|hrs|min|s|mg|g|mL|L|mmol|mol|mM|M|(?i:equiv|eq|atm|bar))\b"
+    r")"
 )
 
 # 化学式 Token：支持中性分子（含元素/常见有机缩写 + 数字下标，如 CH2Cl2, H2SO4, Et2O, Pd(PPh3)4）
@@ -101,29 +137,63 @@ _SINGLE_ELEMENT_RE = re.compile(
     r"[BCNOFPSIWKUVYH])$"
 )
 _UNICODE_SUB_TRANS = str.maketrans("₀₁₂₃₄₅₆₇₈₉⁺⁻\u2212", "0123456789+--")
-_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+")
+_CJK_RUN_RE = re.compile(r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]+")
 _SUBSCRIPT_DIGIT_RE = re.compile(r"(?<=[A-Za-z)\]])(\d+)")
 
 _CATALYST_SLASH_RE = re.compile(
     r"(?i)\b(?:Pd|Pt|Rh|Ru|Ni|Cu|Au|Ag|Fe|Co|Ir)/(?:C|SiO2|Al2O3|BaSO4|CaCO3|TiO2)\b"
 )
 
-# ACS 1996 斜体构型与位次正则
+# 排版真减号规范化正则（温度 -78 °C、独立计量减号 - Br- / - H+ / -H+）
+_NEG_TEMP_RE = re.compile(r"(?<![A-Za-z0-9])-(\d+(?:\.\d+)?\s*(?:°C|℃|°F))")
+_STOICH_MINUS_SPACE_RE = re.compile(
+    r"(^|[\s,;(])-(?=\s+(?:\d+\s+)?[A-Za-z\u0370-\u03ff])"
+)
+_STOICH_MINUS_ION_RE = re.compile(
+    r"(^|[\s,;(])-(?=(?:[A-Z][a-z]?\d*[+-])(?![A-Za-z0-9]))"
+)
+
+# ACS 1996 斜体构型、立体前缀、词组与杂原子位次正则
 _CIP_PAREN_RE = re.compile(
     r"(?<![A-Za-z0-9])\((?P<inner>(?:\d*[RSEZ])(?:,\s*\d*[RSEZ])*)\)(?=(?:-|\s|$|[,;.)\]\"'\u201d\u2019]))"
 )
-_CIS_TRANS_RE = re.compile(
-    r"(?<![A-Za-z])(?P<prefix>cis|trans)(?=-(?:[A-Za-z0-9(]))",
+_STEREO_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9-])(?P<prefix>cis|trans|sec|tert|meso|rac|syn|anti|exo|endo|erythro|threo|fac|mer)(?=-(?:[A-Za-z0-9(\[]))",
     re.IGNORECASE,
 )
 _OMP_PREFIX_RE = re.compile(
     r"(?<![A-Za-z0-9-])(?P<prefix>[omp])(?=-(?:[A-Za-z0-9(]))"
 )
 _HV_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])h[v\u03bd](?![A-Za-z0-9])")
-_HETERO_LOCANT_RE = re.compile(
+_HV_OR_NU_RE = re.compile(r"(?<![A-Za-z0-9])h\u03bd(?![A-Za-z0-9])|\u03bd")
+_IN_SITU_RE = re.compile(r"(?<![A-Za-z])in\s+situ(?![A-Za-z])", re.IGNORECASE)
+_VIA_WORD_RE = re.compile(r"(?<![A-Za-z])via(?![A-Za-z])")
+_EE_DR_WORD_RE = re.compile(r"(?<![A-Za-z0-9])(?:ee|dr)(?![A-Za-z0-9])")
+# 杂原子位次：N-/O- 沿用原有宽松规则；S-/P-/C- 要求连字符后为完整取代基词（排除 C-H / C-Br / C-Cl / C-Me 等键记号）
+_HETERO_NO_LOCANT_RE = re.compile(
     r"(?<![A-Za-z0-9-])(?P<loc>[NO](?:['\u2019])?(?:,[NO](?:['\u2019])?)*)(?=-(?:[A-Za-z]{2,}|\d|[(\[]))"
     r"|(?<=-)(?P<loc2>[NO](?:['\u2019])?(?:,[NO](?:['\u2019])?)*)(?=-(?:[a-z]{2,}|\d|[(\[]))"
 )
+_HETERO_SPC_LOCANT_RE = re.compile(
+    r"(?<![A-Za-z0-9-])(?P<loc>[SPC](?:['\u2019])?(?:,[SPC](?:['\u2019])?)*)(?=-(?:[a-z]{2,}|[A-Z][a-z]{2,}|\d|[(\[]))"
+    r"|(?<=-)(?P<loc2>[SPC](?:['\u2019])?(?:,[SPC](?:['\u2019])?)*)(?=-(?:[a-z]{2,}|\d|[(\[]))"
+)
+_INDICATED_H_LOCANT_RE = re.compile(
+    r"(?<![A-Za-z0-9])\d+(?P<hloc>H)(?=-(?:[a-z]{2,}|[A-Z][a-z]{2,}))"
+)
+
+
+def normalize_typographic_minus(text: str) -> str:
+    """将温度负号（-78 °C）与独立计量减号（- Br- / - H+ / -H+）安全规范为排版真减号 − (U+2212)。
+
+    严格保护连字符化学名（如 2-bromobutane, tert-Bu, N-methyl, Ar-Br）。
+    """
+    if not text or "-" not in text:
+        return text
+    out = _NEG_TEMP_RE.sub("\u2212\\1", text)
+    out = _STOICH_MINUS_SPACE_RE.sub("\\1\u2212", out)
+    out = _STOICH_MINUS_ION_RE.sub("\\1\u2212", out)
+    return out
 
 
 def _is_wrapped_in_matching_parens(s: str) -> bool:
@@ -158,23 +228,104 @@ def formula_body_to_runs(body: str, *, base_face: int = FACE_PLAIN) -> list[Run]
     return runs or [(body, base_face)]
 
 
+def _parse_special_chem_token(
+    token: str,
+    *,
+    base_face: int = FACE_PLAIN,
+    italics: bool = True,
+) -> tuple[list[Run], bool] | None:
+    """解析机理代号、核素同位素、配位哈普托数/桥联记号与 pKa，返回 (runs, used_italic) 或 None。"""
+    if not token:
+        return None
+    norm = token.translate(_UNICODE_SUB_TRANS)
+
+    # 1. 消除机理 E1 / E2 / E1cb：严禁下标
+    if _ELIM_MECH_RE.fullmatch(norm):
+        return None
+
+    # 2. 亲核取代 SN1 / SN2 / S_N1 / S_N2 / Sₙ1 / SNAr / SNi
+    m_sn = _SN_MECH_RE.fullmatch(norm)
+    if m_sn:
+        return (
+            [("S", base_face), ("N", base_face | FACE_SUBSCRIPT), (m_sn.group("suf"), base_face)],
+            False,
+        )
+
+    # 3. 亲电取代 SEAr / S_EAr / SE1 / SE2
+    m_se = _SE_MECH_RE.fullmatch(norm)
+    if m_se:
+        return (
+            [("S", base_face), ("E", base_face | FACE_SUBSCRIPT), (m_se.group("suf"), base_face)],
+            False,
+        )
+
+    # 4. pKa / pKb / pKw
+    m_pk = _PK_PARAM_RE.fullmatch(norm)
+    if m_pk:
+        sub_txt = m_pk.group("sub") + m_pk.group("num")
+        if italics:
+            return (
+                [("p", base_face), ("K", base_face | FACE_ITALIC), (sub_txt, base_face | FACE_SUBSCRIPT)],
+                True,
+            )
+        return ([("pK", base_face), (sub_txt, base_face | FACE_SUBSCRIPT)], False)
+
+    # 5. 核素同位素（13C, 15N, 2H, 31P, 1H, 18O 等；排除 1H-indole 等指示氢）
+    m_iso = _ISOTOPE_TOKEN_RE.fullmatch(token)
+    if m_iso:
+        mass = m_iso.group("mass")
+        elem = m_iso.group("elem")
+        tail = m_iso.group("tail") or ""
+        if (mass, elem) in _KNOWN_ISOTOPES:
+            out: list[Run] = [(mass, base_face | FACE_SUPERSCRIPT), (elem, base_face)]
+            if tail:
+                out.append((tail, base_face))
+            return out, False
+
+    # 6. 哈普托数/齿合度/桥联记号（η5 / η5-Cp / μ2 / μ2-O / κ2）
+    m_hap = _HAPTICITY_TOKEN_RE.fullmatch(norm)
+    if m_hap:
+        sym = m_hap.group("sym")
+        num = m_hap.group("num")
+        rest = m_hap.group("rest") or ""
+        num_face = base_face | (FACE_SUBSCRIPT if sym == "\u03bc" else FACE_SUPERSCRIPT)
+        out_h: list[Run] = [(sym, base_face), (num, num_face)]
+        if rest:
+            lig = rest[1:]
+            if lig and any(ch.isdigit() for ch in lig) and _FORMULA_BODY_RE.match(lig):
+                out_h.append(("-", base_face))
+                out_h.extend(formula_body_to_runs(lig, base_face=base_face))
+            else:
+                out_h.append((rest, base_face))
+        return out_h, False
+
+    return None
+
+
 def split_formula_token(
     token: str,
     *,
     base_face: int = FACE_PLAIN,
     formula_mode: str = "explicit",
 ) -> list[Run] | None:
-    """若 token 为合法化学式或离子，返回 [(text, face), ...]；否则返回 None。
+    """若 token 为合法化学式、离子、机理代号（SN1/SN2/SEAr）或核素/配位记号，返回 [(text, face), ...]；否则返回 None。
 
     formula_mode:
       - "explicit": 显式下标（face=32）与上标（face=64），供 style_apply.py 使用；
       - "formula": 化学式整体使用 face=96（FACE_FORMULA），电荷仍用 face=64，供 reactions.py 条件文本使用。
     """
-    if not token or _NON_FORMULA_TOKEN_RE.match(token):
+    if not token:
         return None
     norm_tok = token.translate(_UNICODE_SUB_TRANS)
+    if _ELIM_MECH_RE.fullmatch(norm_tok):
+        return None
+    special = _parse_special_chem_token(token, base_face=base_face, italics=True)
+    if special is not None:
+        return special[0]
+    if _NON_FORMULA_TOKEN_RE.match(token):
+        return None
     if norm_tok == "e-":
-        return [("e", base_face), ("-", base_face | FACE_SUPERSCRIPT)]
+        return [("e", base_face), ("\u2212", base_face | FACE_SUPERSCRIPT)]
     if not any(ch.isalpha() for ch in norm_tok):
         return None
     if norm_tok.count("(") != norm_tok.count(")") or norm_tok.count("[") != norm_tok.count("]"):
@@ -199,10 +350,11 @@ def split_formula_token(
             charge = c2[-1]
         if body and charge and _FORMULA_BODY_RE.match(body):
             if any(ch.isalpha() for ch in body):
+                typ_charge = charge.replace("-", "\u2212")
                 if formula_mode == "formula":
-                    return [(body, base_face | FACE_FORMULA), (charge, base_face | FACE_SUPERSCRIPT)]
+                    return [(body, base_face | FACE_FORMULA), (typ_charge, base_face | FACE_SUPERSCRIPT)]
                 return formula_body_to_runs(body, base_face=base_face) + [
-                    (charge, base_face | FACE_SUPERSCRIPT)
+                    (typ_charge, base_face | FACE_SUPERSCRIPT)
                 ]
         return None
 
@@ -219,6 +371,11 @@ def _strip_token_punct(tok: str, s: int, e: int) -> tuple[str, str, str, int, in
     core = tok
     core_s, core_e = s, e
     while core and core[0] in "\"'\u201c\u2018":
+        lead_punct += core[0]
+        core = core[1:]
+        core_s += 1
+    # 剥离前置排版减号（如 −H+, −Br-, −H2O）以便内部离子/化学式正常识别
+    if len(core) > 1 and core[0] == "\u2212" and core[1].isupper():
         lead_punct += core[0]
         core = core[1:]
         core_s += 1
@@ -252,7 +409,7 @@ def _is_mixed_formula_slash_token(core: str) -> bool:
         return False
     has_num_formula = False
     for p in parts:
-        if _NON_FORMULA_TOKEN_RE.match(p) or _ION_CHARGE_RE.match(p):
+        if _NON_FORMULA_TOKEN_RE.match(p) or _ION_CHARGE_RE.match(p) or _SN_MECH_RE.fullmatch(p) or _ELIM_MECH_RE.fullmatch(p):
             return False
         if p.count("(") != p.count(")") or p.count("[") != p.count("]"):
             return False
@@ -388,7 +545,7 @@ def tokenize_formula(
 
 
 def _collect_italic_spans(text: str) -> list[tuple[int, int]]:
-    """收集非重叠的 ACS 1996 构型与位次斜体区间。"""
+    """收集非重叠的 ACS 1996 构型、立体前缀、词组与杂原子位次斜体区间。"""
     protected = [m.span() for m in _LABEL_PHRASE_RE.finditer(text)]
 
     def _is_protected(s: int, e: int) -> bool:
@@ -404,7 +561,7 @@ def _collect_italic_spans(text: str) -> list[tuple[int, int]]:
         for lm in re.finditer(r"[RSEZ]", inner):
             raw_spans.append((inner_s + lm.start(), inner_s + lm.end()))
 
-    for m in _CIS_TRANS_RE.finditer(text):
+    for m in _STEREO_PREFIX_RE.finditer(text):
         s, e = m.span("prefix")
         if not _is_protected(s, e):
             raw_spans.append((s, e))
@@ -414,7 +571,22 @@ def _collect_italic_spans(text: str) -> list[tuple[int, int]]:
         if not _is_protected(s, e):
             raw_spans.append((s, e))
 
-    for m in _HETERO_LOCANT_RE.finditer(text):
+    for m in _IN_SITU_RE.finditer(text):
+        s, e = m.span()
+        if not _is_protected(s, e):
+            raw_spans.append((s, e))
+
+    for m in _VIA_WORD_RE.finditer(text):
+        s, e = m.span()
+        if not _is_protected(s, e):
+            raw_spans.append((s, e))
+
+    for m in _EE_DR_WORD_RE.finditer(text):
+        s, e = m.span()
+        if not _is_protected(s, e):
+            raw_spans.append((s, e))
+
+    for m in _HETERO_NO_LOCANT_RE.finditer(text):
         if _is_protected(*m.span()):
             continue
         grp = "loc" if m.group("loc") is not None else "loc2"
@@ -422,6 +594,20 @@ def _collect_italic_spans(text: str) -> list[tuple[int, int]]:
         loc = m.group(grp)
         for lm in re.finditer(r"[NO]", loc):
             raw_spans.append((loc_s + lm.start(), loc_s + lm.end()))
+
+    for m in _HETERO_SPC_LOCANT_RE.finditer(text):
+        if _is_protected(*m.span()):
+            continue
+        grp = "loc" if m.group("loc") is not None else "loc2"
+        loc_s = m.start(grp)
+        loc = m.group(grp)
+        for lm in re.finditer(r"[SPC]", loc):
+            raw_spans.append((loc_s + lm.start(), loc_s + lm.end()))
+
+    for m in _INDICATED_H_LOCANT_RE.finditer(text):
+        s, e = m.span("hloc")
+        if not _is_protected(s, e):
+            raw_spans.append((s, e))
 
     if not raw_spans:
         return []
@@ -459,7 +645,7 @@ def italicize_descriptors(text: str, *, base_face: int = FACE_PLAIN) -> list[Run
 
 
 def _format_hv_runs(text: str, base_face: int) -> tuple[list[Run], bool]:
-    """将独立光解条件 hv / hν 规范化为斜体 h + 希腊字母 ν。"""
+    """将独立光解条件 hv / hν 规范化为统一斜体 hν（序列化时整体绑定 Times New Roman 斜体）。"""
     if not text or not _HV_TOKEN_RE.search(text):
         return [(text, base_face)], False
     out: list[Run] = []
@@ -469,8 +655,7 @@ def _format_hv_runs(text: str, base_face: int) -> tuple[list[Run], bool]:
         s, e = m.span()
         if s > pos:
             out.append((text[pos:s], base_face))
-        out.append(("h", italic_face))
-        out.append(("\u03bd", base_face))
+        out.append(("h\u03bd", italic_face))
         pos = e
     if pos < len(text):
         out.append((text[pos:], base_face))
@@ -501,20 +686,23 @@ def rich_runs_detailed(
     if not text:
         return RichTextResult(runs=[], has_formula=False, has_italic=False)
 
+    work_text = normalize_typographic_minus(text)
     has_formula = False
     has_italic = False
 
     if formulas:
         raw_tagged, has_formula = _tokenize_formula_tagged(
-            text, base_face=base_face, formula_mode=formula_mode
+            work_text, base_face=base_face, formula_mode=formula_mode
         )
         if not has_formula:
-            tagged = [(text, base_face, False)]
+            tagged = [(work_text, base_face, False)]
         else:
             tagged: list[tuple[str, int, bool]] = []
             for seg_txt, seg_face, is_f in raw_tagged:
                 if not seg_txt:
                     continue
+                if is_f and (seg_face & FACE_ITALIC) and not (base_face & FACE_ITALIC):
+                    has_italic = True
                 if (
                     tagged
                     and not is_f
@@ -526,7 +714,7 @@ def rich_runs_detailed(
                 else:
                     tagged.append((seg_txt, seg_face, is_f))
     else:
-        tagged = [(text, base_face, False)]
+        tagged = [(work_text, base_face, False)]
 
     final_runs: list[Run] = []
     for seg_txt, seg_face, is_formula_run in tagged:
@@ -564,7 +752,7 @@ def rich_runs(
     italics: bool = True,
     formula_mode: str = "explicit",
 ) -> list[Run] | None:
-    """若文本包含化学式上下标或 ACS 斜体构型，返回 merged runs；否则返回 None。"""
+    """若文本包含化学式上下标、ACS 斜体构型或排版真减号规范化，返回 merged runs；否则返回 None。"""
     res = rich_runs_detailed(
         text,
         base_face=base_face,
@@ -573,8 +761,42 @@ def rich_runs(
         formula_mode=formula_mode,
     )
     if not (res.has_formula or res.has_italic):
+        if res.runs and "".join(t for t, _ in res.runs) != text:
+            return res.runs
         return None
     return res.runs
+
+
+def _coalesce_adjacent_hv(runs: list[Run]) -> list[Run]:
+    """将跨 run 相邻的 ('...h', f1) + ('ν...', f2) 合并，确保旧文档 h + ν 也能统一为 Times New Roman 斜体。"""
+    out: list[Run] = []
+    i = 0
+    n = len(runs)
+    while i < n:
+        txt, face = runs[i]
+        if not txt:
+            i += 1
+            continue
+        if (
+            i + 1 < n
+            and txt.endswith("h")
+            and (len(txt) == 1 or not txt[-2].isalnum())
+            and runs[i + 1][0].startswith("\u03bd")
+            and (len(runs[i + 1][0]) == 1 or not runs[i + 1][0][1].isalnum())
+            and (face & ~FACE_ITALIC) == (runs[i + 1][1] & ~FACE_ITALIC)
+        ):
+            prefix = txt[:-1]
+            suffix = runs[i + 1][0][1:]
+            if prefix:
+                out.append((prefix, face))
+            out.append(("h\u03bd", face | runs[i + 1][1] | FACE_ITALIC))
+            if suffix:
+                out.append((suffix, runs[i + 1][1]))
+            i += 2
+            continue
+        out.append((txt, face))
+        i += 1
+    return out
 
 
 def _expand_greek_nu_runs(
@@ -583,21 +805,26 @@ def _expand_greek_nu_runs(
     greek_font_id: int | str | None,
     cjk_font_id: int | str | None = None,
 ) -> list[tuple[str, int, int | str]]:
-    """按需将希腊字母 ν 切至衬线斜体，并将中文字符切至无衬线中文字体（避免伪粗体粘连糊字）。"""
+    """脚本级字体分片：
+      1. `hν` 词元（含相邻 run 拼接）整体切至 `greek_font_id`（Times New Roman）斜体；独立 `ν` 同样切至 `greek_font_id` 斜体；
+      2. 含中英混排的 run 按字符脚本边界精确切分：仅 CJK 字符及中文标点使用 `cjk_font_id`，拉丁字母、数字、符号与下标严格保留 `font_id`。
+    """
+    norm_runs = _coalesce_adjacent_hv(runs) if greek_font_id is not None else runs
+
     greek_expanded: list[tuple[str, int, int | str]] = []
-    for txt, face in runs:
+    for txt, face in norm_runs:
         if not txt:
             continue
         if greek_font_id is None or "\u03bd" not in txt:
             greek_expanded.append((txt, face, font_id))
             continue
         pos = 0
-        for idx, ch in enumerate(txt):
-            if ch == "\u03bd":
-                if idx > pos:
-                    greek_expanded.append((txt[pos:idx], face, font_id))
-                greek_expanded.append(("\u03bd", face | FACE_ITALIC, greek_font_id))
-                pos = idx + 1
+        for m in _HV_OR_NU_RE.finditer(txt):
+            s, e = m.span()
+            if s > pos:
+                greek_expanded.append((txt[pos:s], face, font_id))
+            greek_expanded.append((m.group(0), face | FACE_ITALIC, greek_font_id))
+            pos = e
         if pos < len(txt):
             greek_expanded.append((txt[pos:], face, font_id))
 
@@ -607,11 +834,27 @@ def _expand_greek_nu_runs(
     out: list[tuple[str, int, int | str]] = []
     for txt, face, eff_font in greek_expanded:
         if eff_font == font_id and _CJK_RUN_RE.search(txt):
-            # 含中文的整个 run 统一绑定无衬线中文字体（Microsoft YaHei 完整兼容拉丁/数字基线，同时避免不必要切分破坏单 run 文本完整度）
-            out.append((txt, face, cjk_font_id))
+            pos = 0
+            for m in _CJK_RUN_RE.finditer(txt):
+                s, e = m.span()
+                if s > pos:
+                    out.append((txt[pos:s], face, font_id))
+                out.append((m.group(0), face, cjk_font_id))
+                pos = e
+            if pos < len(txt):
+                out.append((txt[pos:], face, font_id))
         else:
             out.append((txt, face, eff_font))
-    return out
+
+    merged: list[tuple[str, int, int | str]] = []
+    for txt, face, eff_font in out:
+        if not txt:
+            continue
+        if merged and merged[-1][1] == face and merged[-1][2] == eff_font:
+            merged[-1] = (merged[-1][0] + txt, face, eff_font)
+        else:
+            merged.append((txt, face, eff_font))
+    return merged
 
 
 def runs_to_cdxml(

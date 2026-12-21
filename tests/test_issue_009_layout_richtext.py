@@ -119,7 +119,7 @@ class TestRichTextEngine(unittest.TestCase):
         )
         self.assertEqual(
             mech_symbol_runs("delta_minus"),
-            [("\u03b4", FACE_PLAIN), ("-", FACE_SUPERSCRIPT)],
+            [("\u03b4", FACE_PLAIN), ("\u2212", FACE_SUPERSCRIPT)],
         )
         self.assertEqual(mech_symbol_runs("radical"), [("\u2022", FACE_BOLD)])
         self.assertEqual(mech_symbol_runs("ts"), [("\u2021", FACE_SUPERSCRIPT)])
@@ -130,7 +130,7 @@ class TestRichTextEngine(unittest.TestCase):
         exp = tokenize_formula("SO4^2-, Fe3+, Pd(PPh3)4", formula_mode="explicit")
         self.assertIsNotNone(exp)
         self.assertIn(("4", FACE_SUBSCRIPT), exp)
-        self.assertIn(("2-", FACE_SUPERSCRIPT), exp)
+        self.assertIn(("2\u2212", FACE_SUPERSCRIPT), exp)
         self.assertIn(("3+", FACE_SUPERSCRIPT), exp)
 
         fm = tokenize_formula("H2O/AcOH, CH2Cl2", formula_mode="formula")
@@ -515,13 +515,13 @@ class TestCrossModuleCompatibilityMatrix(unittest.TestCase):
             self.assertTrue(c.last_result.ok)
             self.assertEqual(len(c.undo_stack), 2)
             styled_xml = app.docs[0]._export()
-            self.assertIn('BondLength="18"', styled_xml)
+            self.assertIn('BondLength="12.2"', styled_xml)
 
             # 3. 逐步 Undo 回滚到样式前 -> 空画布
             self.assertTrue(c.undo())
             c.pump()
             self.assertEqual(len(c.undo_stack), 1)
-            self.assertNotIn('BondLength="18"', app.docs[0]._export())
+            self.assertNotIn('BondLength="12.2"', app.docs[0]._export())
 
             self.assertTrue(c.undo())
             c.pump()
@@ -534,7 +534,7 @@ class TestCrossModuleCompatibilityMatrix(unittest.TestCase):
             self.assertEqual(len(app.docs[0].groups), 1)
             self.assertTrue(c.redo())
             c.pump()
-            self.assertIn('BondLength="18"', app.docs[0]._export())
+            self.assertIn('BondLength="12.2"', app.docs[0]._export())
 
 
 if __name__ == "__main__":

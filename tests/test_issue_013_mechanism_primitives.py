@@ -754,7 +754,8 @@ class TestMechanismPrimitivesAndLayouts(unittest.TestCase):
         labels = compute_labels(u_oh.mol, 10.0)
         lbl_box = _atom_label_box(ax, ay, u_oh.mol.atoms[0], False, labels.get(0), 10.0, native_labels=True)
         self.assertIsNotNone(lbl_box)
-        self.assertGreater(lbl_box.right, ax + text_width("OH", 10.0), lbl_box)
+        self.assertGreaterEqual(lbl_box.width, text_width("OH", 10.0), lbl_box)
+        self.assertGreaterEqual(lbl_box.right, ax + 11.2, lbl_box)
 
         # ChemDraw 23.1.1 实测对孤立 [OH-] 渲染为左对齐 "OH"（相对原子中心约 [-3.9..+11.2, -4.7..+4.0]）
         oh_actual = Rect(ax - 3.9, ay - 4.7, ax + 11.2, ay + 4.0)
@@ -1495,36 +1496,36 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
         doc_root_orig = ET.fromstring(extract_xml_header(doc_cdxml)[1])
         self.assertAlmostEqual(float(doc_root_orig.get("BondLength")), 14.4, delta=0.05)
 
-        def _rsc_unit(smi: str, nm: str, *, partial_bonds=None) -> Unit:
-            dep = depict_mechanism_smiles(smi, partial_bonds=partial_bonds, name=nm, bond_length=18.0)
+        def _wiley_unit(smi: str, nm: str, *, partial_bonds=None) -> Unit:
+            dep = depict_mechanism_smiles(smi, partial_bonds=partial_bonds, name=nm, bond_length=17.0)
             return Unit(dep.mol2d, smiles=smi, source="test", query=nm)
 
-        u_rad = _rsc_unit("[CH3]", "Methyl radical")
-        u_cat = _rsc_unit("C[C+](C)C", "t-Bu+")
-        u_br = _rsc_unit("[Br-]", "Br-")
-        u_ts = _rsc_unit("[OH-:1].[CH3:2][Br:3]", "TS", partial_bonds=[(1, 2, "forming"), (2, 3, "breaking")])
-        rsc_scheme = MechanismScheme(
+        u_rad = _wiley_unit("[CH3]", "Methyl radical")
+        u_cat = _wiley_unit("C[C+](C)C", "t-Bu+")
+        u_br = _wiley_unit("[Br-]", "Br-")
+        u_ts = _wiley_unit("[OH-:1].[CH3:2][Br:3]", "TS", partial_bonds=[(1, 2, "forming"), (2, 3, "breaking")])
+        wiley_scheme = MechanismScheme(
             stages=[
                 MechStageSpec(id="s1", kind="species", units=[u_rad, u_cat, u_br], label="Rad + Cat + Br"),
                 MechStageSpec(id="ts1", kind="ts", units=[u_ts], label="TS-1", bracket_charge="-"),
             ],
             arrows=[MechArrowSpec(from_stage="s1", to_stage="ts1")],
         )
-        rsc_block = tag_cdxml_entities(
-            plan_mechanism_layout(rsc_scheme, style="RSC", native_labels=True).cdxml,
+        wiley_block = tag_cdxml_entities(
+            plan_mechanism_layout(wiley_scheme, style="Wiley", native_labels=True).cdxml,
             ir_uid="ir-1",
             kind="mechanism",
         )
-        rsc_root = ET.fromstring(extract_xml_header(rsc_block)[1])
-        self.assertAlmostEqual(float(rsc_root.get("BondLength")), 18.0, delta=0.05)
-        rsc_dash_lens = [
+        wiley_root = ET.fromstring(extract_xml_header(wiley_block)[1])
+        self.assertAlmostEqual(float(wiley_root.get("BondLength")), 17.0, delta=0.05)
+        wiley_dash_lens = [
             abs(float(g.get("BoundingBox").split()[2]) - float(g.get("BoundingBox").split()[0]))
-            for g in rsc_root.iter("graphic")
+            for g in wiley_root.iter("graphic")
             if g.get("GraphicType") == "Line" and g.get("LineType") == "Dashed"
         ]
-        self.assertEqual(len(rsc_dash_lens), 2)
+        self.assertEqual(len(wiley_dash_lens), 2)
 
-        rep = replace_ir_block_in_cdxml(doc_cdxml, rsc_block, target_ir_uid="ir-1")
+        rep = replace_ir_block_in_cdxml(doc_cdxml, wiley_block, target_ir_uid="ir-1")
         self.assertTrue(rep.replaced)
         out_root = ET.fromstring(extract_xml_header(rep.cdxml)[1])
         out_page = out_root.find("page")
@@ -1556,8 +1557,8 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
             if g.get("GraphicType") == "Line" and g.get("LineType") == "Dashed"
         ]
         self.assertEqual(len(rep_dash_lens), 2)
-        for pre_l, post_l in zip(rsc_dash_lens, rep_dash_lens):
-            self.assertAlmostEqual(post_l / pre_l, 14.4 / 18.0, delta=0.05)
+        for pre_l, post_l in zip(wiley_dash_lens, rep_dash_lens):
+            self.assertAlmostEqual(post_l / pre_l, 14.4 / 17.0, delta=0.05)
 
         # 字号保持不变（未随坐标 0.8x 缩小）
         for s in replaced_grp.iter("s"):
@@ -2030,7 +2031,7 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
                 layout="linear",
             )
 
-        for style_name, bl, doc_bl in (("ACS 1996", 14.4, None), ("RSC", 18.0, None), ("RSC", 18.0, 14.4)):
+        for style_name, bl, doc_bl in (("ACS 1996", 14.4, None), ("Wiley", 17.0, None), ("Wiley", 17.0, 14.4)):
             res1 = plan_mechanism_layout(_panel1_scheme(bl), page_w=540.0, style=style_name, doc_bond_length=doc_bl)
             self.assertLessEqual(abs(res1.stage_boxes["s1"].cy - res1.stage_boxes["s2"].cy), 6.0, (style_name, doc_bl, res1.stage_boxes))
             self.assertLess(res1.stage_boxes["s1"].right, res1.stage_boxes["ts"].left)
@@ -2209,8 +2210,8 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
         self.assertIn("P2", plain)
 
     def test_sn2_ts_partial_bond_clearances_under_chemdraw_left_boxes_and_cross_bl(self):
-        """修复 1 回归：SN2 TS 在 ACS 14.4 / RSC 18.0 / RSC->ACS (0.8x) 下模拟真实左对齐外框，虚线净空 >= 2.0pt 且长度充足。"""
-        for style_name, bl, doc_bl in (("ACS 1996", 14.4, None), ("RSC", 18.0, None), ("RSC", 18.0, 14.4)):
+        """修复 1 回归：SN2 TS 在 ACS 14.4 / Wiley 17.0 / Wiley->ACS 下模拟真实左对齐外框，虚线净空 >= 2.0pt 且长度充足。"""
+        for style_name, bl, doc_bl in (("ACS 1996", 14.4, None), ("Wiley", 17.0, None), ("Wiley", 17.0, 14.4)):
             dep = depict_mechanism_smiles(
                 "[OH-:1].[CH3:2][Br:3]",
                 partial_bonds=[(1, 2, "forming"), (2, 3, "breaking")],
@@ -2294,8 +2295,8 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
             assert_valid_layout_cdxml(self, res.cdxml, style=style_name, expected_tags=(MECH_TAG_NAME,))
 
     def test_multispecies_plus_sign_visually_centered_against_real_species_boxes(self):
-        """修复 2 回归：多物种 CH3OH + Br-、OH- + CH3Br、t-Bu+ + Br- 的 '+' 号在 14.4 与 18.0->14.4 下居中偏差 <= 1.0pt。"""
-        for style_name, bl, doc_bl in (("ACS 1996", 14.4, None), ("RSC", 18.0, 14.4)):
+        """修复 2 回归：多物种 CH3OH + Br-、OH- + CH3Br、t-Bu+ + Br- 的 '+' 号在 14.4 与 17.0->14.4 下居中偏差 <= 1.0pt。"""
+        for style_name, bl, doc_bl in (("ACS 1996", 14.4, None), ("Wiley", 17.0, 14.4)):
             cscale = (doc_bl / bl) if doc_bl else 1.0
 
             def _u(s: str, nm: str) -> Unit:
@@ -2338,7 +2339,7 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
 
     def test_dipole_deltas_centered_on_atom_visual_centers_and_horizontally_aligned(self):
         """修复 3 回归：CH3Br 与 SN2 TS 的 δ+/δ- 对齐对应原子视觉中心（偏差 <= 1.0pt）且同水平线纵坐标齐平（差值 <= 1.0pt）。"""
-        for style_name, bl, doc_bl in (("ACS 1996", 14.4, None), ("RSC", 18.0, None), ("RSC", 18.0, 14.4)):
+        for style_name, bl, doc_bl in (("ACS 1996", 14.4, None), ("Wiley", 17.0, None), ("Wiley", 17.0, 14.4)):
             cscale = (doc_bl / bl) if doc_bl else 1.0
 
             def _u(s: str, nm: str, pb=None) -> Unit:
@@ -2688,16 +2689,16 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
         ]
         self.assertEqual(len(pre_dash_lens), 2)
 
-        # 应用 RSC 样式（14.4 -> 18.0，1.25x）
-        rep1 = apply_style_to_cdxml(exported_cdxml, "RSC")
+        # 应用 Wiley 样式（14.4 -> 17.0，1.1806x 放大）
+        rep1 = apply_style_to_cdxml(exported_cdxml, "Wiley")
         out_root = ET.fromstring(extract_xml_header(rep1.cdxml)[1])
-        self.assertEqual(out_root.get("BondLength"), "18")
+        self.assertEqual(out_root.get("BondLength"), "17")
 
         out_groups = out_root.find("page").findall("group")
         self.assertEqual(len(out_groups), 2)
         g1, g2 = out_groups[0], out_groups[1]
 
-        # 1. 所有共价键长精确变为 18.0 pt
+        # 1. 所有共价键长精确变为 17.0 pt
         cov_lens = []
         for frag in out_root.iter("fragment"):
             pos = {n.get("id"): [float(v) for v in n.get("p").split()[:2]] for n in frag.findall("n") if n.get("id") and n.get("p")}
@@ -2708,9 +2709,9 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
                 cov_lens.append(math.hypot(pb[0] - pa[0], pb[1] - pa[1]))
         self.assertTrue(cov_lens)
         for bl in cov_lens:
-            self.assertAlmostEqual(bl, 18.0, delta=0.15)
+            self.assertAlmostEqual(bl, 17.0, delta=0.15)
 
-        # 2. 伴生虚线 <arrow LineType="Dashed"> 同步放大 1.25x，且端点距 HO/CH3/Br 净空 >= 3.0 pt
+        # 2. 伴生虚线 <arrow LineType="Dashed"> 同步放大 17.0/14.4，且端点距 HO/CH3/Br 净空 >= 3.0 pt
         dash_arrows = sorted(
             [a for a in g1.findall("arrow") if a.get("LineType") == "Dashed"],
             key=lambda a: float(a.get("Tail3D").split()[0]),
@@ -2718,7 +2719,7 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
         self.assertEqual(len(dash_arrows), 2)
         for pre_l, ar in zip(pre_dash_lens, dash_arrows):
             post_l = abs(float(ar.get("Head3D").split()[0]) - float(ar.get("Tail3D").split()[0]))
-            self.assertAlmostEqual(post_l / pre_l, 1.25, delta=0.02)
+            self.assertAlmostEqual(post_l / pre_l, 17.0 / 14.4, delta=0.02)
 
         ts_frag = next(
             f for f in g1.findall("fragment")
@@ -2781,7 +2782,7 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
         self.assertGreaterEqual(g2_bb.left, 35.9)
         self.assertGreaterEqual(g2_bb.top - g1_bb.bottom, 24.0, (g1_bb, g2_bb))
 
-        rep2 = apply_style_to_cdxml(rep1.cdxml, "RSC")
+        rep2 = apply_style_to_cdxml(rep1.cdxml, "Wiley")
         out_root2 = ET.fromstring(extract_xml_header(rep2.cdxml)[1])
         self.assertEqual(
             [a.get("Head3D") for a in out_root.iter("arrow")],
@@ -2795,7 +2796,7 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
         # 6. DrawSession.apply_style 写入前自动扩页不裁切
         app = FakeApp(preload_cdxml=exported_cdxml, page=(540.0, 720.0))
         session = DrawSession(make_fake_port(app))
-        s_rep = session.apply_style(StyleFormatIR(style="RSC", scope="all"), get_style("RSC"))
+        s_rep = session.apply_style(StyleFormatIR(style="Wiley", scope="all"), get_style("Wiley"))
         self.assertGreater(s_rep.drawn, 0)
         self.assertGreaterEqual(app.docs[0].NumPagesWide, 2)
 

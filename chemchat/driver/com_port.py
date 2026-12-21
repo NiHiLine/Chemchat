@@ -164,6 +164,7 @@ _DOC_SETTINGS_FLOAT_ATTRS = (
     "BondSpacing",
     "HashSpacing",
     "MarginWidth",
+    "ChainAngle",
     "LabelSize",
     "CaptionSize",
 )
@@ -323,6 +324,16 @@ class ComPort(ChemDrawPort):
                 doc.Objects.Unselect()
             except Exception:                                        # noqa: BLE001
                 pass
+            if (
+                a0 == 0
+                and (g0 is None or g0 == 0)
+                and mime in ("text/xml", "chemical/x-cdxml")
+                and isinstance(payload, str)
+                and "<CDXML" in payload
+            ):
+                clean = strip_xml_header(payload)
+                if clean and "<CDXML" in clean:
+                    _sync_doc_settings_from_cdxml(doc, clean)
             data_put(doc.Objects, mime, payload)
             a1, g1 = a0, g0
             for _ in range(self._retries + 1):                       # 读到旧计数时多读几次，才下"静默失败"的结论

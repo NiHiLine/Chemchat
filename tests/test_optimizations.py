@@ -29,9 +29,12 @@ import fakecom
 class TestStylePresets(unittest.TestCase):
     def test_preset_lookup(self):
         self.assertEqual(get_style("acs").name, "ACS 1996")
-        self.assertEqual(get_style("rsc").bond_length, 18.0)
-        self.assertEqual(get_style("wiley").font_name, "Times New Roman")
-        self.assertEqual(get_style("nature").line_width, 0.55)
+        self.assertEqual(get_style("rsc").bond_length, 12.2)
+        self.assertEqual(get_style("wiley").font_name, "Arial")
+        self.assertEqual(get_style("wiley").bond_length, 17.0)
+        self.assertEqual(get_style("nature").line_width, 0.6)
+        self.assertEqual(get_style("nature").bond_length, 10.8)
+        self.assertEqual(get_style("adv_synth_catal").caption_font, "Times New Roman")
         # 未知名称回退到默认 ACS
         self.assertEqual(get_style("unknown_style").name, "ACS 1996")
 
@@ -46,14 +49,17 @@ class TestStylePresets(unittest.TestCase):
         self.assertIn('BondLength="14.4"', xml_acs)
         self.assertIn('name="Arial"', xml_acs)
 
-        # RSC 样式
+        # RSC 样式（ChemDraw 23.1.1 原生基准 12.2 / 0.45）
         xml_rsc = write_cdxml(layout, style="rsc")
-        self.assertIn('BondLength="18.0"', xml_rsc)
-        self.assertIn('LineWidth="0.7"', xml_rsc)
+        self.assertIn('BondLength="12.2"', xml_rsc)
+        self.assertIn('LineWidth="0.45"', xml_rsc)
 
-        # Wiley 样式
+        # Wiley 样式（ChemDraw 23.1.1 原生基准 17 / 0.75 / Arial）与 Adv. Synth. Catal. 分离标题字体
         xml_wiley = write_cdxml(layout, style="wiley")
-        self.assertIn('name="Times New Roman"', xml_wiley)
+        self.assertIn('BondLength="17"', xml_wiley)
+        self.assertIn('LineWidth="0.75"', xml_wiley)
+        xml_asc = write_cdxml(layout, style="adv_synth_catal")
+        self.assertIn('name="Times New Roman"', xml_asc)
 
 
 class TestReactionSupport(unittest.TestCase):
