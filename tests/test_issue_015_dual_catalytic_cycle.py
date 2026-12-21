@@ -31,6 +31,8 @@ from chemchat.cycle import (
     CycleNodeSpec,
     OffCycleBranchSpec,
     _cycle_rich_runs,
+    _rect_clears_polylines,
+    _segment_clears_polylines,
     _text_rect,
     plan_catalytic_cycle,
 )
@@ -768,6 +770,160 @@ class TestDualCycleLayoutAndGeometry(unittest.TestCase):
                 self.assertGreaterEqual(_min_dist_point_to_rect(tx, ty, nb), 6.0)
                 self.assertGreaterEqual(_min_dist_point_to_rect(hx, hy, nb), 6.0)
 
+    def test_dual_bridges_outer_placement_and_zero_text_overlap(self):
+        """Defect-01 回归：双桥接上桥带 SET+e-、下桥带 SET 时，上桥全置上方外侧、下桥全置下方外侧，零重叠。"""
+        # 场景 A：相近反向双桥（上桥带 label='SET-up' + reagents=['e-']，下桥带 label='SET-down'）
+        scheme = _photoredox_ni_dual_scheme()
+        scheme.bridges = [
+            CycleBridgeSpec(
+                kind="transfer",
+                from_cycle=0,
+                from_node=1,
+                to_cycle=1,
+                to_node=3,
+                label="SET-up",
+                reagents=["e-"],
+            ),
+            CycleBridgeSpec(
+                kind="transfer",
+                from_cycle=1,
+                from_node=3,
+                to_cycle=0,
+                to_node=2,
+                label="SET-down",
+            ),
+        ]
+        res = plan_catalytic_cycle(scheme, page_w=540.0, style="ACS 1996")
+        self.assertEqual(len(res.bridge_boxes), 2)
+        self.assertFalse(_rects_overlap(res.bridge_boxes[0], res.bridge_boxes[1], pad=1.0))
+
+        root = ET.fromstring(extract_xml_header(res.cdxml)[1])
+        by_text = {}
+        for t in root.findall(".//t"):
+            txt = "".join(t.itertext()).strip()
+            bb = Rect(*(float(v) for v in t.get("BoundingBox", "0 0 0 0").split()[:4]))
+            by_text.setdefault(txt, []).append(bb)
+
+        set_up = by_text["SET-up"][0]
+        e_minus = by_text["e-"][0]
+        set_down = by_text["SET-down"][0]
+        # 上桥 SET-up 在 e- 上方且均位于桥上方外侧；下桥 SET-down 位于下方外侧，三者两两零重叠且间距充足
+        self.assertLess(set_up.bottom, e_minus.top)
+        self.assertGreaterEqual(e_minus.top - set_up.bottom, 1.0)
+        self.assertFalse(_rects_overlap(e_minus, set_down, pad=8.0))
+        self.assertFalse(_rects_overlap(set_up, set_down, pad=8.0))
+        # 所有桥接文本均不与任意子环节点包围盒重叠
+        for tr in (set_up, e_minus, set_down):
+            for nb in res.node_boxes:
+                self.assertFalse(_rects_overlap(tr, nb, pad=2.0))
+
+        # 场景 B：同高双桥 + 3 桥接 + 含物种桥混合时，所有 <t> 静态包围盒与桥接包围盒零重叠
+        scheme_3 = _photoredox_ni_dual_scheme()
+        scheme_3.bridges = [
+            CycleBridgeSpec(kind="transfer", from_cycle=0, from_node=0, to_cycle=1, to_node=0, label="SET-1", reagents=["e-"]),
+            CycleBridgeSpec(kind="transfer", from_cycle=0, from_node=1, to_cycle=1, to_node=3, label="Radical", units=[_struct_unit(4, "R•")]),
+            CycleBridgeSpec(kind="transfer", from_cycle=1, from_node=2, to_cycle=0, to_node=2, label="SET-2", reagents=["e-"]),
+        ]
+        res3 = plan_catalytic_cycle(scheme_3, page_w=540.0, style="ACS 1996")
+        self.assertEqual(len(res3.bridge_boxes), 3)
+        for i in range(3):
+            for j in range(i + 1, 3):
+                self.assertFalse(_rects_overlap(res3.bridge_boxes[i], res3.bridge_boxes[j], pad=1.0))
+
+    def test_off_cycle_deactivation_arrow_clears_branch_and_main_arcs(self):
+        """Defect-02 回归：Case 1 同构场景中 9 点钟节点 Ni(I)-Br 的失活直箭头不穿过左下 RE 外切支路弧线。"""
+        scheme = _photoredox_ni_dual_scheme()
+        scheme.cycles[1].off_cycle = [
+            OffCycleBranchSpec(
+                node_index=1,
+                label="Resting state",
+                sublabel="Ni(II) dimer",
+                arrow_type="equilibrium",
+                reagents=["L"],
+                kind="resting",
+            ),
+            OffCycleBranchSpec(
+                node_index=3,
+                label="Deactivation",
+                sublabel="Ni black",
+                arrow_type="single",
+                reagents=["-L"],
+                kind="deactivation",
+            ),
+        ]
+        res = plan_catalytic_cycle(scheme, page_w=540.0, style="ACS 1996")
+        root = ET.fromstring(extract_xml_header(res.cdxml)[1])
+
+        main_arcs: list[list[tuple[float, float]]] = []
+        branch_arcs: list[list[tuple[float, float]]] = []
+        off_cycle_arrows: list[tuple[tuple[float, float], tuple[float, float]]] = []
+        ch_left = res.cycle_bounds[0].right
+        ch_right = res.cycle_bounds[1].left
+
+        for arr in root.findall(".//arrow"):
+            if arr.get("AngularSize"):
+                acx, acy = (float(v) for v in arr.get("Center3D", "0 0 0").split()[:2])
+                tx, ty = (float(v) for v in arr.get("Tail3D", "0 0 0").split()[:2])
+                ar = math.hypot(tx - acx, ty - acy)
+                pts = _sample_arc_points(arr, steps=24)
+                is_main = any(
+                    math.hypot(acx - lcx, acy - lcy) < 0.5 and ar > 70.0
+                    for lcx, lcy in res.cycle_centers
+                )
+                if is_main:
+                    main_arcs.append(pts)
+                elif ar < 65.0:
+                    branch_arcs.append(pts)
+            else:
+                tx, ty = (float(v) for v in arr.get("Tail3D", "0 0 0").split()[:2])
+                hx, hy = (float(v) for v in arr.get("Head3D", "0 0 0").split()[:2])
+                in_bridge = min(tx, hx) >= ch_left - 5.0 and max(tx, hx) <= ch_right + 5.0
+                if not in_bridge:
+                    off_cycle_arrows.append(((tx, ty), (hx, hy)))
+
+        self.assertGreaterEqual(len(branch_arcs), 3)
+        # 1 个 equilibrium (2 条半箭头) + 1 个 single (1 条直箭头) = 3 条环外直箭头
+        self.assertEqual(len(off_cycle_arrows), 3)
+        for p0, p1 in off_cycle_arrows:
+            self.assertTrue(
+                _segment_clears_polylines(p0, p1, branch_arcs, min_dist=8.0),
+                f"off_cycle 箭杆 {p0}->{p1} 穿过或过于接近外切支路弧线",
+            )
+            self.assertTrue(
+                _segment_clears_polylines(p0, p1, main_arcs, min_dist=8.0),
+                f"off_cycle 箭杆 {p0}->{p1} 穿过或过于接近主环弧线",
+            )
+        for oc_box in res.off_cycle_boxes:
+            self.assertTrue(_rect_clears_polylines(oc_box, branch_arcs, pad=6.0))
+            self.assertTrue(_rect_clears_polylines(oc_box, main_arcs, pad=6.0))
+
+    def test_multiline_static_text_bboxes_have_positive_clearance(self):
+        """Defect-04 回归：pre-COM 多行 <t> 静态 BoundingBox（含 Excitation+hν 等）零重叠且间隙 >= 1.0 pt。"""
+        scheme = _photoredox_ni_dual_scheme()
+        res = plan_catalytic_cycle(scheme, page_w=540.0, style="ACS 1996")
+        root = ET.fromstring(extract_xml_header(res.cdxml)[1])
+
+        t_items: list[tuple[str, Rect]] = []
+        for t in root.findall(".//t"):
+            txt = "".join(t.itertext()).strip()
+            bb_attr = t.get("BoundingBox")
+            self.assertIsNotNone(bb_attr)
+            r = Rect(*(float(v) for v in bb_attr.split()[:4]))
+            t_items.append((txt, r))
+
+        for i in range(len(t_items)):
+            for j in range(i + 1, len(t_items)):
+                t1, r1 = t_items[i]
+                t2, r2 = t_items[j]
+                self.assertFalse(
+                    _rects_overlap(r1, r2),
+                    f"pre-COM 静态文本框重叠: {t1!r} ({r1}) vs {t2!r} ({r2})",
+                )
+
+        exc_rect = next(r for txt, r in t_items if txt == "Excitation")
+        hv_rect = next(r for txt, r in t_items if txt == "hν")
+        self.assertGreaterEqual(hv_rect.top - exc_rect.bottom, 1.0)
+
 
 class TestCycleRichTextAndPrimitives(unittest.TestCase):
     def test_formula_subscripts_b_oh_3_pd0l2_ni0l2(self):
@@ -870,6 +1026,36 @@ class TestCycleRichTextAndPrimitives(unittest.TestCase):
             for t in matched_t:
                 for s in t.findall("s"):
                     self.assertNotEqual(s.get("face"), str(FACE_BOLD), f"占位符节点 {ph_name!r} 误加粗: {ET.tostring(t, encoding='unicode')}")
+
+    def test_metal_complex_alkyl_r_ligand_not_italicized_while_cip_r_preserved(self):
+        """Defect-03 回归：金属配合物中的烷基配体 (R) 保持正体，而手性构型 (R)-BINAP / (S)-2-butanol 仍斜体。"""
+        for complex_txt in ("Ar-Ni(III)(R)-Br", "Pd(II)(R)", "M(R)", "Rh(III)(H)(R)L2", "[Ni(III)(R)L2]+"):
+            runs = _cycle_rich_runs(complex_txt)
+            for seg, face in runs:
+                self.assertFalse(
+                    bool(face & FACE_ITALIC),
+                    f"金属配合物 {complex_txt!r} 的配体 (R) 不应斜体化: {runs}",
+                )
+
+        # 端到端渲染检查 Ar-Ni(III)(R)-Br 无斜体 run
+        res = plan_catalytic_cycle(_photoredox_ni_dual_scheme(), style="ACS 1996")
+        root = ET.fromstring(extract_xml_header(res.cdxml)[1])
+        ni_t = next((t for t in root.findall(".//t") if "".join(t.itertext()).strip() == "Ar-Ni(III)(R)-Br"), None)
+        self.assertIsNotNone(ni_t)
+        for s in ni_t.findall("s"):
+            self.assertFalse(int(s.get("face") or "0") & FACE_ITALIC, ET.tostring(ni_t, encoding="unicode"))
+
+        # 真正的 CIP 手性构型仍保持斜体
+        for chiral_txt, expected_letter in (
+            ("(R)-BINAP", "R"),
+            ("(S)-2-butanol", "S"),
+            ("Pd(0)[(R)-BINAP]", "R"),
+        ):
+            runs = _cycle_rich_runs(chiral_txt)
+            self.assertTrue(
+                any(seg == expected_letter and bool(face & FACE_ITALIC) for seg, face in runs),
+                f"手性底物/配体 {chiral_txt!r} 应保持 CIP 斜体: {runs}",
+            )
 
 
 class TestCrossModuleGuardrailsAndFileMode(unittest.TestCase):

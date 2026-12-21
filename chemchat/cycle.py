@@ -25,6 +25,7 @@ from .reactions import _format_chem_label, _wrap_cdxml
 from .richtext import (
     FACE_BOLD,
     FACE_FORMULA,
+    FACE_ITALIC,
     FACE_PLAIN,
     FACE_SUPERSCRIPT,
     Run,
@@ -56,6 +57,19 @@ _COMPLEX_OR_SPECIES_BODY_RE = re.compile(
     r"Pd|Ni|Ir|Ru|Rh|Cu|Fe|Co|Pt|Au|Ag|Mn|Cr|Mo|W|Ti|Zr|Zn|Br|Cl|I|F|O|N|S|P|B|H|C|X|L\d*)$"
 )
 _ELECTRON_TOKEN_RE = re.compile(r"^e[\-\u2212]$")
+_METAL_SYMBOL_PATTERN = (
+    r"(?:Sc|Ti|V|Cr|Mn|Fe|Co|Ni|Cu|Zn|Y|Zr|Nb|Mo|Tc|Ru|Rh|Pd|Ag|Cd|"
+    r"La|Hf|Ta|W|Re|Os|Ir|Pt|Au|Hg|Al|Mg|Li|Sn|Bi|M)"
+)
+_METAL_IN_TOKEN_RE = re.compile(rf"(?<![A-Za-z]){_METAL_SYMBOL_PATTERN}(?![a-z])")
+_METAL_DIRECT_R_LIGAND_RE = re.compile(
+    rf"(?<![A-Za-z]){_METAL_SYMBOL_PATTERN}"
+    rf"(?:\((?:0|I|II|III|IV|V|VI|VII|VIII)\))?"
+    rf"(?:\([^()]*\)\d*)*"
+    rf"(?:\]\d*)?"
+    rf"\((?P<r>R)\)"
+)
+_CHIRAL_ORGANIC_FOLLOW_RE = re.compile(r"^-(?:[A-Za-z]{3,}|\d+-[A-Za-z])")
 
 
 @dataclass
@@ -310,6 +324,30 @@ def _split_cycle_special_token(tok: str, base_face: int) -> list[Run] | None:
     return runs
 
 
+def _metal_ligand_r_indices(text: str) -> set[int]:
+    """识别金属配合物中的烷基配体 (R) 字符索引（如 Ar-Ni(III)(R)-Br、Pd(II)(R)、M(R)），避免误按 CIP 构型斜体化。"""
+    if "(R)" not in text:
+        return set()
+    indices: set[int] = set()
+    for m in _METAL_DIRECT_R_LIGAND_RE.finditer(text):
+        indices.add(m.start("r"))
+    for m_tok in _SPECIAL_CYCLE_TOKEN_RE.finditer(text):
+        tok = m_tok.group(0)
+        if "(R)" not in tok or not _METAL_IN_TOKEN_RE.search(tok):
+            continue
+        for m_r in re.finditer(r"\((R)\)", tok):
+            if m_r.start() == 0:
+                continue
+            prev_ch = tok[m_r.start() - 1]
+            if prev_ch in "[{(":
+                continue
+            after = tok[m_r.end() :]
+            if _CHIRAL_ORGANIC_FOLLOW_RE.match(after):
+                continue
+            indices.add(m_tok.start() + m_r.start(1))
+    return indices
+
+
 def _cycle_rich_runs(text: str, *, bold: bool = False) -> list[Run]:
     """基于 richtext.py 构建催化循环富文本 runs，兼顾配合物、自由基、激发态与 hν。"""
     base_face = FACE_BOLD if bold else FACE_PLAIN
@@ -323,8 +361,24 @@ def _cycle_rich_runs(text: str, *, bold: bool = False) -> list[Run]:
         italics=True,
         formula_mode="formula",
     )
+    raw_runs = res.runs
+    upright_r = _metal_ligand_r_indices(text)
+    if upright_r and sum(len(s) for s, _ in raw_runs) == len(text):
+        fixed_runs: list[Run] = []
+        cursor = 0
+        for seg_txt, seg_face in raw_runs:
+            seg_end = cursor + len(seg_txt)
+            if (seg_face & FACE_ITALIC) and any(cursor <= idx < seg_end for idx in upright_r):
+                for offset, ch in enumerate(seg_txt):
+                    ch_face = (seg_face & ~FACE_ITALIC) if (cursor + offset) in upright_r else seg_face
+                    fixed_runs.append((ch, ch_face))
+            else:
+                fixed_runs.append((seg_txt, seg_face))
+            cursor = seg_end
+        raw_runs = _merge_runs(fixed_runs)
+
     expanded: list[Run] = []
-    for seg_txt, seg_face in res.runs:
+    for seg_txt, seg_face in raw_runs:
         if not seg_txt:
             continue
         if seg_face != base_face or "\u03bd" in seg_txt:
@@ -718,9 +772,49 @@ def _bowed_bridge_arrow_el(
     return xmls, (mid_x, mid_y), bb
 
 
+def _bowed_bridge_sample_points(
+    tx: float,
+    ty: float,
+    hx: float,
+    hy: float,
+    bow_offset: float,
+    steps: int = 24,
+) -> list[tuple[float, float]]:
+    """采样微弯或直桥接箭头曲线上的点列，用于精确碰撞检测与文本框定位。"""
+    dx, dy = hx - tx, hy - ty
+    chord = math.hypot(dx, dy)
+    if abs(bow_offset) < 2.0 or chord < 10.0:
+        return _seg_sample_points(tx, ty, hx, hy, steps=steps)
+
+    ux, uy = dx / chord, dy / chord
+    px, py = -uy, ux
+    if py < 0:
+        px, py = -px, -py
+    h = abs(bow_offset)
+    sign_y = 1.0 if bow_offset > 0 else -1.0
+    r = (chord * chord) / (8.0 * h) + 0.5 * h
+    dist_c = r - h
+    cx = 0.5 * (tx + hx) - sign_y * px * dist_c
+    cy = 0.5 * (ty + hy) - sign_y * py * dist_c
+
+    a_start = math.atan2(ty - cy, tx - cx)
+    a_end = math.atan2(hy - cy, hx - cx)
+    sweep = a_end - a_start
+    while sweep > math.pi:
+        sweep -= 2.0 * math.pi
+    while sweep < -math.pi:
+        sweep += 2.0 * math.pi
+    return _arc_sample_points(cx, cy, r, a_start, sweep, steps=steps)
+
+
+def _line_height(fs: float) -> float:
+    """多行文本基线步距：相对 _text_rect 高度 (fs + 2.5) 保证 >= 1.5 pt 静态正间隙。"""
+    return fs + 4.0
+
+
 def _text_rect(x: float, y: float, text: str, fs: float, just: str) -> Rect:
     w = max(8.0, text_width(text, fs))
-    h = fs + 4.0
+    h = fs + 2.5
     if just == "Left":
         return Rect(x, y - h + 2.0, x + w, y + 2.0)
     if just == "Right":
@@ -730,7 +824,7 @@ def _text_rect(x: float, y: float, text: str, fs: float, just: str) -> Rect:
 
 def _multiline_rect(x: float, cy: float, lines: list[str], fs: float, just: str) -> Rect:
     w = max((text_width(ln, fs) for ln in lines), default=8.0)
-    h = len(lines) * (fs + 3.0)
+    h = len(lines) * _line_height(fs)
     if just == "Left":
         return Rect(x, cy - h / 2.0, x + w, cy + h / 2.0)
     if just == "Right":
@@ -758,7 +852,7 @@ def _node_outer_label_layout(
         if sin_t < 0:
             if lbl and sub:
                 sub_y = core_box.top - gap
-                lbl_y = sub_y - (cfs + 3.0)
+                lbl_y = sub_y - _line_height(cfs)
                 items.append((x, lbl_y, just, lbl, fs, True, _text_rect(x, lbl_y, lbl, fs, just)))
                 items.append((x, sub_y, just, sub, cfs, False, _text_rect(x, sub_y, sub, cfs, just)))
             elif lbl:
@@ -770,7 +864,7 @@ def _node_outer_label_layout(
         else:
             if lbl and sub:
                 lbl_y = core_box.bottom + gap + fs
-                sub_y = lbl_y + (cfs + 3.0)
+                sub_y = lbl_y + _line_height(cfs)
                 items.append((x, lbl_y, just, lbl, fs, True, _text_rect(x, lbl_y, lbl, fs, just)))
                 items.append((x, sub_y, just, sub, cfs, False, _text_rect(x, sub_y, sub, cfs, just)))
             elif lbl:
@@ -816,6 +910,140 @@ def _seg_sample_points(
         (x0 + (x1 - x0) * (k / steps), y0 + (y1 - y0) * (k / steps))
         for k in range(steps + 1)
     ]
+
+
+def _dist_point_to_segment(
+    px: float, py: float, ax: float, ay: float, bx: float, by: float
+) -> float:
+    dx, dy = bx - ax, by - ay
+    seg_len_sq = dx * dx + dy * dy
+    if seg_len_sq <= 1e-12:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / seg_len_sq))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def _segments_intersect(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    q0: tuple[float, float],
+    q1: tuple[float, float],
+) -> bool:
+    def _orient(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> float:
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    def _on_seg(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> bool:
+        return (
+            min(a[0], b[0]) - 1e-9 <= c[0] <= max(a[0], b[0]) + 1e-9
+            and min(a[1], b[1]) - 1e-9 <= c[1] <= max(a[1], b[1]) + 1e-9
+        )
+
+    o1 = _orient(p0, p1, q0)
+    o2 = _orient(p0, p1, q1)
+    o3 = _orient(q0, q1, p0)
+    o4 = _orient(q0, q1, p1)
+
+    if ((o1 > 1e-9 and o2 < -1e-9) or (o1 < -1e-9 and o2 > 1e-9)) and (
+        (o3 > 1e-9 and o4 < -1e-9) or (o3 < -1e-9 and o4 > 1e-9)
+    ):
+        return True
+    if abs(o1) <= 1e-9 and _on_seg(p0, p1, q0):
+        return True
+    if abs(o2) <= 1e-9 and _on_seg(p0, p1, q1):
+        return True
+    if abs(o3) <= 1e-9 and _on_seg(q0, q1, p0):
+        return True
+    if abs(o4) <= 1e-9 and _on_seg(q0, q1, p1):
+        return True
+    return False
+
+
+def _segment_to_segment_dist(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    q0: tuple[float, float],
+    q1: tuple[float, float],
+) -> float:
+    if _segments_intersect(p0, p1, q0, q1):
+        return 0.0
+    return min(
+        _dist_point_to_segment(p0[0], p0[1], q0[0], q0[1], q1[0], q1[1]),
+        _dist_point_to_segment(p1[0], p1[1], q0[0], q0[1], q1[0], q1[1]),
+        _dist_point_to_segment(q0[0], q0[1], p0[0], p0[1], p1[0], p1[1]),
+        _dist_point_to_segment(q1[0], q1[1], p0[0], p0[1], p1[0], p1[1]),
+    )
+
+
+def _segment_clears_polylines(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    polylines: list[list[tuple[float, float]]],
+    min_dist: float = 9.0,
+) -> bool:
+    """精确判定 2D 线段 (p0, p1) 是否与全部折线零相交且保持 >= min_dist 净空。"""
+    for poly in polylines:
+        if not poly:
+            continue
+        if len(poly) == 1:
+            if _dist_point_to_segment(poly[0][0], poly[0][1], p0[0], p0[1], p1[0], p1[1]) < min_dist:
+                return False
+            continue
+        for k in range(len(poly) - 1):
+            if _segment_to_segment_dist(p0, p1, poly[k], poly[k + 1]) < min_dist:
+                return False
+    return True
+
+
+def _polylines_clear_each_other(
+    polys_a: list[list[tuple[float, float]]],
+    polys_b: list[list[tuple[float, float]]],
+    min_dist: float = 10.0,
+) -> bool:
+    for pa in polys_a:
+        if len(pa) < 2:
+            continue
+        for k in range(len(pa) - 1):
+            if not _segment_clears_polylines(pa[k], pa[k + 1], polys_b, min_dist=min_dist):
+                return False
+    return True
+
+
+def _segment_intersects_rect(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    r: Rect,
+    pad: float = 0.0,
+) -> bool:
+    """精确判定 2D 线段 (p0, p1) 是否与外扩 pad 后的矩形 r 相交或落入其中。"""
+    x0, y0, x1, y1 = r.left - pad, r.top - pad, r.right + pad, r.bottom + pad
+    if (x0 <= p0[0] <= x1 and y0 <= p0[1] <= y1) or (x0 <= p1[0] <= x1 and y0 <= p1[1] <= y1):
+        return True
+    if max(p0[0], p1[0]) < x0 or min(p0[0], p1[0]) > x1 or max(p0[1], p1[1]) < y0 or min(p0[1], p1[1]) > y1:
+        return False
+    corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    for idx in range(4):
+        if _segments_intersect(p0, p1, corners[idx], corners[(idx + 1) % 4]):
+            return True
+    return False
+
+
+def _rect_clears_polylines(
+    box: Rect,
+    polylines: list[list[tuple[float, float]]],
+    pad: float = 6.0,
+) -> bool:
+    for poly in polylines:
+        if not poly:
+            continue
+        if len(poly) == 1:
+            px, py = poly[0]
+            if (box.left - pad) <= px <= (box.right + pad) and (box.top - pad) <= py <= (box.bottom + pad):
+                return False
+            continue
+        for k in range(len(poly) - 1):
+            if _segment_intersects_rect(poly[k], poly[k + 1], box, pad=pad):
+                return False
+    return True
 
 
 def _rect_clears_points(box: Rect, pts: list[tuple[float, float]], pad: float = 6.0) -> bool:
@@ -946,14 +1174,14 @@ def _off_cycle_block_size(oc: OffCycleBranchSpec, fs: float, cfs: float) -> tupl
         sp_w, sp_h, _ = _units_row_size(oc.units, fs, cfs)
         lbl_w = max((text_width(ln, cfs) for ln in lbl_lines), default=0.0)
         sub_w = max((text_width(ln, cfs) for ln in sub_lines), default=0.0)
-        lbl_h = len(lbl_lines) * (cfs + 3.0) + (4.0 if lbl_lines else 0.0)
-        sub_h = len(sub_lines) * (cfs + 3.0) + (2.0 if sub_lines else 0.0)
+        lbl_h = len(lbl_lines) * _line_height(cfs) + (4.0 if lbl_lines else 0.0)
+        sub_h = len(sub_lines) * _line_height(cfs) + (2.0 if sub_lines else 0.0)
         return max(32.0, sp_w, lbl_w, sub_w), sp_h + lbl_h + sub_h, sp_h, lbl_lines, sub_lines
 
     lbl_w = max((text_width(ln, fs) for ln in lbl_lines), default=28.0)
     sub_w = max((text_width(ln, cfs) for ln in sub_lines), default=0.0)
-    lbl_h = len(lbl_lines) * (fs + 3.0)
-    sub_h = len(sub_lines) * (cfs + 3.0) + (3.0 if (lbl_lines and sub_lines) else 0.0)
+    lbl_h = len(lbl_lines) * _line_height(fs)
+    sub_h = len(sub_lines) * _line_height(cfs) + (3.0 if (lbl_lines and sub_lines) else 0.0)
     return max(36.0, lbl_w + 10.0, sub_w + 8.0), max(fs + 10.0, lbl_h + sub_h + 6.0), 0.0, lbl_lines, sub_lines
 
 
@@ -966,7 +1194,7 @@ def _compute_edge_label_layout(
     cfs: float,
 ) -> tuple[float, float, str, Rect]:
     """计算边机理/条件标签的位置、对齐方式及包围盒。"""
-    lh = len(elines) * (cfs + 3.0)
+    lh = len(elines) * _line_height(cfs)
     if has_branches:
         lr_dist = max(24.0, radius - 16.0)
         if ux > 0.35:
@@ -1055,8 +1283,8 @@ def _solve_single_loop(
             default=12.0,
         )
         ch = (
-            len(center_lines) * (fs + 3.0)
-            + len(center_sub_lines) * (cfs + 3.0)
+            len(center_lines) * _line_height(fs)
+            + len(center_sub_lines) * _line_height(cfs)
             + (3.0 if (center_lines and center_sub_lines) else 0.0)
         )
         center_rect = Rect(-cw / 2.0, -ch / 2.0, cw / 2.0, ch / 2.0)
@@ -1183,12 +1411,15 @@ def _solve_single_loop(
 
     arc_spans: list[tuple[float, float]] = []
     main_arc_pts: list[tuple[float, float]] = []
+    main_arc_pts_list: list[list[tuple[float, float]]] = []
     for i in range(n):
         j = (i + 1) % n
         a_start = angles[i] + s_dir * delta_out[i]
         sweep = s_dir * (step_angle - delta_out[i] - delta_in[j])
         arc_spans.append((a_start, sweep))
-        main_arc_pts.extend(_arc_sample_points(0.0, 0.0, radius, a_start, sweep, steps=12))
+        m_pts = _arc_sample_points(0.0, 0.0, radius, a_start, sweep, steps=24)
+        main_arc_pts_list.append(m_pts)
+        main_arc_pts.extend(m_pts)
 
     all_rects: list[Rect] = list(core_boxes)
     if center_rect is not None:
@@ -1213,6 +1444,7 @@ def _solve_single_loop(
     branch_meta: list[dict] = []
     placed_branch_boxes: list[Rect] = []
     placed_edge_label_rects: list[Rect] = []
+    branch_arc_pts_list: list[list[tuple[float, float]]] = []
 
     def _place_branch_species(
         br: CycleBranchSpec,
@@ -1307,7 +1539,8 @@ def _solve_single_loop(
         arc_pts: list[tuple[float, float]] = []
         if has_in or has_out:
             all_rects.append(_arc_bbox(cbx, cby, r_b, b_start, b_sweep, 4.0))
-            arc_pts = _arc_sample_points(cbx, cby, r_b, b_start, b_sweep)
+            arc_pts = _arc_sample_points(cbx, cby, r_b, b_start, b_sweep, steps=24)
+            branch_arc_pts_list.append(arc_pts)
 
         in_positions: list[tuple[CycleBranchSpec, float, float, str]] = []
         out_positions: list[tuple[CycleBranchSpec, float, float, str]] = []
@@ -1362,6 +1595,7 @@ def _solve_single_loop(
     # 环外静息态/失活副平衡分支（off_cycle）避障布局
     off_cycle_meta: list[dict] = []
     off_cycle_boxes: list[Rect] = []
+    placed_off_cycle_segs: list[list[tuple[float, float]]] = []
 
     for oc in loop.off_cycle:
         ni = oc.node_index
@@ -1386,13 +1620,16 @@ def _solve_single_loop(
         else:
             base_ang = theta_n
             if forbidden_x_dir != 0.0 and math.cos(base_ang) * forbidden_x_dir > 0.35:
-                # 避开双循环中间桥接通道，偏向顶部/底部微外斜
-                if math.sin(theta_n) <= 0:
-                    base_ang = -math.pi / 2.0 - forbidden_x_dir * math.radians(24.0)
+                # 避开双循环中间桥接通道，默认沿环切线朝上/下外侧展开
+                if math.sin(theta_n) <= 1e-6:
+                    base_ang = -math.pi / 2.0
                 else:
-                    base_ang = math.pi / 2.0 + forbidden_x_dir * math.radians(24.0)
+                    base_ang = math.pi / 2.0
 
-        cand_offsets_deg = [0.0, 22.0, -22.0, 40.0, -40.0, 58.0, -58.0, 78.0, -78.0]
+        cand_offsets_deg = [
+            0.0, 22.0, -22.0, 42.0, -42.0, 62.0, -62.0, 82.0, -82.0,
+            102.0, -102.0, 125.0, -125.0, 145.0, -145.0,
+        ]
         cand_angles = [base_ang + math.radians(deg) for deg in cand_offsets_deg]
         if forbidden_x_dir != 0.0 and not explicit_side:
             safe_angs = [a for a in cand_angles if math.cos(a) * forbidden_x_dir <= 0.45]
@@ -1405,18 +1642,19 @@ def _solve_single_loop(
             + list(placed_branch_boxes)
             + list(placed_edge_label_rects)
             + list(off_cycle_boxes)
+            + ([center_rect] if center_rect is not None else [])
         )
+        other_core_boxes = [cb for idx_cb, cb in enumerate(core_boxes) if idx_cb != ni]
         best_choice: dict | None = None
         best_penalty = float("inf")
 
-        for extra_len in (0.0, 18.0, 36.0, 56.0):
+        for extra_len in (0.0, 18.0, 36.0, 56.0, 76.0):
             arrow_len = base_arrow_len + extra_len
             for cand_ang in cand_angles:
                 dux, duy = math.cos(cand_ang), math.sin(cand_ang)
                 # 若节点同侧有外标签，箭头起点需绕过外标签外缘（否则直接从核心框外缘 +9 pt 出发）
                 exit_d = _ray_rect_exit_dist(nbox, dux, duy) + 9.0
                 for nr in node_outer_by_node[ni]:
-                    # 仅当外标签处于该射线正前方时外推起跑点
                     vx, vy = nr.cx - nbox.cx, nr.cy - nbox.cy
                     if vx * dux + vy * duy > 0:
                         proj = abs(vx * (-duy) + vy * dux)
@@ -1427,16 +1665,17 @@ def _solve_single_loop(
                 ty = nbox.cy + duy * exit_d
                 hx = tx + dux * arrow_len
                 hy = ty + duy * arrow_len
+                s_pt = (tx, ty)
+                e_pt = (hx, hy)
 
                 oc_half = _ray_box_half_dist(ow, oh, dux, duy)
                 oc_cx = hx + dux * (oc_half + 9.0)
                 oc_cy = hy + duy * (oc_half + 9.0)
                 oc_box = Rect(oc_cx - ow / 2.0, oc_cy - oh / 2.0, oc_cx + ow / 2.0, oc_cy + oh / 2.0)
 
-                arr_pts = _seg_sample_points(tx, ty, hx, hy, steps=10)
                 arr_box = Rect(min(tx, hx) - 4.0, min(ty, hy) - 4.0, max(tx, hx) + 4.0, max(ty, hy) + 4.0)
 
-                # 计算箭头旁侧试剂文本位置（选无碰撞且更远离圆心的一侧）
+                # 计算箭头旁侧试剂文本位置（选无碰撞且更远离圆心的一侧，并校验不压支路/主环弧线）
                 reag_pos = None
                 reag_box: Rect | None = None
                 reag_hit = False
@@ -1444,13 +1683,12 @@ def _solve_single_loop(
                     amx, amy = 0.5 * (tx + hx), 0.5 * (ty + hy)
                     p1x, p1y = -duy, dux
                     p2x, p2y = duy, -dux
-                    # 优先离圆心更远的法向侧
                     side_order = (
                         [(p1x, p1y), (p2x, p2y)]
                         if math.hypot(amx + p1x * 14.0, amy + p1y * 14.0) >= math.hypot(amx + p2x * 14.0, amy + p2y * 14.0)
                         else [(p2x, p2y), (p1x, p1y)]
                     )
-                    rh = len(reagent_lines) * (cfs + 3.0)
+                    rh = len(reagent_lines) * _line_height(cfs)
                     chosen_r = None
                     for npx, npy in side_order:
                         r_just = "Left" if npx > 0.35 else ("Right" if npx < -0.35 else "Center")
@@ -1462,6 +1700,9 @@ def _solve_single_loop(
                             any(_rects_overlap(rbox, ob, pad=5.0) for ob in obstacles)
                             or _rects_overlap(rbox, oc_box, pad=4.0)
                             or not _rect_outside_circle(rbox, radius + 6.0)
+                            or not _rect_clears_polylines(rbox, branch_arc_pts_list, pad=6.0)
+                            or not _rect_clears_polylines(rbox, main_arc_pts_list, pad=6.0)
+                            or not _rect_clears_polylines(rbox, placed_off_cycle_segs, pad=6.0)
                         )
                         if chosen_r is None:
                             chosen_r = (rx, ry, r_just, rbox, r_bad)
@@ -1474,21 +1715,42 @@ def _solve_single_loop(
                         reag_hit = chosen_r[4]
 
                 penalty = 0.0
+                # 1. 硬约束：箭杆与外切支路弧线、主环弧线、其他节点框、支路物种框、步名框、中心框、已有 off_cycle 箭杆严格零穿插且 >= 8 pt 净空
+                if not _segment_clears_polylines(s_pt, e_pt, branch_arc_pts_list, min_dist=8.0):
+                    penalty += 50000.0
+                if not _segment_clears_polylines(s_pt, e_pt, main_arc_pts_list, min_dist=8.0):
+                    penalty += 50000.0
+                if not _segment_clears_polylines(s_pt, e_pt, placed_off_cycle_segs, min_dist=8.0):
+                    penalty += 50000.0
+                if any(_segment_intersects_rect(s_pt, e_pt, cb, pad=8.0) for cb in other_core_boxes):
+                    penalty += 50000.0
+                if any(_segment_intersects_rect(s_pt, e_pt, pb, pad=8.0) for pb in placed_branch_boxes):
+                    penalty += 50000.0
+                if any(_segment_intersects_rect(s_pt, e_pt, ob, pad=6.0) for ob in off_cycle_boxes):
+                    penalty += 50000.0
+                if center_rect is not None and _segment_intersects_rect(s_pt, e_pt, center_rect, pad=8.0):
+                    penalty += 50000.0
+                if any(_segment_intersects_rect(s_pt, e_pt, er, pad=5.0) for er in placed_edge_label_rects):
+                    penalty += 25000.0
+                if any(_segment_intersects_rect(s_pt, e_pt, nr, pad=4.0) for nr in node_outer_rects):
+                    penalty += 15000.0
+
+                # 2. 末端物种盒与主环、弧线及全部静态障碍零重叠
                 if not _rect_outside_circle(oc_box, radius + 12.0):
-                    penalty += 100.0
-                if not _rect_clears_points(oc_box, main_arc_pts, pad=6.0):
-                    penalty += 80.0
+                    penalty += 5000.0
+                if not _rect_clears_polylines(oc_box, main_arc_pts_list, pad=8.0):
+                    penalty += 5000.0
+                if not _rect_clears_polylines(oc_box, branch_arc_pts_list, pad=8.0):
+                    penalty += 5000.0
+                if not _rect_clears_polylines(oc_box, placed_off_cycle_segs, pad=6.0):
+                    penalty += 5000.0
                 for ob in obstacles:
                     if _rects_overlap(oc_box, ob, pad=8.0):
-                        penalty += 50.0
-                for cb in core_boxes:
-                    if not _rect_clears_points(cb, arr_pts, pad=4.0):
-                        penalty += 90.0
-                for pb in placed_branch_boxes + off_cycle_boxes:
-                    if not _rect_clears_points(pb, arr_pts, pad=4.0):
-                        penalty += 60.0
+                        penalty += 2000.0
+
+                # 3. 箭杆旁侧试剂盒避障与双循环内侧桥接区软偏好（绝不凌驾于零穿插硬约束之上）
                 if reag_hit:
-                    penalty += 25.0
+                    penalty += 500.0
                 if forbidden_x_dir != 0.0 and not explicit_side and (oc_box.cx * forbidden_x_dir > radius + 15.0):
                     penalty += 40.0
 
@@ -1519,6 +1781,7 @@ def _solve_single_loop(
         assert best_choice is not None
         off_cycle_meta.append(best_choice)
         off_cycle_boxes.append(best_choice["oc_box"])
+        placed_off_cycle_segs.append([(best_choice["tx"], best_choice["ty"]), (best_choice["hx"], best_choice["hy"])])
         all_rects.append(best_choice["oc_box"])
         all_rects.append(best_choice["arr_box"])
         if best_choice["reag_box"] is not None:
@@ -1590,18 +1853,18 @@ def _emit_solved_loop(
 
     # 2. 中心两层标题（center_label + center_sublabel）
     if solved.center_lines or solved.center_sub_lines:
-        h_main = len(solved.center_lines) * (fs + 3.0)
-        h_sub = len(solved.center_sub_lines) * (cfs + 3.0)
+        h_main = len(solved.center_lines) * _line_height(fs)
+        h_sub = len(solved.center_sub_lines) * _line_height(cfs)
         gap_mid = 3.0 if (solved.center_lines and solved.center_sub_lines) else 0.0
         total_h = h_main + gap_mid + h_sub
         cur_top = oy - 0.5 * total_h
         main_bold = bool(solved.center_sub_lines)
         for li, ln in enumerate(solved.center_lines):
-            y_line = cur_top + (li + 0.5) * (fs + 3.0) + fs * 0.35
+            y_line = cur_top + (li + 0.5) * _line_height(fs) + fs * 0.35
             parts.append(_cycle_text_el(next(ids), ox, y_line, ln, fs, ids, bold=main_bold))
         cur_top += h_main + gap_mid
         for li, ln in enumerate(solved.center_sub_lines):
-            y_line = cur_top + (li + 0.5) * (cfs + 3.0) + cfs * 0.35
+            y_line = cur_top + (li + 0.5) * _line_height(cfs) + cfs * 0.35
             parts.append(_cycle_text_el(next(ids), ox, y_line, ln, cfs, ids, bold=False))
 
     # 3. 环上主弧形箭头（已按节点级 Trim Angle 裁剪）
@@ -1634,7 +1897,7 @@ def _emit_solved_loop(
 
         if meta["edge_label_pos"] is not None:
             lx, ly, just, elines = meta["edge_label_pos"]
-            line_h = cfs + 3.0
+            line_h = _line_height(cfs)
             start_ly = (ly + oy) - 0.5 * (len(elines) - 1) * line_h + cfs * 0.35
             for li, ln in enumerate(elines):
                 parts.append(_cycle_text_el(next(ids), lx + ox, start_ly + li * line_h, ln, cfs, ids, just=just))
@@ -1655,7 +1918,7 @@ def _emit_solved_loop(
         )
         if ocm["reag_pos"] is not None:
             rx, ry, rjust, rlines = ocm["reag_pos"]
-            line_h = cfs + 3.0
+            line_h = _line_height(cfs)
             start_ry = (ry + oy) - 0.5 * (len(rlines) - 1) * line_h + cfs * 0.35
             for li, ln in enumerate(rlines):
                 parts.append(_cycle_text_el(next(ids), rx + ox, start_ry + li * line_h, ln, cfs, ids, just=rjust))
@@ -1674,15 +1937,15 @@ def _emit_solved_loop(
                 parts.append(
                     _cycle_text_el(next(ids), oc_box.cx, cur_y + cfs * 0.85, ln, cfs, ids, bold=(oc.kind == "deactivation"))
                 )
-                cur_y += cfs + 3.0
+                cur_y += _line_height(cfs)
             if sub_lines:
                 cur_y += 2.0
                 for ln in sub_lines:
                     parts.append(_cycle_text_el(next(ids), oc_box.cx, cur_y + cfs * 0.85, ln, cfs, ids, bold=False))
-                    cur_y += cfs + 3.0
+                    cur_y += _line_height(cfs)
         else:
-            lbl_h = len(lbl_lines) * (fs + 3.0)
-            sub_h = len(sub_lines) * (cfs + 3.0)
+            lbl_h = len(lbl_lines) * _line_height(fs)
+            sub_h = len(sub_lines) * _line_height(cfs)
             gap_mid = 3.0 if (lbl_lines and sub_lines) else 0.0
             cur_y = oc_box.cy - 0.5 * (lbl_h + gap_mid + sub_h)
             for li, ln in enumerate(lbl_lines):
@@ -1690,7 +1953,7 @@ def _emit_solved_loop(
                     _cycle_text_el(
                         next(ids),
                         oc_box.cx,
-                        cur_y + (li + 0.5) * (fs + 3.0) + fs * 0.35,
+                        cur_y + (li + 0.5) * _line_height(fs) + fs * 0.35,
                         ln,
                         fs,
                         ids,
@@ -1703,7 +1966,7 @@ def _emit_solved_loop(
                     _cycle_text_el(
                         next(ids),
                         oc_box.cx,
-                        cur_y + (li + 0.5) * (cfs + 3.0) + cfs * 0.35,
+                        cur_y + (li + 0.5) * _line_height(cfs) + cfs * 0.35,
                         ln,
                         cfs,
                         ids,
@@ -1783,11 +2046,20 @@ def _plan_dual_bridges(
     fs: float,
     cfs: float,
 ) -> list[dict]:
-    """规划双循环间的全部桥接几何，自动分离多条重叠/同端桥接。"""
+    """规划双循环间的全部桥接几何：多桥外侧分置 + 精确包围盒/箭杆迭代避碰。"""
     if not bridges:
         return []
 
     channel_cx = 0.5 * (channel_left + channel_right)
+    loop_obstacles: list[Rect] = []
+    for sl, (lox, loy) in zip(solved_loops, offsets):
+        for cb in sl.core_boxes:
+            loop_obstacles.append(cb.moved(lox, loy))
+        for nr in sl.node_outer_rects:
+            loop_obstacles.append(nr.moved(lox, loy))
+        for oc in sl.off_cycle_boxes:
+            loop_obstacles.append(oc.moved(lox, loy))
+
     plans: list[dict] = []
 
     for br in bridges:
@@ -1809,22 +2081,22 @@ def _plan_dual_bridges(
             node_idx=br.to_node,
             edge_idx=br.to_edge,
         )
-        # 确保跨环桥接不侵入另一环外框
+        # 确保跨环桥接起止点严格位于通道内且距双环外缘 >= 8 pt
         if fc == 0 and tc == 1:
-            sx = max(sx, channel_left + 4.0)
-            ex = min(ex, channel_right - 4.0)
+            sx = max(sx, channel_left + 8.0)
+            ex = min(ex, channel_right - 8.0)
         elif fc == 1 and tc == 0:
-            sx = min(sx, channel_right - 4.0)
-            ex = max(ex, channel_left + 4.0)
+            sx = min(sx, channel_right - 8.0)
+            ex = max(ex, channel_left + 8.0)
 
-        lbl_lines = _wrap_cycle_text(_format_chem_label(br.label), cfs, max(84.0, channel_right - channel_left - 10.0)) if br.label else []
+        lbl_lines = _wrap_cycle_text(_format_chem_label(br.label), cfs, max(84.0, channel_right - channel_left - 12.0)) if br.label else []
         reag_lines = [_format_chem_label(r) for r in br.reagents if r]
         sp_w = sp_h = 0.0
         if br.units:
             sp_w, sp_h, _ = _units_row_size(br.units, fs, cfs)
         elif br.kind == "shared_node" and br.label:
             sp_w = max(44.0, max((text_width(ln, fs) for ln in lbl_lines), default=40.0) + 14.0)
-            sp_h = max(fs + 12.0, len(lbl_lines) * (fs + 3.0) + 8.0)
+            sp_h = max(fs + 12.0, len(lbl_lines) * _line_height(fs) + 8.0)
 
         plans.append(
             {
@@ -1840,18 +2112,18 @@ def _plan_dual_bridges(
                 "reag_lines": reag_lines,
                 "sp_w": sp_w,
                 "sp_h": sp_h,
+                "text_side": "split",
             }
         )
 
-    # 多桥接自动防碰撞分离（按中点 y 排序，最小间距 >= 34 pt；同纵坐标反向双桥上下分弯）
+    order = sorted(range(len(plans)), key=lambda i: (plans[i]["mid_y"], plans[i]["spec"].from_cycle))
+
+    # 1. 多桥初始分离（按中点 y 从上到下排序；同高纯箭头双桥上下分弯）
     if len(plans) >= 2:
-        order = sorted(range(len(plans)), key=lambda i: (plans[i]["mid_y"], plans[i]["spec"].from_cycle))
         min_sep = 36.0
-        for idx_pos in range(len(order)):
-            cur = plans[order[idx_pos]]
-            if cur["sp_h"] > 0:
-                min_sep = max(min_sep, cur["sp_h"] + 26.0)
-        # 检查是否存在纵坐标过近的桥接对
+        for pi in order:
+            if plans[pi]["sp_h"] > 0:
+                min_sep = max(min_sep, plans[pi]["sp_h"] + 28.0)
         has_conflict = any(
             abs(plans[order[k + 1]]["mid_y"] - plans[order[k]]["mid_y"]) < min_sep
             for k in range(len(order) - 1)
@@ -1865,7 +2137,6 @@ def _plan_dual_bridges(
                 target_y = avg_y + offset_y
                 dy_shift = target_y - p["mid_y"]
                 if abs(p["sy"] - p["ey"]) < 8.0 and not p["spec"].units and p["spec"].kind != "shared_node":
-                    # 同高纯箭头双桥：端点微移 + 上下相反微弯
                     p["sy"] += 0.35 * dy_shift
                     p["ey"] += 0.35 * dy_shift
                     p["bow"] = -16.0 if offset_y < 0 else 16.0
@@ -1875,22 +2146,41 @@ def _plan_dual_bridges(
                     p["ey"] += dy_shift
                     p["mid_y"] = target_y
 
-    # 为每条桥接预计算包围盒（纳入全局画布边界与 bridge_boxes）
-    for p in plans:
+        # 出版级外侧分置策略：最上方纯文本桥将 label+reagents 全放上方外侧，最下方纯文本桥全放下方外侧
+        for rank, pi in enumerate(order):
+            br_i = plans[pi]["spec"]
+            if br_i.kind == "shared_node" or br_i.units:
+                plans[pi]["text_side"] = "split"
+            elif rank == 0:
+                plans[pi]["text_side"] = "above"
+            elif rank == len(order) - 1:
+                plans[pi]["text_side"] = "below"
+            else:
+                plans[pi]["text_side"] = "split"
+
+    def _compute_plan_geometry(p: dict) -> None:
         br: CycleBridgeSpec = p["spec"]
         boxes: list[Rect] = []
         sx, sy, ex, ey = p["sx"], p["sy"], p["ex"], p["ey"]
         cx = p["channel_cx"]
-        my = p["mid_y"]
         sp_w, sp_h = p["sp_w"], p["sp_h"]
         lbl_lines = p["lbl_lines"]
         reag_lines = p["reag_lines"]
+        line_h = _line_height(cfs)
+
+        p["above_pos"] = None
+        p["below_pos"] = None
+        p["above_rect"] = None
+        p["below_rect"] = None
+        p["species_box"] = None
+        arrow_polylines: list[list[tuple[float, float]]] = []
 
         if br.kind == "shared_node" or br.units:
+            my = 0.5 * (sy + ey)
+            p["mid_y"] = my
             sp_box = Rect(cx - sp_w / 2.0, my - sp_h / 2.0, cx + sp_w / 2.0, my + sp_h / 2.0)
             p["species_box"] = sp_box
             boxes.append(sp_box)
-            # 左段与右段箭头安全裁剪
             left_x = min(sx, ex)
             right_x = max(sx, ex)
             left_y = sy if sx <= ex else ey
@@ -1909,72 +2199,226 @@ def _plan_dual_bridges(
                 ]
             for x0, y0, x1, y1 in p["segments"]:
                 boxes.append(Rect(min(x0, x1) - 4.0, min(y0, y1) - 4.0, max(x0, x1) + 4.0, max(y0, y1) + 4.0))
+                arrow_polylines.append(_seg_sample_points(x0, y0, x1, y1, steps=24))
 
-            # 若 shared_node 无 units，label 已作为中心节点文本绘制；否则 label 置上方、reagents 置下方
             above_lines = lbl_lines if (br.units or br.kind != "shared_node") else []
             below_lines = reag_lines
             if above_lines:
-                ah = len(above_lines) * (cfs + 3.0)
-                ay = sp_box.top - 8.0 - 0.5 * ah
+                ah = len(above_lines) * line_h
+                ay = sp_box.top - 8.5 - 0.5 * ah
                 arect = _multiline_rect(cx, ay, above_lines, cfs, "Center")
+                for _ in range(8):
+                    if _rect_clears_polylines(arect, arrow_polylines, pad=6.0) and not any(
+                        _rects_overlap(arect, ob, pad=4.0) for ob in loop_obstacles
+                    ):
+                        break
+                    ay -= 5.0
+                    arect = _multiline_rect(cx, ay, above_lines, cfs, "Center")
                 p["above_pos"] = (cx, ay, above_lines)
+                p["above_rect"] = arect
                 boxes.append(arect)
-            else:
-                p["above_pos"] = None
             if below_lines:
-                bh = len(below_lines) * (cfs + 3.0)
-                by = sp_box.bottom + 8.0 + 0.5 * bh
+                bh = len(below_lines) * line_h
+                by = sp_box.bottom + 8.5 + 0.5 * bh
                 brect = _multiline_rect(cx, by, below_lines, cfs, "Center")
+                for _ in range(8):
+                    if _rect_clears_polylines(brect, arrow_polylines, pad=6.0) and not any(
+                        _rects_overlap(brect, ob, pad=4.0) for ob in loop_obstacles
+                    ):
+                        break
+                    by += 5.0
+                    brect = _multiline_rect(cx, by, below_lines, cfs, "Center")
                 p["below_pos"] = (cx, by, below_lines)
+                p["below_rect"] = brect
                 boxes.append(brect)
-            else:
-                p["below_pos"] = None
         else:
-            p["species_box"] = None
             p["segments"] = [(sx, sy, ex, ey)]
             bow = p["bow"]
+            arc_pts = _bowed_bridge_sample_points(sx, sy, ex, ey, bow, steps=24)
+            arrow_polylines.append(arc_pts)
+            xs_a = [pt[0] for pt in arc_pts]
+            ys_a = [pt[1] for pt in arc_pts]
+            boxes.append(Rect(min(xs_a) - 4.0, min(ys_a) - 4.5, max(xs_a) + 4.0, max(ys_a) + 4.5))
+
             mx = 0.5 * (sx + ex)
             arc_my = 0.5 * (sy + ey) + bow
-            boxes.append(
-                Rect(
-                    min(sx, ex) - 4.0,
-                    min(sy, ey, arc_my) - 4.5,
-                    max(sx, ex) + 4.0,
-                    max(sy, ey, arc_my) + 4.5,
-                )
-            )
-            if lbl_lines:
-                lh = len(lbl_lines) * (cfs + 3.0)
-                # 下弯桥将主标签放下方外侧，上弯或直桥放上方外侧
-                if bow > 2.0:
-                    ly = arc_my + 9.0 + 0.5 * lh
-                else:
-                    ly = arc_my - 9.0 - 0.5 * lh
-                lrect = _multiline_rect(mx, ly, lbl_lines, cfs, "Center")
-                p["above_pos"] = (mx, ly, lbl_lines)
-                boxes.append(lrect)
-            else:
-                p["above_pos"] = None
+            p["mid_y"] = arc_my
 
-            if reag_lines:
-                rh = len(reag_lines) * (cfs + 3.0)
-                if bow > 2.0 and lbl_lines:
-                    ry = arc_my + 12.0 + len(lbl_lines) * (cfs + 3.0) + 0.5 * rh
-                elif bow < -2.0 and lbl_lines:
-                    ry = arc_my - 12.0 - len(lbl_lines) * (cfs + 3.0) - 0.5 * rh
-                else:
-                    ry = arc_my + 9.0 + 0.5 * rh
-                rrect = _multiline_rect(mx, ry, reag_lines, cfs, "Center")
-                p["below_pos"] = (mx, ry, reag_lines)
-                boxes.append(rrect)
+            max_tw = max((text_width(ln, cfs) for ln in lbl_lines + reag_lines), default=0.0)
+            if channel_right - channel_left > max_tw + 12.0:
+                tx_cx = max(channel_left + 0.5 * max_tw + 6.0, min(channel_right - 0.5 * max_tw - 6.0, mx))
             else:
-                p["below_pos"] = None
+                tx_cx = cx
 
+            band_ys = [pt[1] for pt in arc_pts if abs(pt[0] - tx_cx) <= 0.5 * max_tw + 8.0]
+            base_top = min(band_ys) if band_ys else arc_my
+            base_bot = max(band_ys) if band_ys else arc_my
+
+            lh = len(lbl_lines) * line_h
+            rh = len(reag_lines) * line_h
+            text_side = p["text_side"]
+            stack_gap = 3.0
+
+            if text_side == "above":
+                ly = ry = 0.0
+                if lbl_lines and reag_lines:
+                    ry = base_top - 8.5 - 0.5 * rh
+                    ly = ry - 0.5 * rh - stack_gap - 0.5 * lh
+                elif lbl_lines:
+                    ly = base_top - 8.5 - 0.5 * lh
+                elif reag_lines:
+                    ry = base_top - 8.5 - 0.5 * rh
+
+                for _ in range(10):
+                    lrect = _multiline_rect(tx_cx, ly, lbl_lines, cfs, "Center") if lbl_lines else None
+                    rrect = _multiline_rect(tx_cx, ry, reag_lines, cfs, "Center") if reag_lines else None
+                    bad = False
+                    for tr in (lrect, rrect):
+                        if tr is not None and (
+                            not _rect_clears_polylines(tr, arrow_polylines, pad=6.5)
+                            or any(_rects_overlap(tr, ob, pad=4.0) for ob in loop_obstacles)
+                        ):
+                            bad = True
+                            break
+                    if not bad:
+                        break
+                    ly -= 4.5
+                    ry -= 4.5
+
+                if lbl_lines:
+                    lrect = _multiline_rect(tx_cx, ly, lbl_lines, cfs, "Center")
+                    p["above_pos"] = (tx_cx, ly, lbl_lines)
+                    p["above_rect"] = lrect
+                    boxes.append(lrect)
+                if reag_lines:
+                    rrect = _multiline_rect(tx_cx, ry, reag_lines, cfs, "Center")
+                    p["below_pos"] = (tx_cx, ry, reag_lines)
+                    p["below_rect"] = rrect
+                    boxes.append(rrect)
+
+            elif text_side == "below":
+                ly = ry = 0.0
+                if lbl_lines and reag_lines:
+                    ly = base_bot + 8.5 + 0.5 * lh
+                    ry = ly + 0.5 * lh + stack_gap + 0.5 * rh
+                elif lbl_lines:
+                    ly = base_bot + 8.5 + 0.5 * lh
+                elif reag_lines:
+                    ry = base_bot + 8.5 + 0.5 * rh
+
+                for _ in range(10):
+                    lrect = _multiline_rect(tx_cx, ly, lbl_lines, cfs, "Center") if lbl_lines else None
+                    rrect = _multiline_rect(tx_cx, ry, reag_lines, cfs, "Center") if reag_lines else None
+                    bad = False
+                    for tr in (lrect, rrect):
+                        if tr is not None and (
+                            not _rect_clears_polylines(tr, arrow_polylines, pad=6.5)
+                            or any(_rects_overlap(tr, ob, pad=4.0) for ob in loop_obstacles)
+                        ):
+                            bad = True
+                            break
+                    if not bad:
+                        break
+                    ly += 4.5
+                    ry += 4.5
+
+                if lbl_lines:
+                    lrect = _multiline_rect(tx_cx, ly, lbl_lines, cfs, "Center")
+                    p["above_pos"] = (tx_cx, ly, lbl_lines)
+                    p["above_rect"] = lrect
+                    boxes.append(lrect)
+                if reag_lines:
+                    rrect = _multiline_rect(tx_cx, ry, reag_lines, cfs, "Center")
+                    p["below_pos"] = (tx_cx, ry, reag_lines)
+                    p["below_rect"] = rrect
+                    boxes.append(rrect)
+
+            else:
+                if lbl_lines:
+                    ly = base_top - 8.5 - 0.5 * lh
+                    lrect = _multiline_rect(tx_cx, ly, lbl_lines, cfs, "Center")
+                    for _ in range(8):
+                        if _rect_clears_polylines(lrect, arrow_polylines, pad=6.5) and not any(
+                            _rects_overlap(lrect, ob, pad=4.0) for ob in loop_obstacles
+                        ):
+                            break
+                        ly -= 4.5
+                        lrect = _multiline_rect(tx_cx, ly, lbl_lines, cfs, "Center")
+                    p["above_pos"] = (tx_cx, ly, lbl_lines)
+                    p["above_rect"] = lrect
+                    boxes.append(lrect)
+                if reag_lines:
+                    ry = base_bot + 8.5 + 0.5 * rh
+                    rrect = _multiline_rect(tx_cx, ry, reag_lines, cfs, "Center")
+                    for _ in range(8):
+                        if _rect_clears_polylines(rrect, arrow_polylines, pad=6.5) and not any(
+                            _rects_overlap(rrect, ob, pad=4.0) for ob in loop_obstacles
+                        ):
+                            break
+                        ry += 4.5
+                        rrect = _multiline_rect(tx_cx, ry, reag_lines, cfs, "Center")
+                    p["below_pos"] = (tx_cx, ry, reag_lines)
+                    p["below_rect"] = rrect
+                    boxes.append(rrect)
+
+        p["arrow_polylines"] = arrow_polylines
+        p["item_rects"] = [r for r in (p["above_rect"], p["below_rect"], p["species_box"]) if r is not None]
         union_box = boxes[0]
         for b in boxes[1:]:
             union_box = union_box.union(b)
         p["boxes"] = boxes
         p["union_box"] = union_box
+
+    for p in plans:
+        _compute_plan_geometry(p)
+
+    # 2. 精确包围盒与箭杆采样点迭代防碰撞（文本/物种/箭杆两两间距 >= 8.0 pt，union_box 零重叠）
+    if len(plans) >= 2:
+        for _ in range(28):
+            pushed = False
+            for r_a in range(len(order)):
+                for r_b in range(r_a + 1, len(order)):
+                    pa = plans[order[r_a]]
+                    pb = plans[order[r_b]]
+                    conflict = False
+                    if _rects_overlap(pa["union_box"], pb["union_box"], pad=2.0):
+                        conflict = True
+                    if not conflict:
+                        for ra in pa["item_rects"]:
+                            if any(_rects_overlap(ra, rb, pad=8.0) for rb in pb["item_rects"]):
+                                conflict = True
+                                break
+                            if not _rect_clears_polylines(ra, pb["arrow_polylines"], pad=8.0):
+                                conflict = True
+                                break
+                    if not conflict:
+                        for rb in pb["item_rects"]:
+                            if not _rect_clears_polylines(rb, pa["arrow_polylines"], pad=8.0):
+                                conflict = True
+                                break
+                    if not conflict and not _polylines_clear_each_other(
+                        pa["arrow_polylines"], pb["arrow_polylines"], min_dist=10.0
+                    ):
+                        conflict = True
+
+                    if conflict:
+                        if abs(pa["bow"]) >= 2.0 and abs(pb["bow"]) >= 2.0 and abs(pa["bow"]) < 24.0:
+                            pa["bow"] -= 2.5
+                            pb["bow"] += 2.5
+                            pa["sy"] -= 3.5
+                            pa["ey"] -= 3.5
+                            pb["sy"] += 3.5
+                            pb["ey"] += 3.5
+                        else:
+                            pa["sy"] -= 6.0
+                            pa["ey"] -= 6.0
+                            pb["sy"] += 6.0
+                            pb["ey"] += 6.0
+                        _compute_plan_geometry(pa)
+                        _compute_plan_geometry(pb)
+                        pushed = True
+            if not pushed:
+                break
 
     return plans
 
@@ -2004,7 +2448,7 @@ def _emit_dual_bridges(
             if br.units:
                 _emit_units_row(br.units, sp_box.cx, sp_box.cy, fs, cfs, ids, native_labels, parts, drawn_units)
             elif p["lbl_lines"]:
-                line_h = fs + 3.0
+                line_h = _line_height(fs)
                 start_y = sp_box.cy - 0.5 * (len(p["lbl_lines"]) - 1) * line_h + fs * 0.35
                 for li, ln in enumerate(p["lbl_lines"]):
                     parts.append(_cycle_text_el(next(ids), sp_box.cx, start_y + li * line_h, ln, fs, ids, bold=False))
@@ -2015,14 +2459,14 @@ def _emit_dual_bridges(
 
         if p["above_pos"] is not None:
             ax, ay, lines = p["above_pos"]
-            line_h = cfs + 3.0
+            line_h = _line_height(cfs)
             start_y = (ay + dy) - 0.5 * (len(lines) - 1) * line_h + cfs * 0.35
             for li, ln in enumerate(lines):
                 parts.append(_cycle_text_el(next(ids), ax + dx, start_y + li * line_h, ln, cfs, ids, bold=True))
 
         if p["below_pos"] is not None:
             bx, by, lines = p["below_pos"]
-            line_h = cfs + 3.0
+            line_h = _line_height(cfs)
             start_y = (by + dy) - 0.5 * (len(lines) - 1) * line_h + cfs * 0.35
             for li, ln in enumerate(lines):
                 parts.append(_cycle_text_el(next(ids), bx + dx, start_y + li * line_h, ln, cfs, ids, bold=False))
