@@ -586,9 +586,14 @@ _NEW_DRAW_OVERRIDE_RE = re.compile(
     r"(?:新画一个|另画一个|再画一个全新的|重新画一个全新的|draw\s+a\s+new|new\s+reaction|new\s+cycle)",
     re.IGNORECASE,
 )
+_FRESH_DRAW_START_RE = re.compile(
+    r"^\s*(?:请|帮我|麻烦)?\s*(?:画一个|绘制一个|做一个|画一张|绘制一张|画一套|绘制一套|画个|绘制个|"
+    r"draw\s+an?\b|plot\s+an?\b|sketch\s+an?\b|create\s+an?\b|generate\s+an?\b)",
+    re.IGNORECASE,
+)
 _ANAPHORIC_CUE_RE = re.compile(
     r"(?:刚才|刚刚|上一步|上一张|上一个|上面那个|原来|那张|这张|那个反应|这个反应|该反应|那个循环|这个循环|该循环|"
-    r"previous|last\s+reaction|last\s+cycle)",
+    r"\bprevious\b|\blast\s+(?:reaction|cycle|scheme|mechanism|one|diagram|figure|plot|drawing)\b)",
     re.IGNORECASE,
 )
 _STEP_CUE_RE = re.compile(r"(?:第\s*[一二三四五六七八九十\d]+\s*步|\bstep\s*\d+\b)", re.IGNORECASE)
@@ -630,7 +635,7 @@ def detect_revision_intent(raw_text: str, memory: "SessionMemory | None" = None)
         return False
     if _IR_UID_RE.search(s):
         return True
-    if _NEW_DRAW_OVERRIDE_RE.search(s) and not _ANAPHORIC_CUE_RE.search(s):
+    if (_NEW_DRAW_OVERRIDE_RE.search(s) or _FRESH_DRAW_START_RE.search(s)) and not _ANAPHORIC_CUE_RE.search(s):
         return False
     if _STEP_CUE_RE.search(s) or _ANAPHORIC_CUE_RE.search(s):
         return True
@@ -1051,6 +1056,51 @@ _TEMP_TOKEN_RE = re.compile(r"(?:^\s*(?:rt|r\.t\.|room\s*temp(?:erature)?|常温
 _HEAT_TOKEN_RE = re.compile(r"(?:加热|回流|reflux|heat(?:ing)?|[Δ△]|°\s*C)", re.IGNORECASE)
 _AMBIENT_TEMP_RE = re.compile(r"^(?:rt|r\.t\.|room\s*temp(?:erature)?|常温|室温)$", re.IGNORECASE)
 _METALS_IN_NAME_RE = re.compile(r"\b(?:Pd|Ni|Cu|Rh|Ru|Ir|Pt|Au|Fe|Co|Mn|Ti|Zr|Cr|Mo|W|Zn)\b")
+_CYCLE_CORE_METALS_RE = re.compile(
+    r"(?<![A-Za-z])(Sc|Ti|Cr|Mn|Fe|Co|Ni|Cu|Zn|Zr|Nb|Mo|Tc|Ru|Rh|Pd|Ag|Cd|La|Hf|Ta|Re|Os|Ir|Pt|Au|Hg)(?![a-z])"
+)
+_GROUP_EXCHANGE_CUE_RE = re.compile(
+    r"(?:transmetal|sonogashira|suzuki|stille|negishi|hama|金属转移|基团交换|group[\s_-]?exchange)",
+    re.IGNORECASE,
+)
+_METAL_SWAP_CUE_RE = re.compile(
+    r"(?:换成|替换[成为]?|\b(?:replace|swap|switch)\b)",
+    re.IGNORECASE,
+)
+
+
+def _extract_cycle_metals(ir: CatalyticCycleIR) -> set[str]:
+    """提取催化循环（节点与中心标签）中的核心过渡金属集合，用于防跨体系记忆串台。"""
+    texts: list[str] = [ir.title, ir.center_label, ir.center_sublabel]
+    if ir.is_dual:
+        for sub in ir.cycles:
+            texts.extend([sub.center_label, sub.center_sublabel])
+            for nd in sub.nodes:
+                texts.extend([nd.species.name, nd.label, nd.sublabel])
+    else:
+        for nd in ir.nodes:
+            texts.extend([nd.species.name, nd.label, nd.sublabel])
+    metals: set[str] = set()
+    for t in texts:
+        if t:
+            metals.update(_CYCLE_CORE_METALS_RE.findall(t))
+    return metals
+
+
+def _is_set_bridge(br: CycleBridgeIR) -> bool:
+    if br.coupling_mode == "electron_transfer":
+        return True
+    return bool(re.search(r"\bSET\b|单电子|电子转移|e-", br.label or "", re.IGNORECASE))
+
+
+def _is_group_exchange_cycle(ir: CatalyticCycleIR, raw_request: str = "") -> bool:
+    if raw_request and _GROUP_EXCHANGE_CUE_RE.search(raw_request):
+        return True
+    texts = [ir.title, ir.center_label, ir.center_sublabel]
+    for sub in ir.cycles:
+        texts.extend([sub.center_label, sub.center_sublabel])
+        texts.extend(ed.label for ed in sub.edges)
+    return any(_GROUP_EXCHANGE_CUE_RE.search(t) for t in texts if t)
 
 
 def _species_match_keys(sp: SpeciesIR) -> list[str]:
@@ -1273,6 +1323,7 @@ def _expand_bridge_species(br: CycleBridgeIR, memory: SessionMemory | None) -> C
         reagents=list(br.reagents),
         arrow_type=br.arrow_type,
         species=[expand_species_with_aliases(sp, memory) for sp in br.species],
+        coupling_mode=br.coupling_mode,
     )
 
 
@@ -1390,6 +1441,22 @@ def backfill_cycle_plan(
 
     if target_snap is not None:
         base_ir = CatalyticCycleIR.from_dict(target_snap.ir_dict)
+        if not explicit_uid:
+            new_metals = _extract_cycle_metals(new_ir)
+            base_metals = _extract_cycle_metals(base_ir)
+            if new_metals and base_metals and new_metals.isdisjoint(base_metals):
+                # 仅当用户明确要求将原金属替换/切换为新金属（且提及原金属或处于单环替换语境）时允许回填；
+                # 跨体系双循环（如 Ir/Ni -> Pd/Cu）或非替换语句直接放弃回填，严防记忆串台。
+                req_text = raw_request or ""
+                is_explicit_metal_swap = bool(
+                    _METAL_SWAP_CUE_RE.search(req_text)
+                    and any(m in req_text for m in base_metals)
+                )
+                if not is_explicit_metal_swap:
+                    target_snap = None
+
+    if target_snap is not None:
+        base_ir = CatalyticCycleIR.from_dict(target_snap.ir_dict)
         if not new_ir.title and base_ir.title:
             new_ir.title = base_ir.title
         if not new_ir.center_label and base_ir.center_label:
@@ -1423,6 +1490,11 @@ def backfill_cycle_plan(
                         center_label=sub.center_label or (bsub.center_label if bsub is not None else ""),
                         center_sublabel=sub.center_sublabel or (bsub.center_sublabel if bsub is not None else ""),
                         off_cycle=noc,
+                        start_angle_deg=(
+                            sub.start_angle_deg
+                            if sub.start_angle_deg is not None
+                            else (bsub.start_angle_deg if bsub is not None else None)
+                        ),
                     )
                 )
             new_ir.cycles = new_cycles
@@ -1430,7 +1502,13 @@ def backfill_cycle_plan(
             if new_ir.bridges:
                 new_ir.bridges = [_expand_bridge_species(br, memory) for br in new_ir.bridges]
             elif base_ir.is_dual and base_ir.bridges and not drop_bridge:
-                new_ir.bridges = [_expand_bridge_species(copy.deepcopy(br), memory) for br in base_ir.bridges]
+                is_ge_target = _is_group_exchange_cycle(new_ir, raw_request)
+                inherited = [
+                    _expand_bridge_species(copy.deepcopy(br), memory)
+                    for br in base_ir.bridges
+                    if not (is_ge_target and _is_set_bridge(br))
+                ]
+                new_ir.bridges = inherited
         else:
             b_nodes = base_ir.nodes if not base_ir.is_dual else None
             b_edges = base_ir.edges if not base_ir.is_dual else None

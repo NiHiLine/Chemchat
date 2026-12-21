@@ -245,12 +245,12 @@ TOOLS = [
          "center_sublabel": {"type": "string", "description": "可选环中心副标（如 Pd(0)/Pd(II) 或 [Ir(ppy)2(dtbbpy)]+）"},
          "off_cycle": {
              "type": "array",
-             "description": "挂载在指定节点上的环外静息态/失活副平衡分支（含 node_index, kind=resting|deactivation|off_cycle, species, label, reagents, arrow_type, side）",
+             "description": "挂载在指定节点上的环外静息态/失活/预催化剂活化分支（含 node_index, kind=resting|deactivation|precatalyst|off_cycle, species, label, reagents, arrow_type, side）",
              "items": {
                  "type": "object",
                  "properties": {
                      "node_index": {"type": "integer"},
-                     "kind": {"type": "string", "enum": ["resting", "deactivation", "off_cycle"]},
+                     "kind": {"type": "string", "enum": ["resting", "deactivation", "precatalyst", "off_cycle"]},
                      "species": {"type": "array", "items": _ITEM},
                      "label": {"type": "string"},
                      "sublabel": {"type": "string"},
@@ -278,11 +278,11 @@ TOOLS = [
          },
          "bridges": {
              "type": "array",
-             "description": "双循环间的协同桥接数组（支持 SET / Transmetallation / HAT / EnT / transfer / shared_node）",
+             "description": "双循环间的协同桥接数组（区分 electron_transfer/SET 电子转移 与 group_exchange/transmetallation 基团交换/金属转移，以及 HAT / EnT / shared_node）",
              "items": {
                  "type": "object",
                  "properties": {
-                     "kind": {"type": "string", "enum": ["transfer", "set", "transmetallation", "hat", "ent", "shared_node"]},
+                     "kind": {"type": "string", "enum": ["electron_transfer", "group_exchange", "transfer", "set", "transmetallation", "hat", "ent", "shared_node"]},
                      "from_cycle": {"description": "源子环索引 (0/1) 或子环 id"},
                      "from_node": {"type": "integer"},
                      "from_edge": {"type": "integer"},
@@ -452,9 +452,15 @@ SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用�
    - 当用户粘贴英文 Experimental Section 实验描述段落要求转为反应式时，调用 import_structures（kind="experimental"），同时在 content 中保留原文并在 reaction_steps 中抽取出 reactants/products（名称）、reagents_above、conditions_below 与 yield。
 13. 多格式导出（含 3D 构象）：当用户要求导出当前画布或选中结构的 SMILES、InChI、InChIKey、IUPAC 名称、SVG、PNG、MOL、SDF、XYZ 或 3D 构象时，调用 export_structures 工具；用户明确说“选中/选区”时设 scope="selection"，说“全画布/全部”时设 scope="all"，否则默认 scope="auto"。
 14. 催化循环与双循环协同机理：当用户要求绘制单催化循环（如 Suzuki-Miyaura、Heck、Buchwald-Hartwig、Sonogashira）或双循环协同催化（如光氧化还原/镍 Photoredox/Ni 协同、Pd/Cu 双金属接力、SET/金属转移/公共中间体共享）时，调用 draw_catalytic_cycle 工具：
-   - 单循环用 nodes（>=3）+ edges，双循环用 cycles（2 个子环，每环 >=2 节点，配 center_label/center_sublabel）+ bridges（支持 SET / Transmetallation / HAT / EnT / shared_node，可指定 from_node/to_node 或 from_edge/to_edge 及跨环 species 如 R•）；
-   - 催化剂静息态（Resting state，默认可逆平衡箭头）或失活途径（Deactivation，默认单向箭头）用 off_cycle 挂载到对应 node_index；
-   - 环上有机金属/光敏剂配合物（如 Pd(0)L2、Ni(0)L2、[Ir(ppy)2(dtbbpy)]+、Ir(III)*）将化学式写在 nodes[i].name 并设 placeholder=true（可选 label="I"/"II" 作环外徽标）；沿弧基元步名保持简短规范（如 OA、MI、RE、β-HE、SET 或单语中文步名），光解条件写 hν；小分子气体优先 placeholder=true；严禁把原始 SMILES 串当作节点或支路标签展示。
+   - 单循环用 nodes（>=3）+ edges，双循环用 cycles（2 个子环，每环 >=2 节点，配 center_label/center_sublabel）+ bridges，严格区分两类跨环耦合原语：
+     * electron_transfer（别名 set）：用于单电子转移（如光氧化还原/Ni），精确连接两环面对面的氧化/还原弧段（from_edge -> to_edge），严禁对闭壳层双电子反应（如 Pd/Cu Sonogashira）错标 SET；
+     * group_exchange（别名 transmetallation）：用于双电子基团交换/金属转移（如 Pd/Cu Sonogashira），使两环耦合弧段直接贴合交互，严禁在桥接处重复画已在子环节点出现过的同一物种（如 Ph-C≡C-Cu 或 R•）。
+   - 先定耦合面，再定两环转向（面对面耦合，消除悬空与错指）：
+     * Ir/Ni 光氧化还原双循环：左环 Ir 用 direction="ccw"（Ir(III) -> *Ir(III) -> Ir(II) 使 Ir(II) -> Ir(III) 的 SET 再生弧在右侧），右环 Ni 用 direction="cw"（使 Ni(I)(Br)L2 -> Ni(0)L2 的 SET 还原弧在左侧），bridges 用 kind="electron_transfer" 精确连接两对应弧段（from_edge -> to_edge），严禁指向失活旁路，严禁在桥接与主环重复画两次 R•；
+     * Pd/Cu Sonogashira 双循环：左环 Pd 用 direction="cw"，右环 Cu 用 direction="cw"（去质子化在右环外侧，Ph-C≡C-Cu -> CuI 金属转移在右环左侧内缘），两环用 kind="group_exchange" 面对面耦合（严禁标 SET），严禁把 Ph-C≡C-Cu 在 Cu 环节点和桥接处重复画两次。
+   - 预催化剂活化 vs 静息态（严禁氧化态错误平衡）：氧化态不同或脱除卤素配体的预催化剂活化（如 Ni(II)Br2 -> Ni(0)L2）必须用 kind="precatalyst"、arrow_type="single"（标明还原过程/+ 2 L, - 2 Br-、标“预催化剂”），绝不可标为“静息态”或用 + L / - L 可逆平衡；仅同价态配体解离（如 Pd(0)L4 ⇌ Pd(0)L2 标 - 2 L / + 2 L，或 Ni(0)Ln ⇌ Ni(0)L2）才用 kind="resting"、arrow_type="equilibrium" 标静息态；失活途径用 kind="deactivation"、arrow_type="single"。
+   - 质量与配体全环守恒：主催化环所有金属中间体必须统一保留配体（如全环统一 L2：Pd(0)L2 -> Ph-Pd(II)(I)L2 -> Ph-Pd(II)(C≡CPh)L2 或 Ni(0)L2 -> Ph-Ni(II)(Br)L2 -> Ph-Ni(III)(R)(Br)L2 -> Ni(I)(Br)L2）；每步进出物严格守恒（Ni(I)(Br)L2 -> Ni(0)L2 必标离去 - Br-；Cu 环去质子化必同时输入 PhC≡CH 与碱 Et3N 才生成 Et3NH+ I-；Pd/Cu 金属转移必体现 I- 返回 Cu 环再生 CuI；Ir/Ni 还原猝灭弧段直接体现 D 进、R• 出）。
+   - 标签、结构与语种一致性：环上有机金属/光敏剂配合物将化学式写在 nodes[i].name 并设 placeholder=true（可选 label="I"/"II" 作环外徽标）；画具体 2D 分子结构（如溴苯）时须配具体标签（Ph-Br 或 溴苯），严禁画具体结构却标通式 Ar-Br；统一用短连字符 -（不用 –），光解条件写 hν；单图内标题/底物/步骤名保持语种一致（可使用国际通用缩写 OA/RE/SET）；小分子气体优先 placeholder=true；严禁把原始 SMILES 串当作节点或支路标签展示。
 15. 原地局部微调与多步历史控制：
    - 当用户要求原地修改当前画布或选区中的某个部分（如“把选中的结构换成萘”“把反应条件里的 20 °C 改成 80 °C”“把箭头拉长 30%”），必须调用 edit_canvas 工具（不要用 draw 重新画整张图）。若上下文中有 `[ChemDraw 选区: ...]` 提供的 `fragment#ID`、`text#ID`、`arrow#ID`，优先把对应 ID 填入 `target_id`；替换结构时可先 lookup_compound/check_smiles 再填 `new_smiles` 与 `new_name`。若上下文没有 `[ChemDraw 选区: ...]` 且用户未指明具体要改哪一个对象（如只说“把结构换成萘”），请将 `target_id`/`target_name`/`target_smiles`/`target_text` 全部留空，由程序自动列出候选对象向用户确认，严禁自行猜测目标。
    - 当用户用自然语言要求撤销/撤回/回退 N 步、重做 N 步或查看操作历史时，调用 history_control 工具。

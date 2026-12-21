@@ -827,6 +827,24 @@ class DrawSession:
             font_size=self.fs,
             native_labels=self.native,
         )
+        effective_origin_y = origin_y
+        # 追加绘制时防横跨单页水平分页虚线：若当前页剩余高度不足以完整容纳新图，自动推到下一页安全顶部
+        if existing is not None and not replace_target and page_h > 2.0 * MARGIN:
+            diag_h = layout.rect.height
+            page_idx = int(origin_y // page_h)
+            page_safe_bottom = (page_idx + 1) * page_h - MARGIN
+            if diag_h <= (page_h - 2.0 * MARGIN) and (origin_y + diag_h) > page_safe_bottom:
+                next_origin_y = (page_idx + 1) * page_h + MARGIN
+                effective_origin_y = next_origin_y
+                layout = plan_catalytic_cycle(
+                    scheme,
+                    page_w=page_w,
+                    page_h=page_h,
+                    origin_y=next_origin_y,
+                    style=getattr(opts, "style", None),
+                    font_size=self.fs,
+                    native_labels=self.native,
+                )
         rep.warnings.extend(layout.warnings)
         full_cdxml = layout.cdxml
         if ir_uid:
@@ -908,10 +926,14 @@ class DrawSession:
                     self._move_by(res.group_index, dx, dy)
                     rep.moves += 1
                 after_bounds = self.port.bounds_of(res.group_index)
-                if after_bounds is not None and after_bounds.left < MARGIN - 0.5:
-                    self._move_by(res.group_index, MARGIN - after_bounds.left, 0.0)
-                    rep.moves += 1
-                    after_bounds = self.port.bounds_of(res.group_index)
+                if after_bounds is not None:
+                    min_top = max(MARGIN, effective_origin_y)
+                    fix_dx = (MARGIN - after_bounds.left) if after_bounds.left < MARGIN - 0.5 else 0.0
+                    fix_dy = (min_top - after_bounds.top) if after_bounds.top < min_top - 0.5 else 0.0
+                    if fix_dx > 0.0 or fix_dy > 0.0:
+                        self._move_by(res.group_index, fix_dx, fix_dy)
+                        rep.moves += 1
+                        after_bounds = self.port.bounds_of(res.group_index)
                 if after_bounds is not None:
                     real_w = max(need_w, after_bounds.right + MARGIN)
                     real_h = max(need_h, after_bounds.bottom + MARGIN)

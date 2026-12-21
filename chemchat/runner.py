@@ -1617,6 +1617,7 @@ class Runner:
                         center_label=sub.center_label,
                         center_sublabel=sub.center_sublabel,
                         off_cycle=ocs,
+                        start_angle_deg=sub.start_angle_deg,
                     )
                 )
                 resolved_cycles.append(
@@ -1628,6 +1629,7 @@ class Runner:
                         center_label=sub.center_label,
                         center_sublabel=sub.center_sublabel,
                         off_cycle=roc,
+                        start_angle_deg=sub.start_angle_deg,
                     )
                 )
             bridge_specs: list[CycleBridgeSpec] = []
@@ -1648,6 +1650,7 @@ class Runner:
                         reagents=list(br.reagents),
                         arrow_type=br.arrow_type,
                         units=br_units,
+                        coupling_mode=br.coupling_mode,
                     )
                 )
                 resolved_bridges.append(
@@ -1663,6 +1666,7 @@ class Runner:
                         reagents=list(br.reagents),
                         arrow_type=br.arrow_type,
                         species=[self._resolved_species(sp, u) for sp, u in zip(br.species, br_units)],
+                        coupling_mode=br.coupling_mode,
                     )
                 )
             scheme = CatalyticCycleScheme(

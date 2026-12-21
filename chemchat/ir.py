@@ -1035,7 +1035,7 @@ _CYCLE_BRANCH_ALIASES: dict[str, str] = {
     "output": "out",
 }
 
-OFF_CYCLE_KINDS: tuple[str, ...] = ("resting", "deactivation", "off_cycle")
+OFF_CYCLE_KINDS: tuple[str, ...] = ("resting", "deactivation", "precatalyst", "off_cycle")
 
 _OFF_CYCLE_KIND_ALIASES: dict[str, str] = {
     "": "resting",
@@ -1052,6 +1052,14 @@ _OFF_CYCLE_KIND_ALIASES: dict[str, str] = {
     "dead": "deactivation",
     "失活": "deactivation",
     "催化剂失活": "deactivation",
+    "precatalyst": "precatalyst",
+    "pre_catalyst": "precatalyst",
+    "pre-catalyst": "precatalyst",
+    "pre catalyst": "precatalyst",
+    "activation": "precatalyst",
+    "catalyst_activation": "precatalyst",
+    "预催化剂": "precatalyst",
+    "活化": "precatalyst",
     "off_cycle": "off_cycle",
     "off-cycle": "off_cycle",
     "offcycle": "off_cycle",
@@ -1077,14 +1085,25 @@ _OFF_CYCLE_SIDE_ALIASES: dict[str, str] = {
 }
 
 CYCLE_BRIDGE_KINDS: tuple[str, ...] = ("transfer", "shared_node")
+BRIDGE_COUPLING_MODES: tuple[str, ...] = ("auto", "electron_transfer", "group_exchange")
 
 _CYCLE_BRIDGE_KIND_ALIASES: dict[str, tuple[str, str]] = {
     "": ("transfer", ""),
     "transfer": ("transfer", ""),
+    "electron_transfer": ("transfer", "SET"),
+    "electron-transfer": ("transfer", "SET"),
+    "electron transfer": ("transfer", "SET"),
+    "et": ("transfer", "SET"),
     "set": ("transfer", "SET"),
     "single_electron_transfer": ("transfer", "SET"),
     "single-electron-transfer": ("transfer", "SET"),
     "single electron transfer": ("transfer", "SET"),
+    "group_exchange": ("transfer", "Transmetallation"),
+    "group-exchange": ("transfer", "Transmetallation"),
+    "group exchange": ("transfer", "Transmetallation"),
+    "coupled_arcs": ("transfer", "Transmetallation"),
+    "coupled-arcs": ("transfer", "Transmetallation"),
+    "coupled arcs": ("transfer", "Transmetallation"),
     "transmetallation": ("transfer", "Transmetallation"),
     "transmetalation": ("transfer", "Transmetallation"),
     "hat": ("transfer", "HAT"),
@@ -1100,6 +1119,40 @@ _CYCLE_BRIDGE_KIND_ALIASES: dict[str, tuple[str, str]] = {
     "common_intermediate": ("shared_node", ""),
     "common-intermediate": ("shared_node", ""),
 }
+
+_CYCLE_BRIDGE_COUPLING_MAP: dict[str, str] = {
+    "electron_transfer": "electron_transfer",
+    "electron-transfer": "electron_transfer",
+    "electron transfer": "electron_transfer",
+    "et": "electron_transfer",
+    "set": "electron_transfer",
+    "single_electron_transfer": "electron_transfer",
+    "single-electron-transfer": "electron_transfer",
+    "single electron transfer": "electron_transfer",
+    "hat": "electron_transfer",
+    "hydrogen_atom_transfer": "electron_transfer",
+    "hydrogen-atom-transfer": "electron_transfer",
+    "ent": "electron_transfer",
+    "energy_transfer": "electron_transfer",
+    "energy-transfer": "electron_transfer",
+    "group_exchange": "group_exchange",
+    "group-exchange": "group_exchange",
+    "group exchange": "group_exchange",
+    "coupled_arcs": "group_exchange",
+    "coupled-arcs": "group_exchange",
+    "coupled arcs": "group_exchange",
+    "transmetallation": "group_exchange",
+    "transmetalation": "group_exchange",
+    "shared_node": "group_exchange",
+    "shared-node": "group_exchange",
+    "shared_intermediate": "group_exchange",
+    "shared-intermediate": "group_exchange",
+    "common_intermediate": "group_exchange",
+    "common-intermediate": "group_exchange",
+}
+
+_ET_LABEL_HINT_RE = re.compile(r"(?:\b(?:SET|EnT|HAT)\b|电子转移|单电子|e-)", re.IGNORECASE)
+_GE_LABEL_HINT_RE = re.compile(r"(?:transmetal|金属转移|基团交换|group[\s_-]?exchange)", re.IGNORECASE)
 
 _METAL_OR_COMPLEX_RE = re.compile(
     r"(?:\b(?:Pd|Pt|Rh|Ru|Ni|Cu|Fe|Co|Ir|Au|Ag|Mn|Cr|Mo|W|Ti|Zr|Zn|B|Al|Si)\s*\(|"
@@ -1146,8 +1199,37 @@ def normalize_bridge_kind(val: Any) -> tuple[str, str]:
     if key in _CYCLE_BRIDGE_KIND_ALIASES:
         return _CYCLE_BRIDGE_KIND_ALIASES[key]
     raise IRValidationError(
-        f"不支持的桥接类型 {val!r}，可选值：transfer, shared_node, set, transmetallation, hat, ent"
+        f"不支持的桥接类型 {val!r}，可选值：electron_transfer, group_exchange, transfer, shared_node, set, transmetallation, hat, ent"
     )
+
+
+def normalize_bridge_coupling_mode(val: Any, *, raw_kind: Any = None, label: str = "") -> str:
+    """规范化或推断双循环耦合原语模式（auto / electron_transfer / group_exchange）。"""
+    if val is not None:
+        if not isinstance(val, str):
+            raise IRValidationError(f"bridge coupling_mode 必须为字符串，收到 {type(val).__name__}")
+        key = val.strip().lower()
+        if key in ("", "auto"):
+            mode = "auto"
+        elif key in _CYCLE_BRIDGE_COUPLING_MAP:
+            return _CYCLE_BRIDGE_COUPLING_MAP[key]
+        else:
+            raise IRValidationError(
+                f"不支持的 bridge coupling_mode {val!r}，可选值：{', '.join(BRIDGE_COUPLING_MODES)}"
+            )
+    else:
+        mode = "auto"
+
+    if mode == "auto" and isinstance(raw_kind, str):
+        rk = raw_kind.strip().lower()
+        if rk in _CYCLE_BRIDGE_COUPLING_MAP:
+            return _CYCLE_BRIDGE_COUPLING_MAP[rk]
+    if mode == "auto" and label:
+        if _GE_LABEL_HINT_RE.search(label):
+            return "group_exchange"
+        if _ET_LABEL_HINT_RE.search(label):
+            return "electron_transfer"
+    return mode
 
 
 def normalize_cycle_direction(val: Any) -> str:
@@ -1520,7 +1602,7 @@ class OffCycleBranchIR:
         norm_kind = normalize_off_cycle_kind(d.get("kind"))
         raw_arrow = d.get("arrow_type")
         if raw_arrow is None or (isinstance(raw_arrow, str) and not raw_arrow.strip()):
-            arrow_type = "single" if norm_kind == "deactivation" else "equilibrium"
+            arrow_type = "single" if norm_kind in ("deactivation", "precatalyst") else "equilibrium"
         else:
             arrow_type = raw_arrow
 
@@ -1587,6 +1669,7 @@ class CycleSubLoopIR:
     center_label: str = ""
     center_sublabel: str = ""
     off_cycle: list[OffCycleBranchIR] = field(default_factory=list)
+    start_angle_deg: float | None = None
 
     def validate(self, *, min_nodes: int = 2) -> None:
         self.direction = normalize_cycle_direction(self.direction)
@@ -1595,6 +1678,10 @@ class CycleSubLoopIR:
             if not isinstance(val, str):
                 raise IRValidationError(f"子循环 {attr} 必须为字符串，收到 {type(val).__name__}")
             setattr(self, attr, val.strip())
+        if self.start_angle_deg is not None:
+            if isinstance(self.start_angle_deg, bool) or not isinstance(self.start_angle_deg, (int, float)):
+                raise IRValidationError(f"子循环 start_angle_deg 必须为数值，收到 {self.start_angle_deg!r}")
+            self.start_angle_deg = float(self.start_angle_deg)
 
         if not isinstance(self.nodes, list) or len(self.nodes) < min_nodes:
             cnt = len(self.nodes) if isinstance(self.nodes, list) else 0
@@ -1634,6 +1721,12 @@ class CycleSubLoopIR:
                 raise IRValidationError("子循环 edges 必须为数组")
             edges = [CycleEdgeIR.from_dict(item) for item in raw_edges]
         off_cycle = inline_off + _parse_off_cycle_list(d.get("off_cycle"))
+        raw_start_ang = d.get("start_angle_deg")
+        if isinstance(raw_start_ang, str) and raw_start_ang.strip():
+            try:
+                raw_start_ang = float(raw_start_ang.strip())
+            except ValueError as exc:
+                raise IRValidationError(f"子循环 start_angle_deg 必须为数值，收到 {raw_start_ang!r}") from exc
         ir = cls(
             id=str(d.get("id") or "").strip(),
             nodes=nodes,
@@ -1642,6 +1735,7 @@ class CycleSubLoopIR:
             center_label=str(d.get("center_label") or "").strip(),
             center_sublabel=str(d.get("center_sublabel") or "").strip(),
             off_cycle=off_cycle,
+            start_angle_deg=raw_start_ang if raw_start_ang != "" else None,
         )
         ir.validate(min_nodes=min_nodes)
         return ir
@@ -1659,12 +1753,14 @@ class CycleSubLoopIR:
             out["center_sublabel"] = self.center_sublabel
         if self.off_cycle:
             out["off_cycle"] = [oc.to_dict() for oc in self.off_cycle]
+        if self.start_angle_deg is not None:
+            out["start_angle_deg"] = self.start_angle_deg
         return out
 
 
 @dataclass
 class CycleBridgeIR:
-    """双催化循环之间的协同桥接中间表示（SET / 转金属化 / HAT / EnT / 公共中间体）。"""
+    """双催化循环之间的协同桥接中间表示（SET / 转金属化 / 基团交换 / HAT / EnT / 公共中间体）。"""
 
     kind: str = "transfer"
     from_cycle: int | str = 0
@@ -1677,13 +1773,18 @@ class CycleBridgeIR:
     reagents: list[str] = field(default_factory=list)
     arrow_type: str = "single"
     species: list[SpeciesIR] = field(default_factory=list)
+    coupling_mode: str = "auto"
 
     def validate(self) -> None:
+        raw_kind = self.kind
         norm_kind, auto_label = normalize_bridge_kind(self.kind)
         self.kind = norm_kind
         if not isinstance(self.label, str):
             raise IRValidationError(f"bridge label 必须为字符串，收到 {type(self.label).__name__}")
         self.label = self.label.strip() or auto_label
+        self.coupling_mode = normalize_bridge_coupling_mode(
+            self.coupling_mode, raw_kind=raw_kind, label=self.label
+        )
         self.arrow_type = normalize_arrow_type(self.arrow_type)
 
         if not isinstance(self.reagents, list):
@@ -1761,6 +1862,7 @@ class CycleBridgeIR:
             reagents=split_condition_items(d.get("reagents")),
             arrow_type=d.get("arrow_type") if d.get("arrow_type") is not None else "single",
             species=species_list,
+            coupling_mode=d.get("coupling_mode") if d.get("coupling_mode") is not None else "auto",
         )
         ir.validate()
         return ir
@@ -1787,6 +1889,8 @@ class CycleBridgeIR:
             out["arrow_type"] = self.arrow_type
         if self.species:
             out["species"] = [sp.to_dict() for sp in self.species]
+        if self.coupling_mode and self.coupling_mode != "auto":
+            out["coupling_mode"] = self.coupling_mode
         return out
 
 
