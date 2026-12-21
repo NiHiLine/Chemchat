@@ -48,10 +48,10 @@
   - 支持基于 ChemDraw 当前选区母核或指定 SMILES，批量替换 `R`、`R1`、`R2`、`X`、`Ar`、`*` 位点或指定卤素端基（如 `Br`、`Cl`、`I`、`F`）。
   - 内置常见取代基缩写库（`H`、`Me`、`Et`、`t-Bu`、`Ph`、`2-Naph`、`OMe`、`CF3`、`NO2`、`CO2Et`、`NMe2`、`Boc`、`OTs`、`OTBS`、`Bpin` 等）并支持任意 SMILES 挂载；自动固定母核朝向与手性中心构型。
   - 采用等距防重叠网格与左边界安全保护，支持自动编号（`3a–3z` 续 `3aa…`、或 `1–20`）、精简取代基与收率/ee 标注（含化学式下标）、多位点组合方式确认，以及 Pages/Poster 双模式画布自动扩页和离线 `.cdxml` 降级。
-- **本地与保密大模型**：支持一键预设本机 **Ollama / vLLM / LM Studio**，提供 `/v1/models` 模型自动探测、`<think>...</think>` 推理块自动剥离与非严格 `tools` 协议 JSON 兜底；支持「云端模型 ↔ 本地模型（保密）」多 Profile 切换与 `confidential_mode` 全局出网硬拦截（详情见下方 [保密科研与离线私有化部署](#保密科研与离线私有化部署)）。
+- **云端、本地与保密大模型**：支持一键预设 **DeepSeek / Google AI Studio (Gemini)** 云端服务以及本机 **Ollama / vLLM / LM Studio**，提供 `/v1/models` 模型自动探测、`<think>...</think>` 推理块自动剥离与非严格 `tools` 协议 JSON 兜底；支持「云端模型 ↔ 本地模型（保密）」多 Profile 切换与 `confidential_mode` 全局出网硬拦截（详情见下方 [保密科研与离线私有化部署](#保密科研与离线私有化部署)）。
 - **期刊排版风格预设与一键样式规范化**：
-  - 内置 `ACS 1996`（默认）、`RSC`、`Wiley`、`Nature` 四套期刊预设（由 `chemchat/presets/styles.json` 配置驱动，并支持通过 `%APPDATA%\ChemChat\styles.json` 自定义扩展期刊参数）。
-  - 支持一句话对当前选区或全画布执行**原地期刊样式规范化**：统一键长、线宽、粗键宽、字体与字号，自动对化学式下标（如 `CH2Cl2`、`AlCl3`、`BH3·THF`、`(ClCH2CH2COCl)`）、离子电荷上标及 ACS 1996 构型/位次前缀（`(R)`/`(S)`/`(E)`/`(Z)`/`cis-`/`trans-`/`o-`/`m-`/`p-`/`N-`/`O-`）排版与斜体化（同时保护 `20 °C`、`2 h`、`88%`、`96% ee`、`2.0 equiv` 与大字号标题），并规整同行垂直居中与箭头安全间距，整次格式化支持单步 `Undo` 完全还原。
+  - 内置 `ACS 1996`（默认）、`RSC (1 Column)`、`RSC (2 Column)`、`Wiley`、`Nature Research`（含 17 色出版调色板）、`Adv. Synth. Catal.`（Arial 原子标签 + Times New Roman 标题双字体）与 `SYNTHESIS / SYNLETT` 共 7 套与 ChemDraw 23.1.1 原生样式表校准的期刊预设（`chemchat/presets/styles.json` Schema v2.0，向下兼容 `%APPDATA%\ChemChat\styles.json` 自定义扩展）。
+  - 支持一句话对当前选区或全画布执行**原地期刊样式规范化**：统一键长、线宽、粗键宽、双键间距、链角、字体与字号（完整保留混合颜色与局部粗体，自动按字符级中英脚本分片避免宋体回退），自动对化学式下标、`S_N1`/`S_N2`/`E1`/`E2` 机理记号、斜体 $h\nu$、真排版减号 `−`、离子电荷上标及 ACS 1996 构型/位次前缀排版，并在放大字号时自动展开箭头堆叠条件行与避让相邻标题，整次格式化支持单步 `Undo` 完全还原。
 - **规范化单步与多步化学反应式**：
   - 支持自然语言生成单步或连续多步反应路线：自动识别中英文化学名/俗名/SMILES、串联去重相邻步骤中间体、分层排布试剂（箭头上方）与溶剂/温度/时间/收率（箭头下方）、支持 5 种反应箭头（单向 `single`、可逆 `equilibrium`、共振 `resonance`、虚线 `dashed`、逆合成 `retrosynthesis`）；默认紧凑行距与按行自适应行高、宽单步自适应压缩、长化合物名称智能双行折行、连续纯箭头列对齐与 `+` 视觉居中对齐，超宽自动折行，实时不可用时自动降级为反应式 `.cdxml` 文件。
 - **选区感知与对话式原地局部微调（Conversational Iterative Editing）**：
@@ -161,7 +161,9 @@
 app.py / run.bat / diagnose.bat
 chemchat/
   presets/
-    styles.json   内置期刊样式预设（ACS 1996、RSC、Wiley、Nature）
+    styles.json   内置 7 套 ChemDraw 23.1.1 校准期刊预设（Schema v2.0）与 Okabe–Ito 色板
+  geom/           统一真实字体度量（Windows GDI + 兜底查表）与线段/矩形/圆弧几何原语
+  xml_emit/       统一 CDXML 文档头、字体/色表与样式驱动箭头发射器
   agent.py        云端/本地 LLM 规划（工具调用、<think> 剥离、本地紧凑协议与 JSON 兜底）
   config.py       多 Profile 配置（schema_version: 2、DPAPI 加密）与 confidential_mode 出网网关
   probe.py        Ollama / vLLM / LM Studio 本地预设与 /v1/models 模型探测
