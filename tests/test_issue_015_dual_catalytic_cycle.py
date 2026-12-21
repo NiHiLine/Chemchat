@@ -2074,6 +2074,324 @@ class TestDualCycleRefactorRegressions(unittest.TestCase):
             self.assertEqual(rep.error_count, 0, f"{label} lint errors: {rep.issues}")
             self.assertEqual(rep.warning_count, 0, f"{label} lint warnings: {rep.issues}")
 
+    def test_final_8_bugfixes_prefix_radical_meta_clean_antiparallel_and_tight_branches(self):
+        """终轮 8 项精准修复回归：前缀自由基 •CH3、元说明清洗、Pd/Cu 去重+反向平行双箭+弧净空+紧贴支路、Ir/Ni 还原活化+自由基产物一致+紧贴支路。"""
+        from chemchat import chem2d
+        from chemchat.cycle import CycleSubLoopSpec, _canonical_coupling_label, _clean_cycle_meta_label
+
+        def _rdkit_unit(name: str, smi: str) -> Unit:
+            dep = chem2d.depict(smi)
+            return Unit(
+                mol=Mol2D(dep.mol2d.atoms, dep.mol2d.bonds, name=name),
+                smiles=smi,
+                source="rdkit",
+                is_placeholder=False,
+                query=name,
+            )
+
+        def _rect_min_dist_to_pts(r: Rect, pts: list[tuple[float, float]]) -> float:
+            return min((_min_dist_point_to_rect(px, py, r) for px, py in pts), default=999.0)
+
+        # 1. 前缀自由基点 •CH3 / •Me / •R / •CF3 与预催化剂还原条件上标
+        self.assertEqual(_cycle_rich_runs("•CH3"), [("•", FACE_BOLD), ("CH3", FACE_FORMULA)])
+        self.assertEqual(_cycle_rich_runs("•Me"), [("•", FACE_BOLD), ("Me", FACE_PLAIN)])
+        self.assertEqual(_cycle_rich_runs("•R"), [("•", FACE_BOLD), ("R", FACE_PLAIN)])
+        self.assertEqual(_cycle_rich_runs("•CF3"), [("•", FACE_BOLD), ("CF3", FACE_FORMULA)])
+        e_runs = _cycle_rich_runs("+ 2 e-, 还原活化")
+        self.assertIn(("-", FACE_SUPERSCRIPT), e_runs)
+        br_runs = _cycle_rich_runs("+ 2 L, - 2 Br-")
+        self.assertIn(("-", FACE_SUPERSCRIPT), br_runs)
+
+        # 2. 中心标题提示词元注释自动清洗（IR 层与排版层均生效，保留合法化学式括号）
+        self.assertEqual(_clean_cycle_meta_label("Pd 催化循环（全环统一 L2）"), "Pd 催化循环")
+        self.assertEqual(_clean_cycle_meta_label("Pd(0)/Pd(II) 循环 (含 2D 底物)"), "Pd(0)/Pd(II) 循环")
+        self.assertEqual(_clean_cycle_meta_label("[Ir(ppy)2(dtbbpy)]+"), "[Ir(ppy)2(dtbbpy)]+")
+        ir_clean = CatalyticCycleIR.from_dict(
+            {
+                "title": "Pd/Cu 双循环（全图统一中文）",
+                "cycles": [
+                    {
+                        "id": "pd",
+                        "center_label": "Pd 催化循环（全环统一 L2）",
+                        "center_sublabel": "Sonogashira 偶联 (结构一致)",
+                        "nodes": ["Pd(0)L2", "Ph-Pd(II)(I)L2"],
+                    },
+                    {
+                        "id": "cu",
+                        "center_label": "Cu(I) 循环",
+                        "nodes": ["CuI", "Ph-C≡C-Cu"],
+                    },
+                ],
+            }
+        )
+        self.assertEqual(ir_clean.title, "Pd/Cu 双循环")
+        self.assertEqual(ir_clean.cycles[0].center_label, "Pd 催化循环")
+        self.assertEqual(ir_clean.cycles[0].center_sublabel, "Sonogashira 偶联")
+        self.assertEqual(_canonical_coupling_label("转金属"), "transmetallation")
+        self.assertEqual(_canonical_coupling_label("金属转移"), "transmetallation")
+        self.assertEqual(_canonical_coupling_label("Transmetallation"), "transmetallation")
+        self.assertEqual(_canonical_coupling_label("SET (e-)"), "set")
+
+        # 3. Pd/Cu 双循环：去重内侧转金属/金属转移 + 上下反向平行双箭 + 中央文字弧净空 >= 6 pt + 支路紧贴 <= 22 pt
+        pd_cu = CatalyticCycleScheme(
+            title="Pd/Cu Sonogashira 双催化循环",
+            cycles=[
+                CycleSubLoopSpec(
+                    id="pd",
+                    direction="cw",
+                    center_label="Pd 催化循环（全环统一 L2）",
+                    center_sublabel="Sonogashira 偶联",
+                    nodes=[
+                        CycleNodeSpec(_ph_unit("Pd(0)L2")),
+                        CycleNodeSpec(_ph_unit("Ph-Pd(II)(I)L2")),
+                        CycleNodeSpec(_ph_unit("Ph-Pd(II)(C≡CPh)L2")),
+                    ],
+                    edges=[
+                        CycleEdgeSpec(label="氧化加成", entering=[CycleBranchSpec("in", [_rdkit_unit("碘苯", "Ic1ccccc1")])]),
+                        CycleEdgeSpec(label="转金属"),
+                        CycleEdgeSpec(
+                            label="还原消除",
+                            leaving=[CycleBranchSpec("out", [_rdkit_unit("二苯乙炔", "c1ccc(C#Cc2ccccc2)cc1")])],
+                        ),
+                    ],
+                    off_cycle=[
+                        OffCycleBranchSpec(
+                            node_index=0,
+                            kind="resting",
+                            arrow_type="equilibrium",
+                            label="Pd(0)L4",
+                            sublabel="静息态",
+                            reagents=["- 2 L / + 2 L"],
+                        )
+                    ],
+                ),
+                CycleSubLoopSpec(
+                    id="cu",
+                    direction="cw",
+                    center_label="Cu(I) 循环",
+                    nodes=[CycleNodeSpec(_ph_unit("CuI")), CycleNodeSpec(_ph_unit("Ph-C≡C-Cu"))],
+                    edges=[
+                        CycleEdgeSpec(
+                            label="去质子化",
+                            entering=[
+                                CycleBranchSpec("in", [_rdkit_unit("苯乙炔", "C#Cc1ccccc1")]),
+                                CycleBranchSpec("in", text="Et3N"),
+                            ],
+                            leaving=[CycleBranchSpec("out", text="Et3NH+ I-")],
+                        ),
+                        CycleEdgeSpec(label="金属转移"),
+                    ],
+                ),
+            ],
+            bridges=[
+                CycleBridgeSpec(
+                    kind="transfer",
+                    coupling_mode="group_exchange",
+                    from_cycle=1,
+                    from_edge=1,
+                    to_cycle=0,
+                    to_edge=1,
+                    label="金属转移",
+                    reagents=["I- 返回 CuI"],
+                    units=[_ph_unit("Ph-C≡C-Cu")],
+                )
+            ],
+        )
+        res_pd = plan_catalytic_cycle(pd_cu, page_w=540.0, page_h=720.0, style="ACS 1996")
+        root_pd = ET.fromstring(extract_xml_header(res_pd.cdxml)[1])
+        pg_pd = root_pd.find("page")
+        self.assertEqual(pg_pd.get("WidthPages"), "1")
+        self.assertEqual(pg_pd.get("HeightPages"), "1")
+        self.assertEqual(res_pd.fit_scale, 1.0)
+        self.assertGreaterEqual(res_pd.rect.left, 36.0 - 1e-6)
+        self.assertLessEqual(res_pd.rect.right, 504.0 + 1e-6)
+
+        pd_t_items = [
+            ("".join(t.itertext()).strip(), Rect(*(float(v) for v in t.get("BoundingBox", "0 0 0 0").split()[:4])))
+            for t in root_pd.findall(".//t")
+        ]
+        pd_texts = [txt for txt, _ in pd_t_items]
+        self.assertNotIn("Pd 催化循环（全环统一 L2）", pd_texts)
+        self.assertIn("Pd 催化循环", pd_texts)
+        # 内侧重复的 转金属 / 金属转移 自动去重隐藏，仅中央桥接出现 1 次
+        self.assertEqual(pd_texts.count("转金属"), 0)
+        self.assertEqual(pd_texts.count("金属转移"), 1)
+        # 静态文本框零重叠
+        for i in range(len(pd_t_items)):
+            for j in range(i + 1, len(pd_t_items)):
+                self.assertFalse(
+                    _rects_overlap(pd_t_items[i][1], pd_t_items[j][1]),
+                    f"Pd/Cu 静态文本重叠: {pd_t_items[i][0]!r} vs {pd_t_items[j][0]!r}",
+                )
+
+        # 中央上下反向平行双箭头（1 条向左 + 1 条向右）
+        ch_mid_pd = 0.5 * (res_pd.cycle_bounds[0].right + res_pd.cycle_bounds[1].left)
+        pd_bridge_arrs = []
+        pd_branch_ends: list[tuple[float, float]] = []
+        for arr in root_pd.findall(".//arrow"):
+            tx, ty = (float(v) for v in arr.get("Tail3D", "0 0 0").split()[:2])
+            hx, hy = (float(v) for v in arr.get("Head3D", "0 0 0").split()[:2])
+            if arr.get("AngularSize"):
+                acx, acy = (float(v) for v in arr.get("Center3D", "0 0 0").split()[:2])
+                ar = math.hypot(tx - acx, ty - acy)
+                is_main = any(
+                    math.hypot(acx - lcx, acy - lcy) < 0.5 and abs(ar - lcr) < 3.0
+                    for (lcx, lcy), lcr in zip(res_pd.cycle_centers, res_pd.cycle_radii)
+                )
+                if not is_main and all(ar < lcr * 0.7 for lcr in res_pd.cycle_radii):
+                    pd_branch_ends.extend([(tx, ty), (hx, hy)])
+            elif min(tx, hx) <= ch_mid_pd <= max(tx, hx):
+                pd_bridge_arrs.append((tx, ty, hx, hy))
+        self.assertEqual(len(pd_bridge_arrs), 2, f"Pd/Cu 中央应渲染上下反向平行双箭头: {pd_bridge_arrs}")
+        self.assertTrue(any(hx < tx for tx, _, hx, _ in pd_bridge_arrs), "缺少 Cu->Pd 向左箭头")
+        self.assertTrue(any(hx > tx for tx, _, hx, _ in pd_bridge_arrs), "缺少 Pd->Cu 向右箭头")
+        self.assertGreaterEqual(abs(pd_bridge_arrs[0][1] - pd_bridge_arrs[1][1]), 12.0)
+
+        # 中央文字距左右环弧线水平净空 >= 6.0 pt
+        left_arc_r = res_pd.cycle_centers[0][0] + res_pd.cycle_radii[0]
+        right_arc_l = res_pd.cycle_centers[1][0] - res_pd.cycle_radii[1]
+        for lbl_c in ("金属转移", "I- 返回 CuI"):
+            bb_c = next(bb for txt, bb in pd_t_items if txt == lbl_c)
+            self.assertGreaterEqual(bb_c.left - left_arc_r, 6.0, f"{lbl_c} 距左环弧净空不足")
+            self.assertGreaterEqual(right_arc_l - bb_c.right, 6.0, f"{lbl_c} 距右环弧净空不足")
+
+        # 右上 苯乙炔/Et3N 与左下 二苯乙炔 距各自支路弧端点紧凑 <= 22 pt
+        et3n_bb = next(bb for txt, bb in pd_t_items if txt == "Et3N")
+        self.assertLessEqual(_rect_min_dist_to_pts(et3n_bb, pd_branch_ends), 22.0)
+        pd_frags = [Rect(*(float(v) for v in f.get("BoundingBox").split()[:4])) for f in root_pd.findall(".//fragment")]
+        diphen_frag = min(pd_frags, key=lambda r: r.left)
+        self.assertLessEqual(_rect_min_dist_to_pts(diphen_frag, pd_branch_ends), 22.0)
+        phen_frag = max(pd_frags, key=lambda r: r.right)
+        phen_lbl = next(bb for txt, bb in pd_t_items if txt == "苯乙炔")
+        self.assertLessEqual(_rect_min_dist_to_pts(phen_frag.union(phen_lbl), pd_branch_ends), 22.0)
+        rep_pd = lint_cdxml(res_pd.cdxml, scope="all")
+        self.assertEqual((rep_pd.error_count, rep_pd.warning_count), (0, 0), rep_pd.issues)
+
+        # 4. Ir/Ni 双循环：•CH3 + Ph-Ni(III)(Me)(Br)L2 + Ph-Me + 还原活化两行试剂 + Ni(0)/Ni(I)/Ni(II)/Ni(III) + 紧贴支路 <= 20 pt
+        ir_ni = CatalyticCycleScheme(
+            title="Ir/Ni 光氧化还原双催化循环",
+            cycles=[
+                CycleSubLoopSpec(
+                    id="ir",
+                    direction="ccw",
+                    center_label="光氧化还原循环",
+                    center_sublabel="[Ir(ppy)2(dtbbpy)]+",
+                    nodes=[
+                        CycleNodeSpec(_ph_unit("Ir(III)")),
+                        CycleNodeSpec(_ph_unit("*Ir(III)")),
+                        CycleNodeSpec(_ph_unit("Ir(II)")),
+                    ],
+                    edges=[
+                        CycleEdgeSpec(label="光激发", reagents=["hν"]),
+                        CycleEdgeSpec(
+                            label="还原猝灭",
+                            entering=[CycleBranchSpec("in", text="D")],
+                            leaving=[CycleBranchSpec("out", text="•CH3")],
+                        ),
+                        CycleEdgeSpec(label="SET 再生"),
+                    ],
+                ),
+                CycleSubLoopSpec(
+                    id="ni",
+                    direction="cw",
+                    center_label="Ni 催化循环",
+                    center_sublabel="Ni(0)/Ni(I)/Ni(II)/Ni(III)",
+                    nodes=[
+                        CycleNodeSpec(_ph_unit("Ni(0)L2")),
+                        CycleNodeSpec(_ph_unit("Ph-Ni(II)(Br)L2")),
+                        CycleNodeSpec(_ph_unit("Ph-Ni(III)(Me)(Br)L2")),
+                        CycleNodeSpec(_ph_unit("Ni(I)(Br)L2")),
+                    ],
+                    edges=[
+                        CycleEdgeSpec(label="OA", entering=[CycleBranchSpec("in", [_rdkit_unit("Ph-Br", "Brc1ccccc1")])]),
+                        CycleEdgeSpec(label="自由基加成", entering=[CycleBranchSpec("in", text="•CH3")]),
+                        CycleEdgeSpec(label="RE", leaving=[CycleBranchSpec("out", [_rdkit_unit("Ph-Me", "Cc1ccccc1")])]),
+                        CycleEdgeSpec(label="SET 还原", leaving=[CycleBranchSpec("out", text="- Br-")]),
+                    ],
+                    off_cycle=[
+                        OffCycleBranchSpec(
+                            node_index=0,
+                            kind="precatalyst",
+                            arrow_type="single",
+                            label="Ni(II)Br2",
+                            sublabel="预催化剂",
+                            reagents=["+ 2 e-, 还原活化", "+ 2 L, - 2 Br-"],
+                        ),
+                        OffCycleBranchSpec(
+                            node_index=3,
+                            kind="deactivation",
+                            arrow_type="single",
+                            label="Ni(I) 二聚体",
+                            sublabel="失活途径",
+                        ),
+                    ],
+                ),
+            ],
+            bridges=[
+                CycleBridgeSpec(
+                    kind="transfer",
+                    coupling_mode="electron_transfer",
+                    from_cycle=0,
+                    from_edge=2,
+                    to_cycle=1,
+                    to_edge=3,
+                    label="SET (e-)",
+                )
+            ],
+        )
+        res_ir = plan_catalytic_cycle(ir_ni, page_w=540.0, page_h=720.0, style="ACS 1996")
+        root_ir = ET.fromstring(extract_xml_header(res_ir.cdxml)[1])
+        pg_ir = root_ir.find("page")
+        self.assertEqual(pg_ir.get("WidthPages"), "1")
+        self.assertEqual(pg_ir.get("HeightPages"), "1")
+        self.assertEqual(res_ir.fit_scale, 1.0)
+        self.assertGreaterEqual(res_ir.rect.left, 36.0 - 1e-6)
+        self.assertLessEqual(res_ir.rect.right, 504.0 + 1e-6)
+
+        ir_t_items = [
+            ("".join(t.itertext()).strip(), Rect(*(float(v) for v in t.get("BoundingBox", "0 0 0 0").split()[:4])))
+            for t in root_ir.findall(".//t")
+        ]
+        for i in range(len(ir_t_items)):
+            for j in range(i + 1, len(ir_t_items)):
+                self.assertFalse(
+                    _rects_overlap(ir_t_items[i][1], ir_t_items[j][1]),
+                    f"Ir/Ni 静态文本重叠: {ir_t_items[i][0]!r} vs {ir_t_items[j][0]!r}",
+                )
+
+        # 验证 •CH3 在 CDXML 中渲染为 bold '•' + formula 'CH3'
+        ch3_ts = [t for t in root_ir.findall(".//t") if "".join(t.itertext()).strip() == "•CH3"]
+        self.assertEqual(len(ch3_ts), 2)
+        for ch3_t in ch3_ts:
+            runs_xml = [(s.text, s.get("face")) for s in ch3_t.findall("s")]
+            self.assertIn(("•", str(FACE_BOLD)), runs_xml)
+            self.assertIn(("CH3", str(FACE_FORMULA)), runs_xml)
+
+        ir_branch_ends: list[tuple[float, float]] = []
+        for arr in root_ir.findall(".//arrow"):
+            if not arr.get("AngularSize"):
+                continue
+            tx, ty = (float(v) for v in arr.get("Tail3D", "0 0 0").split()[:2])
+            hx, hy = (float(v) for v in arr.get("Head3D", "0 0 0").split()[:2])
+            acx, acy = (float(v) for v in arr.get("Center3D", "0 0 0").split()[:2])
+            ar = math.hypot(tx - acx, ty - acy)
+            is_main = any(
+                math.hypot(acx - lcx, acy - lcy) < 0.5 and abs(ar - lcr) < 3.0
+                for (lcx, lcy), lcr in zip(res_ir.cycle_centers, res_ir.cycle_radii)
+            )
+            if not is_main and all(ar < lcr * 0.7 for lcr in res_ir.cycle_radii):
+                ir_branch_ends.extend([(tx, ty), (hx, hy)])
+
+        for br_txt in ("D", "•CH3", "- Br-"):
+            for txt, bb in ir_t_items:
+                if txt == br_txt:
+                    self.assertLessEqual(_rect_min_dist_to_pts(bb, ir_branch_ends), 20.0, f"Ir/Ni {br_txt} 距弧端过远")
+        ir_frags = [Rect(*(float(v) for v in f.get("BoundingBox").split()[:4])) for f in root_ir.findall(".//fragment")]
+        ph_me_frag = max(ir_frags, key=lambda r: r.bottom)
+        self.assertLessEqual(_rect_min_dist_to_pts(ph_me_frag, ir_branch_ends), 20.0)
+        rep_ir = lint_cdxml(res_ir.cdxml, scope="all")
+        self.assertEqual((rep_ir.error_count, rep_ir.warning_count), (0, 0), rep_ir.issues)
+
 
 if __name__ == "__main__":
     unittest.main()

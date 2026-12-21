@@ -1152,7 +1152,21 @@ _CYCLE_BRIDGE_COUPLING_MAP: dict[str, str] = {
 }
 
 _ET_LABEL_HINT_RE = re.compile(r"(?:\b(?:SET|EnT|HAT)\b|电子转移|单电子|e-)", re.IGNORECASE)
-_GE_LABEL_HINT_RE = re.compile(r"(?:transmetal|金属转移|基团交换|group[\s_-]?exchange)", re.IGNORECASE)
+_GE_LABEL_HINT_RE = re.compile(r"(?:transmetal|金属转移|转金属|基团交换|group[\s_-]?exchange)", re.IGNORECASE)
+
+_CYCLE_META_NOTE_RE = re.compile(
+    r"(?:（[^）]*(?:全环统一|中文统一|英文统一|统一标注|统一配体|全图统一|含\s*2D|结构一致|保持一致|语种一致|配体守恒|质量守恒|不要重复|严禁重复)[^）]*）"
+    r"|\([^)]*(?:全环统一|中文统一|英文统一|统一标注|统一配体|全图统一|含\s*2D|结构一致|保持一致|语种一致|配体守恒|质量守恒|不要重复|严禁重复)[^)]*\))"
+)
+
+
+def clean_cycle_meta_label(text: str) -> str:
+    """剥离催化循环标题/中心标签中误抄入的括号提示词元注释，保留合法化学括号（如 Pd(0)/Pd(II)、[Ir(ppy)2(dtbbpy)]+）。"""
+    if not text:
+        return ""
+    cleaned = _CYCLE_META_NOTE_RE.sub("", text)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    return cleaned
 
 _METAL_OR_COMPLEX_RE = re.compile(
     r"(?:\b(?:Pd|Pt|Rh|Ru|Ni|Cu|Fe|Co|Ir|Au|Ag|Mn|Cr|Mo|W|Ti|Zr|Zn|B|Al|Si)\s*\(|"
@@ -1677,7 +1691,8 @@ class CycleSubLoopIR:
             val = getattr(self, attr)
             if not isinstance(val, str):
                 raise IRValidationError(f"子循环 {attr} 必须为字符串，收到 {type(val).__name__}")
-            setattr(self, attr, val.strip())
+            cleaned = clean_cycle_meta_label(val) if attr in ("center_label", "center_sublabel") else val.strip()
+            setattr(self, attr, cleaned)
         if self.start_angle_deg is not None:
             if isinstance(self.start_angle_deg, bool) or not isinstance(self.start_angle_deg, (int, float)):
                 raise IRValidationError(f"子循环 start_angle_deg 必须为数值，收到 {self.start_angle_deg!r}")
@@ -1920,7 +1935,8 @@ class CatalyticCycleIR:
             val = getattr(self, attr)
             if not isinstance(val, str):
                 raise IRValidationError(f"{attr} 必须为字符串，收到 {type(val).__name__}")
-            setattr(self, attr, val.strip())
+            cleaned = clean_cycle_meta_label(val) if attr in ("title", "center_label", "center_sublabel") else val.strip()
+            setattr(self, attr, cleaned)
         self.revision_of = str(self.revision_of or "").strip()
 
         if not isinstance(self.cycles, list):

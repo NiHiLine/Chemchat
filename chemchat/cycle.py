@@ -19,7 +19,12 @@ import re
 import xml.etree.ElementTree as ET
 
 from .cdxml import CJK_FONT_ID, FONT_ID, GREEK_FONT_ID, _fmt, _fragment, _wrap_width
-from .ir import normalize_arrow_type, normalize_bridge_coupling_mode, normalize_cycle_direction
+from .ir import (
+    clean_cycle_meta_label,
+    normalize_arrow_type,
+    normalize_bridge_coupling_mode,
+    normalize_cycle_direction,
+)
 from .model import Rect
 from .prepare import Unit
 from .reactions import _format_chem_label, _wrap_cdxml
@@ -252,6 +257,28 @@ def _normalize_cycle_text(text: str) -> str:
     return s
 
 
+def _clean_cycle_meta_label(text: str) -> str:
+    """剥离环中心标题/副标题/总标题中误抄入的括号提示词元注释，保留合法化学式括号。"""
+    return clean_cycle_meta_label(text)
+
+
+def _canonical_coupling_label(text: str) -> str:
+    """将双循环耦合步骤的中英同义名称归一为统一语义键，用于消除两环内侧与中央桥接的重复步名。"""
+    s = _normalize_cycle_text(text or "").strip().lower()
+    if not s:
+        return ""
+    compact = re.sub(r"[\s_\-()（）]+", "", s)
+    if compact in ("转金属", "金属转移", "转金属化", "金属交换", "transmetallation", "transmetalation", "tm"):
+        return "transmetallation"
+    if any(tok in compact for tok in ("转金属", "金属转移", "transmetal")):
+        return "transmetallation"
+    if compact in ("set", "电子转移", "单电子转移", "sete", "sete-", "set(e-)"):
+        return "set"
+    if re.fullmatch(r"set(?:\(?e-?\)?)?", compact) or "单电子转移" in compact or compact == "电子转移":
+        return "set"
+    return _norm_species_key(text)
+
+
 def _norm_species_key(text: str) -> str:
     s = _normalize_cycle_text(text or "")
     s = _SPECIES_KEY_DASH_RE.sub("-", s)
@@ -297,7 +324,7 @@ def _split_cycle_special_token(tok: str, base_face: int) -> list[Run] | None:
             inner_tok = inner_tok[1:-1]
         else:
             break
-    if len(inner_tok) >= 2 and inner_tok[0] in "+-" and (inner_tok[1].isupper() or inner_tok[1] in "[("):
+    if len(inner_tok) >= 2 and inner_tok[0] in "+-" and (inner_tok[1].isupper() or inner_tok[1] in "[(\u2022"):
         lead_wrap += inner_tok[0]
         inner_tok = inner_tok[1:]
 
@@ -325,29 +352,36 @@ def _split_cycle_special_token(tok: str, base_face: int) -> list[Run] | None:
         trail_star = True
         core = core[:-1]
 
-    # 若包含自由基点 •（如 R•, Ar•, Br•, CF3•, PC•-, PC•+）
+    # 若包含自由基点 •（支持后缀 R•, Ar•, Br•, CF3•, PC•-, PC•+ 与前缀 •CH3, •Me, •R, •CF3）
     if "\u2022" in core:
         idx_dot = core.index("\u2022")
         before = core[:idx_dot]
         after = core[idx_dot + 1 :]
-        if before:
+        if before or after:
             runs: list[Run] = []
             if lead_star:
                 runs.append(("*", base_face | FACE_SUPERSCRIPT))
-            sub_res = rich_runs_detailed(before, base_face=base_face, formulas=True, italics=False, formula_mode="formula")
-            if sub_res.has_formula:
-                runs.extend(sub_res.runs)
-            elif _CHEM_SUBSCRIPT_HINT_RE.search(before):
-                runs.append((before, base_face | FACE_FORMULA))
-            else:
-                runs.append((before, base_face))
+            if before:
+                sub_res = rich_runs_detailed(before, base_face=base_face, formulas=True, italics=False, formula_mode="formula")
+                if sub_res.has_formula:
+                    runs.extend(sub_res.runs)
+                elif _CHEM_SUBSCRIPT_HINT_RE.search(before):
+                    runs.append((before, base_face | FACE_FORMULA))
+                else:
+                    runs.append((before, base_face))
             runs.append(("\u2022", base_face | FACE_BOLD))
             if after:
                 norm_after = after.replace("\u2212", "-")
                 if re.fullmatch(r"\d*[+-]", norm_after):
                     runs.append((norm_after, base_face | FACE_SUPERSCRIPT))
                 else:
-                    runs.append((after, base_face))
+                    sub_after = rich_runs_detailed(after, base_face=base_face, formulas=True, italics=False, formula_mode="formula")
+                    if sub_after.has_formula:
+                        runs.extend(sub_after.runs)
+                    elif _CHEM_SUBSCRIPT_HINT_RE.search(after):
+                        runs.append((after, base_face | FACE_FORMULA))
+                    else:
+                        runs.append((after, base_face))
             if trail_star:
                 runs.append(("*", base_face | FACE_SUPERSCRIPT))
             return _rewrap(runs)
@@ -566,11 +600,11 @@ def _wrap_cycle_text(text: str, fs: float, max_w: float) -> list[str]:
                 if slash_idxs:
                     best_i = min(
                         slash_idxs,
-                        key=lambda idx: max(text_width(part[:idx], fs), text_width(part[idx:], fs)),
+                        key=lambda idx: max(text_width(part[: idx + 1], fs), text_width(part[idx + 1 :], fs)),
                     )
-                    if max(text_width(part[:best_i], fs), text_width(part[best_i:], fs)) < 0.80 * text_width(part, fs):
-                        lines.append(part[:best_i])
-                        lines.append(part[best_i:])
+                    if max(text_width(part[: best_i + 1], fs), text_width(part[best_i + 1 :], fs)) < 0.80 * text_width(part, fs):
+                        lines.append(part[: best_i + 1])
+                        lines.append(part[best_i + 1 :])
                         continue
             lines.append(part)
             continue
@@ -1207,6 +1241,13 @@ def _rects_overlap(a: Rect, b: Rect, pad: float = 0.0) -> bool:
     )
 
 
+def _point_to_rect_dist(px: float, py: float, r: Rect) -> float:
+    """计算二维点 (px, py) 到矩形 r 边缘的最短欧氏距离（点在矩形内返回 0.0）。"""
+    dx = max(r.left - px, 0.0, px - r.right)
+    dy = max(r.top - py, 0.0, py - r.bottom)
+    return math.hypot(dx, dy)
+
+
 def _rect_outside_circle(r: Rect, min_radius: float) -> bool:
     for px in (r.left, r.right):
         for py in (r.top, r.bottom):
@@ -1406,6 +1447,7 @@ class _SolvedLoop:
     all_rects: list[Rect]
     local_bounds: Rect
     warnings: list[str]
+    main_arc_pts_list: list[list[tuple[float, float]]] = field(default_factory=list)
 
 
 def _choose_dual_loop_start_angle(
@@ -1477,6 +1519,7 @@ def _solve_single_loop(
     forbidden_bridge_y_signs: set[int] | None = None,
     compact_dual: bool = False,
     tight_dual: bool = False,
+    squeeze_branches: bool = False,
     start_angle_rad: float | None = None,
     r_floor_override: float | None = None,
     coupled_edges: set[int] | None = None,
@@ -1518,8 +1561,10 @@ def _solve_single_loop(
 
     center_wrap_w = (68.0 if tight_dual else 84.0) if compact_dual else 118.0
     edge_wrap_w = (58.0 if tight_dual else 72.0) if compact_dual else 96.0
-    center_lines = _wrap_cycle_text(_normalize_cycle_text(loop.center_label), fs, center_wrap_w) if loop.center_label else []
-    center_sub_lines = _wrap_cycle_text(_normalize_cycle_text(loop.center_sublabel), cfs, center_wrap_w) if loop.center_sublabel else []
+    clean_center_lbl = _clean_cycle_meta_label(loop.center_label)
+    clean_center_sub = _clean_cycle_meta_label(loop.center_sublabel)
+    center_lines = _wrap_cycle_text(_normalize_cycle_text(clean_center_lbl), fs, center_wrap_w) if clean_center_lbl else []
+    center_sub_lines = _wrap_cycle_text(_normalize_cycle_text(clean_center_sub), cfs, center_wrap_w) if clean_center_sub else []
     center_rect: Rect | None = None
     if center_lines or center_sub_lines:
         cw = max(
@@ -1539,7 +1584,13 @@ def _solve_single_loop(
         skip_lbls = (redundant_edge_labels or {}).get(e_idx, set())
         if edge.label:
             norm_elbl = _normalize_cycle_text(edge.label)
-            if not (skip_lbls and _norm_species_key(norm_elbl) in skip_lbls):
+            if not (
+                skip_lbls
+                and (
+                    _norm_species_key(norm_elbl) in skip_lbls
+                    or _canonical_coupling_label(norm_elbl) in skip_lbls
+                )
+            ):
                 elines.extend(_wrap_cycle_text(norm_elbl, cfs, edge_wrap_w))
         for r in edge.reagents:
             if r:
@@ -1775,7 +1826,52 @@ def _solve_single_loop(
     branch_meta: list[dict] = []
     placed_branch_boxes: list[Rect] = []
     placed_edge_label_rects: list[Rect] = []
+    known_edge_label_rects: list[Rect] = [el[3] for el in edge_label_layouts if el is not None]
     branch_arc_pts_list: list[list[tuple[float, float]]] = []
+
+    def _rotate_dir(dx_v: float, dy_v: float, deg: float) -> tuple[float, float]:
+        rad = math.radians(deg)
+        ca, sa = math.cos(rad), math.sin(rad)
+        return dx_v * ca - dy_v * sa, dx_v * sa + dy_v * ca
+
+    def _branch_box_valid(
+        cand_box: Rect,
+        arc_pts: list[tuple[float, float]],
+        *,
+        is_text: bool,
+    ) -> bool:
+        if compact_dual:
+            center_min_r = radius + (5.0 if is_text else 6.0)
+            if math.hypot(cand_box.cx, cand_box.cy) <= center_min_r:
+                return False
+        else:
+            if not _rect_outside_circle(cand_box, radius + 6.0):
+                return False
+
+        main_pad = 4.5 if is_text else 5.5
+        arc_pad = 3.5 if is_text else 4.5
+        core_pad = 5.0 if is_text else 6.0
+        outer_pad = 4.5 if is_text else 5.0
+        br_pad = 4.5 if is_text else 5.5
+        el_pad = 4.5 if is_text else 5.0
+
+        if not _rect_clears_polylines(cand_box, main_arc_pts_list, pad=main_pad):
+            return False
+        if arc_pts and not _rect_clears_polylines(cand_box, [arc_pts], pad=arc_pad):
+            return False
+        if center_rect is not None and _rects_overlap(cand_box, center_rect, pad=5.0):
+            return False
+        if any(_rects_overlap(cand_box, cb, pad=core_pad) for cb in core_boxes):
+            return False
+        if any(_rects_overlap(cand_box, nr, pad=outer_pad) for nr in node_outer_rects):
+            return False
+        if any(_rects_overlap(cand_box, pb, pad=br_pad) for pb in placed_branch_boxes):
+            return False
+        if any(_rects_overlap(cand_box, er, pad=el_pad) for er in known_edge_label_rects):
+            return False
+        if any(_rects_overlap(cand_box, er, pad=el_pad) for er in placed_edge_label_rects):
+            return False
+        return True
 
     def _place_branch_species(
         br: CycleBranchSpec,
@@ -1801,137 +1897,271 @@ def _solve_single_loop(
         base_y = cby + r_b * ty_dir
         is_text_only = (not br.units) and bool(br.text)
 
-        # 同一边存在多个 entering（或 leaving）支路时，优先在首个支路盒正上方或正下方紧密堆叠（gap = 6 pt），避免无限水平外推拉宽整图
+        # 同一边存在多个 entering（或 leaving）支路时，紧贴首个支路盒上下/旁侧搜索距离弧端点最近的合法无碰撞位置
         if anchor_box is not None:
-            stack_gap = 6.0
-            dir_order = (-1.0, 1.0) if ey <= 0.0 else (1.0, -1.0)
+            stack_gap = 5.0
             if is_text_only:
                 disp_text = _normalize_cycle_text(br.text)
+                tw = max(8.0, text_width(disp_text, cfs))
                 th = cfs + 2.5
             else:
                 bw_s, bh_s = _branch_species_size(br, fs, cfs)
-            for dir_y in dir_order:
-                for step_k in range(6):
-                    extra_y = step_k * 6.0
-                    cand_just = "Center"
-                    cand_ax = anchor_box.cx
-                    if is_text_only:
-                        if dir_y < 0.0:
-                            cand_ay = anchor_box.top - stack_gap - extra_y - 2.0
+                tw, th = bw_s, bh_s
+
+            best_stack: tuple[float, float, str, Rect] | None = None
+            best_stack_score = float("inf")
+            for step_k in range(6):
+                extra = step_k * 3.5
+                stack_cands: list[tuple[float, float, str, Rect]] = []
+                # 上方与下方（居中 + 靠弧端侧对齐）
+                x_anchors = [anchor_box.cx]
+                if anchor_box.width > tw + 6.0:
+                    x_anchors.extend([anchor_box.left + 0.5 * tw, anchor_box.right - 0.5 * tw])
+                for cand_ax in x_anchors:
+                    for dir_y in (-1.0, 1.0):
+                        if is_text_only:
+                            cand_ay = (
+                                (anchor_box.top - stack_gap - extra - 2.0)
+                                if dir_y < 0.0
+                                else (anchor_box.bottom + stack_gap + extra + th - 2.0)
+                            )
+                            cand_box = _text_rect(cand_ax, cand_ay, disp_text, cfs, "Center")
                         else:
-                            cand_ay = anchor_box.bottom + stack_gap + extra_y + th - 2.0
-                        cand_box = _text_rect(cand_ax, cand_ay, disp_text, cfs, cand_just)
-                    else:
-                        if dir_y < 0.0:
-                            cand_ay = anchor_box.top - stack_gap - extra_y - 0.5 * bh_s
+                            cand_ay = (
+                                (anchor_box.top - stack_gap - extra - 0.5 * bh_s)
+                                if dir_y < 0.0
+                                else (anchor_box.bottom + stack_gap + extra + 0.5 * bh_s)
+                            )
+                            cand_box = Rect(
+                                cand_ax - bw_s / 2.0,
+                                cand_ay - bh_s / 2.0,
+                                cand_ax + bw_s / 2.0,
+                                cand_ay + bh_s / 2.0,
+                            )
+                        stack_cands.append((cand_ax, cand_ay, "Center", cand_box))
+                # 紧贴左右旁侧（特别适合在 2D 支路分子旁紧贴弧端放置短文本如 Et3N）
+                y_anchors = [anchor_box.cy]
+                if anchor_box.height > th + 6.0:
+                    y_anchors.extend([anchor_box.top + 0.5 * th, anchor_box.bottom - 0.5 * th])
+                for cand_cy in y_anchors:
+                    for dir_x in (-1.0, 1.0):
+                        if is_text_only:
+                            cand_just = "Right" if dir_x < 0.0 else "Left"
+                            cand_ax = (
+                                (anchor_box.left - stack_gap - extra)
+                                if dir_x < 0.0
+                                else (anchor_box.right + stack_gap + extra)
+                            )
+                            cand_ay = cand_cy + 0.5 * th - 2.0
+                            cand_box = _text_rect(cand_ax, cand_ay, disp_text, cfs, cand_just)
                         else:
-                            cand_ay = anchor_box.bottom + stack_gap + extra_y + 0.5 * bh_s
-                        cand_box = Rect(
-                            cand_ax - bw_s / 2.0,
-                            cand_ay - bh_s / 2.0,
-                            cand_ax + bw_s / 2.0,
-                            cand_ay + bh_s / 2.0,
-                        )
-                    if (
-                        _rect_outside_circle(cand_box, radius + 10.0)
-                        and _rect_clears_points(cand_box, arc_pts, pad=5.0)
-                        and not any(_rects_overlap(cand_box, cb, pad=8.0) for cb in core_boxes)
-                        and not any(_rects_overlap(cand_box, nr, pad=8.0) for nr in node_outer_rects)
-                        and not any(_rects_overlap(cand_box, pb, pad=5.0) for pb in placed_branch_boxes)
-                    ):
-                        placed_branch_boxes.append(cand_box)
-                        all_rects.append(cand_box)
-                        return cand_ax, cand_ay, cand_just, cand_box
+                            cand_just = "Center"
+                            cand_ax = (
+                                (anchor_box.left - stack_gap - extra - 0.5 * bw_s)
+                                if dir_x < 0.0
+                                else (anchor_box.right + stack_gap + extra + 0.5 * bw_s)
+                            )
+                            cand_ay = cand_cy
+                            cand_box = Rect(
+                                cand_ax - bw_s / 2.0,
+                                cand_ay - bh_s / 2.0,
+                                cand_ax + bw_s / 2.0,
+                                cand_ay + bh_s / 2.0,
+                            )
+                        stack_cands.append((cand_ax, cand_ay, cand_just, cand_box))
+
+                for c_ax, c_ay, c_just, c_box in stack_cands:
+                    if not _branch_box_valid(c_box, arc_pts, is_text=is_text_only):
+                        continue
+                    end_gap = _point_to_rect_dist(base_x, base_y, c_box)
+                    corr_pen = 0.0
+                    if compact_dual and forbidden_x_dir != 0.0:
+                        inward = (c_box.right if forbidden_x_dir > 0 else -c_box.left) - radius
+                        if inward > 0.0:
+                            corr_pen = 0.45 * inward
+                    width_pen = (
+                        0.08 * max(0.0, max(abs(c_box.left), abs(c_box.right)) - (radius + 68.0))
+                        if compact_dual
+                        else 0.0
+                    )
+                    sc = end_gap + corr_pen + width_pen + 0.1 * extra
+                    if sc < best_stack_score:
+                        best_stack_score = sc
+                        best_stack = (c_ax, c_ay, c_just, c_box)
+                if best_stack is not None and best_stack_score <= 14.0:
+                    break
+
+            if best_stack is not None and _point_to_rect_dist(base_x, base_y, best_stack[3]) <= 18.0:
+                c_ax, c_ay, c_just, c_box = best_stack
+                placed_branch_boxes.append(c_box)
+                all_rects.append(c_box)
+                return c_ax, c_ay, c_just, c_box
+            # 若堆叠位置离弧端仍 > 18 pt，继续搜索弧端邻域候选并择优（保留 best_stack 作备选）
+        else:
+            best_stack = None
 
         if is_text_only:
             disp_text = _normalize_cycle_text(br.text)
-            if ex > 0.25:
-                just = "Left"
-            elif ex < -0.25:
-                just = "Right"
-            else:
-                just = "Center"
-            dist = (5.0 if compact_dual else 10.0)
-            y_off = cfs * 0.35 if just != "Center" else (0.0 if ey < 0 else cfs)
-            ax = base_x + ex * dist
-            ay = base_y + ey * dist + y_off
-            box = _text_rect(ax, ay, disp_text, cfs, just)
-            step_pad = 5.5 if compact_dual else 8.0
-            ring_pad = 7.0 if compact_dual else 12.0
-            arc_pad = 4.5 if compact_dual else 6.0
-            step_d = 4.0 if compact_dual else 6.0
-            for _ in range(28):
-                outside_ring = _rect_outside_circle(box, radius + ring_pad)
-                clears_arc = _rect_clears_points(box, arc_pts, pad=arc_pad) and _rect_clears_polylines(box, main_arc_pts_list, pad=arc_pad)
-                hits_node = any(_rects_overlap(box, cb, pad=step_pad) for cb in core_boxes)
-                hits_outer = any(_rects_overlap(box, nr, pad=step_pad) for nr in node_outer_rects)
-                hits_other = any(_rects_overlap(box, pb, pad=step_pad) for pb in placed_branch_boxes)
-                if outside_ring and clears_arc and not hits_node and not hits_outer and not hits_other:
-                    break
-                if hits_outer:
-                    ax += ux * (step_d + 1.5)
-                    ay += uy * (step_d + 1.5)
+            tw = max(8.0, text_width(disp_text, cfs))
+            th = cfs + 2.5
+            init_gap = 4.5 if tight_dual else (5.0 if compact_dual else 5.5)
+            step_d = 3.5
+            cand_dirs: list[tuple[float, float]] = [
+                (ex, ey),
+                (tan_x, tan_y),
+                (ux, uy),
+                _rotate_dir(ex, ey, 20.0),
+                _rotate_dir(ex, ey, -20.0),
+                _rotate_dir(ex, ey, 40.0),
+                _rotate_dir(ex, ey, -40.0),
+            ]
+            best_txt: tuple[float, float, str, Rect] | None = None
+            best_txt_score = float("inf")
+            for dx_c, dy_c in cand_dirs:
+                dlen = math.hypot(dx_c, dy_c)
+                if dlen < 1e-6:
+                    continue
+                dx_c, dy_c = dx_c / dlen, dy_c / dlen
+                if dx_c > 0.25:
+                    c_just = "Left"
+                elif dx_c < -0.25:
+                    c_just = "Right"
                 else:
-                    ax += ex * step_d
-                    ay += ey * step_d
-                box = _text_rect(ax, ay, disp_text, cfs, just)
+                    c_just = "Center"
+                y_off = cfs * 0.35 if c_just != "Center" else (0.0 if dy_c < 0 else cfs)
+                for step_k in range(16):
+                    dist_k = init_gap + step_k * step_d
+                    cx_c = base_x + dx_c * dist_k
+                    cy_c = base_y + dy_c * dist_k + y_off
+                    b_c = _text_rect(cx_c, cy_c, disp_text, cfs, c_just)
+                    if _branch_box_valid(b_c, arc_pts, is_text=True):
+                        end_gap = _point_to_rect_dist(base_x, base_y, b_c)
+                        dir_pen = 0.6 * (1.0 - (dx_c * ex + dy_c * ey))
+                        corr_pen = 0.0
+                        if compact_dual and forbidden_x_dir != 0.0:
+                            inward = (b_c.right if forbidden_x_dir > 0 else -b_c.left) - radius
+                            if inward > 0.0:
+                                corr_pen = 0.40 * inward
+                        sc = end_gap + dir_pen + corr_pen
+                        if sc < best_txt_score:
+                            best_txt_score = sc
+                            best_txt = (cx_c, cy_c, c_just, b_c)
+                        break
+
+            if best_txt is None:
+                if best_stack is not None:
+                    ax, ay, just, box = best_stack
+                else:
+                    # 极端拥挤兜底：沿主方向逐步外推直至安全无碰撞
+                    c_just = "Left" if ex > 0.25 else ("Right" if ex < -0.25 else "Center")
+                    y_off = cfs * 0.35 if c_just != "Center" else (0.0 if ey < 0 else cfs)
+                    ax = base_x + ex * init_gap
+                    ay = base_y + ey * init_gap + y_off
+                    box = _text_rect(ax, ay, disp_text, cfs, c_just)
+                    for _ in range(28):
+                        if _branch_box_valid(box, arc_pts, is_text=True):
+                            break
+                        ax += (ux if any(_rects_overlap(box, nr, pad=4.5) for nr in node_outer_rects) else ex) * step_d
+                        ay += (uy if any(_rects_overlap(box, nr, pad=4.5) for nr in node_outer_rects) else ey) * step_d
+                        box = _text_rect(ax, ay, disp_text, cfs, c_just)
+                    just = c_just
+            else:
+                if best_stack is not None and _point_to_rect_dist(base_x, base_y, best_stack[3]) < _point_to_rect_dist(base_x, base_y, best_txt[3]):
+                    ax, ay, just, box = best_stack
+                else:
+                    ax, ay, just, box = best_txt
         else:
             just = "Center"
             bw, bh = _branch_species_size(br, fs, cfs)
-            ring_pad = 6.0 if compact_dual else 12.0
-            arc_pad = 4.5 if compact_dual else 6.0
-            obs_pad = 5.5 if compact_dual else 8.0
-            step_d = 4.0 if compact_dual else 6.0
-            init_gap = 5.5 if compact_dual else 9.0
+            init_gap = 5.5 if tight_dual else 7.0
+            step_d = 3.5
 
-            # 紧凑模式下对 2D 支路分子测试原方向及偏垂直方向，紧贴弧端点且避免宽分子过度水平外推
-            cand_dirs: list[tuple[float, float]] = [(ex, ey)]
+            cand_dirs_2d: list[tuple[float, float]] = [
+                (ex, ey),
+                (tan_x, tan_y),
+                (ux, uy),
+                _rotate_dir(ex, ey, 25.0),
+                _rotate_dir(ex, ey, -25.0),
+                _rotate_dir(ex, ey, 45.0),
+                _rotate_dir(ex, ey, -45.0),
+            ]
             if compact_dual:
                 y_pref = math.copysign(1.0, ey if abs(ey) > 0.12 else (uy if abs(uy) > 0.12 else 1.0))
                 x_pref = math.copysign(1.0, ex if abs(ex) > 0.12 else (ux if abs(ux) > 0.12 else 1.0))
-                for vx, vy in (
-                    (0.55 * ex, 0.85 * y_pref),
-                    (0.25 * x_pref, y_pref),
-                    (0.0, y_pref),
-                    (0.85 * ux, 0.55 * uy),
-                ):
+                extra_vecs = [(0.0, y_pref), (0.35 * x_pref, y_pref), (0.65 * x_pref, 0.75 * y_pref)]
+                if tight_dual:
+                    extra_vecs.extend([(-0.25 * x_pref, y_pref), (-0.50 * x_pref, y_pref)])
+                for vx, vy in extra_vecs:
                     vlen = math.hypot(vx, vy)
                     if vlen > 1e-6:
-                        cand_dirs.append((vx / vlen, vy / vlen))
+                        cand_dirs_2d.append((vx / vlen, vy / vlen))
 
-            best_2d = None
+            best_2d: tuple[float, float, Rect] | None = None
             best_2d_score = float("inf")
-            for dx_c, dy_c in cand_dirs:
-                dist0 = _ray_box_half_dist(bw, bh, dx_c, dy_c) + init_gap
-                cx_c = base_x + dx_c * dist0
-                cy_c = base_y + dy_c * dist0
+
+            def _eval_2d_cand(cx_c: float, cy_c: float, dx_ref: float, dy_ref: float) -> bool:
+                nonlocal best_2d, best_2d_score
                 b_c = Rect(cx_c - bw / 2.0, cy_c - bh / 2.0, cx_c + bw / 2.0, cy_c + bh / 2.0)
-                ok = False
-                for _ in range(28):
-                    outside_ring = _rect_outside_circle(b_c, radius + ring_pad)
-                    clears_arc = _rect_clears_points(b_c, arc_pts, pad=arc_pad) and _rect_clears_polylines(b_c, main_arc_pts_list, pad=arc_pad)
-                    hits_node = any(_rects_overlap(b_c, cb, pad=obs_pad) for cb in core_boxes)
-                    hits_outer = any(_rects_overlap(b_c, nr, pad=obs_pad) for nr in node_outer_rects)
-                    hits_other = any(_rects_overlap(b_c, pb, pad=obs_pad) for pb in placed_branch_boxes)
-                    if outside_ring and clears_arc and not hits_node and not hits_outer and not hits_other:
-                        ok = True
-                        break
-                    if hits_outer:
-                        cx_c += ux * (step_d + 1.5)
-                        cy_c += uy * (step_d + 1.5)
-                    else:
-                        cx_c += dx_c * step_d
-                        cy_c += dy_c * step_d
-                    b_c = Rect(cx_c - bw / 2.0, cy_c - bh / 2.0, cx_c + bw / 2.0, cy_c + bh / 2.0)
-                # 评分：零碰撞优先，紧凑模式下偏好更小水平外延且贴近弧端
-                horiz_ext = max(abs(b_c.left), abs(b_c.right))
-                dist_end = math.hypot(cx_c - base_x, cy_c - base_y)
-                score = (0.0 if ok else 10000.0) + (1.35 * horiz_ext + 0.45 * dist_end if compact_dual else dist_end)
-                if score < best_2d_score:
-                    best_2d_score = score
+                if not _branch_box_valid(b_c, arc_pts, is_text=False):
+                    return False
+                end_gap = _point_to_rect_dist(base_x, base_y, b_c)
+                corr_pen = 0.0
+                if compact_dual and forbidden_x_dir != 0.0:
+                    inward = (b_c.right if forbidden_x_dir > 0 else -b_c.left) - radius
+                    if inward > 0.0:
+                        corr_pen = (2.10 if squeeze_branches else (1.85 if tight_dual else 0.55)) * inward
+                width_pen = (
+                    (2.00 if squeeze_branches else 1.60) * max(0.0, max(abs(b_c.left), abs(b_c.right)) - (radius + (12.0 if squeeze_branches else 24.0)))
+                    if tight_dual
+                    else (
+                        0.12 * max(0.0, max(abs(b_c.left), abs(b_c.right)) - (radius + 72.0))
+                        if compact_dual
+                        else 0.0
+                    )
+                )
+                far_pen = 0.0 if squeeze_branches else (3.5 * max(0.0, end_gap - 18.0) if tight_dual else 0.0)
+                dir_pen = 0.4 * (1.0 - (dx_ref * ex + dy_ref * ey))
+                sc = end_gap + far_pen + corr_pen + width_pen + dir_pen
+                if sc < best_2d_score:
+                    best_2d_score = sc
                     best_2d = (cx_c, cy_c, b_c)
-            assert best_2d is not None
-            ax, ay, box = best_2d
+                return True
+
+            for max_steps in (11, 24):
+                for dx_c, dy_c in cand_dirs_2d:
+                    dlen = math.hypot(dx_c, dy_c)
+                    if dlen < 1e-6:
+                        continue
+                    dx_c, dy_c = dx_c / dlen, dy_c / dlen
+                    d_min = _ray_box_half_dist(bw, bh, dx_c, dy_c) + init_gap
+                    for step_k in range(max_steps):
+                        dist_k = d_min + step_k * step_d
+                        if _eval_2d_cand(base_x + dx_c * dist_k, base_y + dy_c * dist_k, dx_c, dy_c):
+                            break
+                if best_2d is not None:
+                    break
+
+            # 紧凑单页模式下补充“沿弧端上下紧贴 + 向环心微缩”候选，避免宽 2D 分子过度横向外探同时紧贴弧端
+            if tight_dual:
+                y_pref_t = math.copysign(1.0, ey if abs(ey) > 0.12 else (uy if abs(uy) > 0.12 else 1.0))
+                outward_sign = 1.0 if base_x > 0 else (-1.0 if base_x < 0 else (1.0 if ex >= 0 else -1.0))
+                vy_steps = (0.0, 5.0, 10.0, 15.0, 22.0, 30.0, 38.0, 48.0) if squeeze_branches else (0.0, 5.0, 10.0, 15.0, 22.0)
+                frac_steps = (0.55, 0.42, 0.30, 0.18, 0.06, -0.06, -0.18, -0.32, -0.45) if squeeze_branches else (0.55, 0.42, 0.30, 0.18, 0.06, -0.06, -0.18)
+                for vy_extra in vy_steps:
+                    cy_t = base_y + y_pref_t * (0.5 * bh + init_gap + vy_extra)
+                    for frac in frac_steps:
+                        cx_t = base_x + outward_sign * frac * bw
+                        vx_t, vy_t = cx_t - base_x, cy_t - base_y
+                        vl_t = math.hypot(vx_t, vy_t) or 1.0
+                        _eval_2d_cand(cx_t, cy_t, vx_t / vl_t, vy_t / vl_t)
+
+            if best_2d is None:
+                d_min = _ray_box_half_dist(bw, bh, ex, ey) + init_gap + 24.0
+                ax = base_x + ex * d_min
+                ay = base_y + ey * d_min
+                box = Rect(ax - bw / 2.0, ay - bh / 2.0, ax + bw / 2.0, ay + bh / 2.0)
+            else:
+                ax, ay, box = best_2d
 
         placed_branch_boxes.append(box)
         all_rects.append(box)
@@ -2328,6 +2558,7 @@ def _solve_single_loop(
         all_rects=all_rects,
         local_bounds=local_bounds,
         warnings=warnings,
+        main_arc_pts_list=main_arc_pts_list,
     )
 
 
@@ -2678,7 +2909,11 @@ def _plan_dual_bridges(
 
     node_keys = loop_node_keys or set()
     channel_cx = 0.5 * (channel_left + channel_right)
+    left_arc_r = offsets[0][0] + solved_loops[0].radius
+    right_arc_l = offsets[1][0] - solved_loops[1].radius
+    arc_corridor_cx = 0.5 * (left_arc_r + right_arc_l)
     loop_obstacles: list[Rect] = []
+    loop_main_arcs: list[list[tuple[float, float]]] = []
     for sl, (lox, loy) in zip(solved_loops, offsets):
         for cb in sl.core_boxes:
             loop_obstacles.append(cb.moved(lox, loy))
@@ -2686,6 +2921,8 @@ def _plan_dual_bridges(
             loop_obstacles.append(nr.moved(lox, loy))
         for oc in sl.off_cycle_boxes:
             loop_obstacles.append(oc.moved(lox, loy))
+        for mpts in sl.main_arc_pts_list:
+            loop_main_arcs.append([(px + lox, py + loy) for px, py in mpts])
 
     plans: list[dict] = []
 
@@ -2760,8 +2997,14 @@ def _plan_dual_bridges(
                 mid_x = 0.5 * (sx + ex)
                 sx, ex = min(channel_right + 4.0, mid_x + 14.0), max(channel_left - 4.0, mid_x - 14.0)
 
-        lbl_lines = _wrap_cycle_text(eff_label, cfs, max(78.0, channel_right - channel_left - 8.0)) if eff_label else []
+        bridge_wrap_max = (
+            max(48.0, min(72.0, (right_arc_l - left_arc_r) - 18.0))
+            if cmode == "group_exchange"
+            else max(78.0, channel_right - channel_left - 8.0)
+        )
+        lbl_lines = _wrap_cycle_text(_clean_cycle_meta_label(eff_label), cfs, bridge_wrap_max) if eff_label else []
         reag_lines = [_normalize_cycle_text(r) for r in br.reagents if r]
+        is_antiparallel = (not has_center_box) and (cmode == "group_exchange") and bool(reag_lines)
         sp_w = sp_h = 0.0
         if eff_units:
             sp_w, sp_h, _ = _units_row_size(eff_units, fs, cfs)
@@ -2774,6 +3017,7 @@ def _plan_dual_bridges(
                 "spec": br,
                 "eff_units": eff_units,
                 "has_center_box": has_center_box,
+                "is_antiparallel": is_antiparallel,
                 "coupling_mode": cmode,
                 "sx": sx,
                 "sy": sy,
@@ -2904,6 +3148,115 @@ def _plan_dual_bridges(
                 p["below_pos"] = (cx, by, below_lines)
                 p["below_rect"] = brect
                 boxes.append(brect)
+        elif p.get("is_antiparallel"):
+            # 双电子基团交换/金属转移双向返回物种：生成上下反向平行箭头（上箭 from_cycle -> to_cycle，下箭 to_cycle -> from_cycle）
+            oy0 = offsets[0][1]
+            oy1 = offsets[1][1]
+            r0 = solved_loops[0].radius
+            r1 = solved_loops[1].radius
+            ox0 = offsets[0][0]
+            ox1 = offsets[1][0]
+            y_lim = 0.55 * min(r0, r1)
+            mid_y = max(oy0 - y_lim, min(oy0 + y_lim, 0.5 * (sy + ey)))
+            y_top = mid_y - 7.0
+            y_bot = mid_y + 7.0
+            p["mid_y"] = mid_y
+
+            def _flank_x_pair(yk: float) -> tuple[float, float]:
+                l_arc = ox0 + math.sqrt(max(0.0, r0 * r0 - (yk - oy0) ** 2))
+                r_arc = ox1 - math.sqrt(max(0.0, r1 * r1 - (yk - oy1) ** 2))
+                lx_k = _push_past_band_obstacles(
+                    l_arc + 9.0,
+                    yk,
+                    1.0,
+                    solved_loops[0],
+                    ox0,
+                    oy0,
+                    cfs=cfs,
+                    skip_edge_idx=(br.from_edge if br.from_cycle == 0 else br.to_edge),
+                    band_y_min=yk - 5.0,
+                    band_y_max=yk + 5.0,
+                )
+                rx_k = _push_past_band_obstacles(
+                    r_arc - 9.0,
+                    yk,
+                    -1.0,
+                    solved_loops[1],
+                    ox1,
+                    oy1,
+                    cfs=cfs,
+                    skip_edge_idx=(br.from_edge if br.from_cycle == 1 else br.to_edge),
+                    band_y_min=yk - 5.0,
+                    band_y_max=yk + 5.0,
+                )
+                return lx_k, rx_k
+
+            lx_top, rx_top = _flank_x_pair(y_top)
+            lx_bot, rx_bot = _flank_x_pair(y_bot)
+            lx = max(lx_top, lx_bot)
+            rx = min(rx_top, rx_bot)
+            if rx - lx < 28.0:
+                mid_x = arc_corridor_cx
+                half_s = max(14.0, 0.5 * (right_arc_l - left_arc_r) - 9.0)
+                lx = mid_x - half_s
+                rx = mid_x + half_s
+
+            if br.from_cycle == 1:
+                # Cu(右) -> Pd(左) 在上（←）；Pd(左) -> Cu(右) 在下（→）
+                p["segments"] = [
+                    (rx, y_top, lx, y_top),
+                    (lx, y_bot, rx, y_bot),
+                ]
+            else:
+                # 左 -> 右 在上（→）；右 -> 左 在下（←）
+                p["segments"] = [
+                    (lx, y_top, rx, y_top),
+                    (rx, y_bot, lx, y_bot),
+                ]
+
+            for x0, y0, x1, y1 in p["segments"]:
+                boxes.append(Rect(min(x0, x1) - 4.0, min(y0, y1) - 4.0, max(x0, x1) + 4.0, max(y0, y1) + 4.0))
+                arrow_polylines.append(_seg_sample_points(x0, y0, x1, y1, steps=24))
+
+            max_tw = max((text_width(ln, cfs) for ln in lbl_lines + reag_lines), default=0.0)
+            tx_cx = 0.5 * (lx + rx)
+            if right_arc_l - left_arc_r >= max_tw + 16.0:
+                tx_cx = max(left_arc_r + 0.5 * max_tw + 8.0, min(right_arc_l - 0.5 * max_tw - 8.0, tx_cx))
+            else:
+                tx_cx = arc_corridor_cx
+
+            lh = len(lbl_lines) * line_h
+            rh = len(reag_lines) * line_h
+            if lbl_lines:
+                ly = y_top - 8.5 - 0.5 * lh
+                lrect = _multiline_rect(tx_cx, ly, lbl_lines, cfs, "Center")
+                for _ in range(10):
+                    if (
+                        _rect_clears_polylines(lrect, arrow_polylines, pad=6.0)
+                        and _rect_clears_polylines(lrect, loop_main_arcs, pad=8.0)
+                        and not any(_rects_overlap(lrect, ob, pad=4.0) for ob in loop_obstacles)
+                    ):
+                        break
+                    ly -= 4.0
+                    lrect = _multiline_rect(tx_cx, ly, lbl_lines, cfs, "Center")
+                p["above_pos"] = (tx_cx, ly, lbl_lines)
+                p["above_rect"] = lrect
+                boxes.append(lrect)
+            if reag_lines:
+                ry = y_bot + 8.5 + 0.5 * rh
+                rrect = _multiline_rect(tx_cx, ry, reag_lines, cfs, "Center")
+                for _ in range(10):
+                    if (
+                        _rect_clears_polylines(rrect, arrow_polylines, pad=6.0)
+                        and _rect_clears_polylines(rrect, loop_main_arcs, pad=8.0)
+                        and not any(_rects_overlap(rrect, ob, pad=4.0) for ob in loop_obstacles)
+                    ):
+                        break
+                    ry += 4.0
+                    rrect = _multiline_rect(tx_cx, ry, reag_lines, cfs, "Center")
+                p["below_pos"] = (tx_cx, ry, reag_lines)
+                p["below_rect"] = rrect
+                boxes.append(rrect)
         else:
             p["segments"] = [(sx, sy, ex, ey)]
             bow = p["bow"]
@@ -2918,7 +3271,7 @@ def _plan_dual_bridges(
             p["mid_y"] = arc_my
 
             max_tw = max((text_width(ln, cfs) for ln in lbl_lines + reag_lines), default=0.0)
-            # 优先将纯箭头桥接文本居中于真实箭杆中点 mx，仅在空间不足或受阻时回退通道中线
+            # 优先将纯箭头桥接文本居中于真实箭杆中点 mx，同时保证距左右两环主弧留出清晰净空
             span_l = min(sx, ex)
             span_r = max(sx, ex)
             if span_r - span_l > max_tw + 14.0:
@@ -2926,7 +3279,9 @@ def _plan_dual_bridges(
             elif channel_right - channel_left > max_tw + 12.0:
                 tx_cx = max(channel_left + 0.5 * max_tw + 6.0, min(channel_right - 0.5 * max_tw - 6.0, mx))
             else:
-                tx_cx = cx
+                tx_cx = arc_corridor_cx
+            if right_arc_l - left_arc_r >= max_tw + 16.0:
+                tx_cx = max(left_arc_r + 0.5 * max_tw + 8.0, min(right_arc_l - 0.5 * max_tw - 8.0, tx_cx))
 
             band_ys = [pt[1] for pt in arc_pts if abs(pt[0] - tx_cx) <= 0.5 * max_tw + 8.0]
             base_top = min(band_ys) if band_ys else arc_my
@@ -2936,6 +3291,7 @@ def _plan_dual_bridges(
             rh = len(reag_lines) * line_h
             text_side = p["text_side"]
             stack_gap = 3.0
+            arc_clear_pad = 8.0 if p["coupling_mode"] == "group_exchange" else 6.0
 
             if text_side == "above":
                 ly = ry = 0.0
@@ -2954,6 +3310,7 @@ def _plan_dual_bridges(
                     for tr in (lrect, rrect):
                         if tr is not None and (
                             not _rect_clears_polylines(tr, arrow_polylines, pad=6.5)
+                            or not _rect_clears_polylines(tr, loop_main_arcs, pad=arc_clear_pad)
                             or any(_rects_overlap(tr, ob, pad=4.0) for ob in loop_obstacles)
                         ):
                             bad = True
@@ -2991,6 +3348,7 @@ def _plan_dual_bridges(
                     for tr in (lrect, rrect):
                         if tr is not None and (
                             not _rect_clears_polylines(tr, arrow_polylines, pad=6.5)
+                            or not _rect_clears_polylines(tr, loop_main_arcs, pad=arc_clear_pad)
                             or any(_rects_overlap(tr, ob, pad=4.0) for ob in loop_obstacles)
                         ):
                             bad = True
@@ -3016,8 +3374,10 @@ def _plan_dual_bridges(
                     ly = base_top - 8.5 - 0.5 * lh
                     lrect = _multiline_rect(tx_cx, ly, lbl_lines, cfs, "Center")
                     for _ in range(8):
-                        if _rect_clears_polylines(lrect, arrow_polylines, pad=6.5) and not any(
-                            _rects_overlap(lrect, ob, pad=4.0) for ob in loop_obstacles
+                        if (
+                            _rect_clears_polylines(lrect, arrow_polylines, pad=6.5)
+                            and _rect_clears_polylines(lrect, loop_main_arcs, pad=arc_clear_pad)
+                            and not any(_rects_overlap(lrect, ob, pad=4.0) for ob in loop_obstacles)
                         ):
                             break
                         ly -= 4.5
@@ -3029,8 +3389,10 @@ def _plan_dual_bridges(
                     ry = base_bot + 8.5 + 0.5 * rh
                     rrect = _multiline_rect(tx_cx, ry, reag_lines, cfs, "Center")
                     for _ in range(8):
-                        if _rect_clears_polylines(rrect, arrow_polylines, pad=6.5) and not any(
-                            _rects_overlap(rrect, ob, pad=4.0) for ob in loop_obstacles
+                        if (
+                            _rect_clears_polylines(rrect, arrow_polylines, pad=6.5)
+                            and _rect_clears_polylines(rrect, loop_main_arcs, pad=arc_clear_pad)
+                            and not any(_rects_overlap(rrect, ob, pad=4.0) for ob in loop_obstacles)
                         ):
                             break
                         ry += 4.5
@@ -3130,6 +3492,9 @@ def _emit_dual_bridges(
                 start_y = sp_box.cy - 0.5 * (len(p["lbl_lines"]) - 1) * line_h + fs * 0.35
                 for li, ln in enumerate(p["lbl_lines"]):
                     parts.append(_cycle_text_el(next(ids), sp_box.cx, start_y + li * line_h, ln, fs, ids, bold=False))
+        elif p.get("is_antiparallel"):
+            for x0, y0, x1, y1 in p["segments"]:
+                parts.extend(_straight_arrow_el(x0 + dx, y0 + dy, x1 + dx, y1 + dy, "single", ids))
         else:
             x0, y0, x1, y1 = p["segments"][0]
             arr_xml, _, _ = _bowed_bridge_arrow_el(x0 + dx, y0 + dy, x1 + dx, y1 + dy, p["bow"], arrow_t, ids)
@@ -3330,8 +3695,9 @@ def plan_catalytic_cycle(
                     if k:
                         loop_node_keys.add(k)
         for br in scheme.bridges:
-            _, _, eff_lbl, _ = _bridge_effective_spec(br, loop_node_keys)
+            _, _, eff_lbl, cmode = _bridge_effective_spec(br, loop_node_keys)
             bk = _norm_species_key(eff_lbl)
+            ck = _canonical_coupling_label(eff_lbl)
             for cyc_idx, edge_idx, node_idx in (
                 (br.from_cycle, br.from_edge, br.from_node),
                 (br.to_cycle, br.to_edge, br.to_node),
@@ -3346,6 +3712,10 @@ def plan_catalytic_cycle(
                     coupled_edges_by_loop[cyc_idx].add(edge_idx)
                     if bk:
                         redundant_labels_by_loop[cyc_idx].setdefault(edge_idx, set()).add(bk)
+                    if ck:
+                        redundant_labels_by_loop[cyc_idx].setdefault(edge_idx, set()).add(ck)
+                    if cmode == "group_exchange":
+                        redundant_labels_by_loop[cyc_idx].setdefault(edge_idx, set()).add("transmetallation")
                     mid_ang = start_angs[cyc_idx] + s_dir_l * step_l * (edge_idx + 0.5)
                     sy_val = math.sin(mid_ang)
                     if sy_val < -0.15:
@@ -3359,8 +3729,17 @@ def plan_catalytic_cycle(
                         forbidden_bridge_y_signs_by_loop[cyc_idx].add(-1)
                     elif sy_val > 0.15:
                         forbidden_bridge_y_signs_by_loop[cyc_idx].add(1)
+                # 金属转移/基团交换桥接：无论是否显式填 edge_idx，两环面向中央通道的内侧耦合边同义步名（转金属/金属转移/Transmetallation）一律自动去重隐藏
+                if cmode == "group_exchange" and n_l > 0:
+                    facing_l = 1.0 if cyc_idx == 0 else -1.0
+                    for e_i in range(n_l):
+                        m_ang = start_angs[cyc_idx] + s_dir_l * step_l * (e_i + 0.5)
+                        if math.cos(m_ang) * facing_l > 0.20:
+                            redundant_labels_by_loop[cyc_idx].setdefault(e_i, set()).add("transmetallation")
+                            if ck:
+                                redundant_labels_by_loop[cyc_idx].setdefault(e_i, set()).add(ck)
 
-        def _solve_dual_pass(fs_try: float, cfs_try: float, *, tight: bool):
+        def _solve_dual_pass(fs_try: float, cfs_try: float, *, tight: bool, squeeze: bool = False):
             sls = [
                 _solve_single_loop(
                     scheme.cycles[0],
@@ -3371,6 +3750,7 @@ def plan_catalytic_cycle(
                     forbidden_bridge_y_signs=forbidden_bridge_y_signs_by_loop[0],
                     compact_dual=True,
                     tight_dual=tight,
+                    squeeze_branches=squeeze,
                     start_angle_rad=start_angs[0],
                     coupled_edges=coupled_edges_by_loop[0],
                     redundant_edge_labels=redundant_labels_by_loop[0],
@@ -3384,6 +3764,7 @@ def plan_catalytic_cycle(
                     forbidden_bridge_y_signs=forbidden_bridge_y_signs_by_loop[1],
                     compact_dual=True,
                     tight_dual=tight,
+                    squeeze_branches=squeeze,
                     start_angle_rad=start_angs[1],
                     coupled_edges=coupled_edges_by_loop[1],
                     redundant_edge_labels=redundant_labels_by_loop[1],
@@ -3403,6 +3784,7 @@ def plan_catalytic_cycle(
                     forbidden_bridge_y_signs=forbidden_bridge_y_signs_by_loop[1],
                     compact_dual=True,
                     tight_dual=tight,
+                    squeeze_branches=squeeze,
                     start_angle_rad=start_angs[1],
                     r_floor_override=r0,
                     coupled_edges=coupled_edges_by_loop[1],
@@ -3418,6 +3800,7 @@ def plan_catalytic_cycle(
                     forbidden_bridge_y_signs=forbidden_bridge_y_signs_by_loop[0],
                     compact_dual=True,
                     tight_dual=tight,
+                    squeeze_branches=squeeze,
                     start_angle_rad=start_angs[0],
                     r_floor_override=r1,
                     coupled_edges=coupled_edges_by_loop[0],
@@ -3434,6 +3817,7 @@ def plan_catalytic_cycle(
                         forbidden_bridge_y_signs=forbidden_bridge_y_signs_by_loop[0],
                         compact_dual=True,
                         tight_dual=tight,
+                        squeeze_branches=squeeze,
                         start_angle_rad=start_angs[0],
                         r_floor_override=0.88 * r1,
                         coupled_edges=coupled_edges_by_loop[0],
@@ -3449,14 +3833,17 @@ def plan_catalytic_cycle(
                         forbidden_bridge_y_signs=forbidden_bridge_y_signs_by_loop[1],
                         compact_dual=True,
                         tight_dual=tight,
+                        squeeze_branches=squeeze,
                         start_angle_rad=start_angs[1],
                         r_floor_override=0.88 * r0,
                         coupled_edges=coupled_edges_by_loop[1],
                         redundant_edge_labels=redundant_labels_by_loop[1],
                     )
 
-            # 按耦合原语区分通道宽度：基团交换/金属转移贴合更紧，电子转移适中紧凑，共享中间体留出清晰双箭空间
+            # 按耦合原语区分通道宽度：基团交换/金属转移保证两环弧间净空 >= max(bridge_text_w + 32, 68) 且不因外探节点过度拉宽单页
             bridge_channel = 36.0 if tight else 46.0
+            arc_gap_floor = 0.0
+            has_ge_only = bool(scheme.bridges)
             for br in scheme.bridges:
                 eff_units, has_center_box, eff_label, cmode = _bridge_effective_spec(br, loop_node_keys)
                 txt_w = text_width(eff_label, cfs_try) if eff_label else 0.0
@@ -3469,17 +3856,32 @@ def plan_catalytic_cycle(
                     sp_w = max(38.0, text_width(eff_label, fs_try) + 10.0)
 
                 if has_center_box:
+                    has_ge_only = False
                     need = sp_w + 2.0 * max(26.0, 0.5 * max_txt + 12.0) + 16.0
+                    bridge_channel = max(bridge_channel, need)
                 elif cmode == "group_exchange":
-                    need = max(36.0 if tight else 42.0, min(max_txt + (12.0 if tight else 18.0), 64.0))
+                    clean_el = _clean_cycle_meta_label(eff_label) if eff_label else ""
+                    wrapped_el = _wrap_cycle_text(clean_el, cfs_try, 60.0) if clean_el else []
+                    el_w = max((text_width(ln, cfs_try) for ln in wrapped_el), default=0.0)
+                    bridge_text_w = max(el_w, reag_w)
+                    arc_gap_floor = max(arc_gap_floor, max(68.0, bridge_text_w + 32.0))
+                    if not tight:
+                        bridge_channel = max(bridge_channel, max(54.0, bridge_text_w + 24.0))
+                    else:
+                        bridge_channel = min(bridge_channel, 24.0)
                 else:
+                    has_ge_only = False
                     need = max(36.0 if tight else 48.0, max_txt + (14.0 if tight else 20.0))
-                bridge_channel = max(bridge_channel, need)
+                    bridge_channel = max(bridge_channel, need)
 
             if len(scheme.bridges) >= 2:
                 bridge_channel += 4.0 if tight else 8.0
 
-            sep = sls[0].local_bounds.right - sls[1].local_bounds.left + bridge_channel
+            sep_bounds = sls[0].local_bounds.right - sls[1].local_bounds.left + (
+                24.0 if (tight and has_ge_only) else bridge_channel
+            )
+            sep_arcs = (sls[0].radius + sls[1].radius + arc_gap_floor) if arc_gap_floor > 0.0 else 0.0
+            sep = max(sep_bounds, sep_arcs)
             offs = [(0.0, 0.0), (sep, 0.0)]
             ch_l = sls[0].local_bounds.right
             ch_r = sls[1].local_bounds.left + sep
@@ -3511,12 +3913,13 @@ def plan_catalytic_cycle(
         if pass_w > usable_w or (pass_h + title_h_0) > usable_h:
             # 纯原生 BondLength=14.40 pt（绝不缩放 2D <fragment> 键长）逐档收紧纯文本字号与紧凑几何常数，避免 ChemDraw 23.1.1 回弹
             tight_candidates: list[tuple[float, float, float, float, list[_SolvedLoop], list[tuple[float, float]], list[dict], list[Rect]]] = []
-            for fs_try, cfs_try in (
-                (fs, cfs),
-                (min(fs, 8.0), min(cfs, 7.0)),
-                (min(fs, 7.5), min(cfs, 6.5)),
+            for fs_try, cfs_try, sq_try in (
+                (fs, cfs, False),
+                (min(fs, 8.0), min(cfs, 7.0), False),
+                (min(fs, 7.5), min(cfs, 6.5), False),
+                (min(fs, 7.5), min(cfs, 6.5), True),
             ):
-                t_sls, t_offs, t_bps, t_rects = _solve_dual_pass(fs_try, cfs_try, tight=True)
+                t_sls, t_offs, t_bps, t_rects = _solve_dual_pass(fs_try, cfs_try, tight=True, squeeze=sq_try)
                 t_w = max(r.right for r in t_rects) - min(r.left for r in t_rects)
                 t_h = max(r.bottom for r in t_rects) - min(r.top for r in t_rects)
                 t_title_h = (fs_try + 18.0) if scheme.title else 0.0
@@ -3543,7 +3946,8 @@ def plan_catalytic_cycle(
         bridge_plans = []
         all_rects = list(solved_loops[0].all_rects)
 
-    title_offset = (fs + 18.0) if scheme.title else 0.0
+    clean_title = _clean_cycle_meta_label(scheme.title) if scheme.title else ""
+    title_offset = (fs + 18.0) if clean_title else 0.0
     min_x = min(r.left for r in all_rects)
     max_x = max(r.right for r in all_rects)
     min_y = min(r.top for r in all_rects)
@@ -3567,7 +3971,7 @@ def plan_catalytic_cycle(
     ]
     drawn_units: list[Unit] = []
 
-    if scheme.title:
+    if clean_title:
         title_cx = (min_x + max_x) / 2.0 + dx
         title_y = origin_y + fs + 4.0
         parts.append(
@@ -3575,7 +3979,7 @@ def plan_catalytic_cycle(
                 next(ids),
                 title_cx,
                 title_y,
-                _normalize_cycle_text(scheme.title),
+                _normalize_cycle_text(clean_title),
                 fs + 3.0,
                 ids,
                 bold=True,
