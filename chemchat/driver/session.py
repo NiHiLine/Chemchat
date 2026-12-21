@@ -134,8 +134,8 @@ def _detect_append_group_corruption(before_xml: str, after_xml: str, expected_bl
             new_sig = after_sigs[idx][1]
         if new_sig is None:
             continue
-        if new_sig[0] > old_sig[0] or new_sig[1] > old_sig[1] or new_sig[2] > old_sig[2]:
-            return f"existing_group_polluted(id={gid or idx},before={old_sig},after={new_sig})"
+        if new_sig != old_sig:
+            return f"existing_group_mutated(id={gid or idx},before={old_sig},after={new_sig})"
 
     # (b) 页面级是否新增游离直属元素
     for tag, after_cnt in after_loose.items():
@@ -157,8 +157,13 @@ def _detect_append_group_corruption(before_xml: str, after_xml: str, expected_bl
     if exp_groups:
         exp_plus, exp_frag = _group_plus_and_frag_counts(exp_groups[0])
         got_plus, got_frag = _group_plus_and_frag_counts(new_grp)
-        if got_plus < exp_plus or got_frag < exp_frag:
-            return f"incomplete_new_group(plus={got_plus}/{exp_plus},frag={got_frag}/{exp_frag})"
+        exp_direct_t = len(exp_groups[0].findall("t"))
+        got_direct_t = len(new_grp.findall("t"))
+        if got_plus != exp_plus or got_frag != exp_frag or got_direct_t != exp_direct_t:
+            return (
+                f"corrupted_new_group(plus={got_plus}/{exp_plus},"
+                f"frag={got_frag}/{exp_frag},direct_t={got_direct_t}/{exp_direct_t})"
+            )
     return None
 
 
@@ -983,6 +988,17 @@ class DrawSession:
         origin_y = MARGIN if existing is None else existing.bottom + 36.0
 
         from ..mechanism import plan_mechanism_layout, snap_origin_y_away_from_page_break
+        start_id = 400
+        if existing is not None and before:
+            try:
+                import xml.etree.ElementTree as _ET
+                from ..style_apply import extract_xml_header, max_numeric_id
+
+                _, _bbody = extract_xml_header(before)
+                if _bbody.strip():
+                    start_id = max(400, max_numeric_id(_ET.fromstring(_bbody)) + 50)
+            except Exception:
+                start_id = 400
         layout = plan_mechanism_layout(
             scheme,
             page_w=page_w,
@@ -993,6 +1009,7 @@ class DrawSession:
             native_labels=self.native,
             doc_bond_length=doc_bl,
             snap_page_break=not is_replace,
+            start_id=start_id,
         )
         rep.warnings.extend(layout.warnings)
         full_cdxml = layout.cdxml

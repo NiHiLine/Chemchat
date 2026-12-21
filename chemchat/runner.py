@@ -1806,10 +1806,12 @@ class Runner:
         raw_request: str = "",
     ) -> RunResult:
         from .chem2d import depict_mechanism_smiles
-        from .ir import MechAnnotationIR, MechStageIR, PartialBondIR
+        from .ir import CurvedArrowEndpointIR, CurvedArrowIR, MechAnnotationIR, MechStageIR, PartialBondIR
         from .mechanism import (
             MechAnnotationSpec,
             MechArrowSpec,
+            MechCurvedArrowEndpoint,
+            MechCurvedArrowSpec,
             MechanismScheme,
             MechStageSpec,
             align_resonance_units,
@@ -2093,6 +2095,33 @@ class Runner:
                     )
                     for pb in st.partial_bonds
                 ]
+                def _remap_ep(ep: CurvedArrowEndpointIR) -> CurvedArrowEndpointIR:
+                    new_sp = None
+                    if ep.species_index is not None:
+                        new_sp = 0 if len(st_units) == 1 else old_to_new_idx.get(ep.species_index, 0)
+                    return CurvedArrowEndpointIR(
+                        kind=ep.kind,
+                        atom_map=ep.atom_map,
+                        bond_maps=ep.bond_maps,
+                        smarts=ep.smarts,
+                        smarts_index=ep.smarts_index,
+                        smarts_index2=ep.smarts_index2,
+                        site=ep.site,
+                        species_index=new_sp,
+                        occurrence=ep.occurrence,
+                    )
+                st_ca_ir = [
+                    CurvedArrowIR(
+                        from_ep=_remap_ep(ca.from_ep),
+                        to_ep=_remap_ep(ca.to_ep),
+                        electrons=ca.electrons,
+                        arrow_head=ca.arrow_head,
+                        side=ca.side,
+                        curvature=ca.curvature,
+                        label=ca.label,
+                    )
+                    for ca in st.curved_arrows
+                ]
             else:
                 for sp_idx, sp in enumerate(st.species):
                     pbs_for_sp = [
@@ -2180,6 +2209,7 @@ class Runner:
 
                 st_ann_ir = list(st.annotations)
                 st_pb_ir = list(st.partial_bonds)
+                st_ca_ir = list(st.curved_arrows)
 
             ann_specs = [
                 MechAnnotationSpec(
@@ -2190,6 +2220,32 @@ class Runner:
                 )
                 for an in st_ann_ir
             ]
+
+            def _ep_to_spec(ep: CurvedArrowEndpointIR) -> MechCurvedArrowEndpoint:
+                return MechCurvedArrowEndpoint(
+                    kind=ep.kind,
+                    atom_map=ep.atom_map,
+                    bond_maps=ep.bond_maps,
+                    smarts=ep.smarts,
+                    smarts_index=ep.smarts_index,
+                    smarts_index2=ep.smarts_index2,
+                    site=ep.site,
+                    species_index=ep.species_index,
+                    occurrence=ep.occurrence,
+                )
+
+            ca_specs = [
+                MechCurvedArrowSpec(
+                    from_ep=_ep_to_spec(ca.from_ep),
+                    to_ep=_ep_to_spec(ca.to_ep),
+                    electrons=ca.electrons,
+                    arrow_head=ca.arrow_head,
+                    side=ca.side,
+                    curvature=ca.curvature,
+                    label=ca.label,
+                )
+                for ca in st_ca_ir
+            ]
             stage_specs.append(
                 MechStageSpec(
                     id=st.id,
@@ -2198,6 +2254,7 @@ class Runner:
                     label=st.label,
                     sublabel=st.sublabel,
                     annotations=ann_specs,
+                    curved_arrows=ca_specs,
                     bracket_charge=st.bracket_charge,
                     show_formal_charges=st.show_formal_charges,
                     show_radicals=st.show_radicals,
@@ -2212,6 +2269,7 @@ class Runner:
                     sublabel=st.sublabel,
                     partial_bonds=st_pb_ir,
                     annotations=st_ann_ir,
+                    curved_arrows=st_ca_ir,
                     bracket_charge=st.bracket_charge,
                     show_formal_charges=st.show_formal_charges,
                     show_radicals=st.show_radicals,

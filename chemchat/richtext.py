@@ -111,6 +111,7 @@ _CIS_TRANS_RE = re.compile(
 _OMP_PREFIX_RE = re.compile(
     r"(?<![A-Za-z0-9-])(?P<prefix>[omp])(?=-(?:[A-Za-z0-9(]))"
 )
+_HV_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])h[v\u03bd](?![A-Za-z0-9])")
 _HETERO_LOCANT_RE = re.compile(
     r"(?<![A-Za-z0-9-])(?P<loc>[NO](?:['\u2019])?(?:,[NO](?:['\u2019])?)*)(?=-(?:[A-Za-z]{2,}|\d|[(\[]))"
     r"|(?<=-)(?P<loc2>[NO](?:['\u2019])?(?:,[NO](?:['\u2019])?)*)(?=-(?:[a-z]{2,}|\d|[(\[]))"
@@ -437,6 +438,25 @@ def italicize_descriptors(text: str, *, base_face: int = FACE_PLAIN) -> list[Run
     return runs
 
 
+def _format_hv_runs(text: str, base_face: int) -> tuple[list[Run], bool]:
+    """将独立光解条件 hv / hν 规范化为斜体 h + 希腊字母 ν。"""
+    if not text or not _HV_TOKEN_RE.search(text):
+        return [(text, base_face)], False
+    out: list[Run] = []
+    pos = 0
+    italic_face = base_face | FACE_ITALIC
+    for m in _HV_TOKEN_RE.finditer(text):
+        s, e = m.span()
+        if s > pos:
+            out.append((text[pos:s], base_face))
+        out.append(("h", italic_face))
+        out.append(("\u03bd", base_face))
+        pos = e
+    if pos < len(text):
+        out.append((text[pos:], base_face))
+    return out, True
+
+
 def _merge_adjacent_runs(runs: list[Run]) -> list[Run]:
     merged: list[Run] = []
     for txt, face in runs:
@@ -496,7 +516,19 @@ def rich_runs_detailed(
             it_runs = italicize_descriptors(seg_txt, base_face=base_face)
             if it_runs is not None:
                 has_italic = True
-                final_runs.extend(it_runs)
+                for rt, rf in it_runs:
+                    if rf == base_face:
+                        hv_runs, did_hv = _format_hv_runs(rt, rf)
+                        if did_hv:
+                            has_italic = True
+                        final_runs.extend(hv_runs)
+                    else:
+                        final_runs.append((rt, rf))
+                continue
+            hv_runs, did_hv = _format_hv_runs(seg_txt, seg_face)
+            if did_hv:
+                has_italic = True
+                final_runs.extend(hv_runs)
                 continue
         final_runs.append((seg_txt, seg_face))
 
@@ -525,19 +557,45 @@ def rich_runs(
     return res.runs
 
 
+def _expand_greek_nu_runs(
+    runs: list[Run],
+    font_id: int | str,
+    greek_font_id: int | str | None,
+) -> list[tuple[str, int, int | str]]:
+    """若提供 greek_font_id，将希腊字母 ν 切至衬线斜体（避免 Arial 无衬线 ν 与拉丁 v 混淆）。"""
+    out: list[tuple[str, int, int | str]] = []
+    for txt, face in runs:
+        if not txt:
+            continue
+        if greek_font_id is None or "\u03bd" not in txt:
+            out.append((txt, face, font_id))
+            continue
+        pos = 0
+        for idx, ch in enumerate(txt):
+            if ch == "\u03bd":
+                if idx > pos:
+                    out.append((txt[pos:idx], face, font_id))
+                out.append(("\u03bd", face | FACE_ITALIC, greek_font_id))
+                pos = idx + 1
+        if pos < len(txt):
+            out.append((txt[pos:], face, font_id))
+    return out
+
+
 def runs_to_cdxml(
     runs: list[Run],
     font_id: int | str,
     size: float | str,
     *,
     color: str | None = None,
+    greek_font_id: int | str | None = None,
 ) -> str:
     """将 [(text, face), ...] 序列化为 CDXML <s> 标签序列。"""
     color_attr = f' color="{escape(str(color))}"' if color is not None else ""
     parts: list[str] = []
-    for txt, face in runs:
+    for txt, face, eff_font in _expand_greek_nu_runs(runs, font_id, greek_font_id):
         parts.append(
-            f'<s font="{font_id}" size="{size}" face="{face}"{color_attr}>{escape(txt)}</s>'
+            f'<s font="{eff_font}" size="{size}" face="{face}"{color_attr}>{escape(txt)}</s>'
         )
     return "".join(parts)
 
@@ -549,12 +607,13 @@ def runs_to_elements(
     size: float | str,
     *,
     color: str | None = None,
+    greek_font_id: int | str | None = None,
 ) -> list[ET.Element]:
     """将 [(text, face), ...] 作为 <s> 子节点写入 ET.Element 父节点。"""
     created: list[ET.Element] = []
-    for txt, face in runs:
+    for txt, face, eff_font in _expand_greek_nu_runs(runs, font_id, greek_font_id):
         attrs = {
-            "font": str(font_id),
+            "font": str(eff_font),
             "size": str(size),
             "face": str(face),
         }

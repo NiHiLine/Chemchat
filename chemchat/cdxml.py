@@ -19,9 +19,11 @@ from .richtext import Run, rich_runs, runs_to_cdxml
 from .styles import DEFAULT_STYLE, StylePreset, get_style
 from .tidy import text_width
 
-__all__ = ["FONT_ID", "Atom2D", "Bond2D", "Mol2D", "write_cdxml", "build_cdxml"]
+__all__ = ["FONT_ID", "GREEK_FONT_ID", "GREEK_FONT_NAME", "Atom2D", "Bond2D", "Mol2D", "write_cdxml", "build_cdxml"]
 
-FONT_ID = 3          # 对应 fonttable 里的 Arial
+FONT_ID = 3          # 对应 fonttable 里的主正文字体（默认 Arial）
+GREEK_FONT_ID = 4    # 对应 fonttable 里的衬线希腊字体（用于斜体 ν 呈现弧形右笔）
+GREEK_FONT_NAME = "Times New Roman"
 
 
 def _fmt(v: float) -> str:
@@ -67,7 +69,7 @@ def _rich_text_el(
     )
     if not resolved:
         return _text_el(tid, x, y, s, size, face=base_face, just=just, extra=extra)
-    inner = runs_to_cdxml(resolved, FONT_ID, size)
+    inner = runs_to_cdxml(resolved, FONT_ID, size, greek_font_id=GREEK_FONT_ID)
     return (
         f'<t id="{tid}" p="{_fmt(x)} {_fmt(y)}" Justification="{just}" '
         f'WordWrapWidth="{_wrap_width(s, size)}" InterpretChemically="no"{extra}>'
@@ -179,7 +181,8 @@ def write_cdxml(layout: Layout, native_labels: bool = True, style: str | StylePr
             f'BondLength="{preset.bond_length}" BoldWidth="{preset.bold_width}" LineWidth="{preset.line_width}" MarginWidth="{preset.margin_width}" '
             f'HashSpacing="{preset.hash_spacing}" LabelFont="{FONT_ID}" LabelSize="{preset.label_size}" LabelFace="96" '
             f'CaptionFont="{FONT_ID}" CaptionSize="{preset.caption_size}">\n'
-            f'<fonttable><font id="{FONT_ID}" charset="iso-8859-1" name="{preset.font_name}"/></fonttable>\n'
+            f'<fonttable><font id="{FONT_ID}" charset="iso-8859-1" name="{preset.font_name}"/>'
+            f'<font id="{GREEK_FONT_ID}" charset="iso-8859-1" name="{GREEK_FONT_NAME}"/></fonttable>\n'
             f'<page id="{next(ids)}" BoundingBox="0 0 {pw} {ph}" HeightPages="{layout.hp}" '
             f'WidthPages="{layout.wp}" DrawingSpace="poster">\n')
     return head + "\n".join(body) + "\n</page>\n</CDXML>\n"

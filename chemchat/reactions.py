@@ -14,7 +14,7 @@ import itertools
 import math
 import re
 
-from .cdxml import FONT_ID, _fmt, _fragment, _rich_text_el, _text_el
+from .cdxml import FONT_ID, GREEK_FONT_ID, GREEK_FONT_NAME, _fmt, _fragment, _rich_text_el, _text_el
 from .ir import normalize_arrow_type, normalize_yield, split_condition_items
 from .model import Rect
 from .prepare import Unit
@@ -214,7 +214,8 @@ def _wrap_cdxml(
         f'HashSpacing="{preset.hash_spacing}" LabelFont="{FONT_ID}" '
         f'LabelSize="{preset.label_size}" LabelFace="96" '
         f'CaptionFont="{FONT_ID}" CaptionSize="{preset.caption_size}">\n'
-        f'<fonttable><font id="{FONT_ID}" charset="iso-8859-1" name="{preset.font_name}"/></fonttable>\n'
+        f'<fonttable><font id="{FONT_ID}" charset="iso-8859-1" name="{preset.font_name}"/>'
+        f'<font id="{GREEK_FONT_ID}" charset="iso-8859-1" name="{GREEK_FONT_NAME}"/></fonttable>\n'
         f'<page id="{next(ids)}" BoundingBox="0 0 {pw} {ph}" HeightPages="{hp}" WidthPages="{wp}">\n'
     )
     return head + body + "\n</page>\n</CDXML>\n"
