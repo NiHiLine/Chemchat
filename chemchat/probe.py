@@ -6,8 +6,10 @@ import urllib.error
 import urllib.request
 
 from .config import (
+    GOOGLE_AI_STUDIO_BASE,
     ConfidentialModeError,
     assert_outbound_allowed,
+    is_google_ai_studio_url,
     is_connection_refused_error,
     is_local_url,
     open_url,
@@ -16,12 +18,29 @@ from .config import (
 # 常用兼容 API 地址预设
 API_BASE_PRESETS: list[tuple[str, str]] = [
     ("https://api.deepseek.com", "DeepSeek 官方"),
+    (GOOGLE_AI_STUDIO_BASE, "Google AI Studio (Gemini)"),
     ("https://api.siliconflow.cn", "SiliconFlow (硅基流动)"),
     ("http://127.0.0.1:11434/v1", "Ollama (本地)"),
     ("http://127.0.0.1:8000/v1", "vLLM (本地)"),
     ("http://127.0.0.1:1234/v1", "LM Studio (本地)"),
     ("https://api.openai.com", "OpenAI 官方"),
 ]
+
+# 云端服务一键预设
+CLOUD_LLM_PRESETS: dict[str, dict] = {
+    "deepseek": {
+        "label": "DeepSeek 官方",
+        "api_base": "https://api.deepseek.com",
+        "default_model": "deepseek-chat",
+        "confidential_mode": False,
+    },
+    "google": {
+        "label": "Google AI Studio (Gemini)",
+        "api_base": GOOGLE_AI_STUDIO_BASE,
+        "default_model": "gemini-2.5-flash",
+        "confidential_mode": False,
+    },
+}
 
 # 本地私有化模型一键预设
 LOCAL_LLM_PRESETS: dict[str, dict] = {
@@ -50,6 +69,13 @@ RECOMMENDED_MODELS: dict[str, list[str]] = {
     "deepseek": [
         "deepseek-chat",
         "deepseek-reasoner",
+    ],
+    "google": [
+        "gemini-2.5-flash",
+        "gemini-2.5-pro",
+        "gemini-2.5-flash-lite",
+        "gemini-flash-latest",
+        "gemini-pro-latest",
     ],
     "siliconflow": [
         "deepseek-ai/DeepSeek-V3",
@@ -90,6 +116,8 @@ def detect_provider(api_base: str = "", api_key: str = "") -> str:
     """根据 API 地址或 Key 识别服务商类型。"""
     base = (api_base or "").strip().lower()
     key = (api_key or "").strip().lower()
+    if is_google_ai_studio_url(base) or "gemini" in base or key.startswith("aiza"):
+        return "google"
     if "siliconflow" in base:
         return "siliconflow"
     if "11434" in base or "ollama" in base:
@@ -137,7 +165,11 @@ def probe_models(
 
     # 构建候选 URL
     candidates: list[str] = []
-    if base.endswith("/v1"):
+    if provider == "google" and is_google_ai_studio_url(base):
+        if not base.endswith("/openai"):
+            base = GOOGLE_AI_STUDIO_BASE
+        candidates.append(f"{base}/models")
+    elif base.endswith("/v1"):
         candidates.append(f"{base}/models")
         if provider == "ollama":
             root_base = base[:-3].rstrip("/")
@@ -163,6 +195,11 @@ def probe_models(
             with open_url(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             models = _extract_model_ids(data)
+            if provider == "google":
+                # Gemini 返回 "models/gemini-2.5-flash"，去掉前缀；只保留可对话的 gemini 系列
+                stripped = [m[len("models/"):] if m.startswith("models/") else m for m in models]
+                chat_like = [m for m in stripped if "gemini" in m.lower() and "embedding" not in m.lower()]
+                models = chat_like or stripped
             if models:
                 return models
         except urllib.error.HTTPError as e:

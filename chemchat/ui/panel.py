@@ -11,7 +11,7 @@ from tkinter import ttk
 
 from ..config import get_active_profile_name, get_profile, list_profiles, load_config, save_config
 from ..driver import winutil
-from ..probe import API_BASE_PRESETS, LOCAL_LLM_PRESETS, get_recommended_models, probe_models
+from ..probe import API_BASE_PRESETS, CLOUD_LLM_PRESETS, LOCAL_LLM_PRESETS, get_recommended_models, probe_models
 from ..styles import STYLE_CHOICES
 from .controller import PanelController
 
@@ -54,7 +54,7 @@ class SettingsDialog(tk.Toplevel):
         self.cb_profile.bind("<<ComboboxSelected>>", self._on_profile_selected)
 
         # ---- 行 1: 本地私有模型一键预设 ----
-        tk.Label(self, text="本地一键预设", font=FONT_UI).grid(row=1, column=0, sticky="w", padx=12, pady=4)
+        tk.Label(self, text="一键预设", font=FONT_UI).grid(row=1, column=0, sticky="w", padx=12, pady=4)
         preset_frame = tk.Frame(self)
         preset_frame.grid(row=1, column=1, sticky="w", padx=12, pady=4)
         self.preset_buttons: dict[str, tk.Button] = {}
@@ -65,6 +65,22 @@ class SettingsDialog(tk.Toplevel):
                 command=lambda k=key: self.apply_local_preset(k),
                 bg="#e8f5e9",
                 fg="#1b5e20",
+                relief="groove",
+                font=("Microsoft YaHei UI", 9),
+                padx=8,
+                pady=2,
+                cursor="hand2",
+            )
+            btn.pack(side="left", padx=(0, 6))
+            self.preset_buttons[key] = btn
+        tk.Label(preset_frame, text="｜云端", font=("Microsoft YaHei UI", 9), fg="#777777").pack(side="left", padx=(4, 6))
+        for key, title in (("deepseek", "DeepSeek"), ("google", "Google AI Studio")):
+            btn = tk.Button(
+                preset_frame,
+                text=title,
+                command=lambda k=key: self.apply_cloud_preset(k),
+                bg="#e3f2fd",
+                fg="#0d47a1",
                 relief="groove",
                 font=("Microsoft YaHei UI", 9),
                 padx=8,
@@ -86,7 +102,7 @@ class SettingsDialog(tk.Toplevel):
         self.cb_base.grid(row=3, column=1, sticky="w", padx=12, pady=5)
         self.cb_base.bind("<<ComboboxSelected>>", self._on_base_changed)
 
-        tk.Label(self, text="（留空为官方 DeepSeek，支持 Ollama / vLLM / LM Studio / SiliconFlow 等）",
+        tk.Label(self, text="（留空为官方 DeepSeek，支持 Google AI Studio / Ollama / vLLM / LM Studio / SiliconFlow 等）",
                  font=("Microsoft YaHei UI", 8), fg="#777777").grid(row=4, column=1, sticky="w", padx=12)
 
         # ---- 行 5: 模型名称 + 探测刷新 ----
@@ -163,13 +179,30 @@ class SettingsDialog(tk.Toplevel):
             fg="#2e7d32",
         )
 
+    def apply_cloud_preset(self, provider: str):
+        preset = CLOUD_LLM_PRESETS.get(provider)
+        if not preset:
+            return
+        prev_provider = get_recommended_models(self.var_base.get(), "")
+        self.var_base.set(preset["api_base"])
+        self.var_model.set(preset["default_model"])
+        self.var_confidential.set(bool(preset.get("confidential_mode", False)))
+        recs = get_recommended_models(preset["api_base"], "")
+        self.cb_model["values"] = recs
+        if recs != prev_provider:
+            # 切换服务商时清空旧 Key，避免把 DeepSeek Key 发给 Google（或反之）
+            self.var_key.set("")
+        hint = "请填写 aistudio.google.com 申请的 API Key" if provider == "google" else "请填写 DeepSeek API Key"
+        self.lbl_probe_status.configure(text=f"已应用 {preset['label']} 预设，{hint}，可点击 ⟳ 探测可用模型", fg="#1565c0")
+
     def _on_base_changed(self, event=None):
         base = self.var_base.get()
         key = self.var_key.get()
         recs = get_recommended_models(base, key)
         self.cb_model["values"] = recs
         if recs and (not self.var_model.get() or self.var_model.get() in (
-            "deepseek-chat", "gpt-4o", "deepseek-ai/DeepSeek-V3", "deepseek-r1:latest", "qwen2.5-coder:latest", "default"
+            "deepseek-chat", "gpt-4o", "deepseek-ai/DeepSeek-V3", "deepseek-r1:latest", "qwen2.5-coder:latest", "default",
+            "gemini-2.5-flash",
         )):
             self.var_model.set(recs[0])
 

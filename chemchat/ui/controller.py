@@ -14,6 +14,7 @@ import threading
 import time
 
 from ..config import (
+    env_api_key,
     get_active_profile_name,
     get_api_base,
     is_confidential_mode,
@@ -177,7 +178,7 @@ class PanelController:
     def __init__(self, view, cfg: dict, *, runner_factory, save_cfg=None, thread_factory=threading.Thread):
         self.view, self.cfg = view, cfg
         self._runner_factory, self._save_cfg, self._thread = runner_factory, save_cfg, thread_factory
-        self.api_key = cfg.get("api_key") or os.environ.get("DEEPSEEK_API_KEY", "")
+        self.api_key = cfg.get("api_key") or env_api_key(get_api_base(cfg))
         self.api_base = get_api_base(cfg)
         self.style = cfg.get("style", "ACS 1996")
         self.confidential_mode: bool = is_confidential_mode(cfg)
@@ -711,7 +712,7 @@ class PanelController:
             return False
         self.cfg.clear()
         self.cfg.update(updated)
-        self.api_key = self.cfg.get("api_key") or os.environ.get("DEEPSEEK_API_KEY", "")
+        self.api_key = self.cfg.get("api_key") or env_api_key(get_api_base(self.cfg))
         self.api_base = get_api_base(self.cfg)
         self.style = self.cfg.get("style", "ACS 1996")
         self.confidential_mode = is_confidential_mode(self.cfg)

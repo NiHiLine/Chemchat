@@ -1,4 +1,4 @@
-"""自然语言 → 化合物清单。只使用 DeepSeek API（OpenAI 兼容格式，仅用标准库 urllib）。
+"""自然语言 → 化合物清单。使用 DeepSeek / Google AI Studio (Gemini) 等 OpenAI 兼容格式 API（仅用标准库 urllib）。
 
 和之前不同：清单提交后会被**直接画进 ChemDraw，没有确认环节**，所以提示词要求模型一次做对——
 完整、顺序合乎逻辑、名称语言符合用户要求、列数只在用户明确指定时才填。"""
@@ -19,6 +19,8 @@ from .config import (
     is_connection_refused_error,
     is_local_url,
     open_url,
+    GOOGLE_AI_STUDIO_BASE,
+    is_google_ai_studio_url,
 )
 from .data import PRESETS
 from .options import RenderOptions
@@ -34,8 +36,11 @@ def resolve_api_url(api_base: str | None = None) -> str:
     base = api_base.strip().rstrip("/")
     if base.endswith("/chat/completions"):
         return base
-    if base.endswith("/v1"):
+    if base.endswith("/v1") or base.endswith("/openai"):
         return f"{base}/chat/completions"
+    if is_google_ai_studio_url(base):
+        # 只填了 https://generativelanguage.googleapis.com 等根地址时，补全 Gemini 的 OpenAI 兼容端点
+        return f"{GOOGLE_AI_STUDIO_BASE}/chat/completions"
     return f"{base}/v1/chat/completions"
 
 
@@ -685,19 +690,28 @@ def _inject_fallback_prompt(messages: list[dict], tools=None) -> list[dict]:
     return copied
 
 
-def _explain_http(code: int, body: str) -> str:
+def _explain_http(code: int, body: str, url: str = "") -> str:
     detail = ""
     try:
-        detail = json.loads(body).get("error", {}).get("message", "")
+        data = json.loads(body)
+        if isinstance(data, list) and data:      # Gemini 有时返回 [{"error": {...}}]
+            data = data[0]
+        detail = data.get("error", {}).get("message", "")
     except Exception:
         pass
+    if is_google_ai_studio_url(url):
+        platform, name = "Google AI Studio（aistudio.google.com）", "Gemini"
+    else:
+        platform, name = "DeepSeek 开放平台", "DeepSeek"
     hint = {
-        400: "请求格式有误（可能是模型名不对，请检查界面里的模型名）",
-        401: "API Key 无效或填写有误，请到 DeepSeek 开放平台检查/重新创建",
-        402: "账户余额不足，请到 DeepSeek 开放平台充值",
+        400: "请求格式有误（可能是模型名不对，或 API Key 无效，请检查界面里的模型名与 Key）",
+        401: f"API Key 无效或填写有误，请到 {platform} 检查/重新创建",
+        402: f"账户余额不足，请到 {platform} 充值",
+        403: f"无权访问（API Key 无效、未启用该 API 或所在地区不受支持），请到 {platform} 检查",
+        404: "模型不存在（请检查模型名，或点击 ⟳ 刷新模型列表）",
         422: "请求参数有误（可能是模型名不对）",
-        429: "请求太频繁，请稍后再试",
-    }.get(code, "DeepSeek 服务端错误，请稍后再试" if code >= 500 else "请求被拒绝")
+        429: "请求太频繁或额度已用完，请稍后再试",
+    }.get(code, f"{name} 服务端错误，请稍后再试" if code >= 500 else "请求被拒绝")
     return f"{hint}（HTTP {code}{'：' + detail if detail else ''}）"
 
 
@@ -1044,7 +1058,7 @@ def chat(messages, api_key: str, model: str = DEFAULT_MODEL, tools=None, timeout
                     include_tools=False,
                     _state=_state,
                 )
-            raise LLMError(_explain_http(e.code, err_body))
+            raise LLMError(_explain_http(e.code, err_body, url))
         except (urllib.error.URLError, socket.timeout, ConnectionError, TimeoutError) as e:
             last = e
             if is_local and _is_timeout_error(e):
@@ -1073,6 +1087,9 @@ def _loop(request, api_key, model, system, tools, handle, log, chat_fn, max_roun
         raw_content = msg.get("content") or ""
         clean_content = strip_think_blocks(raw_content)
         native_calls = msg.get("tool_calls") or []
+        for i, nc in enumerate(native_calls):            # 部分服务（如 Gemini 兼容端点）可能不返回 id
+            if isinstance(nc, dict) and not nc.get("id"):
+                nc["id"] = f"call_{len(messages)}_{i}"
         if native_calls:
             calls = native_calls
             used_fallback = False
@@ -1270,7 +1287,7 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
     assert_outbound_allowed(url, service="大模型 API", confidential=eff_conf)
     is_local = is_local_url(url)
     if not api_key and not is_local:
-        raise LLMError("请先在设置里填写 DeepSeek API Key")
+        raise LLMError("请先在设置里填写 API Key（DeepSeek 或 Google AI Studio）")
 
     eff_pubchem = bool(use_pubchem) and not eff_conf
     system_prompt = LOCAL_SYSTEM if is_local else SYSTEM

@@ -387,6 +387,21 @@ def get_api_base(cfg: dict) -> str:
     return cfg.get("api_base") or os.environ.get("CHEMCHAT_API_BASE") or os.environ.get("OPENAI_BASE_URL") or ""
 
 
+GOOGLE_AI_STUDIO_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
+
+
+def is_google_ai_studio_url(url: str | None) -> bool:
+    """是否为 Google AI Studio（Gemini API）的 OpenAI 兼容地址。"""
+    return "generativelanguage.googleapis.com" in (url or "").strip().lower()
+
+
+def env_api_key(api_base: str | None = "") -> str:
+    """按服务商读取环境变量中的 API Key（Google AI Studio 用 GEMINI_API_KEY / GOOGLE_API_KEY，其余用 DEEPSEEK_API_KEY）。"""
+    if is_google_ai_studio_url(api_base):
+        return os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
+    return os.environ.get("DEEPSEEK_API_KEY", "")
+
+
 def is_local_url(url: str | None) -> bool:
     """精确判断给定 API URL 是否指向本机/局域网私有服务（支持 localhost / .local / 私有 IP）。"""
     raw = (url or "").strip()
