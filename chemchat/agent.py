@@ -402,7 +402,11 @@ SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用�
    - 当用户要求原地修改当前画布或选区中的某个部分（如“把选中的结构换成萘”“把反应条件里的 20 °C 改成 80 °C”“把箭头拉长 30%”），必须调用 edit_canvas 工具（不要用 draw 重新画整张图）。若上下文中有 `[ChemDraw 选区: ...]` 提供的 `fragment#ID`、`text#ID`、`arrow#ID`，优先把对应 ID 填入 `target_id`；替换结构时可先 lookup_compound/check_smiles 再填 `new_smiles` 与 `new_name`。若上下文没有 `[ChemDraw 选区: ...]` 且用户未指明具体要改哪一个对象（如只说“把结构换成萘”），请将 `target_id`/`target_name`/`target_smiles`/`target_text` 全部留空，由程序自动列出候选对象向用户确认，严禁自行猜测目标。
    - 当用户用自然语言要求撤销/撤回/回退 N 步、重做 N 步或查看操作历史时，调用 history_control 工具。
 16. 会话记忆与多轮增量修改：若输入前缀包含 `[会话记忆]...[/会话记忆]`，必须遵守其中的 `自定义缩写`，复用 `实体账本` 中已有编号（如 1a / INT-2 / TS-1）的名称与 SMILES；当用户要求基于最近绘制的反应路线、催化循环或反应机理做微调（如修改某一步条件、替换金属与方向、增删过渡态）时，调用对应原工具（`draw`、`draw_catalytic_cycle` 或 `draw_mechanism`），填上 `revision_of`（如 `"ir-1"`）并在该快照基础上给出更新后的完整数组。
-17. 基元机理与原语排版：当用户要求绘制带过渡态方括号 `[ ... ]‡`、共振贡献式 `[ A ↔ B ]`、虚线部分成键/断键、形式电荷圆圈 `⊕`/`⊖`、偶极 `δ+`/`δ-`、自由基点 `•`、电子推动弯箭头（双电子全箭头 / 单电子鱼钩半箭头）、或线性/分支多步基元机理时，调用 `draw_mechanism` 工具；普通 species 阶段包含多个反应物或产物时请拆分为独立的 species 条目（以便自动渲染 + 号），过渡态断成键请用点号拼接放入同一 species 条目并标注 SMILES 原子映射号（如 `[OH-:1].[CH3:2][Br:3]` 配 `partial_bonds=[{a_map:1, b_map:2, kind:"forming"}, {a_map:2, b_map:3, kind:"breaking"}]`），禁止猜测原子序号；电子推动弯箭头放在对应 `stage.curved_arrows` 中（如 SN2 反应物 `[OH-:1]` + `[CH3:2][Br:3]` 配 `[{from:{atom_map:1}, to:{atom_map:2}, electrons:2}, {from:{bond_maps:[2,3]}, to:{atom_map:3}, electrons:2}]`；均裂用 `electrons:1` 鱼钩半箭头，可填 `arrow_head:"half_left"|"half_right"|"auto"` 或用 `smarts`/`site` 定位），切勿给无 `curved_arrows` 要求的普通反应硬塞弯箭头；偶极 `δ+`/`δ-` 只标在中性底物极性键两端（如 `CH3(δ+)—Br(δ-)`），不要标在已带完整形式负电荷的 `OH-`/`Br-` 上；`kind="ts"` 时系统会自动在方括号外标注 `‡`，`annotations` 中严禁再填 `"ts"`，且过渡态使用 `δ+`/`δ-` 时不要混排形式电荷；共振贡献式内部已显示完整形式电荷时，`bracket_charge` 留空以免与内部 `⊖`/`⊕` 重复，且 `resonance` 阶段的 `sublabel` 留空（严禁在 `sublabel` 中重复写 `[CH2=C(O-)... ↔ ...]` 等伪 SMILES 式子）；同一基元步的反应条件/溶剂写在 `反应物 → TS` 箭头上，`TS → 中间体/产物` 箭头默认留空。
+17. 基元机理与原语排版：当用户要求绘制带过渡态方括号 `[ ... ]‡`、共振贡献式 `[ A ↔ B ]`、虚线部分成键/断键、形式电荷圆圈 `⊕`/`⊖`、偶极 `δ+`/`δ-`、自由基点 `•`、电子推动弯箭头（双电子全箭头 / 单电子鱼钩半箭头）、或线性/分支多步基元机理时，调用 `draw_mechanism` 工具；普通 species 阶段包含多个反应物或产物时请拆分为独立的 species 条目（以便自动渲染 + 号），SN2 等背面进攻反应须保持主产物在前、离去基团在后（如 `HO- + CH3Br → [HO···CH3···Br]‡- → CH3OH + Br-`，勿颠倒为 `Br- + CH3OH`）；过渡态断成键请用点号拼接放入同一 species 条目并标注 SMILES 原子映射号（如 `[OH-:1].[CH3:2][Br:3]` 配 `partial_bonds=[{a_map:1, b_map:2, kind:"forming"}, {a_map:2, b_map:3, kind:"breaking"}]`），禁止猜测原子序号；过渡态必须严格遵守电荷守恒（带净电荷时务必填 `bracket_charge` 如 `"-"` 或在断成键两端标 `δ-`/`δ+`）；电子推动弯箭头放在对应 `stage.curved_arrows` 中，**必须从富电子处（负电荷/孤对电子原子或 π/σ 键中点）指向缺电子/成键处，严禁把电子推入已带负电的原子导致超价**：
+   - SN2 反应物 `[OH-:1]` + `[CH3:2][Br:3]` 配 `[{from:{atom_map:1}, to:{atom_map:2}, electrons:2}, {from:{bond_maps:[2,3]}, to:{atom_map:3}, electrons:2}]`；
+   - 均裂（如 `Br2 → 2 Br•`）用 2 条 `electrons:1` 鱼钩半箭头（`side` 留 `"auto"` 或同为 `"up"` 使其对称向上，严禁一上一下），光解条件写 `reagents_above:["hν"]`，勿把步骤名 `initiation` 塞进 `conditions_below`；
+   - 烯醇负离子/烯丙基等 3 原子共轭共振（如 `[CH2:1]=[C:2]([O-:3])[CH3:4]` ↔ `[CH2-:1][C:2](=[O:3])[CH3:4]`）必须协同画 **2 条**弯箭头并填 `species_index:0`：① `{from:{atom_map:3, species_index:0}, to:{bond_maps:[2,3], species_index:0}, electrons:2}`（`O-` 推向 `C-O` 键成双键），② `{from:{bond_maps:[1,2], species_index:0}, to:{atom_map:1, species_index:0}, electrons:2}`（`C=C` 键推向末端碳）；
+   - 切勿给无弯箭头要求的普通反应硬塞弯箭头；偶极 `δ+`/`δ-` 只标在中性底物极性键两端，不要标在已带完整形式负电荷的 `OH-`/`Br-` 上；`kind="ts"` 时系统会自动在方括号外标注 `‡`，`annotations` 中严禁再填 `"ts"`，且过渡态使用 `δ+`/`δ-` 时不要混排形式电荷；共振贡献式内部已显示完整形式电荷时，`bracket_charge` 留空且 `sublabel` 留空（严禁在 `sublabel` 中重复写 `[CH2=C(O-)... ↔ ...]` 等伪 SMILES 式子）；同一机理图内各阶段 `label` 保持语言统一（直观的小分子如 `Br2` / `2 Br•` 可省略冗余化学式标签）；同一基元步的反应条件/溶剂写在 `反应物 → TS` 箭头上，`TS → 中间体/产物` 箭头默认留空。
 18. 需要时先 lookup_compound 确认，然后调用一次 draw、format_style、generate_scope、lint_chemistry、annotate_properties、import_structures、export_structures、draw_catalytic_cycle、draw_mechanism、edit_canvas 或 history_control 提交，不要做别的。回复用纯文本。"""
 
 LOCAL_SYSTEM = """你是 ChemChat，直接把用户需求转换成 ChemDraw 工具调用，一次做对：
@@ -1072,6 +1076,92 @@ def _find_unrescuable_invalid_smiles(args: dict) -> list[str]:
     return bad
 
 
+def _find_mechanism_curved_arrow_errors(args: dict) -> list[str]:
+    """对 draw_mechanism 中的电子推动弯箭头做确定性化学硬伤校验（防反向推入负离子超价、防共轭共振漏画协同第二箭）。"""
+    raw_stages = args.get("stages")
+    if not isinstance(raw_stages, list) or not raw_stages:
+        return []
+    try:
+        from .chem2d import depict_mechanism_smiles, match_mechanism_endpoint
+        from .ir import MechanismIR
+    except Exception:
+        return []
+    try:
+        mir = MechanismIR.from_dict(args)
+    except Exception:
+        return []
+
+    errs: list[str] = []
+    for st in mir.stages:
+        if not st.curved_arrows:
+            continue
+        mols: list = []
+        for sp in st.species:
+            if sp.placeholder or not sp.smiles:
+                mols.append(None)
+                continue
+            try:
+                mols.append(depict_mechanism_smiles(sp.smiles).mol2d)
+            except Exception:
+                mols.append(None)
+
+        def _resolve_ep(ep):
+            cands = (
+                [(ep.species_index, mols[ep.species_index])]
+                if (ep.species_index is not None and 0 <= ep.species_index < len(mols))
+                else list(enumerate(mols))
+            )
+            for s_idx, m in cands:
+                if m is None:
+                    continue
+                hit = match_mechanism_endpoint(
+                    m,
+                    kind=ep.kind,
+                    atom_map=ep.atom_map,
+                    bond_maps=ep.bond_maps,
+                    smarts=ep.smarts,
+                    smarts_index=ep.smarts_index,
+                    smarts_index2=ep.smarts_index2,
+                    site=ep.site,
+                    occurrence=ep.occurrence,
+                )
+                if hit is not None:
+                    return s_idx, m, hit[0], hit[1]
+            return None
+
+        for ca_idx, ca in enumerate(st.curved_arrows, 1):
+            src_hit = _resolve_ep(ca.from_ep)
+            dst_hit = _resolve_ep(ca.to_ep)
+            if src_hit is None or dst_hit is None:
+                errs.append(
+                    f"阶段 {st.id!r} 第 {ca_idx} 条弯箭头的{'起点' if src_hit is None else '终点'}无法匹配到物种原子/键，"
+                    "请检查 atom_map / bond_maps / species_index 是否与 SMILES 严格一致"
+                )
+                continue
+            _, _, s_kind, _ = src_hit
+            _, d_mol, d_kind, d_idxs = dst_hit
+            if ca.electrons == 2 and d_kind == "atom":
+                d_atom = d_mol.atoms[d_idxs[0]]
+                # 2e- 箭头禁止直接指向已带负电荷的富电子原子（如 O-），否则导致氧/碳超价
+                if d_atom.charge < 0:
+                    errs.append(
+                        f"阶段 {st.id!r} 第 {ca_idx} 条弯箭头将双电子推向已带负电荷的 {d_atom.symbol}- 原子，违反电子流向与价键规则；"
+                        "电子应从负电荷/孤对电子原子出发指向相邻键，再由相邻 π 键推向末端原子"
+                    )
+
+        # 3 原子共轭负离子共振（如烯醇负离子 CH2=C(O-)CH3 ↔ -CH2-C(=O)CH3）至少需要 2 条协同弯箭头
+        if st.kind == "resonance" and len(st.curved_arrows) == 1 and len(mols) >= 2 and mols[0] is not None:
+            m0 = mols[0]
+            has_anion = any(a.charge < 0 for a in m0.atoms)
+            has_pi = any(b.order >= 2 for b in m0.bonds)
+            if has_anion and has_pi:
+                errs.append(
+                    f"共振阶段 {st.id!r} 包含带负电荷原子与共轭 π 键，仅画了 1 条弯箭头不完整；"
+                    "请协同画出 2 条双电子弯箭头（例如 ① 从负电荷原子 O- 指向 C-O 单键成双键，② 从 C=C π 键指向末端碳原子）并指定 species_index=0"
+                )
+    return errs
+
+
 def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: None,
          use_pubchem: bool = True, chat_fn=None, api_base: str = "",
          confidential: bool | None = None) -> dict:
@@ -1170,6 +1260,13 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
                             "draw_mechanism 的 stages 不能为空（除非基于已有快照传入 revision_of）。"
                             "请补充完整的非空 stages 数组（每项至少包含 species）后重新调用 draw_mechanism。"
                         )
+                    }, None
+            if mech_repairs[0] < 2 and isinstance(raw_stages, list) and raw_stages:
+                ca_errs = _find_mechanism_curved_arrow_errors(args)
+                if ca_errs:
+                    mech_repairs[0] += 1
+                    return {
+                        "error": "弯箭头电子流向或定位校验未通过，请修正后重新调用 draw_mechanism：" + "；".join(ca_errs)
                     }, None
             payload = {
                 "action": "draw_mechanism",

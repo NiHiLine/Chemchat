@@ -111,6 +111,7 @@ _CIS_TRANS_RE = re.compile(
 _OMP_PREFIX_RE = re.compile(
     r"(?<![A-Za-z0-9-])(?P<prefix>[omp])(?=-(?:[A-Za-z0-9(]))"
 )
+_HV_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])h[v\u03bd](?![A-Za-z0-9])")
 _HETERO_LOCANT_RE = re.compile(
     r"(?<![A-Za-z0-9-])(?P<loc>[NO](?:['\u2019])?(?:,[NO](?:['\u2019])?)*)(?=-(?:[A-Za-z]{2,}|\d|[(\[]))"
     r"|(?<=-)(?P<loc2>[NO](?:['\u2019])?(?:,[NO](?:['\u2019])?)*)(?=-(?:[a-z]{2,}|\d|[(\[]))"
@@ -437,6 +438,25 @@ def italicize_descriptors(text: str, *, base_face: int = FACE_PLAIN) -> list[Run
     return runs
 
 
+def _format_hv_runs(text: str, base_face: int) -> tuple[list[Run], bool]:
+    """将独立光解条件 hv / hν 规范化为斜体 h + 希腊字母 ν。"""
+    if not text or not _HV_TOKEN_RE.search(text):
+        return [(text, base_face)], False
+    out: list[Run] = []
+    pos = 0
+    italic_face = base_face | FACE_ITALIC
+    for m in _HV_TOKEN_RE.finditer(text):
+        s, e = m.span()
+        if s > pos:
+            out.append((text[pos:s], base_face))
+        out.append(("h", italic_face))
+        out.append(("\u03bd", base_face))
+        pos = e
+    if pos < len(text):
+        out.append((text[pos:], base_face))
+    return out, True
+
+
 def _merge_adjacent_runs(runs: list[Run]) -> list[Run]:
     merged: list[Run] = []
     for txt, face in runs:
@@ -496,7 +516,19 @@ def rich_runs_detailed(
             it_runs = italicize_descriptors(seg_txt, base_face=base_face)
             if it_runs is not None:
                 has_italic = True
-                final_runs.extend(it_runs)
+                for rt, rf in it_runs:
+                    if rf == base_face:
+                        hv_runs, did_hv = _format_hv_runs(rt, rf)
+                        if did_hv:
+                            has_italic = True
+                        final_runs.extend(hv_runs)
+                    else:
+                        final_runs.append((rt, rf))
+                continue
+            hv_runs, did_hv = _format_hv_runs(seg_txt, seg_face)
+            if did_hv:
+                has_italic = True
+                final_runs.extend(hv_runs)
                 continue
         final_runs.append((seg_txt, seg_face))
 

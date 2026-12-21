@@ -613,7 +613,7 @@ SEMANTIC_SITE_SMARTS: dict[str, list[tuple[str, str, int, int | None]]] = {
     "triple_bond": [("[*]#[*]", "bond", 0, 1)],
     "cc_double": [("[#6]=[#6]", "bond", 0, 1)],
     "cx_bond": [("[#6]-[F,Cl,Br,I]", "bond", 0, 1)],
-    "co_bond": [("[#6]-[OX2]", "bond", 0, 1)],
+    "co_bond": [("[#6]-[#8]", "bond", 0, 1), ("[#6]=[#8]", "bond", 0, 1)],
     "oh_bond": [("[#8]-[H]", "bond", 0, 1)],
     "nh_bond": [("[#7]-[H]", "bond", 0, 1)],
     "ch_bond": [("[#6]-[H]", "bond", 0, 1)],

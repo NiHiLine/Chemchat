@@ -772,6 +772,183 @@ class TestAgentRunnerUndoAndMemory(unittest.TestCase):
         self.assertIsNotNone(reason)
         self.assertIn("existing_group_mutated", reason)
 
+    def test_chemist_review_fixes_ts_charge_ho_orientation_hv_baseline_and_guard(self) -> None:
+        from chemchat.richtext import FACE_ITALIC, FACE_PLAIN, rich_runs_detailed
+
+        # 1. TS charge conservation auto-fills bracket_charge="-" when omitted on anionic TS
+        u_oh = _mech_unit("[OH-:1]", "HO-")
+        u_mebr = _mech_unit("[CH3:2][Br:3]", "CH3Br")
+        u_ts = _mech_unit(
+            "[OH-:1].[CH3:2][Br:3]",
+            "TS-1",
+            partial_bonds=[(1, 2, "forming"), (2, 3, "breaking")],
+        )
+        u_meoh = _mech_unit("[CH3:2][OH:1]", "CH3OH")
+        u_br = _mech_unit("[Br-:3]", "Br-")
+        sn2 = MechanismScheme(
+            stages=[
+                MechStageSpec(
+                    id="s1",
+                    kind="species",
+                    units=[u_oh, u_mebr],
+                    label="反应物",
+                    curved_arrows=[
+                        MechCurvedArrowSpec(
+                            from_ep=MechCurvedArrowEndpoint(atom_map=1),
+                            to_ep=MechCurvedArrowEndpoint(atom_map=2),
+                            electrons=2,
+                        ),
+                        MechCurvedArrowSpec(
+                            from_ep=MechCurvedArrowEndpoint(kind="bond", bond_maps=(2, 3)),
+                            to_ep=MechCurvedArrowEndpoint(atom_map=3),
+                            electrons=2,
+                        ),
+                    ],
+                ),
+                # Intentionally leave bracket_charge="" to verify automatic charge conservation
+                MechStageSpec(id="ts1", kind="ts", units=[u_ts], label="TS-1", bracket_charge=""),
+                MechStageSpec(id="p1", kind="species", units=[u_meoh, u_br], label="产物"),
+            ],
+            arrows=[
+                MechArrowSpec(from_stage="s1", to_stage="ts1"),
+                MechArrowSpec(from_stage="ts1", to_stage="p1"),
+            ],
+        )
+        res = plan_mechanism_layout(sn2)
+        root = ET.fromstring(res.cdxml)
+
+        # (a) TS bracket charge auto-populated as '−'
+        bc_texts = [
+            "".join(t.itertext()).strip()
+            for t in root.iter("t")
+            if any(ot.get("Name") == MECH_TAG_NAME and ot.get("Value") == "bracket_charge" for ot in t.findall("objecttag"))
+        ]
+        self.assertEqual(bc_texts, ["\u2212"])
+
+        # (b) Left attacking [OH-] rendered explicitly as "HO" (O facing right toward CH3Br)
+        first_frag = next(root.iter("fragment"))
+        first_n_t = first_frag.find("n/t")
+        self.assertIsNotNone(first_n_t)
+        self.assertEqual("".join(first_n_t.itertext()), "HO")
+
+        # (c) All 3 stage captions share the exact same horizontal baseline
+        cap_ys = {}
+        for t in root.iter("t"):
+            txt = "".join(t.itertext()).strip()
+            if txt in ("反应物", "TS-1", "产物"):
+                cap_ys[txt] = parse_floats(t.get("p"), 2)[1]
+        self.assertEqual(set(cap_ys.keys()), {"反应物", "TS-1", "产物"})
+        self.assertAlmostEqual(cap_ys["反应物"], cap_ys["TS-1"], delta=0.1)
+        self.assertAlmostEqual(cap_ys["TS-1"], cap_ys["产物"], delta=0.1)
+
+        # (d) '+' uses regular weight (face="0") rather than heavy bold
+        plus_ts = [t for t in root.iter("t") if "".join(t.itertext()).strip() == "+"]
+        self.assertEqual(len(plus_ts), 2)
+        for pt in plus_ts:
+            self.assertEqual(pt.find("s").get("face"), "0")
+
+        # (e) Compact TS square bracket height (< 32 pt for single-line HO---CH3---Br)
+        ts_br = next(g for g in root.iter("graphic") if g.get("GraphicType") == "Bracket")
+        bb_ts = parse_floats(ts_br.get("BoundingBox"), 4)
+        self.assertLess(bb_ts[3] - bb_ts[1], 32.0)
+
+        # 2. Mismatched up/down Br2 homolytic fishhooks auto-normalized to symmetric upward fountain
+        br2_mismatch = MechanismScheme(
+            stages=[
+                MechStageSpec(
+                    id="s1",
+                    kind="species",
+                    units=[_mech_unit("[Br:1][Br:2]", "Br2")],
+                    curved_arrows=[
+                        MechCurvedArrowSpec(
+                            from_ep=MechCurvedArrowEndpoint(kind="bond", bond_maps=(1, 2)),
+                            to_ep=MechCurvedArrowEndpoint(atom_map=1),
+                            electrons=1,
+                            side="up",
+                        ),
+                        MechCurvedArrowSpec(
+                            from_ep=MechCurvedArrowEndpoint(kind="bond", bond_maps=(1, 2)),
+                            to_ep=MechCurvedArrowEndpoint(atom_map=2),
+                            electrons=1,
+                            side="down",
+                        ),
+                    ],
+                )
+            ]
+        )
+        res_br = plan_mechanism_layout(br2_mismatch)
+        br_ars = _curved_arrows_in_xml(res_br.cdxml)
+        self.assertEqual(len(br_ars), 2)
+        self.assertEqual({a.get("ArrowheadHead") for a in br_ars}, {"HalfLeft", "HalfRight"})
+        for a in br_ars:
+            bb = parse_floats(a.get("BoundingBox"), 4)
+            tail = parse_floats(a.get("Tail3D"), 2)
+            self.assertLess(bb[1], tail[1] - 2.0)
+
+        # 3. Italic hv -> italic h + Greek nu
+        for raw_hv in ("hv", "h\u03bd"):
+            rr = rich_runs_detailed(raw_hv, base_face=FACE_PLAIN)
+            self.assertTrue(rr.has_italic)
+            self.assertEqual(rr.runs, [("h", FACE_ITALIC), ("\u03bd", FACE_PLAIN)])
+
+        # 4. co_bond SMARTS matches anionic enolate C-O- bond
+        en_mol = depict_mechanism_smiles("[CH2:1]=[C:2]([O-:3])[CH3:4]").mol2d
+        co_hit = match_mechanism_endpoint(en_mol, site="co_bond")
+        self.assertIsNotNone(co_hit)
+        self.assertEqual(co_hit[0], "bond")
+        self.assertEqual({en_mol.atoms[co_hit[1][0]].z, en_mol.atoms[co_hit[1][1]].z}, {6, 8})
+
+        # 5. agent chemical guard rejects reverse-pushed hypervalent anion / single-arrow enolate resonance
+        bad_enolate = {
+            "stages": [
+                {
+                    "id": "r1",
+                    "kind": "resonance",
+                    "species": [
+                        {"name": "enolate-O", "smiles": "[CH2:1]=[C:2]([O-:3])[CH3:4]"},
+                        {"name": "enolate-C", "smiles": "[CH2-:1][C:2](=[O:3])[CH3:4]"},
+                    ],
+                    "curved_arrows": [
+                        {
+                            "from": {"bond_maps": [1, 2], "species_index": 0},
+                            "to": {"atom_map": 3, "species_index": 0},
+                            "electrons": 2,
+                        }
+                    ],
+                }
+            ]
+        }
+        errs = agent._find_mechanism_curved_arrow_errors(bad_enolate)
+        self.assertGreaterEqual(len(errs), 2)
+        self.assertTrue(any("负电荷" in e for e in errs))
+        self.assertTrue(any("2 条" in e for e in errs))
+
+        good_enolate = {
+            "stages": [
+                {
+                    "id": "r1",
+                    "kind": "resonance",
+                    "species": [
+                        {"name": "enolate-O", "smiles": "[CH2:1]=[C:2]([O-:3])[CH3:4]"},
+                        {"name": "enolate-C", "smiles": "[CH2-:1][C:2](=[O:3])[CH3:4]"},
+                    ],
+                    "curved_arrows": [
+                        {
+                            "from": {"atom_map": 3, "species_index": 0},
+                            "to": {"bond_maps": [2, 3], "species_index": 0},
+                            "electrons": 2,
+                        },
+                        {
+                            "from": {"bond_maps": [1, 2], "species_index": 0},
+                            "to": {"atom_map": 1, "species_index": 0},
+                            "electrons": 2,
+                        },
+                    ],
+                }
+            ]
+        }
+        self.assertEqual(agent._find_mechanism_curved_arrow_errors(good_enolate), [])
+
 
 if __name__ == "__main__":
     unittest.main()
