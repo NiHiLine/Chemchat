@@ -871,24 +871,32 @@ def _sync_colortable_for_preset(root: ET.Element, preset: StylePreset) -> None:
             existing_rgb.append(rgb)
 
 
-def _refresh_text_bbox(
+def _measured_text_rect(
     t: ET.Element,
     font_map: dict[str, str],
     default_font: str,
     default_size: float,
-) -> None:
-    """根据更新后的 <s> runs 与字体度量重算独立 <t BoundingBox>（保留原基线 p）。"""
-    if t.get("BoundingBox") is None:
-        return
+) -> Rect | None:
+    """基于 <t> 的 <s> runs 与字体度量计算真实文本外接矩形（不依赖旧 BoundingBox 缓存）。"""
     tp = _floats(t.get("p"), 2)
     if tp is None:
-        return
+        return None
     s_els = t.findall("s")
     if not s_els:
-        return
+        raw_txt = t.text or ""
+        if not raw_txt.strip():
+            return None
+        w, _ = measure_runs([(raw_txt, 0, default_font, default_size)], default_font=default_font, font_size=default_size)
+        n_lines = max(1, raw_txt.count("\n") + 1)
+        just = (t.get("Justification") or "Left").strip()
+        l, top, r, bot = text_bbox_from_baseline(
+            tp[0], tp[1], max(4.0, w), default_size, justification=just, n_lines=n_lines
+        )
+        return Rect(l, top, r, bot)
+
     raw_txt = "".join(s.text or "" for s in s_els)
     if not raw_txt.strip():
-        return
+        return None
 
     run_specs: list[tuple] = []
     max_fs = 0.0
@@ -910,7 +918,7 @@ def _refresh_text_bbox(
         run_specs.append((stxt, face, fname or default_font, sz))
 
     if not run_specs:
-        return
+        return None
     eff_fs = max_fs if max_fs > 0.0 else default_size
     w, _ = measure_runs(run_specs, default_font=default_font, font_size=eff_fs)
     n_lines = max(1, raw_txt.count("\n") + 1)
@@ -918,7 +926,22 @@ def _refresh_text_bbox(
     l, top, r, bot = text_bbox_from_baseline(
         tp[0], tp[1], max(4.0, w), eff_fs, justification=just, n_lines=n_lines
     )
-    t.set("BoundingBox", f"{_fmt(l)} {_fmt(top)} {_fmt(r)} {_fmt(bot)}")
+    return Rect(l, top, r, bot)
+
+
+def _refresh_text_bbox(
+    t: ET.Element,
+    font_map: dict[str, str],
+    default_font: str,
+    default_size: float,
+) -> None:
+    """根据更新后的 <s> runs 与字体度量重算独立 <t BoundingBox>（保留原基线 p）。"""
+    if t.get("BoundingBox") is None:
+        return
+    rect = _measured_text_rect(t, font_map, default_font, default_size)
+    if rect is None:
+        return
+    t.set("BoundingBox", f"{_fmt(rect.left)} {_fmt(rect.top)} {_fmt(rect.right)} {_fmt(rect.bottom)}")
 
 
 def _apply_font_to_runs(
@@ -1216,37 +1239,79 @@ def _is_vertically_stacked(pre_above: Rect, pre_below: Rect) -> bool:
     return horiz_overlap and pre_below.top > pre_above.top + 10.0
 
 
+def _live_container_bbox(
+    container: ET.Element,
+    font_map: dict[str, str],
+    preset: StylePreset,
+) -> Rect | None:
+    """按最新子节点与真实文本度量汇总容器外框（忽略陈旧 <group BoundingBox> 缓存）。"""
+    box: Rect | None = None
+    for ch in container:
+        if ch.tag not in _DRAWABLE_TAGS:
+            continue
+        if ch.tag == "t":
+            cb = _measured_text_rect(ch, font_map, preset.caption_font, preset.caption_size) or _element_bbox(ch)
+        elif ch.tag == "group":
+            cb = _live_container_bbox(ch, font_map, preset) or _element_bbox(ch)
+        else:
+            cb = _element_bbox(ch)
+        if cb is not None:
+            box = cb if box is None else box.union(cb)
+    return box
+
+
 def _reflow_scaled_top_groups(
     root: ET.Element,
     pre_group_bbs: dict[ET.Element, Rect],
     top_group_scales: dict[ET.Element, float],
     *,
+    font_map: dict[str, str] | None = None,
+    preset: StylePreset | None = None,
     min_left: float = 36.0,
     min_vgap: float = 24.0,
     target_vgap: float = 28.0,
 ) -> None:
     """全画布缩放后保护组左缘 >= 36pt、防止多面板垂直碰撞，并按需扩展 <page> 边界。"""
+    fmap = font_map or {}
     for page in root.iter("page"):
         top_groups = [g for g in page.findall("group") if g in pre_group_bbs]
         if not top_groups:
+            # 顶层无 <group> 时也保护散落元素不越过左页边距
+            if preset is not None:
+                pbox = _live_container_bbox(page, fmap, preset)
+                if pbox is not None and pbox.left < min_left - 0.1:
+                    dx = min_left - pbox.left
+                    for ch in page:
+                        if ch.tag in _DRAWABLE_TAGS:
+                            _shift_element(ch, dx, 0.0)
+            _update_page_bounds_if_needed(page, margin=min_left)
             continue
         any_scaled = any(abs(top_group_scales.get(g, 1.0) - 1.0) > 1.5e-3 for g in top_groups)
         if not any_scaled:
             continue
 
-        # 保护组左缘 >= 36.0 pt
+        # 保护组左缘 >= 36.0 pt（使用包含放大文本的实时子元素外框）
         for g in top_groups:
-            cur_bb = _element_bbox(g)
+            cur_bb = (
+                _live_container_bbox(g, fmap, preset) if preset is not None else _children_bbox(g)
+            ) or _element_bbox(g)
             pre_bb = pre_group_bbs[g]
             if cur_bb is not None and cur_bb.left < min_left - 0.1 and (pre_bb.left >= min_left - 0.5 or _has_mech_tag(g)):
-                _shift_element(g, min_left - cur_bb.left, 0.0)
+                dx = min_left - cur_bb.left
+                _shift_element(g, dx, 0.0)
+                cur_bb = cur_bb.moved(dx, 0.0)
+            if cur_bb is not None and g.get("BoundingBox") is not None:
+                g.set("BoundingBox", f"{_fmt(cur_bb.left)} {_fmt(cur_bb.top)} {_fmt(cur_bb.right)} {_fmt(cur_bb.bottom)}")
 
         # 多面板防垂直碰撞重排（仅当存在 >= 2 顶层组且至少一个组放大 > 1.0 时）
         has_upscaled = any(top_group_scales.get(g, 1.0) > 1.0 + 1.5e-3 for g in top_groups)
         if len(top_groups) >= 2 and has_upscaled:
             ordered = sorted(top_groups, key=lambda g: (pre_group_bbs[g].top, pre_group_bbs[g].left))
             pre_bbs = [pre_group_bbs[g] for g in ordered]
-            cur_bbs = [_element_bbox(g) for g in ordered]
+            cur_bbs = [
+                (_live_container_bbox(g, fmap, preset) if preset is not None else _children_bbox(g)) or _element_bbox(g)
+                for g in ordered
+            ]
             for i in range(1, len(ordered)):
                 if cur_bbs[i] is None:
                     continue
@@ -1335,16 +1400,66 @@ def _fragment_caption_texts(
     return captions
 
 
+def _reflow_arrow_condition_stack(
+    arrow: ET.Element,
+    cond_texts: list[ET.Element],
+    font_map: dict[str, str],
+    preset: StylePreset,
+) -> None:
+    """样式字号放大后，展开箭头上下堆叠条件文本行的垂直间距，避免相邻条件行重叠或贴箭杆。"""
+    ab = _element_bbox(arrow)
+    if ab is None or not cond_texts:
+        return
+    shaft_pad = max(3.2, 0.24 * preset.bond_length)
+    line_gap = max(2.2, 0.20 * preset.condition_size)
+
+    above: list[tuple[ET.Element, Rect]] = []
+    below: list[tuple[ET.Element, Rect]] = []
+    for t in cond_texts:
+        tp = _floats(t.get("p"), 2)
+        rect = _measured_text_rect(t, font_map, preset.caption_font, preset.condition_size)
+        if tp is None or rect is None:
+            continue
+        if tp[1] < ab.cy:
+            above.append((t, rect))
+        else:
+            below.append((t, rect))
+
+    # 上方堆叠：按离箭杆由近及远（y 降序）向上推开
+    above.sort(key=lambda pair: pair[1].bottom, reverse=True)
+    ceiling = ab.cy - shaft_pad
+    for t, rect in above:
+        if rect.bottom > ceiling:
+            dy = ceiling - rect.bottom
+            _shift_element(t, 0.0, dy)
+            rect = rect.moved(0.0, dy)
+        ceiling = rect.top - line_gap
+
+    # 下方堆叠：按离箭杆由近及远（y 升序）向下推开
+    below.sort(key=lambda pair: pair[1].top)
+    floor_y = ab.cy + shaft_pad
+    for t, rect in below:
+        if rect.top < floor_y:
+            dy = floor_y - rect.top
+            _shift_element(t, 0.0, dy)
+            rect = rect.moved(0.0, dy)
+        floor_y = rect.bottom + line_gap
+
+
 def _align_rows_and_arrows(
     container: ET.Element,
     targets: set[ET.Element],
     preset: StylePreset,
+    *,
+    font_map: dict[str, str] | None = None,
 ) -> tuple[int, int]:
-    """对齐容器（<page> 或多步反应 <group>）内同行结构垂直中心线，并确保箭头左右 >= 8.0 pt 安全间距。"""
+    """对齐容器（<page> 或多步反应 <group>）内同行结构垂直中心线，展开箭头条件行，并确保相邻物种/箭头安全净空。"""
+    fmap = font_map or {}
     items: list[dict] = []
     arrow_text_set: set[ET.Element] = set()
     arrow_map: dict[str, ET.Element] = {}
     superseded_graphics: dict[str, list[ET.Element]] = {}
+    plus_texts: list[ET.Element] = []
 
     for child in container:
         if child.tag == "arrow" and child in targets:
@@ -1352,6 +1467,8 @@ def _align_rows_and_arrows(
             if aid:
                 arrow_map[aid] = child
             arrow_text_set.update(_arrow_attached_texts(container, child, targets))
+        elif child.tag == "t" and child in targets and "".join(child.itertext()).strip() == "+":
+            plus_texts.append(child)
 
     for child in container:
         if child.tag == "graphic" and child.get("SupersededBy"):
@@ -1376,12 +1493,17 @@ def _align_rows_and_arrows(
                     box = box.union(r)
             else:
                 box = _element_bbox(child)
-            full_box = _element_bbox(child) or box
+            full_box = _live_container_bbox(child, fmap, preset) or _element_bbox(child) or box
             extras: list[ET.Element] = []
         elif child.tag == "fragment":
             box = _element_bbox(child)
-            full_box = box
             extras = _fragment_caption_texts(container, child, targets, arrow_text_set)
+            full_box = box
+            if full_box is not None:
+                for ex in extras:
+                    eb = _measured_text_rect(ex, fmap, preset.caption_font, preset.caption_size) or _element_bbox(ex)
+                    if eb is not None:
+                        full_box = full_box.union(eb)
         else:
             box = _element_bbox(child)
             full_box = box
@@ -1395,11 +1517,17 @@ def _align_rows_and_arrows(
             "el": child,
             "extras": extras,
             "struct_cy": box.cy,
+            "struct_box": box,
             "box": full_box,
             "is_arrow": child.tag == "arrow",
         })
 
     if len(items) < 2:
+        # 即便仅有一支箭头，放大字号时也要展开其条件文本堆叠
+        for it in items:
+            if it["is_arrow"]:
+                conds = [ex for ex in it["extras"] if ex.tag == "t"]
+                _reflow_arrow_condition_stack(it["el"], conds, fmap, preset)
         return 0, 0
 
     tol_y = max(25.0, preset.bond_length * 2.0)
@@ -1414,9 +1542,13 @@ def _align_rows_and_arrows(
     rows_aligned = 0
     arrows_adjusted = 0
     min_gap = max(8.0, preset.ratio("reaction_arrow_min_gap_bl", 0.65) * preset.bond_length)
+    min_species_gap = max(8.0, 0.55 * preset.bond_length)
 
     for row in rows:
         if len(row) < 2:
+            for it in row:
+                if it["is_arrow"]:
+                    _reflow_arrow_condition_stack(it["el"], [ex for ex in it["extras"] if ex.tag == "t"], fmap, preset)
             continue
         arrows = [it for it in row if it["is_arrow"]]
         ref_cy = (
@@ -1432,27 +1564,55 @@ def _align_rows_and_arrows(
                 for ex in it["extras"]:
                     _shift_element(ex, 0.0, dy)
                 it["box"] = it["box"].moved(0.0, dy)
+                it["struct_box"] = it["struct_box"].moved(0.0, dy)
                 moved_row = True
         if moved_row:
             rows_aligned += 1
 
+        # 展开本行每支箭头的上下条件堆叠，避免放大至 12pt 后条件行重叠
+        for it in row:
+            if it["is_arrow"]:
+                _reflow_arrow_condition_stack(it["el"], [ex for ex in it["extras"] if ex.tag == "t"], fmap, preset)
+
         row.sort(key=lambda it: it["box"].left)
+        row_pluses = [
+            pt for pt in plus_texts
+            if (p := _floats(pt.get("p"), 2)) is not None and abs(p[1] - ref_cy) <= tol_y
+        ]
         for idx in range(len(row) - 1):
             cur = row[idx]
             nxt = row[idx + 1]
-            if cur["is_arrow"] or nxt["is_arrow"]:
-                gap = nxt["box"].left - cur["box"].right
-                if gap < min_gap:
-                    dx = min_gap - gap
-                    for k in range(idx + 1, len(row)):
-                        _shift_element(row[k]["el"], dx, 0.0)
-                        for ex in row[k]["extras"]:
-                            _shift_element(ex, dx, 0.0)
-                        row[k]["box"] = row[k]["box"].moved(dx, 0.0)
+            is_arrow_pair = cur["is_arrow"] or nxt["is_arrow"]
+            req_gap = min_gap if is_arrow_pair else min_species_gap
+            gap = nxt["box"].left - cur["box"].right
+            if gap < req_gap:
+                dx = req_gap - gap
+                # 先找位于 cur 与 nxt 之间的 '+' 号以及位于 nxt 右侧的 '+' 号
+                mid_pluses: list[ET.Element] = []
+                right_pluses: list[ET.Element] = []
+                for pt in row_pluses:
+                    pp = _floats(pt.get("p"), 2)
+                    if pp is None:
+                        continue
+                    if cur["struct_box"].right - 2.0 <= pp[0] <= nxt["struct_box"].left + 2.0:
+                        mid_pluses.append(pt)
+                    elif pp[0] > nxt["struct_box"].left + 2.0:
+                        right_pluses.append(pt)
+                for k in range(idx + 1, len(row)):
+                    _shift_element(row[k]["el"], dx, 0.0)
+                    for ex in row[k]["extras"]:
+                        _shift_element(ex, dx, 0.0)
+                    row[k]["box"] = row[k]["box"].moved(dx, 0.0)
+                    row[k]["struct_box"] = row[k]["struct_box"].moved(dx, 0.0)
+                for pt in mid_pluses:
+                    _shift_element(pt, dx * 0.5, 0.0)
+                for pt in right_pluses:
+                    _shift_element(pt, dx, 0.0)
+                if is_arrow_pair:
                     arrows_adjusted += 1
 
     if container.tag == "group" and container.get("BoundingBox") is not None:
-        gb = _element_bbox(container)
+        gb = _live_container_bbox(container, fmap, preset) or _element_bbox(container)
         if gb is not None:
             container.set("BoundingBox", f"{_fmt(gb.left)} {_fmt(gb.top)} {_fmt(gb.right)} {_fmt(gb.bottom)}")
 
@@ -1815,20 +1975,26 @@ def apply_style_to_cdxml(
     arrows_adjusted = 0
     if align:
         for page in root.iter("page"):
-            ra, aa = _align_rows_and_arrows(page, targets, preset)
+            ra, aa = _align_rows_and_arrows(page, targets, preset, font_map=font_map)
             rows_aligned += ra
             arrows_adjusted += aa
         for grp in root.iter("group"):
             if grp in targets and (grp.findall("arrow") or len(grp.findall("fragment")) > 1):
                 if _in_mech_block(grp, parent_map):
                     continue
-                ra, aa = _align_rows_and_arrows(grp, targets, preset)
+                ra, aa = _align_rows_and_arrows(grp, targets, preset, font_map=font_map)
                 rows_aligned += ra
                 arrows_adjusted += aa
 
     # 6. 全画布缩放后保护组左缘 >= 36pt、防止多面板垂直碰撞并按需扩展 <page> 边界
     if not is_selection_mode and top_group_scales:
-        _reflow_scaled_top_groups(root, pre_page_group_bbs, top_group_scales)
+        _reflow_scaled_top_groups(
+            root,
+            pre_page_group_bbs,
+            top_group_scales,
+            font_map=font_map,
+            preset=preset,
+        )
 
     out_xml = serialize_cdxml(root, header=header, ensure_header=ensure_header)
     return StyleApplyReport(

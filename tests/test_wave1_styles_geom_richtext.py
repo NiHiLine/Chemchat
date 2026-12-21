@@ -563,6 +563,48 @@ class TestCdxmlXmlEmitAndStyleApply(unittest.TestCase):
         rr_pka = rich_runs_detailed("pKa")
         self.assertEqual(rr_pka.runs, [("p", 0), ("K", FACE_ITALIC), ("a", FACE_SUBSCRIPT)])
 
+    def test_upscale_acs_to_wiley_and_asc_no_text_overlap_and_left_clamp(self):
+        from golden_auditor import audit_pairwise_text_overlaps, audit_page_and_bounds
+
+        u1 = Unit(
+            mol=depict("O=Cc1ccc(Br)cc1", name="4-bromobenzaldehyde").mol2d,
+            smiles="O=Cc1ccc(Br)cc1",
+            query="4-bromobenzaldehyde",
+        )
+        u2 = Unit(
+            mol=depict("OB(O)c1ccccc1", name="phenylboronic acid").mol2d,
+            smiles="OB(O)c1ccccc1",
+            query="phenylboronic acid",
+        )
+        u3 = Unit(
+            mol=depict("O=Cc1ccc(-c2ccccc2)cc1", name="4-phenylbenzaldehyde").mol2d,
+            smiles="O=Cc1ccc(-c2ccccc2)cc1",
+            query="4-phenylbenzaldehyde",
+        )
+        _, acs_xml, _ = plan_reaction_layout(
+            ReactionScheme(
+                [u1, u2],
+                [u3],
+                reagents="Pd(PPh3)4 (5 mol%), hν",
+                conditions="THF/H2O, 室温\n2 h, −78 °C\n产率 85%",
+            ),
+            style="acs",
+        )
+        for target_style in ("wiley", "adv_synth_catal"):
+            rep = apply_style_to_cdxml(acs_xml, target_style, scope="all", align=True)
+            overlaps = audit_pairwise_text_overlaps(rep.cdxml, min_area_pt2=0.1)
+            self.assertTrue(
+                overlaps.passed,
+                f"{target_style} upscale produced text overlaps: {overlaps}",
+            )
+            self.assertEqual(overlaps.overlaps, [])
+            bounds = audit_page_and_bounds(rep.cdxml, max_width_pt=700.0, min_left_pt=36.0)
+            self.assertGreaterEqual(
+                bounds.min_x,
+                35.9,
+                f"{target_style} upscale violated left margin >= 36pt: {bounds}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
