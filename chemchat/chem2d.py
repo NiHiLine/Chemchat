@@ -399,6 +399,80 @@ def _fix_acyclic_quaternary_carbons(mol: Chem.Mol, fixed_atoms: set[int] | None 
         if clash_broken or cip_broken:
             for i, (bx, by) in enumerate(backup):
                 conf.SetAtomPosition(i, Point3D(bx, by, 0.0))
+            # 回退 1：紧凑扇形搜索（保持锚键不动，尝试无碰撞的 >=86° 扇区）
+            resolved = False
+            cand_patterns = (
+                (86.0, 86.0, 86.0),
+                (90.0, 86.0, 86.0),
+                (86.0, 86.0, 90.0),
+                (94.0, 86.0, 86.0),
+                (86.0, 90.0, 86.0),
+                (90.0, 88.0, 88.0),
+            )
+            for g1, g2, g3 in cand_patterns:
+                offsets_deg = (0.0, g1, g1 + g2, g1 + g2 + g3)
+                for slot, k in enumerate(order):
+                    if slot == 0:
+                        continue
+                    target_ang = base_ang + math.radians(offsets_deg[slot])
+                    delta = (target_ang - angs[k] + math.pi) % (2.0 * math.pi) - math.pi
+                    if abs(delta) <= 1e-6:
+                        continue
+                    ca, sa = math.cos(delta), math.sin(delta)
+                    for idx in subs[k]:
+                        p = conf.GetAtomPosition(idx)
+                        dx, dy = p.x - cx, p.y - cy
+                        conf.SetAtomPosition(idx, Point3D(cx + dx * ca - dy * sa, cy + dx * sa + dy * ca, 0.0))
+                bad_rel = ((not had_clash) and _has_clash(mol)) or bool(
+                    has_chiral and orig_cip and _conformer_cip_signature(mol) != orig_cip
+                )
+                if not bad_rel:
+                    resolved = True
+                    break
+                for i, (bx, by) in enumerate(backup):
+                    conf.SetAtomPosition(i, Point3D(bx, by, 0.0))
+
+            # 回退 2：对末端大位阻季碳基团（如 tBuXPhos 的 -tBu），沿非环母键微旋整棵季碳子树 ±15°~±30° 再施加 90° 正交十字
+            if not resolved and len(fixed_hits) == 0 and all(len(subs[k]) == 1 for k in range(4) if k != anchor_k):
+                parent_idx = nbrs[anchor_k]
+                if not mol.GetAtomWithIdx(parent_idx).IsInRing():
+                    quat_group = {c_idx} | {nbrs[k] for k in range(4) if k != anchor_k}
+                    if not (quat_group & fixed):
+                        px, py = conf.GetAtomPosition(parent_idx).x, conf.GetAtomPosition(parent_idx).y
+                        for swing_deg in (15.0, -15.0, 25.0, -25.0, 30.0, -30.0):
+                            for i, (bx, by) in enumerate(backup):
+                                conf.SetAtomPosition(i, Point3D(bx, by, 0.0))
+                            srad = math.radians(swing_deg)
+                            sca, ssa = math.cos(srad), math.sin(srad)
+                            for idx in quat_group:
+                                p = conf.GetAtomPosition(idx)
+                                dx, dy = p.x - px, p.y - py
+                                conf.SetAtomPosition(idx, Point3D(px + dx * sca - dy * ssa, py + dx * ssa + dy * sca, 0.0))
+                            ncx, ncy = conf.GetAtomPosition(c_idx).x, conf.GetAtomPosition(c_idx).y
+                            n_base = math.atan2(py - ncy, px - ncx) % (2.0 * math.pi)
+                            n_angs = [
+                                math.atan2(conf.GetAtomPosition(nb).y - ncy, conf.GetAtomPosition(nb).x - ncx) % (2.0 * math.pi)
+                                for nb in nbrs
+                            ]
+                            for slot, k in enumerate(order):
+                                if slot == 0:
+                                    continue
+                                target_ang = n_base + slot * (math.pi / 2.0)
+                                delta = (target_ang - n_angs[k] + math.pi) % (2.0 * math.pi) - math.pi
+                                ca, sa = math.cos(delta), math.sin(delta)
+                                for idx in subs[k]:
+                                    p = conf.GetAtomPosition(idx)
+                                    dx, dy = p.x - ncx, p.y - ncy
+                                    conf.SetAtomPosition(idx, Point3D(ncx + dx * ca - dy * sa, ncy + dx * sa + dy * ca, 0.0))
+                            bad_sw = ((not had_clash) and _has_clash(mol)) or bool(
+                                has_chiral and orig_cip and _conformer_cip_signature(mol) != orig_cip
+                            )
+                            if not bad_sw:
+                                resolved = True
+                                break
+                        if not resolved:
+                            for i, (bx, by) in enumerate(backup):
+                                conf.SetAtomPosition(i, Point3D(bx, by, 0.0))
 
 
 def _half_extent_along_bond(w: float, h: float, ux: float, uy: float) -> float:
@@ -473,6 +547,28 @@ def expand_starved_labeled_bonds(
 
     carbon_count = sum(1 for a in atoms if a.z == 6)
 
+    # 识别 IUPAC GR-2.1.2 共线双同阶键中间碳（如 EDC/DCC/DIC 的 N=C=N、丙二烯 C=C=C），同步纳入可见键长保护
+    collinear_c_idxs: set[int] = set()
+    cov_edges_vis: list[list[tuple[int, float]]] = [[] for _ in range(n)]
+    for b in bonds:
+        if 0 <= b.a < n and 0 <= b.b < n and b.a != b.b and not b.partial:
+            ord_f = float(b.order or 1)
+            cov_edges_vis[b.a].append((b.b, ord_f))
+            cov_edges_vis[b.b].append((b.a, ord_f))
+    for idx_c, a in enumerate(atoms):
+        if a.z != 6 or a.charge != 0 or getattr(a, "radical", 0) > 0:
+            continue
+        if len(cov_edges_vis[idx_c]) == 2 and len(adj[idx_c]) == 2:
+            (nb1, o1), (nb2, o2) = cov_edges_vis[idx_c]
+            if abs(o1 - o2) <= 0.1 and o1 in (1.0, 2.0):
+                v1x, v1y = atoms[nb1].x - a.x, atoms[nb1].y - a.y
+                v2x, v2y = atoms[nb2].x - a.x, atoms[nb2].y - a.y
+                l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+                if l1 > 1e-4 and l2 > 1e-4:
+                    ca = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2)))
+                    if math.degrees(math.acos(ca)) >= 170.0:
+                        collinear_c_idxs.add(idx_c)
+
     def _label_dims(idx: int) -> tuple[float, float] | None:
         a = atoms[idx]
         has_nbr = bool(adj[idx])
@@ -491,6 +587,7 @@ def expand_starved_labeled_bonds(
             or getattr(a, "isotope", 0) > 0
             or not has_nbr
             or is_single_c
+            or idx in collinear_c_idxs
         )
         if not visible:
             return None

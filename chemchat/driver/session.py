@@ -1328,6 +1328,8 @@ class DrawSession:
         rules = getattr(ir, "rules", None)
         close_tol = float(getattr(ir, "close_tol", 3.5))
         fix_requested = bool(getattr(ir, "fix", False))
+        lint_style = getattr(ir, "style", "") or None
+        check_balance = bool(getattr(ir, "check_balance", False))
 
         lint_rep = lint_cdxml(
             before,
@@ -1335,6 +1337,8 @@ class DrawSession:
             scope=scope,
             rules=rules,
             close_tol=close_tol,
+            style=lint_style,
+            check_balance=check_balance,
         )
         if scope == "selection" and lint_rep.scope_applied != "selection":
             rep.warnings.extend(lint_rep.warnings or ["未在当前画布中匹配到选中对象。"])
@@ -1353,6 +1357,8 @@ class DrawSession:
                 scope=scope,
                 rules=rules,
                 close_tol=close_tol,
+                style=lint_style,
+                check_balance=check_balance,
             )
 
         if lint_rep.fixed > 0:

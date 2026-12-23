@@ -18,7 +18,7 @@ from typing import Any
 from xml.sax.saxutils import escape
 
 from .cdxml import _custom_label_just, _fmt, _rich_text_el, _text_el, _wrap_width
-from .chem2d import match_mechanism_endpoint
+from .chem2d import expand_starved_labeled_bonds, match_mechanism_endpoint
 from .coord_templates import COORD_TAG_NAME
 from .geom.metrics import FACE_FORMULA, measure_run_width
 from .geom.primitives import (
@@ -1106,6 +1106,7 @@ class _AtomNodeScene:
     explicit_label_just: str
     explicit_label_show_charge: bool
     fs: float
+    isotope: int = 0
 
     def shift(self, dx: float, dy: float) -> None:
         self.x += dx
@@ -1120,6 +1121,8 @@ class _AtomNodeScene:
             attrs += f' Element="{self.z}"'
         if self.include_charge:
             attrs += f' Charge="{self.eff_charge}"'
+        if self.isotope > 0:
+            attrs += f' Isotope="{self.isotope}"'
         if self.radical > 0:
             rad_name = "Triplet" if self.radical >= 2 else "Doublet"
             attrs += f' Radical="{rad_name}"'
@@ -1582,6 +1585,15 @@ def _build_fragment_scene(
         charge_style=eff_cs,
     )
 
+    if not getattr(work_mol, "coord_tag", "") and not any(b.partial for b in work_mol.bonds):
+        expand_starved_labeled_bonds(
+            work_mol,
+            bond_length=eff_bl,
+            label_size=fs,
+            label_font=preset.label_font,
+            margin_width=1.6 * (eff_bl / 14.4),
+        )
+
     labels = compute_labels(work_mol, fs)
     explicit_c_labels = _explicit_carbon_labels(work_mol, fs)
     atom_label_boxes: dict[int, Rect | None] = {}
@@ -1792,6 +1804,7 @@ def _build_fragment_scene(
                 explicit_label_just=exp_just,
                 explicit_label_show_charge=show_exp_chg,
                 fs=fs,
+                isotope=int(getattr(a, "isotope", 0) or 0),
             )
         )
 
@@ -3679,25 +3692,33 @@ def _build_arrow_with_conditions_scene(
                 tb = Rect(lx - lw / 2.0, ly - cfs, lx + lw / 2.0, ly + 2.0)
             return lx, ly, tb
 
-        def _cand_cost(t_frac: float, extra_p: float, just_c: str, tb: Rect) -> tuple[int, float, float]:
+        def _cand_cost(t_frac: float, extra_p: float, just_c: str, tb: Rect) -> tuple[int, int, float, float, float]:
             hit_shaft = 1 if _box_hits_shaft(tb, pad=1.5) else 0
             ov_area = 0.0
+            soft_ov = 0.0
             for ob in obs_list:
                 pad_ob = Rect(ob.left - 2.0, ob.top - 2.0, ob.right + 2.0, ob.bottom + 2.0)
                 ov_area += tb.overlap_area(pad_ob)
+                if not is_above and dy > 0.0:
+                    soft_ob = Rect(ob.left - 12.0, ob.top - 4.0, ob.right + 12.0, ob.bottom + 4.0)
+                    soft_ov += tb.overlap_area(soft_ob)
             for pb in placed_boxes:
                 pad_pb = Rect(pb.left - 1.5, pb.top - 1.5, pb.right + 1.5, pb.bottom + 1.5)
                 ov_area += tb.overlap_area(pad_pb)
-            hard = hit_shaft + (1 if ov_area > 0.0 else 0)
+            hard_ov = 1 if ov_area > 0.0 else 0
             dist_pen = abs(t_frac - 0.5) * 40.0 + extra_p * 1.5 + (0.0 if just_c == pref_just else 6.0)
-            return (hard, round(ov_area, 2), round(dist_pen, 2))
+            return (hit_shaft, hard_ov, round(ov_area, 2), round(soft_ov, 2), round(dist_pen, 2))
 
-        best_choice: tuple[tuple[int, float, float], float, float, str, Rect] | None = None
+        best_choice: tuple[tuple[int, int, float, float, float], float, float, str, Rect] | None = None
         lx0, ly0, tb0 = _make_cand(0.5, 0.0, pref_just)
         c0 = _cand_cost(0.5, 0.0, pref_just, tb0)
         best_choice = (c0, lx0, ly0, pref_just, tb0)
-        if c0[0] > 0:
-            just_pool = [pref_just] + [j for j in ("Center", "Left", "Right") if j != pref_just]
+        if c0[0] > 0 or c0[1] > 0 or c0[3] > 0.0:
+            just_pool = (
+                [pref_just]
+                if (c0[0] == 0 and c0[1] == 0)
+                else [pref_just] + [j for j in ("Center", "Left", "Right") if j != pref_just]
+            )
             for t_f in (0.50, 0.40, 0.60, 0.30, 0.70, 0.22, 0.78):
                 for ep in (0.0, 4.0, 8.0, 12.0, 16.0, 22.0):
                     for jc in just_pool:

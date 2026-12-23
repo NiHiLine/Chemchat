@@ -2054,6 +2054,48 @@ def apply_style_to_cdxml(
                 greek_font_id=greek_font_id,
                 cjk_font_id=cjk_font_id,
             )
+            # 随期刊放缩同步保障机理/循环标注字号：
+            #   1) 放大至高底线期刊（Wiley/ASC）时，将低于终稿底线的字号提升至 ceil_0.5(floor / S_pub)；
+            #   2) 缩小至小字号期刊（Nature/RSC）时，对 cycle_block 内部文本按 doc_scale 等比微缩并守住底线，避免缩图叠字。
+            doc_scale = (
+                preset.bond_length / fallback_doc_bl
+                if (fallback_doc_bl is not None and fallback_doc_bl > 0.1)
+                else 1.0
+            )
+            in_cyc_grp = False
+            cur_anc = parent_map.get(t)
+            while cur_anc is not None:
+                if _has_mech_tag(cur_anc, ("cycle_block",)):
+                    in_cyc_grp = True
+                    break
+                cur_anc = parent_map.get(cur_anc)
+            if doc_scale > 1.05 or (in_cyc_grp and doc_scale < 0.95):
+                s_pub = float(preset.publisher_constraints.get("nominal_scale", 1.0))
+                pub_floor = max(5.0, float(preset.publisher_constraints.get("min_final_font_pt", 5.0)))
+                resized_any = False
+                for s_el in t.findall("s"):
+                    raw_sz = s_el.get("size")
+                    if not raw_sz:
+                        continue
+                    try:
+                        cur_sz = float(raw_sz)
+                        cur_face = int(s_el.get("face") or "0")
+                    except ValueError:
+                        continue
+                    fac = 0.75 if (cur_face & 96) in (32, 64) else 1.0
+                    min_eff = pub_floor * fac
+                    floor_src = math.ceil((min_eff / s_pub) * 2.0 - 1e-9) / 2.0
+                    if doc_scale > 1.05:
+                        if cur_sz * s_pub < min_eff - 0.05:
+                            s_el.set("size", _fmt_num(floor_src))
+                            resized_any = True
+                    elif in_cyc_grp and doc_scale < 0.95:
+                        scaled_sz = max(floor_src, round(cur_sz * doc_scale * 2.0) / 2.0)
+                        if scaled_sz < cur_sz - 1e-4:
+                            s_el.set("size", _fmt_num(scaled_sz))
+                            resized_any = True
+                if resized_any and t.get("BoundingBox") is not None:
+                    _refresh_text_bbox(t, font_map, preset.caption_font, preset.caption_size)
             texts_styled += 1
             continue
         parent = parent_map.get(t)

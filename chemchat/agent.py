@@ -144,7 +144,11 @@ TOOLS = [
          "scope": {"type": "string", "enum": ["auto", "selection", "all"],
                    "description": "作用范围：auto(默认，有选区时仅检查选区否则全画布), selection(仅选中对象), all(全画布)"},
          "fix": {"type": "boolean", "description": "是否自动修复确定性安全项（孤立残点、悬空键、拼写大小写、极近端点），默认 false（仅报告）"},
-         "rules": {"type": "array", "items": {"type": "string", "enum": ["valence", "topology", "label", "overlap"]},
+         "rules": {"type": "array", "items": {"type": "string", "enum": [
+             "valence", "topology", "label", "overlap",
+             "style_pub", "bond_geom", "label_iupac", "valence_iupac",
+             "charge_stereo", "mech_cycle", "step_balance", "all",
+         ]},
                    "description": "要启用的检查规则子集，默认全部启用"},
          "close_tol": {"type": "number", "description": "未连接极近端点的距离合并阈值（单位 pt），默认 3.5"},
          "notes": {"type": "string", "description": "简要说明"}

@@ -577,7 +577,17 @@ def scope_from_plan(plan: dict) -> SubstrateScopeIR | None:
     return None
 
 
-LINT_RULES: tuple[str, ...] = ("valence", "topology", "label", "overlap")
+CLASSIC_LINT_RULES: tuple[str, ...] = ("valence", "topology", "label", "overlap")
+PUB_LINT_RULES: tuple[str, ...] = (
+    "style_pub",
+    "bond_geom",
+    "label_iupac",
+    "valence_iupac",
+    "charge_stereo",
+    "mech_cycle",
+)
+DEFAULT_LINT_RULES: tuple[str, ...] = CLASSIC_LINT_RULES + PUB_LINT_RULES
+LINT_RULES: tuple[str, ...] = DEFAULT_LINT_RULES + ("step_balance", "all")
 
 
 @dataclass
@@ -586,8 +596,10 @@ class LinterIR:
 
     scope: str = "auto"
     fix: bool = False
-    rules: list[str] = field(default_factory=lambda: list(LINT_RULES))
+    rules: list[str] = field(default_factory=lambda: list(DEFAULT_LINT_RULES))
     close_tol: float = 3.5
+    style: str = ""
+    check_balance: bool = False
 
     def validate(self) -> None:
         if not isinstance(self.scope, str):
@@ -598,6 +610,8 @@ class LinterIR:
         self.scope = sc
 
         self.fix = bool(self.fix)
+        self.check_balance = bool(self.check_balance)
+        self.style = str(self.style or "").strip()
 
         if not isinstance(self.rules, (list, tuple)):
             raise IRValidationError(f"rules 必须为列表，收到 {type(self.rules).__name__}")
@@ -607,6 +621,8 @@ class LinterIR:
             if not isinstance(r, str) or not r.strip():
                 raise IRValidationError(f"规则名必须为非空字符串，收到 {r!r}")
             rl = r.strip().lower()
+            if rl == "balance":
+                rl = "step_balance"
             if rl not in LINT_RULES:
                 raise IRValidationError(f"不支持的检查规则 {r!r}，可选值：{', '.join(LINT_RULES)}")
             if rl not in seen:
@@ -635,7 +651,7 @@ class LinterIR:
 
         raw_rules = d.get("rules")
         if raw_rules is None:
-            rules = list(LINT_RULES)
+            rules = list(DEFAULT_LINT_RULES)
         elif isinstance(raw_rules, (list, tuple)):
             rules = list(raw_rules)
         else:
@@ -652,17 +668,24 @@ class LinterIR:
             fix=bool(d.get("fix", False)),
             rules=rules,
             close_tol=close_tol,
+            style=str(d.get("style") or "").strip(),
+            check_balance=bool(d.get("check_balance", False)),
         )
         ir.validate()
         return ir
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "scope": self.scope,
             "fix": self.fix,
             "rules": list(self.rules),
             "close_tol": self.close_tol,
         }
+        if self.style:
+            out["style"] = self.style
+        if self.check_balance:
+            out["check_balance"] = True
+        return out
 
 
 def lint_from_plan(plan: dict) -> LinterIR | None:
