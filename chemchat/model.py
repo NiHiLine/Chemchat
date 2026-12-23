@@ -2,11 +2,24 @@
 
 坐标约定：单位 pt，y 轴向下；已缩放到 ChemDraw 默认键长 BOND_LEN。"""
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .tidy import label_half_width
 
 BOND_LEN = 14.4
+
+BOND_DISPLAY_MAP: dict[str, str] = {
+    "wedge": "WedgeBegin",
+    "wedgebegin": "WedgeBegin",
+    "wedgeend": "WedgeEnd",
+    "hash": "WedgedHashBegin",
+    "wedgedhashbegin": "WedgedHashBegin",
+    "wedgedhashend": "WedgedHashEnd",
+    "dash": "Dash",
+    "dative": "Dative",
+    "wavy": "Wavy",
+    "bold": "Bold",
+}
 
 
 @dataclass
@@ -21,16 +34,30 @@ class Atom2D:
     atom_map: int = 0      # SMILES 原子映射号（供机理局部键与电荷/偶极标注定位）
     isotope: int = 0       # 同位素质量数（0=自然丰度，如 2=氘 D、13=13C）
     color: int | None = None  # 可选 CDXML <colortable> 颜色索引（默认 None = 黑色）
+    label: str = ""        # 可选显式缩写/配体文本（如 PPh3、CO、NH3，用于配位/构象模板）
+    ignore_warnings: bool = False  # 为 True 时输出 IgnoreWarnings="yes"（过渡态/金属配位中心）
 
 
 @dataclass
 class Bond2D:
-    a: int                 # 起点（楔形键的窄端 = 手性中心）
+    a: int                 # 起点（楔形键的窄端 = 手性中心；配位键的给体端）
     b: int
     order: int = 1
     stereo: str | None = None   # None | "wedge" | "hash"
     partial: str = ""           # "" | "forming" | "breaking" | "partial"（虚线部分成键/断键）
     color: int | None = None    # 可选 CDXML <colortable> 颜色索引（默认 None = 黑色）
+    display: str = ""           # 可选显式 CDXML Display（WedgeBegin/WedgedHashBegin/Dash/Dative/Wavy/Bold）
+
+
+def bond_display_attr(b: Bond2D) -> str:
+    """将 Bond2D 的 display/partial/stereo 字段统一映射为 CDXML <b Display="..."> 属性值。"""
+    raw = (getattr(b, "display", "") or "").strip()
+    if raw:
+        return BOND_DISPLAY_MAP.get(raw.lower(), raw)
+    if b.partial:
+        return "Dash"
+    st = (b.stereo or "").strip().lower()
+    return BOND_DISPLAY_MAP.get(st, "")
 
 
 @dataclass
@@ -40,6 +67,8 @@ class Mol2D:
     name: str = ""         # 第一行：名称（粗体）
     sub: str = ""          # 第二行：英文名 / 缩写等
     formula: str = ""      # 第三行：分子式（数字自动下标）
+    coord_tag: str = ""    # 可选 ChemChat_Coord 模板标签（如 square_planar / chair / metalloporphyrin）
+    extra_labels: list[tuple[float, float, str, int, float]] = field(default_factory=list)
 
     def bbox(self):
         """包围盒；x 方向按（杂）原子标签的估算宽度外扩，y 方向固定外扩 8pt。"""

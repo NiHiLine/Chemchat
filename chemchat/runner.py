@@ -2071,6 +2071,7 @@ class Runner:
         raw_request: str = "",
     ) -> RunResult:
         from .chem2d import depict_mechanism_smiles
+        from .coord_templates import build_coord_template
         from .ir import CurvedArrowEndpointIR, CurvedArrowIR, MechAnnotationIR, MechStageIR, PartialBondIR
         from .mechanism import (
             MechAnnotationSpec,
@@ -2089,7 +2090,14 @@ class Runner:
         errors: list[dict] = []
 
         def _is_placeholder_sp(sp: SpeciesIR) -> bool:
-            return bool(sp.placeholder and not sp.smiles)
+            return bool(sp.placeholder and not sp.smiles and not sp.coord_template)
+
+        def _sp_coord_template(st: MechStageIR, sp: SpeciesIR) -> tuple[str, dict]:
+            if sp.coord_template:
+                return sp.coord_template, dict(sp.template_params or {})
+            if st.coord_template and not sp.smiles:
+                return st.coord_template, dict(st.template_params or {})
+            return "", {}
 
         def _should_merge_ts_stage(st: MechStageIR) -> bool:
             if st.kind != "ts" or not st.partial_bonds:
@@ -2214,6 +2222,9 @@ class Runner:
             is_res_stage = (st.kind == "resonance")
             for sp_idx, sp in enumerate(st.species):
                 if _is_placeholder_sp(sp):
+                    continue
+                tpl_name, _ = _sp_coord_template(st, sp)
+                if tpl_name:
                     continue
                 has_pbs = merge_ts or any(pb.species_index == sp_idx for pb in st.partial_bonds)
                 is_res_with_smiles = bool(is_res_stage and sp.smiles)
@@ -2405,13 +2416,50 @@ class Runner:
                         except ImportError:
                             pass
 
-                    if sp.placeholder and not sp.smiles:
+                    if sp.placeholder and not sp.smiles and not sp.coord_template:
                         lbl = sp.label or sp.name or "Species"
                         u = Unit(Mol2D([], [], name=lbl), "", "placeholder", "", None, [], is_placeholder=True, query=sp.name)
                         st_units.append(u)
                         st_resolved_sps.append(sp)
                         unit_to_sp[id(u)] = (sp, st.label)
                         continue
+
+                    tpl_name, tpl_params = _sp_coord_template(st, sp)
+                    if tpl_name:
+                        try:
+                            disp_name = sp.label or sp.name or st.label
+                            mol_tpl = build_coord_template(
+                                tpl_name,
+                                tpl_params,
+                                bond_length=preset.bond_length,
+                                name=disp_name if disp_name and not is_raw_smiles_label(disp_name) else "",
+                                sub=sp.sublabel or st.sublabel,
+                            )
+                            u = Unit(
+                                mol_tpl,
+                                "",
+                                f"coord:{tpl_name}",
+                                "",
+                                None,
+                                [],
+                                is_placeholder=False,
+                                query=sp.name or disp_name or tpl_name,
+                            )
+                            st_units.append(u)
+                            st_resolved_sps.append(sp)
+                            unit_to_sp[id(u)] = (sp, st.label)
+                            continue
+                        except Exception as e:
+                            errors.append({"name": sp.name or tpl_name, "error": str(e)})
+                            self.last_snapshot = None
+                            return RunResult(
+                                False,
+                                f"配位/构象模板“{tpl_name}”构建失败：{e}",
+                                warnings=warnings,
+                                errors=errors,
+                                notes=p.get("notes", ""),
+                                elapsed=time.monotonic() - t0,
+                            )
 
                     if use_mech_depict and sp.smiles:
                         try:
@@ -2523,6 +2571,8 @@ class Runner:
                     bracket_charge=st.bracket_charge,
                     show_formal_charges=st.show_formal_charges,
                     show_radicals=st.show_radicals,
+                    coord_template=st.coord_template,
+                    template_params=dict(st.template_params or {}),
                 )
             )
             resolved_stages.append(
@@ -2538,6 +2588,8 @@ class Runner:
                     bracket_charge=st.bracket_charge,
                     show_formal_charges=st.show_formal_charges,
                     show_radicals=st.show_radicals,
+                    coord_template=st.coord_template,
+                    template_params=dict(st.template_params or {}),
                 )
             )
 
@@ -2558,6 +2610,7 @@ class Runner:
             arrows=arrow_specs,
             layout=mech_ir.layout,
             title=mech_ir.title,
+            charge_style=mech_ir.charge_style,
         )
         drawn_units = mechanism_drawn_units(scheme)
 
@@ -2673,6 +2726,7 @@ class Runner:
                 layout=mech_ir.layout,
                 title=mech_ir.title,
                 style=mech_ir.style,
+                charge_style=mech_ir.charge_style,
             )
             snap_obj = IRSnapshot(
                 uid=ir_uid,

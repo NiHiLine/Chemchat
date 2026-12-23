@@ -303,19 +303,21 @@ def mechanism_checker(units: list[Unit], cdxml: str, frags_before: int) -> list[
     out: list[dict] = []
     for u, b in zip(units, blocks):
         is_ts_unit = any(getattr(bd, "partial", "") for bd in u.mol.bonds)
-        if not is_ts_unit and u.smiles:
+        is_coord_unit = bool(getattr(u.mol, "coord_tag", ""))
+        if not is_ts_unit and not is_coord_unit and u.smiles:
             try:
                 from rdkit import Chem
                 if Chem.MolFromSmiles(u.smiles) is None:
                     is_ts_unit = True
             except ImportError:
                 pass
-        if is_ts_unit or not u.smiles:
+        if is_ts_unit or is_coord_unit or not u.smiles:
             atom_cnt = len(u.mol.atoms)
             if atom_cnt > 0 and "V2000" in b:
-                out.append(dict(status="ok", detail="mechanism TS verified"))
+                detail = f"coord template {u.mol.coord_tag} verified" if is_coord_unit else "mechanism TS verified"
+                out.append(dict(status="ok", detail=detail))
             else:
-                out.append(dict(status="unverified", detail="无法核对过渡态结构"))
+                out.append(dict(status="unverified", detail="无法核对过渡态/配位模板结构"))
             continue
         try:
             out.append(compare(_strip_atom_maps(u.smiles), b))

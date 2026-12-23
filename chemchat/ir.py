@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 import re
 from typing import Any
 
+from .coord_templates import VALID_COORD_TEMPLATES, normalize_coord_template
+
 
 class IRValidationError(ValueError):
     """IR 结构或字段校验失败。"""
@@ -112,15 +114,29 @@ def split_condition_items(val: str | list | tuple | None) -> list[str]:
 
 @dataclass
 class SpeciesIR:
-    """反应式中的单个化学实体（底物/中间体/产物/占位符）。"""
+    """反应式中的单个化学实体（底物/中间体/产物/占位符/配位模板）。"""
 
     name: str = ""
     smiles: str = ""
     label: str = ""
     sublabel: str = ""
     placeholder: bool = False
+    coord_template: str = ""
+    template_params: dict[str, Any] = field(default_factory=dict)
 
     def validate(self) -> None:
+        raw_tpl = str(self.coord_template or "").strip()
+        if raw_tpl:
+            norm_tpl = normalize_coord_template(raw_tpl)
+            if not norm_tpl:
+                raise IRValidationError(
+                    f"不支持的配位/构象模板 {raw_tpl!r}，可选值：{', '.join(VALID_COORD_TEMPLATES)}"
+                )
+            self.coord_template = norm_tpl
+            if not isinstance(self.template_params, dict):
+                raise IRValidationError("template_params 必须为字典")
+            return
+        self.coord_template = ""
         has_id = bool(self.name.strip() or self.smiles.strip())
         if self.placeholder:
             if not (has_id or self.label.strip()):
@@ -135,12 +151,21 @@ class SpeciesIR:
             return cls(name=d.strip())
         if not isinstance(d, dict):
             raise IRValidationError(f"化学实体必须为字典或字符串，收到 {type(d).__name__}")
+        raw_tp = d.get("template_params")
+        if raw_tp is None:
+            tp: dict[str, Any] = {}
+        elif isinstance(raw_tp, dict):
+            tp = dict(raw_tp)
+        else:
+            raise IRValidationError(f"template_params 必须为字典，收到 {type(raw_tp).__name__}")
         return cls(
             name=str(d.get("name") or "").strip(),
             smiles=str(d.get("smiles") or "").strip(),
             label=str(d.get("label") or "").strip(),
             sublabel=str(d.get("sublabel") or "").strip(),
             placeholder=bool(d.get("placeholder", False)),
+            coord_template=str(d.get("coord_template") or "").strip(),
+            template_params=tp,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -155,6 +180,10 @@ class SpeciesIR:
             out["sublabel"] = self.sublabel
         if self.placeholder:
             out["placeholder"] = True
+        if self.coord_template:
+            out["coord_template"] = self.coord_template
+        if self.template_params:
+            out["template_params"] = dict(self.template_params)
         return out
 
 
@@ -2886,6 +2915,34 @@ def normalize_mech_symbol(val: Any) -> str:
     )
 
 
+VALID_CHARGE_STYLES: tuple[str, ...] = ("superscript", "circled")
+
+_CHARGE_STYLE_ALIASES: dict[str, str] = {
+    "": "",
+    "auto": "",
+    "default": "",
+    "superscript": "superscript",
+    "bare": "superscript",
+    "plain": "superscript",
+    "circled": "circled",
+    "circle": "circled",
+}
+
+
+def normalize_charge_style(val: Any) -> str:
+    """规范化电荷样式：""（继承预设默认 superscript）、"superscript" 或 "circled"。"""
+    if val is None:
+        return ""
+    if not isinstance(val, str):
+        raise IRValidationError(f"charge_style 必须为字符串，收到 {type(val).__name__}")
+    s = val.strip().lower()
+    if s in _CHARGE_STYLE_ALIASES:
+        return _CHARGE_STYLE_ALIASES[s]
+    raise IRValidationError(
+        f"不支持的电荷样式 {val!r}，可选值：{', '.join(VALID_CHARGE_STYLES)}"
+    )
+
+
 def normalize_mech_layout(val: Any) -> str:
     s = str(val or "linear").strip().lower()
     if s in _MECH_LAYOUT_ALIASES:
@@ -3023,7 +3080,7 @@ class MechAnnotationIR:
 
 @dataclass
 class MechStageIR:
-    """机理图中的单个基元节点（普通物种/中间体、过渡态 [ ... ]‡、共振杂化 [ A ↔ B ]）。"""
+    """机理图中的单个基元节点（普通物种/中间体、过渡态 [ ... ]‡、共振杂化 [ A ↔ B ] 或配位/构象模板）。"""
 
     id: str = ""
     kind: str = "species"
@@ -3036,10 +3093,32 @@ class MechStageIR:
     bracket_charge: str = ""
     show_formal_charges: bool = True
     show_radicals: bool = True
+    coord_template: str = ""
+    template_params: dict[str, Any] = field(default_factory=dict)
 
     def validate(self) -> None:
         self.id = str(self.id or "").strip()
         self.kind = normalize_mech_stage_kind(self.kind)
+        raw_tpl = str(self.coord_template or "").strip()
+        if raw_tpl:
+            norm_tpl = normalize_coord_template(raw_tpl)
+            if not norm_tpl:
+                raise IRValidationError(
+                    f"不支持的配位/构象模板 {raw_tpl!r}，可选值：{', '.join(VALID_COORD_TEMPLATES)}"
+                )
+            self.coord_template = norm_tpl
+            if not isinstance(self.template_params, dict):
+                raise IRValidationError("stage.template_params 必须为字典")
+            if not self.species:
+                self.species = [
+                    SpeciesIR(
+                        name=self.label or norm_tpl,
+                        coord_template=norm_tpl,
+                        template_params=dict(self.template_params),
+                    )
+                ]
+        else:
+            self.coord_template = ""
         if not self.species:
             raise IRValidationError(f"机理阶段 {self.id or self.kind!r} 至少需要包含 1 个物种")
         for sp in self.species:
@@ -3060,9 +3139,23 @@ class MechStageIR:
     def from_dict(cls, d: dict) -> "MechStageIR":
         if not isinstance(d, dict):
             raise IRValidationError(f"MechStageIR 必须为字典，收到 {type(d).__name__}")
+        raw_tpl = str(d.get("coord_template") or "").strip()
+        raw_tp = d.get("template_params")
+        if raw_tp is None:
+            tp: dict[str, Any] = {}
+        elif isinstance(raw_tp, dict):
+            tp = dict(raw_tp)
+        else:
+            raise IRValidationError(f"stage.template_params 必须为字典，收到 {type(raw_tp).__name__}")
         raw_species = d.get("species")
         if raw_species is None:
-            if any(d.get(k) for k in ("name", "smiles", "label")):
+            if raw_tpl:
+                raw_species = [{
+                    "name": d.get("name", "") or d.get("label", ""),
+                    "coord_template": raw_tpl,
+                    "template_params": dict(tp),
+                }]
+            elif any(d.get(k) for k in ("name", "smiles", "label")):
                 raw_species = [{
                     "name": d.get("name", ""),
                     "smiles": d.get("smiles", ""),
@@ -3111,6 +3204,8 @@ class MechStageIR:
             bracket_charge=str(d.get("bracket_charge") or "").strip(),
             show_formal_charges=bool(d.get("show_formal_charges", True)),
             show_radicals=bool(d.get("show_radicals", True)),
+            coord_template=raw_tpl,
+            template_params=tp,
         )
         st.validate()
         return st
@@ -3137,6 +3232,10 @@ class MechStageIR:
             out["show_formal_charges"] = False
         if not self.show_radicals:
             out["show_radicals"] = False
+        if self.coord_template:
+            out["coord_template"] = self.coord_template
+        if self.template_params:
+            out["template_params"] = dict(self.template_params)
         return out
 
 
@@ -3213,12 +3312,14 @@ class MechanismIR:
     layout: str = "linear"
     title: str = ""
     style: str = ""
+    charge_style: str = ""
     revision_of: str = ""
 
     def validate(self) -> None:
         if not self.stages:
             raise IRValidationError("MechanismIR 至少需要包含 1 个阶段 (stages)")
         self.layout = normalize_mech_layout(self.layout)
+        self.charge_style = normalize_charge_style(self.charge_style)
 
         seen_ids: set[str] = set()
         for idx, st in enumerate(self.stages):
@@ -3285,6 +3386,7 @@ class MechanismIR:
             layout=d.get("layout") or "linear",
             title=str(d.get("title") or "").strip(),
             style=str(d.get("style") or "").strip(),
+            charge_style=str(d.get("charge_style") or "").strip(),
             revision_of=str(d.get("revision_of") or "").strip().lstrip("#"),
         )
         ir.validate()
@@ -3300,6 +3402,8 @@ class MechanismIR:
             out["title"] = self.title
         if self.style:
             out["style"] = self.style
+        if self.charge_style:
+            out["charge_style"] = self.charge_style
         if self.revision_of:
             out["revision_of"] = self.revision_of
         return out

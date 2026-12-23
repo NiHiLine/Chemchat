@@ -855,10 +855,49 @@ def _enforce_sn2_collinear_geometry(mol2d: Mol2D, target_bl: float) -> None:
             mol2d.atoms[i].x = cx + dx * ca - dy * sa
             mol2d.atoms[i].y = cy + dx * sa + dy * ca
 
-    # 1. 将中心原子放到 (0, 0)，并沿垂直方向展开中心上的非部分键取代基
+    # 1. 将中心原子放到 (0, 0)，并沿垂直方向/三角双锥展开中心上的取代基
     _shift(comp_c, -mol2d.atoms[c_idx].x, -mol2d.atoms[c_idx].y)
+    c_atom = mol2d.atoms[c_idx]
     c_nbrs = [nb for nb in cov_adj[c_idx] if nb in comp_c]
-    if c_nbrs:
+    expanded_tbp_methyl = False
+    if not c_nbrs and c_atom.z == 6 and c_atom.h == 3:
+        # 出版级 SN2 甲基三角双锥过渡态（ISSUE-016 / GF-05）：
+        # 展开 3 个显式赤道面 C-H 键（上垂直实键 + 左下实楔 + 右下虚楔），中心碳去 H 居中使 δ+ 精准正对 C 节点
+        c_atom.h = 0
+        c_atom.radical = 0
+        c_atom.ignore_warnings = True
+        eq_len = target_bl
+        h_specs = [
+            (-math.pi / 2.0, None, ""),
+            (math.radians(130.0), "wedge", "WedgeBegin"),
+            (math.radians(50.0), "hash", "WedgedHashBegin"),
+        ]
+        for ang, st, disp in h_specs:
+            h_idx = len(mol2d.atoms)
+            mol2d.atoms.append(
+                Atom2D(
+                    z=1,
+                    symbol="H",
+                    x=eq_len * math.cos(ang),
+                    y=eq_len * math.sin(ang),
+                    h=0,
+                    charge=0,
+                    radical=0,
+                )
+            )
+            mol2d.bonds.append(
+                Bond2D(
+                    a=c_idx,
+                    b=h_idx,
+                    order=1,
+                    stereo=st,
+                    display=disp,
+                )
+            )
+            comp_c.add(h_idx)
+            c_nbrs.append(h_idx)
+        expanded_tbp_methyl = True
+    elif c_nbrs:
         branches: list[set[int]] = []
         visited_br: set[int] = set()
         for nb in c_nbrs:
@@ -872,23 +911,40 @@ def _enforce_sn2_collinear_geometry(mol2d: Mol2D, target_bl: float) -> None:
         elif len(branches) == 2:
             tgt_angles = [-math.pi / 2.0, math.pi / 2.0]
         else:
-            tgt_angles = [-math.pi / 2.0, 0.35 * math.pi, 0.65 * math.pi]
+            tgt_angles = [-math.pi / 2.0, math.radians(130.0), math.radians(50.0)]
             extra_idx = 0
             while len(tgt_angles) < len(branches):
                 ang = -0.35 * math.pi if extra_idx % 2 == 0 else -0.65 * math.pi
                 tgt_angles.append(ang)
                 extra_idx += 1
-        for br, tgt_ang in zip(branches, tgt_angles):
+        has_any_stereo = any(
+            (b.stereo or b.display)
+            for b in mol2d.bonds
+            if not b.partial and (b.a == c_idx or b.b == c_idx)
+        )
+        for bi, (br, tgt_ang) in enumerate(zip(branches, tgt_angles)):
             br_nbrs = [nb for nb in c_nbrs if nb in br]
             bx = sum(mol2d.atoms[nb].x for nb in br_nbrs)
             by = sum(mol2d.atoms[nb].y for nb in br_nbrs)
             if math.hypot(bx, by) > 1e-4:
                 _rotate_around(br, 0.0, 0.0, tgt_ang - math.atan2(by, bx))
+            if len(branches) == 3 and not has_any_stereo and bi in (1, 2) and len(br_nbrs) == 1:
+                nb_id = br_nbrs[0]
+                for b in mol2d.bonds:
+                    if b.partial:
+                        continue
+                    if (b.a == c_idx and b.b == nb_id) or (b.b == c_idx and b.a == nb_id):
+                        b.a, b.b = c_idx, nb_id
+                        b.stereo = "wedge" if bi == 1 else "hash"
+                        b.display = "WedgeBegin" if bi == 1 else "WedgedHashBegin"
+                        break
 
-    # 2. 确定部分键长度，为居中 CH3 与左右 HO/Br 预留清晰虚线净空
-    c_atom = mol2d.atoms[c_idx]
-    has_center_label = c_atom.z == 6 and c_atom.h > 0 and not c_nbrs
-    pb_len = max(1.45 * target_bl, 25.5) if has_center_label else max(1.45 * target_bl, 21.0)
+    # 2. 确定部分键长度，为居中 C/CH3 与左右 HO/Br 预留清晰虚线净空（L_vis >= max(0.76*BL, 3.5*HashSpacing)）
+    mol2d.atoms[c_idx].ignore_warnings = True
+    mol2d.atoms[nuc_idx].ignore_warnings = True
+    mol2d.atoms[lg_idx].ignore_warnings = True
+    has_center_label = (not expanded_tbp_methyl) and c_atom.z == 6 and c_atom.h > 0 and not c_nbrs
+    pb_len = max(1.65 * target_bl, 25.5) if has_center_label else max(1.60 * target_bl, 23.0)
 
     # 3. 亲核试剂置于左侧 (-pb_len, 0)，离去基置于右侧 (+pb_len, 0)
     def _place_side(comp: set[int], anchor_idx: int, target_x: float, outward_left: bool) -> None:

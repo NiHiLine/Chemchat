@@ -14,7 +14,7 @@ from xml.sax.saxutils import escape
 
 from .labels import compute_labels, explicit_single_carbon_labels, needs_label
 from .layout import Layout, arrange
-from .model import BOND_LEN, Atom2D, Bond2D, Mol2D          # noqa: F401  （Atom2D 等供外部便利导入）
+from .model import BOND_LEN, Atom2D, Bond2D, Mol2D, bond_display_attr          # noqa: F401  （Atom2D 等供外部便利导入）
 from .richtext import Run, rich_runs, runs_to_cdxml
 from .styles import DEFAULT_STYLE, StylePreset, get_style
 from .tidy import text_width
@@ -111,6 +111,25 @@ def _rich_text_el(
     )
 
 
+def _custom_label_just(mol: Mol2D, idx: int) -> str:
+    """根据配体/自定义标签原子的邻接方向推断对齐方式。"""
+    ax = mol.atoms[idx].x
+    dxs = []
+    for b in mol.bonds:
+        if b.a == idx:
+            dxs.append(mol.atoms[b.b].x - ax)
+        elif b.b == idx:
+            dxs.append(mol.atoms[b.a].x - ax)
+    if not dxs:
+        return "Center"
+    avg_dx = sum(dxs) / len(dxs)
+    if avg_dx > 1.5:
+        return "Right"
+    if avg_dx < -1.5:
+        return "Left"
+    return "Center"
+
+
 def _fragment(mol: Mol2D, dx: float, dy: float, ids, size: float, native_labels: bool) -> str:
     n = len(mol.atoms)
     has_nbrs = [False] * n
@@ -124,8 +143,13 @@ def _fragment(mol: Mol2D, dx: float, dy: float, ids, size: float, native_labels:
                 labels[idx_c] = info_c
     x0, y0, x1, y1 = mol.bbox()
     atom_id = {}
+    coord_tag = (getattr(mol, "coord_tag", "") or "").strip()
     parts = [f'<fragment id="{next(ids)}" BoundingBox="{_fmt(x0+dx)} {_fmt(y0+dy)} '
              f'{_fmt(x1+dx)} {_fmt(y1+dy)}">']
+    if coord_tag:
+        parts.append(
+            f'<objecttag id="{next(ids)}" Name="ChemChat_Coord" Value="{escape(coord_tag)}"/>'
+        )
     half = size * 0.36
     for i, a in enumerate(mol.atoms):
         atom_id[i] = next(ids)
@@ -143,9 +167,24 @@ def _fragment(mol: Mol2D, dx: float, dy: float, ids, size: float, native_labels:
             attrs += ' Radical="Doublet"'
         elif rad >= 2:
             attrs += ' Radical="Triplet"'
+        if getattr(a, "ignore_warnings", False):
+            attrs += ' IgnoreWarnings="yes"'
         acol = getattr(a, "color", None)
         if acol is not None:
             attrs += f' color="{int(acol)}"'
+        custom_lbl = (getattr(a, "label", "") or "").strip()
+        if custom_lbl:
+            just = _custom_label_just(mol, i)
+            t_pdx = half if just == "Right" else (0.0 if just == "Center" else -half)
+            runs = f'<s font="{FONT_ID}" size="{size}" face="96">{escape(custom_lbl)}</s>'
+            if a.charge:
+                sign = (str(abs(a.charge)) if abs(a.charge) > 1 else "") + ("+" if a.charge > 0 else "\u2212")
+                runs += f'<s font="{FONT_ID}" size="{size}" face="64">{sign}</s>'
+            parts.append(
+                f'<n {attrs}><t id="{next(ids)}" p="{_fmt(ax+t_pdx)} {_fmt(ay+size*0.36)}" '
+                f'Justification="{just}" LabelJustification="{just}" LabelAlignment="{just}">{runs}</t></n>'
+            )
+            continue
         if native_labels:                               # 只写化学属性，标签交给 ChemDraw（单碳分子显式标 H3C/CH3）
             if i in single_c:
                 text, just, _ = single_c[i]
@@ -178,10 +217,19 @@ def _fragment(mol: Mol2D, dx: float, dy: float, ids, size: float, native_labels:
             f'<n {attrs}><t id="{next(ids)}" p="{_fmt(ax+t_pdx)} {_fmt(ay+size*0.36)}" '
             f'Justification="{just}" LabelJustification="{just}" LabelAlignment="{just}">{runs}</t></n>')
     for b in mol.bonds:
-        disp = {"wedge": ' Display="WedgeBegin"', "hash": ' Display="WedgedHashBegin"'}.get(b.stereo, "")
+        disp_val = bond_display_attr(b)
+        disp = f' Display="{disp_val}"' if disp_val else ""
         bcol = getattr(b, "color", None)
         col_attr = f' color="{int(bcol)}"' if bcol is not None else ""
-        parts.append(f'<b id="{next(ids)}" B="{atom_id[b.a]}" E="{atom_id[b.b]}" Order="{b.order}"{disp}{col_attr}/>')
+        if coord_tag and disp_val in ("Dative", "Dash", "Bold", "Wavy", "WedgeBegin", "WedgedHashBegin"):
+            parts.append(
+                f'<b id="{next(ids)}" B="{atom_id[b.a]}" E="{atom_id[b.b]}" Order="{b.order}"{disp}{col_attr}>'
+                f'<objecttag id="{next(ids)}" Name="ChemChat_Coord" Value="{escape(coord_tag)}"/></b>'
+            )
+        else:
+            parts.append(
+                f'<b id="{next(ids)}" B="{atom_id[b.a]}" E="{atom_id[b.b]}" Order="{b.order}"{disp}{col_attr}/>'
+            )
     parts.append("</fragment>")
     return "".join(parts)
 
@@ -209,7 +257,13 @@ def write_cdxml(layout: Layout, native_labels: bool = True, style: str | StylePr
         )
     for c in layout.cells:
         m = c.mol
-        grp = [f'<group id="{next(ids)}">', _fragment(m, c.dx, c.dy, ids, fs, native_labels)]
+        grp = [f'<group id="{next(ids)}">']
+        ctag = (getattr(m, "coord_tag", "") or "").strip()
+        if ctag:
+            grp.append(f'<objecttag id="{next(ids)}" Name="ChemChat_Coord" Value="{escape(ctag)}"/>')
+        grp.append(_fragment(m, c.dx, c.dy, ids, fs, native_labels))
+        for lx, ly, ltext, lface, lratio in getattr(m, "extra_labels", []) or []:
+            grp.append(_text_el(next(ids), c.dx + lx, c.dy + ly, ltext, max(6.0, fs * lratio), face=lface, font_id=cap_fid))
         if m.name and m.name.strip():
             grp.append(
                 _rich_text_el(

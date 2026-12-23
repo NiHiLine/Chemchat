@@ -435,18 +435,23 @@ class TestWave1ComPortAndScalingBoundary(unittest.TestCase):
         ref_ch3br = depict_mechanism_smiles("[CH3:2][Br:3]", bond_length=14.4).mol2d
         ref_a, ref_b = ref_ch3br.atoms[0], ref_ch3br.atoms[1]
         expected_acs_ch3br_bl = math.hypot(ref_b.x - ref_a.x, ref_b.y - ref_a.y)
-        for bl in cov_lens:
+        # cov_lens[0] 为扩展保护的 H3C-Br 键，其余为 SN2 三角双锥 TS 的 3 条赤道 C-H 键（精确 14.4 pt）
+        self.assertAlmostEqual(
+            cov_lens[0], expected_acs_ch3br_bl, delta=0.25, msg=f"Double-scaling detected in replace: {cov_lens}"
+        )
+        for bl in cov_lens[1:]:
             self.assertAlmostEqual(
-                bl, expected_acs_ch3br_bl, delta=0.25, msg=f"Double-scaling detected in replace: {cov_lens}"
+                bl, 14.4, delta=0.25, msg=f"Double-scaling detected on TS C-H in replace: {cov_lens}"
             )
+        rep_nodes = {n.get("id"): [float(v) for v in n.get("p").split()[:2]] for n in rep_root.iter("n") if n.get("id") and n.get("p")}
         dashes = [
-            abs(float(g.get("BoundingBox").split()[2]) - float(g.get("BoundingBox").split()[0]))
-            for g in rep_root.iter("graphic")
-            if g.get("GraphicType") == "Line" and g.get("LineType") == "Dashed"
+            math.hypot(rep_nodes[b.get("E")][0] - rep_nodes[b.get("B")][0], rep_nodes[b.get("E")][1] - rep_nodes[b.get("B")][1])
+            for b in rep_root.iter("b")
+            if b.get("Display") == "Dash" and b.get("B") in rep_nodes and b.get("E") in rep_nodes
         ]
         self.assertEqual(len(dashes), 2)
         for dl in dashes:
-            self.assertGreaterEqual(dl, 9.5, f"Partial bond dash over-shrunk: {dashes}")
+            self.assertGreaterEqual(dl, 20.0, f"Partial bond dash over-shrunk: {dashes}")
 
         # RSC (12.2) mechanism laid out for ACS (14.4) target canvas -> append
         rsc_sc = MechanismScheme(

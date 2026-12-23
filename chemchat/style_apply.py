@@ -46,6 +46,11 @@ _XML_HEADER_RE = re.compile(
 
 _DRAWABLE_TAGS = frozenset({"group", "fragment", "n", "b", "t", "arrow", "graphic", "curve"})
 MECH_TAG_NAME = "ChemChat_Mech"
+COORD_TAG_NAME = "ChemChat_Coord"
+
+
+def _has_coord_tag(el: ET.Element) -> bool:
+    return any(ot.get("Name") == COORD_TAG_NAME for ot in el.findall("objecttag"))
 
 
 def _mech_tag_values(el: ET.Element) -> list[str]:
@@ -498,6 +503,8 @@ def _group_covalent_bond_lengths(
     regular_lens: list[float] = []
     all_lens: list[float] = []
     for frag in grp.iter("fragment"):
+        if _has_coord_tag(frag) and fallback_doc_bl is not None and fallback_doc_bl > 0.1:
+            continue
         pos: dict[str, tuple[float, float]] = {}
         nodes_by_id: dict[str, ET.Element] = {}
         for n in frag.findall("n"):
@@ -846,7 +853,9 @@ def _style_fragment(
                     regular_lengths.append(d)
 
     scale = 1.0
-    if regular_lengths and pos:
+    if _has_coord_tag(frag) and fallback_doc_bl is not None and fallback_doc_bl > 0.1 and pos:
+        scale = preset.bond_length / fallback_doc_bl
+    elif regular_lengths and pos:
         scale = preset.bond_length / statistics.median(regular_lengths)
     elif non_partial_lengths and fallback_doc_bl is not None and fallback_doc_bl > 0.1 and pos:
         scale = preset.bond_length / fallback_doc_bl
@@ -2006,6 +2015,10 @@ def apply_style_to_cdxml(
     cond_texts: set[ET.Element] = set()
     for arrow in root.iter("arrow"):
         if arrow in targets:
+            if _has_mech_tag(arrow, ("curved_arrow",)):
+                arrow.set("LineWidth", _fmt_num(round(0.70 * preset.line_width, 3)))
+                arrow.set("BoldWidth", _fmt_num(preset.bold_width))
+                continue
             arrow.set("LineWidth", _fmt_num(preset.line_width))
             arrow.set("BoldWidth", _fmt_num(preset.bold_width))
             is_plain_dashed_line = (
@@ -2013,7 +2026,7 @@ def apply_style_to_cdxml(
                 and not (arrow.get("ArrowheadHead") or "").strip()
                 and not (arrow.get("ArrowheadTail") or "").strip()
             )
-            if is_plain_dashed_line or _has_mech_tag(arrow, ("curved_arrow",)):
+            if is_plain_dashed_line:
                 continue
             container = parent_map.get(arrow)
             if container is not None:

@@ -96,6 +96,7 @@ class StylePreset:
     cdxml_attrs: dict[str, Any] = field(default_factory=dict)
     publisher_constraints: dict[str, Any] = field(default_factory=dict)
     geometry_ratios: dict[str, float] = field(default_factory=dict)
+    aesthetic_defaults: dict[str, Any] = field(default_factory=dict)
     source_cds: str = ""
 
     def __post_init__(self) -> None:
@@ -117,6 +118,14 @@ class StylePreset:
             return float(val)
         except (TypeError, ValueError):
             return float(default)
+
+    def aesthetic_default(self, key: str, default: Any = None) -> Any:
+        """读取指定审美默认值（优先预设级覆写，其次全局 AESTHETIC_DEFAULTS，最后 default）。"""
+        if key in self.aesthetic_defaults:
+            return self.aesthetic_defaults[key]
+        if key in AESTHETIC_DEFAULTS:
+            return AESTHETIC_DEFAULTS[key]
+        return default
 
     def get_color_palette(self) -> list[dict[str, float]]:
         """返回该预设关联的 RGB 调色板列表副本。"""
@@ -177,6 +186,7 @@ def _preset_from_dict(
     key_hint: str = "",
     *,
     base_geometry_ratios: dict[str, float] | None = None,
+    base_aesthetic_defaults: dict[str, Any] | None = None,
 ) -> StylePreset | None:
     if not isinstance(raw, dict):
         return None
@@ -215,6 +225,11 @@ def _preset_from_dict(
         merged_ratios.update(base_geometry_ratios)
     merged_ratios.update(_parse_ratios(raw.get("geometry_ratios")))
 
+    merged_aesthetics: dict[str, Any] = dict(base_aesthetic_defaults or {})
+    raw_aes = raw.get("aesthetic_defaults")
+    if isinstance(raw_aes, dict):
+        merged_aesthetics.update(raw_aes)
+
     return StylePreset(
         id=pid,
         name=name,
@@ -245,6 +260,7 @@ def _preset_from_dict(
         cdxml_attrs=cdxml_attrs,
         publisher_constraints=publisher_constraints,
         geometry_ratios=merged_ratios,
+        aesthetic_defaults=merged_aesthetics,
         source_cds=str(raw.get("source_cds") or ""),
     )
 
@@ -281,12 +297,21 @@ def _read_styles_bundle(
     out: dict[str, StylePreset] = {}
     if isinstance(raw_presets, list):
         for item in raw_presets:
-            preset = _preset_from_dict(item, base_geometry_ratios=eff_ratios)
+            preset = _preset_from_dict(
+                item,
+                base_geometry_ratios=eff_ratios,
+                base_aesthetic_defaults=aesthetics,
+            )
             if preset is not None:
                 out[preset.id] = preset
     elif isinstance(raw_presets, dict):
         for k, item in raw_presets.items():
-            preset = _preset_from_dict(item, key_hint=str(k), base_geometry_ratios=eff_ratios)
+            preset = _preset_from_dict(
+                item,
+                key_hint=str(k),
+                base_geometry_ratios=eff_ratios,
+                base_aesthetic_defaults=aesthetics,
+            )
             if preset is not None:
                 out[preset.id] = preset
     return out, default_id, file_ratios, palettes, aesthetics

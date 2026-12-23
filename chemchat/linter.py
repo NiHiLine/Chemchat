@@ -158,8 +158,34 @@ _RIGHT_FACING_TO_LEFT: dict[str, str] = {
 }
 _LEFT_FACING_TO_RIGHT: dict[str, str] = {v: k for k, v in _RIGHT_FACING_TO_LEFT.items()}
 
-_CHARGE_SUFFIX_RE = re.compile(r"^(?P<core>.+?)(?P<charge>(?:\^?[+-]?\d*[+-])|(?:\d*[+-]))$")
+_CHARGE_SUFFIX_RE = re.compile(r"^(?P<core>.+?)(?P<charge>(?:\^?[+\-\u2212]?\d*[+\-\u2212])|(?:\d*[+\-\u2212]))$")
 MECH_TAG_NAME = "ChemChat_Mech"
+COORD_TAG_NAME = "ChemChat_Coord"
+
+
+def _coord_tags(el: ET.Element) -> list[str]:
+    return [
+        (ot.get("Value") or "").strip()
+        for ot in el.findall("objecttag")
+        if ot.get("Name") == COORD_TAG_NAME
+    ]
+
+
+def _has_coord_tag(el: ET.Element) -> bool:
+    return any(ot.get("Name") == COORD_TAG_NAME for ot in el.findall("objecttag"))
+
+
+def _in_coord_scope(el: ET.Element, parent_map: dict[ET.Element, ET.Element] | None) -> bool:
+    if _has_coord_tag(el):
+        return True
+    if parent_map is None:
+        return False
+    cur = parent_map.get(el)
+    while cur is not None:
+        if _has_coord_tag(cur):
+            return True
+        cur = parent_map.get(cur)
+    return False
 
 
 def _mech_tags(el: ET.Element) -> list[str]:
@@ -285,7 +311,7 @@ def _split_charge_suffix(raw: str) -> tuple[str, str]:
     s = raw.strip()
     if not s:
         return "", ""
-    if s.endswith("+") or s.endswith("-"):
+    if s.endswith("+") or s.endswith("-") or s.endswith("\u2212"):
         m = _CHARGE_SUFFIX_RE.match(s)
         if m and m.group("core"):
             return m.group("core"), m.group("charge")
@@ -330,7 +356,7 @@ def _check_valence(
     parent_map: dict[ET.Element, ET.Element] | None = None,
 ) -> None:
     for frag in frags:
-        if frag not in targets or _in_mech_ts_scope(frag, parent_map):
+        if frag not in targets or _in_mech_ts_scope(frag, parent_map) or _in_coord_scope(frag, parent_map):
             continue
         nodes = frag.findall("n")
         node_by_id: dict[str, ET.Element] = {}
@@ -472,7 +498,7 @@ def _check_topology(
     exempt_topo_nodes: set[str] = set()
 
     for frag in frags:
-        if frag not in targets or _in_mech_ts_scope(frag, parent_map):
+        if frag not in targets or _in_mech_ts_scope(frag, parent_map) or _in_coord_scope(frag, parent_map):
             continue
         frag_id = frag.get("id") or ""
         nodes = frag.findall("n")
@@ -630,7 +656,7 @@ def _check_labels(
     parent_map: dict[ET.Element, ET.Element] | None = None,
 ) -> None:
     for frag in frags:
-        if frag not in targets or _in_mech_ts_scope(frag, parent_map):
+        if frag not in targets or _in_mech_ts_scope(frag, parent_map) or _in_coord_scope(frag, parent_map):
             continue
         nodes = frag.findall("n")
         node_by_id = {n.get("id"): n for n in nodes if n.get("id")}

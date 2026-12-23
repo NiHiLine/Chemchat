@@ -391,6 +391,8 @@ TOOLS = [
                          },
                      },
                      "bracket_charge": {"type": "string", "description": "方括号外总体电荷角标（如 -, +, 2-）"},
+                     "coord_template": {"type": "string", "enum": ["square_planar", "octahedral", "tetrahedral", "trigonal_bipyramid", "chair", "metalloporphyrin"], "description": "立体配位/构象模板（ISSUE-016）"},
+                     "template_params": {"type": "object", "description": "模板参数（如 metal, ligands, dative, substituents）"},
                      "curved_arrows": {
                          "type": "array",
                          "description": "电子推动弯箭头（2e全箭头或1e鱼钩半箭头）；端点用 atom_map/bond_maps/smarts/site 确定性定位，严禁猜原子序号",
@@ -407,7 +409,7 @@ TOOLS = [
                          },
                      },
                  },
-                 "required": ["species"],
+                 "required": [],
              },
          },
          "arrows": {
@@ -428,6 +430,7 @@ TOOLS = [
              },
          },
          "layout": {"type": "string", "enum": ["linear", "branched"], "description": "布局模式：linear(线性串联) 或 branched(分支分叉)"},
+         "charge_style": {"type": "string", "enum": ["superscript", "circled"], "description": "全局电荷样式：superscript(默认上标+/-)或circled(圆圈⊕/⊖)"},
          "title": {"type": "string", "description": "仅当用户明确要求图标题时填写，默认留空（不要自行编造顶部标题）"},
          "style": {"type": "string", "description": "期刊排版样式预设，如 ACS 1996, RSC, Wiley, Nature"},
          "revision_of": {"type": "string", "description": "基于[会话记忆]修改最近机理 IR 快照时填对应 IR ID（如 \"ir-1\"）；全新绘图留空"},
@@ -968,6 +971,8 @@ def normalize_tool_args(name: str, args: dict, request: str = "") -> dict:
                         st_copy["curved_arrows"] = _decode_json_container(st_copy["curved_arrows"])
                         if isinstance(st_copy["curved_arrows"], dict):
                             st_copy["curved_arrows"] = [st_copy["curved_arrows"]]
+                    if "template_params" in st_copy:
+                        st_copy["template_params"] = _decode_json_container(st_copy["template_params"])
                     norm_stages.append(st_copy)
                 else:
                     norm_stages.append(st)

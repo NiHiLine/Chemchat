@@ -1122,7 +1122,11 @@ def expand_species_with_aliases(sp: SpeciesIR, memory: SessionMemory | None) -> 
         label=sp.label,
         sublabel=sp.sublabel,
         placeholder=sp.placeholder,
+        coord_template=sp.coord_template,
+        template_params=dict(sp.template_params or {}),
     )
+    if out.coord_template:
+        return out
     if not out.smiles and not out.placeholder:
         for cand in (out.label, out.name):
             if not cand:
@@ -1601,7 +1605,7 @@ def backfill_mechanism_plan(
 
         if not merged_raw.get("stages"):
             merged_raw["stages"] = copy.deepcopy(target_snap.ir_dict.get("stages") or [])
-            for top_k in ("layout", "title", "style"):
+            for top_k in ("layout", "title", "style", "charge_style"):
                 if not merged_raw.get(top_k) and target_snap.ir_dict.get(top_k):
                     merged_raw[top_k] = target_snap.ir_dict[top_k]
 
@@ -1654,6 +1658,8 @@ def backfill_mechanism_plan(
             new_ir.title = base_ir.title
         if not new_ir.style and base_ir.style:
             new_ir.style = base_ir.style
+        if not new_ir.charge_style and base_ir.charge_style:
+            new_ir.charge_style = base_ir.charge_style
 
         base_by_id = {st.id: st for st in base_ir.stages}
         for idx, st in enumerate(new_ir.stages):
@@ -1671,6 +1677,10 @@ def backfill_mechanism_plan(
                     st.annotations = copy.deepcopy(bst.annotations)
                 if not st.curved_arrows and bst.curved_arrows and len(st.species) == len(bst.species):
                     st.curved_arrows = copy.deepcopy(bst.curved_arrows)
+                if not st.coord_template and bst.coord_template:
+                    st.coord_template = bst.coord_template
+                    if not st.template_params and bst.template_params:
+                        st.template_params = copy.deepcopy(bst.template_params)
                 for sp_i, sp in enumerate(st.species):
                     bsp = bst.species[sp_i] if sp_i < len(bst.species) else None
                     if bsp is not None and not sp.smiles and bsp.smiles and not sp.placeholder:
