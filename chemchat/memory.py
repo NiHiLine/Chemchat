@@ -662,6 +662,8 @@ class SessionMemory:
         self.aliases: dict[str, AliasRecord] = {}
         self.snapshots: list[IRSnapshot] = []
         self.active_ir_uid: str | None = None
+        self.label_language: str = ""
+        self.preferred_show_english: bool | None = None
         self._next_uid_seq: int = 1
         self._version_seq: int = 0
         self._current_version: int = 0
@@ -669,7 +671,13 @@ class SessionMemory:
 
     @property
     def is_empty(self) -> bool:
-        return not (self.entities or self.aliases or self.snapshots)
+        return not (
+            self.entities
+            or self.aliases
+            or self.snapshots
+            or self.label_language
+            or self.preferred_show_english is not None
+        )
 
     @property
     def current_version(self) -> int:
@@ -687,6 +695,8 @@ class SessionMemory:
             "aliases": copy.deepcopy(self.aliases),
             "snapshots": copy.deepcopy(self.snapshots),
             "active_ir_uid": self.active_ir_uid,
+            "label_language": self.label_language,
+            "preferred_show_english": self.preferred_show_english,
             "next_uid_seq": self._next_uid_seq,
         }
 
@@ -710,9 +720,27 @@ class SessionMemory:
         self.aliases = copy.deepcopy(st["aliases"])
         self.snapshots = copy.deepcopy(st["snapshots"])
         self.active_ir_uid = st["active_ir_uid"]
+        self.label_language = str(st.get("label_language") or "")
+        self.preferred_show_english = st.get("preferred_show_english")
         self._next_uid_seq = int(st["next_uid_seq"])
         self._current_version = version
         return True
+
+    def set_language_preference(
+        self,
+        label_language: str = "",
+        show_english: bool | None = None,
+        *,
+        commit: bool = False,
+    ) -> None:
+        if label_language:
+            self.label_language = str(label_language).strip().lower()
+        if show_english is not None:
+            self.preferred_show_english = bool(show_english)
+            if not self.label_language:
+                self.label_language = "bilingual" if self.preferred_show_english else "zh"
+        if commit:
+            self._commit_version()
 
     # ---- 缩写管理 ----
     def set_alias(self, symbol: str, target: str) -> AliasRecord:
@@ -840,6 +868,13 @@ class SessionMemory:
         if not isinstance(update, dict) or not update:
             return self._current_version
 
+        if update.get("label_language") or update.get("preferred_show_english") is not None:
+            self.set_language_preference(
+                str(update.get("label_language") or ""),
+                update.get("preferred_show_english"),
+                commit=False,
+            )
+
         snap_raw = update.get("ir_snapshot")
         replaced_uid = str(update.get("replaced_uid") or "").strip() or None
         if isinstance(snap_raw, IRSnapshot):
@@ -851,15 +886,19 @@ class SessionMemory:
             rec = item if isinstance(item, EntityRecord) else EntityRecord.from_dict(item)
             self.upsert_entity(rec, commit=False)
 
-        for ef in update.get("edited_fragments") or []:
-            if not isinstance(ef, dict):
-                continue
+        edited_frags = [ef for ef in (update.get("edited_fragments") or []) if isinstance(ef, dict)]
+        edited_texts = [et for et in (update.get("edited_texts") or []) if isinstance(et, dict)]
+        frag_hints: list[tuple[dict, tuple[str, str, str, str]]] = []
+
+        for ef in edited_frags:
             old_id = str(ef.get("old_id") or "").strip()
             new_id = str(ef.get("new_id") or "").strip()
             target_name = str(ef.get("target_name") or "").strip().lower()
+            target_smiles = str(ef.get("target_smiles") or "").strip()
             new_smi = str(ef.get("new_smiles") or "").strip()
             new_name = str(ef.get("new_name") or "").strip()
             new_label = str(ef.get("new_label") or "").strip()
+            eff_label = new_label or (new_name if _has_cjk(new_name) else "")
             matched_rec: EntityRecord | None = None
             for rec in self.entities.values():
                 if old_id and old_id in rec.canvas_ids:
@@ -867,6 +906,19 @@ class SessionMemory:
                     break
             if matched_rec is None and target_name:
                 matched_rec = self.lookup_entity(target_name)
+            if matched_rec is None and target_smiles:
+                want_csmi = _canon_smiles(target_smiles)
+                for rec in reversed(list(self.entities.values())):
+                    if rec.smiles and _canon_smiles(rec.smiles) == want_csmi:
+                        matched_rec = rec
+                        break
+            old_hint = (
+                matched_rec.name if matched_rec is not None else str(ef.get("target_name") or ""),
+                matched_rec.label if matched_rec is not None else "",
+                matched_rec.code if matched_rec is not None else "",
+                matched_rec.smiles if matched_rec is not None else target_smiles,
+            )
+            frag_hints.append((ef, old_hint))
             if matched_rec is not None:
                 if old_id and old_id in matched_rec.canvas_ids and new_id:
                     matched_rec.canvas_ids = [new_id if cid == old_id else cid for cid in matched_rec.canvas_ids]
@@ -876,19 +928,24 @@ class SessionMemory:
                     matched_rec.smiles = new_smi
                 if new_name:
                     matched_rec.name = new_name
-                if new_label:
-                    matched_rec.label = new_label
+                if eff_label:
+                    matched_rec.label = eff_label
             elif new_name or new_label:
                 self.upsert_entity(
                     EntityRecord(
-                        code=new_label or new_name,
-                        name=new_name or new_label,
-                        label=new_label,
+                        code=eff_label or new_name,
+                        name=new_name or eff_label,
+                        label=eff_label,
                         smiles=new_smi,
                         canvas_ids=[new_id] if new_id else [],
                     ),
                     commit=False,
                 )
+
+        if frag_hints or edited_texts:
+            act_snap = self.get_active_snapshot()
+            if act_snap is not None:
+                _sync_snapshot_with_canvas_edits(act_snap, frag_hints, edited_texts)
 
         return self._commit_version()
 
@@ -929,6 +986,14 @@ class SessionMemory:
         )
         clean_req = strip_injected_context(raw_text)
         lines: list[str] = []
+
+        if self.preferred_show_english is not None or self.label_language:
+            if self.preferred_show_english is False or self.label_language == "zh":
+                lines.append("标签语言偏好: 仅中文 (show_english=false)")
+            elif self.label_language == "bilingual":
+                lines.append("标签语言偏好: 中英双语 (show_english=true)")
+            elif self.label_language == "en" or self.preferred_show_english is True:
+                lines.append("标签语言偏好: 英文/双语 (show_english=true)")
 
         if self.aliases:
             alias_parts = []
@@ -1103,6 +1168,161 @@ def _is_group_exchange_cycle(ir: CatalyticCycleIR, raw_request: str = "") -> boo
     return any(_GROUP_EXCHANGE_CUE_RE.search(t) for t in texts if t)
 
 
+_MEM_CJK_RE = re.compile(r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]")
+
+
+def _has_cjk(text: str) -> bool:
+    return bool(text and _MEM_CJK_RE.search(text))
+
+
+def _canon_smiles(smiles: str) -> str:
+    s = (smiles or "").strip()
+    if not s:
+        return ""
+    try:
+        from rdkit import Chem
+
+        mol = Chem.MolFromSmiles(s)
+        if mol is not None:
+            return Chem.MolToSmiles(mol, isomericSmiles=True)
+    except Exception:
+        pass
+    return s
+
+
+def _is_stale_english_label(base_label: str, new_text: str) -> bool:
+    """判定 base_label 是否为可能覆盖新中文物种名的旧英文化合物名（排除 I/II/1a/INT-1 等编号）。"""
+    bl = (base_label or "").strip()
+    if not bl or not _has_cjk(new_text) or _has_cjk(bl):
+        return False
+    if len(bl) >= 4 and any("a" <= ch <= "z" for ch in bl):
+        return True
+    return False
+
+
+def _iter_snapshot_species_dicts(ir_dict: dict):
+    """遍历 IRSnapshot.ir_dict 中所有 SpeciesIR 字典（支持 compounds / reaction / cycle / mechanism）。"""
+    if not isinstance(ir_dict, dict):
+        return
+    for sp in ir_dict.get("compounds") or []:
+        if isinstance(sp, dict):
+            yield sp
+    for st in ir_dict.get("steps") or []:
+        if not isinstance(st, dict):
+            continue
+        for k in ("reactants", "products", "structures_above", "structures_below"):
+            for sp in st.get(k) or []:
+                if isinstance(sp, dict):
+                    yield sp
+
+    def _walk_cycle_container(c_dict: dict):
+        for nd in c_dict.get("nodes") or []:
+            if isinstance(nd, dict) and isinstance(nd.get("species"), dict):
+                yield nd["species"]
+        for ed in c_dict.get("edges") or []:
+            if not isinstance(ed, dict):
+                continue
+            for bk in ("entering", "leaving"):
+                for br in ed.get(bk) or []:
+                    if isinstance(br, dict):
+                        for sp in br.get("species") or []:
+                            if isinstance(sp, dict):
+                                yield sp
+        for oc in c_dict.get("off_cycle") or []:
+            if isinstance(oc, dict):
+                for sp in oc.get("species") or []:
+                    if isinstance(sp, dict):
+                        yield sp
+
+    yield from _walk_cycle_container(ir_dict)
+    for sub in ir_dict.get("cycles") or []:
+        if isinstance(sub, dict):
+            yield from _walk_cycle_container(sub)
+    for br in ir_dict.get("bridges") or []:
+        if isinstance(br, dict):
+            for sp in br.get("species") or []:
+                if isinstance(sp, dict):
+                    yield sp
+    for st in ir_dict.get("stages") or []:
+        if isinstance(st, dict):
+            for sp in st.get("species") or []:
+                if isinstance(sp, dict):
+                    yield sp
+
+
+def _sync_snapshot_with_canvas_edits(
+    snap: IRSnapshot,
+    frag_hints: list[tuple[dict, tuple[str, str, str, str]]],
+    edited_texts: list[dict],
+) -> None:
+    """将 edit_canvas 的 replace_fragment / update_text 变更同步回当前活跃 IRSnapshot，避免后续多轮修订回退旧英文标签。"""
+    for ef, (old_name, old_label, old_code, old_smi) in frag_hints:
+        old_id = str(ef.get("old_id") or "").strip()
+        new_id = str(ef.get("new_id") or "").strip()
+        target_name = str(ef.get("target_name") or "").strip().lower()
+        target_smi = str(ef.get("target_smiles") or old_smi or "").strip()
+        want_csmi = _canon_smiles(target_smi) if target_smi else ""
+        new_name = str(ef.get("new_name") or "").strip()
+        new_label = str(ef.get("new_label") or "").strip()
+        new_smi = str(ef.get("new_smiles") or "").strip()
+        eff_label = new_label or (new_name if _has_cjk(new_name) else "")
+
+        match_keys = {
+            k.strip().lower()
+            for k in (target_name, old_name, old_label, old_code)
+            if k and k.strip()
+        }
+        frag_idx_match: int | None = None
+        if old_id and old_id in snap.canvas_fragment_ids:
+            frag_idx_match = snap.canvas_fragment_ids.index(old_id)
+            if new_id:
+                snap.canvas_fragment_ids[frag_idx_match] = new_id
+
+        updated = False
+        non_ph_idx = 0
+        for sp_dict in _iter_snapshot_species_dicts(snap.ir_dict):
+            is_ph = bool(sp_dict.get("placeholder")) and not str(sp_dict.get("smiles") or "").strip()
+            sp_keys = {
+                str(sp_dict.get(k) or "").strip().lower()
+                for k in ("name", "label")
+                if str(sp_dict.get(k) or "").strip()
+            }
+            sp_smi = str(sp_dict.get("smiles") or "").strip()
+            hit = bool(match_keys and (sp_keys & match_keys))
+            if not hit and want_csmi and sp_smi and _canon_smiles(sp_smi) == want_csmi:
+                hit = True
+            if not hit and not is_ph and frag_idx_match is not None and non_ph_idx == frag_idx_match:
+                hit = True
+            if not is_ph:
+                non_ph_idx += 1
+            if hit:
+                if new_name:
+                    sp_dict["name"] = new_name
+                if eff_label:
+                    sp_dict["label"] = eff_label
+                elif new_name and _is_stale_english_label(str(sp_dict.get("label") or ""), new_name):
+                    sp_dict["label"] = new_name
+                if new_smi:
+                    sp_dict["smiles"] = new_smi
+                updated = True
+                break
+        _ = updated
+
+    for et in edited_texts:
+        old_t = str(et.get("old_text") or et.get("target_text") or "").strip()
+        new_t = str(et.get("new_text") or "").strip()
+        if not new_t or not old_t:
+            continue
+        ol = old_t.lower()
+        for sp_dict in _iter_snapshot_species_dicts(snap.ir_dict):
+            for k in ("label", "name"):
+                val = str(sp_dict.get(k) or "").strip()
+                if val and val.lower() == ol:
+                    sp_dict[k] = new_t
+                    if k == "name" and _has_cjk(new_t) and _is_stale_english_label(str(sp_dict.get("label") or ""), new_t):
+                        sp_dict["label"] = new_t
+
+
 def _species_match_keys(sp: SpeciesIR) -> list[str]:
     keys: list[str] = []
     for raw in (sp.label, sp.name):
@@ -1112,8 +1332,59 @@ def _species_match_keys(sp: SpeciesIR) -> list[str]:
     return keys
 
 
+def _register_species_in_map(sp: SpeciesIR, name_map: dict[str, SpeciesIR], smi_map: dict[str, SpeciesIR]) -> None:
+    for k in _species_match_keys(sp):
+        name_map.setdefault(k, sp)
+    if sp.smiles:
+        csmi = _canon_smiles(sp.smiles)
+        if csmi:
+            smi_map.setdefault(csmi, sp)
+
+
+def _find_matching_base_species(
+    cand: SpeciesIR,
+    name_map: dict[str, SpeciesIR],
+    smi_map: dict[str, SpeciesIR],
+    fallback_sp: SpeciesIR | None = None,
+) -> SpeciesIR | None:
+    for k in _species_match_keys(cand):
+        if k in name_map:
+            return name_map[k]
+    if cand.smiles:
+        csmi = _canon_smiles(cand.smiles)
+        if csmi and csmi in smi_map:
+            return smi_map[csmi]
+    if fallback_sp is not None:
+        if any(k in _species_match_keys(fallback_sp) for k in _species_match_keys(cand)):
+            return fallback_sp
+        if cand.smiles and fallback_sp.smiles and _canon_smiles(cand.smiles) == _canon_smiles(fallback_sp.smiles):
+            return fallback_sp
+    return None
+
+
+def _merge_species_from_base(cand: SpeciesIR, matched_base: SpeciesIR | None, memory: SessionMemory | None) -> SpeciesIR:
+    out = SpeciesIR(
+        name=cand.name,
+        smiles=cand.smiles,
+        label=cand.label,
+        sublabel=cand.sublabel,
+        placeholder=cand.placeholder,
+        coord_template=cand.coord_template,
+        template_params=dict(cand.template_params or {}),
+    )
+    if matched_base is not None:
+        if not out.smiles and matched_base.smiles and not out.placeholder:
+            out.smiles = matched_base.smiles
+        if not out.label and matched_base.label:
+            if not _is_stale_english_label(matched_base.label, out.name):
+                out.label = matched_base.label
+        if not out.sublabel and matched_base.sublabel:
+            out.sublabel = matched_base.sublabel
+    return expand_species_with_aliases(out, memory)
+
+
 def expand_species_with_aliases(sp: SpeciesIR, memory: SessionMemory | None) -> SpeciesIR:
-    """用会话实体账本和自定义缩写离线补全单个 SpeciesIR 的 SMILES/名称。"""
+    """用会话实体账本和自定义缩写离线补全单个 SpeciesIR 的 SMILES/名称（严禁以英文覆写中文名称/标签）。"""
     if memory is None:
         return sp
     out = SpeciesIR(
@@ -1127,17 +1398,30 @@ def expand_species_with_aliases(sp: SpeciesIR, memory: SessionMemory | None) -> 
     )
     if out.coord_template:
         return out
-    if not out.smiles and not out.placeholder:
+    if not out.placeholder:
         for cand in (out.label, out.name):
             if not cand:
                 continue
             ent = memory.lookup_entity(cand)
-            if ent is not None and ent.smiles:
+            if ent is None:
+                continue
+            if not out.smiles and ent.smiles:
                 out.smiles = ent.smiles
-                if ent.name and (not out.name or out.name.lower() == ent.code.lower()):
+            if ent.label and not out.label:
+                if not _is_stale_english_label(ent.label, out.name):
+                    out.label = ent.label
+            elif not out.label and _has_cjk(out.name):
+                out.label = out.name
+            if ent.name and (not out.name or out.name.lower() == ent.code.lower()):
+                if _has_cjk(out.name) and not _has_cjk(ent.name):
+                    # 严禁将中文物种名（如“碘苯”）覆写为英文名（如“iodobenzene”）
+                    if not out.label:
+                        out.label = out.name
+                else:
                     if not out.label and ent.code.lower() != ent.name.lower():
                         out.label = ent.code
                     out.name = ent.name
+            if out.smiles:
                 break
 
     if not out.smiles and not out.placeholder:
@@ -1223,46 +1507,22 @@ def backfill_reaction_plan(
             new_ir.title = base_ir.title
 
         base_species_map: dict[str, SpeciesIR] = {}
+        base_smiles_map: dict[str, SpeciesIR] = {}
         for bst in base_ir.steps:
-            for bsp in bst.reactants + bst.products:
-                for k in _species_match_keys(bsp):
-                    base_species_map.setdefault(k, bsp)
+            for bsp in bst.reactants + bst.products + bst.structures_above + bst.structures_below:
+                _register_species_in_map(bsp, base_species_map, base_smiles_map)
 
         req = raw_request or ""
         for idx, st in enumerate(new_ir.steps):
             prev_st = base_ir.steps[idx] if idx < len(base_ir.steps) else None
-            for role_attr in ("reactants", "products"):
+            for role_attr in ("reactants", "products", "structures_above", "structures_below"):
                 sp_list = getattr(st, role_attr)
                 prev_list = getattr(prev_st, role_attr) if prev_st is not None else []
                 updated_list: list[SpeciesIR] = []
                 for s_idx, sp in enumerate(sp_list):
-                    cand = SpeciesIR(
-                        name=sp.name,
-                        smiles=sp.smiles,
-                        label=sp.label,
-                        sublabel=sp.sublabel,
-                        placeholder=sp.placeholder,
-                    )
-                    matched_base: SpeciesIR | None = None
-                    for k in _species_match_keys(cand):
-                        if k in base_species_map:
-                            matched_base = base_species_map[k]
-                            break
-                    if matched_base is None and s_idx < len(prev_list):
-                        p_sp = prev_list[s_idx]
-                        if _species_match_keys(cand) and any(
-                            k in _species_match_keys(p_sp) for k in _species_match_keys(cand)
-                        ):
-                            matched_base = p_sp
-                    if matched_base is not None:
-                        if not cand.smiles and matched_base.smiles and not cand.placeholder:
-                            cand.smiles = matched_base.smiles
-                        if not cand.label and matched_base.label:
-                            cand.label = matched_base.label
-                        if not cand.sublabel and matched_base.sublabel:
-                            cand.sublabel = matched_base.sublabel
-                    cand = expand_species_with_aliases(cand, memory)
-                    updated_list.append(cand)
+                    p_sp = prev_list[s_idx] if s_idx < len(prev_list) else None
+                    matched_base = _find_matching_base_species(sp, base_species_map, base_smiles_map, fallback_sp=p_sp)
+                    updated_list.append(_merge_species_from_base(sp, matched_base, memory))
                 setattr(st, role_attr, updated_list)
 
             if prev_st is not None:
@@ -1331,6 +1591,68 @@ def _expand_bridge_species(br: CycleBridgeIR, memory: SessionMemory | None) -> C
     )
 
 
+def _backfill_branch_list(
+    new_branches: list[CycleBranchIR],
+    base_branches: list[CycleBranchIR] | None,
+    name_map: dict[str, SpeciesIR],
+    smi_map: dict[str, SpeciesIR],
+    memory: SessionMemory | None,
+) -> list[CycleBranchIR]:
+    if not new_branches:
+        return [_expand_branch_species(copy.deepcopy(b), memory) for b in (base_branches or [])]
+    out_brs: list[CycleBranchIR] = []
+    for b_idx, br in enumerate(new_branches):
+        b_base = base_branches[b_idx] if (base_branches and b_idx < len(base_branches)) else None
+        base_sps = b_base.species if b_base is not None else []
+        merged_sps: list[SpeciesIR] = []
+        for s_idx, sp in enumerate(br.species):
+            fb = base_sps[s_idx] if s_idx < len(base_sps) else None
+            matched = _find_matching_base_species(sp, name_map, smi_map, fallback_sp=fb)
+            merged_sps.append(_merge_species_from_base(sp, matched, memory))
+        out_brs.append(
+            CycleBranchIR(
+                direction=br.direction,
+                species=merged_sps,
+                text=br.text or (b_base.text if (b_base is not None and not merged_sps) else ""),
+            )
+        )
+    return out_brs
+
+
+def _backfill_off_cycle_list(
+    new_off: list[OffCycleBranchIR],
+    base_off: list[OffCycleBranchIR] | None,
+    name_map: dict[str, SpeciesIR],
+    smi_map: dict[str, SpeciesIR],
+    memory: SessionMemory | None,
+) -> list[OffCycleBranchIR]:
+    out_ocs: list[OffCycleBranchIR] = []
+    base_by_node = {oc.node_index: oc for oc in (base_off or [])}
+    for idx, oc in enumerate(new_off):
+        boc = base_by_node.get(oc.node_index) or (
+            base_off[idx] if (base_off and idx < len(base_off)) else None
+        )
+        base_sps = boc.species if boc is not None else []
+        merged_sps: list[SpeciesIR] = []
+        for s_idx, sp in enumerate(oc.species):
+            fb = base_sps[s_idx] if s_idx < len(base_sps) else None
+            matched = _find_matching_base_species(sp, name_map, smi_map, fallback_sp=fb)
+            merged_sps.append(_merge_species_from_base(sp, matched, memory))
+        out_ocs.append(
+            OffCycleBranchIR(
+                node_index=oc.node_index,
+                species=merged_sps,
+                label=oc.label or (boc.label if (boc is not None and not _is_stale_english_label(boc.label, oc.label)) else ""),
+                sublabel=oc.sublabel or (boc.sublabel if boc is not None else ""),
+                arrow_type=oc.arrow_type,
+                reagents=list(oc.reagents),
+                kind=oc.kind,
+                side=oc.side,
+            )
+        )
+    return out_ocs
+
+
 def _backfill_cycle_loop_parts(
     new_nodes: list[CycleNodeIR],
     new_edges: list[CycleEdgeIR],
@@ -1340,26 +1662,36 @@ def _backfill_cycle_loop_parts(
     base_off_cycle: list[OffCycleBranchIR] | None,
     memory: SessionMemory | None,
     raw_request: str,
+    *,
+    extra_base_name_map: dict[str, SpeciesIR] | None = None,
+    extra_base_smi_map: dict[str, SpeciesIR] | None = None,
 ) -> tuple[list[CycleNodeIR], list[CycleEdgeIR], list[OffCycleBranchIR]]:
     req = raw_request or ""
+    base_name_map: dict[str, SpeciesIR] = dict(extra_base_name_map or {})
+    base_smi_map: dict[str, SpeciesIR] = dict(extra_base_smi_map or {})
+    for bnd in base_nodes or []:
+        _register_species_in_map(bnd.species, base_name_map, base_smi_map)
+    for bed in base_edges or []:
+        for br in bed.entering + bed.leaving:
+            for bsp in br.species:
+                _register_species_in_map(bsp, base_name_map, base_smi_map)
+    for boc in base_off_cycle or []:
+        for bsp in boc.species:
+            _register_species_in_map(bsp, base_name_map, base_smi_map)
+
     if base_nodes is not None and len(new_nodes) == len(base_nodes):
         out_nodes: list[CycleNodeIR] = []
         for nd, bnd in zip(new_nodes, base_nodes):
-            sp = SpeciesIR(
-                name=nd.species.name,
-                smiles=nd.species.smiles,
-                label=nd.species.label,
-                sublabel=nd.species.sublabel,
-                placeholder=nd.species.placeholder,
-            )
-            same_name = sp.name.strip().lower() == bnd.species.name.strip().lower()
-            if same_name and not sp.smiles and bnd.species.smiles and not sp.placeholder:
-                sp.smiles = bnd.species.smiles
-            sp = expand_species_with_aliases(sp, memory)
-            outer_lbl = nd.label or bnd.label
             old_metals = set(_METALS_IN_NAME_RE.findall(bnd.species.name))
-            new_metals = set(_METALS_IN_NAME_RE.findall(sp.name))
+            new_metals = set(_METALS_IN_NAME_RE.findall(nd.species.name))
             metal_changed = bool(old_metals and new_metals and old_metals != new_metals)
+            matched_sp = None if metal_changed else _find_matching_base_species(
+                nd.species, base_name_map, base_smi_map, fallback_sp=bnd.species
+            )
+            sp = _merge_species_from_base(nd.species, matched_sp, memory)
+            outer_lbl = nd.label
+            if not outer_lbl and bnd.label and not _is_stale_english_label(bnd.label, sp.name):
+                outer_lbl = bnd.label
             outer_sub = nd.sublabel
             if not outer_sub and bnd.sublabel and not metal_changed:
                 outer_sub = bnd.sublabel
@@ -1367,7 +1699,11 @@ def _backfill_cycle_loop_parts(
     else:
         out_nodes = [
             CycleNodeIR(
-                species=expand_species_with_aliases(nd.species, memory),
+                species=_merge_species_from_base(
+                    nd.species,
+                    _find_matching_base_species(nd.species, base_name_map, base_smi_map),
+                    memory,
+                ),
                 label=nd.label,
                 sublabel=nd.sublabel,
             )
@@ -1377,8 +1713,8 @@ def _backfill_cycle_loop_parts(
     if base_edges is not None and len(new_edges) == len(base_edges):
         out_edges: list[CycleEdgeIR] = []
         for ed, bed in zip(new_edges, base_edges):
-            entering = [_expand_branch_species(b, memory) for b in ed.entering] or copy.deepcopy(bed.entering)
-            leaving = [_expand_branch_species(b, memory) for b in ed.leaving] or copy.deepcopy(bed.leaving)
+            entering = _backfill_branch_list(ed.entering, bed.entering, base_name_map, base_smi_map, memory)
+            leaving = _backfill_branch_list(ed.leaving, bed.leaving, base_name_map, base_smi_map, memory)
             arrow_t = (
                 bed.arrow_type
                 if (ed.arrow_type == "single" and bed.arrow_type != "single" and not _ARROW_CUE_RE.search(req))
@@ -1399,15 +1735,15 @@ def _backfill_cycle_loop_parts(
                 label=ed.label,
                 reagents=list(ed.reagents),
                 arrow_type=ed.arrow_type,
-                entering=[_expand_branch_species(b, memory) for b in ed.entering],
-                leaving=[_expand_branch_species(b, memory) for b in ed.leaving],
+                entering=_backfill_branch_list(ed.entering, None, base_name_map, base_smi_map, memory),
+                leaving=_backfill_branch_list(ed.leaving, None, base_name_map, base_smi_map, memory),
             )
             for ed in new_edges
         ]
 
     drop_off = bool(re.search(r"(?:去掉|删除|移除).*(?:失活|静息态|副平衡|off[-_\s]?cycle)", req, re.IGNORECASE))
     if new_off_cycle:
-        out_off = [_expand_off_cycle_branch(oc, memory) for oc in new_off_cycle]
+        out_off = _backfill_off_cycle_list(new_off_cycle, base_off_cycle, base_name_map, base_smi_map, memory)
     elif base_off_cycle and not drop_off and len(out_nodes) == len(base_nodes or []):
         out_off = [_expand_off_cycle_branch(copy.deepcopy(oc), memory) for oc in base_off_cycle]
     else:
@@ -1472,6 +1808,22 @@ def backfill_cycle_plan(
 
         if new_ir.is_dual:
             base_loops = base_ir.cycles if base_ir.is_dual else []
+            dual_name_map: dict[str, SpeciesIR] = {}
+            dual_smi_map: dict[str, SpeciesIR] = {}
+            for bsub in base_loops:
+                for bnd in bsub.nodes:
+                    _register_species_in_map(bnd.species, dual_name_map, dual_smi_map)
+                for bed in bsub.edges:
+                    for bbr in bed.entering + bed.leaving:
+                        for bsp in bbr.species:
+                            _register_species_in_map(bsp, dual_name_map, dual_smi_map)
+                for boc in bsub.off_cycle:
+                    for bsp in boc.species:
+                        _register_species_in_map(bsp, dual_name_map, dual_smi_map)
+            for bbr in base_ir.bridges:
+                for bsp in bbr.species:
+                    _register_species_in_map(bsp, dual_name_map, dual_smi_map)
+
             new_cycles: list[CycleSubLoopIR] = []
             for idx, sub in enumerate(new_ir.cycles):
                 bsub = base_loops[idx] if idx < len(base_loops) else None
@@ -1484,6 +1836,8 @@ def backfill_cycle_plan(
                     bsub.off_cycle if bsub is not None else None,
                     memory,
                     raw_request,
+                    extra_base_name_map=dual_name_map,
+                    extra_base_smi_map=dual_smi_map,
                 )
                 new_cycles.append(
                     CycleSubLoopIR(
@@ -1504,7 +1858,40 @@ def backfill_cycle_plan(
             new_ir.cycles = new_cycles
             drop_bridge = bool(re.search(r"(?:去掉|删除|移除).*(?:桥接|bridge)", raw_request or "", re.IGNORECASE))
             if new_ir.bridges:
-                new_ir.bridges = [_expand_bridge_species(br, memory) for br in new_ir.bridges]
+                filled_bridges: list[CycleBridgeIR] = []
+                for b_idx, br in enumerate(new_ir.bridges):
+                    b_base = base_ir.bridges[b_idx] if (base_ir.is_dual and b_idx < len(base_ir.bridges)) else None
+                    base_sps = b_base.species if b_base is not None else []
+                    br_sps = [
+                        _merge_species_from_base(
+                            sp,
+                            _find_matching_base_species(
+                                sp,
+                                dual_name_map,
+                                dual_smi_map,
+                                fallback_sp=(base_sps[s_i] if s_i < len(base_sps) else None),
+                            ),
+                            memory,
+                        )
+                        for s_i, sp in enumerate(br.species)
+                    ]
+                    filled_bridges.append(
+                        CycleBridgeIR(
+                            kind=br.kind,
+                            from_cycle=br.from_cycle,
+                            from_node=br.from_node,
+                            from_edge=br.from_edge,
+                            to_cycle=br.to_cycle,
+                            to_node=br.to_node,
+                            to_edge=br.to_edge,
+                            label=br.label,
+                            reagents=list(br.reagents),
+                            arrow_type=br.arrow_type,
+                            species=br_sps,
+                            coupling_mode=br.coupling_mode,
+                        )
+                    )
+                new_ir.bridges = filled_bridges
             elif base_ir.is_dual and base_ir.bridges and not drop_bridge:
                 is_ge_target = _is_group_exchange_cycle(new_ir, raw_request)
                 inherited = [
@@ -1662,6 +2049,12 @@ def backfill_mechanism_plan(
             new_ir.charge_style = base_ir.charge_style
 
         base_by_id = {st.id: st for st in base_ir.stages}
+        mech_name_map: dict[str, SpeciesIR] = {}
+        mech_smi_map: dict[str, SpeciesIR] = {}
+        for bst_all in base_ir.stages:
+            for bsp_all in bst_all.species:
+                _register_species_in_map(bsp_all, mech_name_map, mech_smi_map)
+
         for idx, st in enumerate(new_ir.stages):
             bst = base_by_id.get(st.id) or (base_ir.stages[idx] if idx < len(base_ir.stages) else None)
             if bst is not None:
@@ -1681,14 +2074,12 @@ def backfill_mechanism_plan(
                     st.coord_template = bst.coord_template
                     if not st.template_params and bst.template_params:
                         st.template_params = copy.deepcopy(bst.template_params)
-                for sp_i, sp in enumerate(st.species):
-                    bsp = bst.species[sp_i] if sp_i < len(bst.species) else None
-                    if bsp is not None and not sp.smiles and bsp.smiles and not sp.placeholder:
-                        if sp.name.strip().lower() == bsp.name.strip().lower() or (
-                            sp.label and sp.label.strip().lower() == bsp.label.strip().lower()
-                        ):
-                            sp.smiles = bsp.smiles
-            st.species = [expand_species_with_aliases(sp, memory) for sp in st.species]
+            merged_stage_sps: list[SpeciesIR] = []
+            for sp_i, sp in enumerate(st.species):
+                bsp = (bst.species[sp_i] if (bst is not None and sp_i < len(bst.species)) else None)
+                matched = _find_matching_base_species(sp, mech_name_map, mech_smi_map, fallback_sp=bsp)
+                merged_stage_sps.append(_merge_species_from_base(sp, matched, memory))
+            st.species = merged_stage_sps
 
         base_arrows = {(a.from_stage, a.to_stage): a for a in base_ir.arrows}
         req = raw_request or ""
@@ -1745,7 +2136,8 @@ def backfill_compounds_plan(plan: dict, memory: SessionMemory | None) -> dict:
         if sp2.name and not d.get("name"):
             d["name"] = sp2.name
         if sp2.label and not d.get("label"):
-            d["label"] = sp2.label
+            if not _is_stale_english_label(sp2.label, str(d.get("name") or "")):
+                d["label"] = sp2.label
         new_comps.append(d)
     out["compounds"] = new_comps
     return out

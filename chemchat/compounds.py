@@ -112,6 +112,11 @@ _ANY_CIP_RE = re.compile(r"\((?:\d*[RS])(?:\s*,\s*\d*[RS])*\)")
 _RAW_SMILES_SYNTAX_RE = re.compile(
     r"(?:\[C@+@?H?\]|\[[A-Z][a-z]?\d*[+-]\]|c1c|c2c|n1c|\(=O\)|\[O-\]|\[N\+\]|C\(F\)\(F\)F)"
 )
+_CJK_RE = re.compile(r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]")
+
+
+def _has_cjk(text: str) -> bool:
+    return bool(text and _CJK_RE.search(text))
 
 
 def is_raw_smiles_label(text: str, smiles: str = "") -> bool:
@@ -178,9 +183,12 @@ def resolve(c: Compound, use_pubchem: bool = True, prefetched: dict | None = Non
     )
     meta = local or builtin
     if meta and not c.display:
-        c.display = meta["display"]
-        if meta.get("abbr3") or meta.get("abbr1"):
-            c.sub = c.sub or " · ".join(filter(None, [meta.get("abbr3"), meta.get("abbr1")]))
+        if _has_cjk(c.query):
+            c.display = c.query
+        else:
+            c.display = meta["display"]
+            if meta.get("abbr3") or meta.get("abbr1"):
+                c.sub = c.sub or " · ".join(filter(None, [meta.get("abbr3"), meta.get("abbr1")]))
     if c.smiles:
         if is_raw_smiles_label(c.display, c.smiles):
             c.display = ""
@@ -346,11 +354,18 @@ def _pretty(name: str) -> str:
 
 def name_lines(c: Compound, show_english: bool = True) -> tuple[str, str]:
     """决定名称区前两行：(第一行名称, 第二行)。
-    严禁将原始 SMILES 字符串回退为画布展示名称。"""
-    eng_raw = "" if is_raw_smiles_label(c.query, c.smiles) else c.query
-    disp_raw = "" if is_raw_smiles_label(c.display, c.smiles) else c.display
+    严禁将原始 SMILES 字符串回退为画布展示名称，亦严禁在中文查询/标签下被英文名覆写。"""
+    eng_raw = "" if is_raw_smiles_label(c.query, c.smiles) else (c.query or "").strip()
+    disp_raw = "" if is_raw_smiles_label(c.display, c.smiles) else (c.display or "").strip()
+    if not show_english and _has_cjk(eng_raw) and not _has_cjk(disp_raw):
+        return eng_raw, ""
     eng = _pretty(eng_raw) if eng_raw else ""
-    name = disp_raw or eng
+    if _has_cjk(disp_raw):
+        name = disp_raw
+    elif _has_cjk(eng_raw) and not disp_raw:
+        name = eng_raw
+    else:
+        name = disp_raw or eng
     parts = []
     if show_english and eng and eng.lower() != name.lower():
         parts.append(eng)

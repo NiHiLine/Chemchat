@@ -152,6 +152,7 @@ def wrap_cdxml_document(
     include_xml_header: bool = True,
     include_colortable: bool = True,
     include_greek: bool = True,
+    palette_id: str | None = None,
     page_id: int | str = 1,
     creation_program: str = "ChemChat",
 ) -> str:
@@ -168,7 +169,7 @@ def wrap_cdxml_document(
     cjk_needed = has_cjk_content(body_xml) if include_cjk is None else bool(include_cjk)
     root_attrs = build_cdxml_root_attrs(p, bounding_box=bbox_str, creation_program=creation_program)
     fonttable = build_fonttable_xml(p, include_cjk=cjk_needed, include_greek=include_greek)
-    colortable = (build_colortable_xml(p) + "\n") if include_colortable else ""
+    colortable = (build_colortable_xml(p, palette_id=palette_id) + "\n") if include_colortable else ""
 
     header = CDXML_HEADER if include_xml_header else ""
     ds_attr = f' DrawingSpace="{escape(drawing_space)}"' if drawing_space else ""

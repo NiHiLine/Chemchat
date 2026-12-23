@@ -14,10 +14,13 @@ import re
 import statistics
 import xml.etree.ElementTree as ET
 
-from .cdxml import FONT_ID, _fragment as _render_fragment_xml, _wrap_width
+from .cdxml import CJK_FONT_NAME, FONT_ID, GREEK_FONT_NAME, _fragment as _render_fragment_xml, _wrap_width
+from .geom.metrics import measure_runs, text_bbox_from_baseline
 from .model import BOND_LEN, Mol2D, Rect
+from .richtext import FACE_PLAIN, rich_runs_detailed, runs_to_elements
 from .selection import _extract_fragment_semantics, _fragment_caption_text, find_fragment_caption
 from .style_apply import (
+    _ensure_font_in_table,
     _fmt,
     _fmt_num,
     _fragment_centroid,
@@ -30,6 +33,13 @@ from .style_apply import (
     resolve_target_elements,
     serialize_cdxml,
 )
+
+_PATCH_CJK_RE = re.compile(r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]")
+_PATCH_HV_NU_RE = re.compile(r"\u03bd|(?<![A-Za-z0-9])h[v\u03bd](?![A-Za-z0-9])")
+
+
+def _has_cjk(text: str) -> bool:
+    return bool(text and _PATCH_CJK_RE.search(text))
 
 
 @dataclass
@@ -90,7 +100,7 @@ def _canonical_smiles(smiles: str) -> str:
 
 
 def _default_resolve_mol(smiles: str, name: str) -> Mol2D:
-    """将目标 SMILES 或化合物名称解析为带 2D 坐标的 Mol2D。"""
+    """将目标 SMILES 或化合物名称解析为带 2D 坐标的 Mol2D（完整保留中文显示名称）。"""
     from .chem2d import depict
     from .compounds import Compound, resolve
 
@@ -99,17 +109,17 @@ def _default_resolve_mol(smiles: str, name: str) -> Mol2D:
     if smi and nm:
         comp = Compound(query=nm, display=nm, smiles=smi)
         resolve(comp, use_pubchem=False)
-        dep = depict(comp.smiles, comp.display or nm)
+        dep = depict(comp.smiles, nm if _has_cjk(nm) else (comp.display or nm))
         return dep.mol2d
     if smi:
         dep = depict(smi, "")
         return dep.mol2d
     if nm:
-        comp = Compound(query=nm)
+        comp = Compound(query=nm, display=(nm if _has_cjk(nm) else ""))
         resolve(comp)
         if not comp.smiles:
             raise ValueError(f"无法解析化合物：{nm}")
-        dep = depict(comp.smiles, comp.display or nm)
+        dep = depict(comp.smiles, nm if _has_cjk(nm) else (comp.display or nm))
         return dep.mol2d
     raise ValueError("replace_fragment 缺少 new_smiles 或 new_name")
 
@@ -372,59 +382,105 @@ def _update_text_element_in_place(
     *,
     format_formulas: bool,
     default_font_size: float,
+    root: ET.Element | None = None,
+    id_iter: itertools.count | None = None,
 ) -> None:
-    """原地更新 <t> 节点文本，保留 p、id、未知属性、<objecttag> 及原有字体/字号/颜色。"""
+    """原地更新 <t> 节点文本，保留 p、id、未知属性、<objecttag> 及原有字体/字号/颜色，并严格执行 CJK/拉丁字符级分片。"""
     runs = t_el.findall("s")
+    other_children = [ch for ch in list(t_el) if ch.tag != "s"]
     first_s = runs[0] if runs else None
     font_id = (first_s.get("font") if first_s is not None else None) or str(FONT_ID)
     size_str = (first_s.get("size") if first_s is not None else None) or _fmt_num(default_font_size)
     color = first_s.get("color") if first_s is not None else None
-    orig_face = (first_s.get("face") if first_s is not None else None) or "0"
+    orig_face_str = (first_s.get("face") if first_s is not None else None) or "0"
+    try:
+        orig_face = int(orig_face_str)
+    except ValueError:
+        orig_face = FACE_PLAIN
     try:
         fs_val = float(size_str)
     except ValueError:
         fs_val = default_font_size
 
-    old_runs_removed = list(runs)
-    for s in old_runs_removed:
+    cjk_font_id: str | None = None
+    greek_font_id: str | None = None
+    if root is not None:
+        # 若原字体本身为 CJK 字体，优先找文档非 CJK 主字体作为拉丁 run 字体
+        fmap = {str(f.get("id")): str(f.get("name") or "") for f in root.findall("./fonttable/font") if f.get("id")}
+        cur_fname = fmap.get(font_id, "").lower()
+        if any(tok in cur_fname for tok in ("yahei", "simhei", "pingfang", "noto sans cjk", "source han")):
+            font_id = str(root.get("CaptionFont") or root.get("LabelFont") or FONT_ID)
+        if _has_cjk(new_text):
+            nxt_box = [next(id_iter) if id_iter is not None else (max_numeric_id(root) + 1)]
+            before = nxt_box[0]
+            cjk_font_id = _ensure_font_in_table(root, CJK_FONT_NAME, nxt_box, charset="gb2312")
+            # 若已有 CJK 字体且消耗了 id_iter，无需回退（递增 ID 仍严格单调 > max_id）
+            _ = before
+        if _PATCH_HV_NU_RE.search(new_text or ""):
+            nxt_box_g = [next(id_iter) if id_iter is not None else (max_numeric_id(root) + 1)]
+            greek_font_id = _ensure_font_in_table(root, GREEK_FONT_NAME, nxt_box_g)
+
+    for s in list(runs):
         t_el.remove(s)
+    for ch in other_children:
+        t_el.remove(ch)
     t_el.text = None
 
-    tokenized = _tokenize_with_formulas(new_text) if (format_formulas and new_text) else None
-    if tokenized is not None:
-        for seg_txt, face in tokenized:
-            attrs = {"font": font_id, "size": size_str, "face": str(face)}
-            if color is not None:
-                attrs["color"] = color
-            el = ET.SubElement(t_el, "s", attrs)
-            el.text = seg_txt
+    if format_formulas and new_text:
+        res = rich_runs_detailed(
+            new_text,
+            base_face=orig_face,
+            formulas=True,
+            italics=True,
+            formula_mode="explicit",
+        )
+        run_list = res.runs or [(new_text, orig_face)]
     else:
-        attrs = {"font": font_id, "size": size_str, "face": orig_face}
-        if color is not None:
-            attrs["color"] = color
-        el = ET.SubElement(t_el, "s", attrs)
-        el.text = new_text
+        run_list = [(new_text, orig_face)]
+
+    created = runs_to_elements(
+        t_el,
+        run_list,
+        font_id,
+        size_str,
+        color=color,
+        greek_font_id=greek_font_id,
+        cjk_font_id=cjk_font_id,
+    )
+    for ch in other_children:
+        t_el.append(ch)
 
     if t_el.get("WordWrapWidth") is not None:
         t_el.set("WordWrapWidth", str(_wrap_width(new_text, fs_val)))
 
-    # 若原有 BoundingBox，则以原 p 锚点同比例更新宽度
+    # 若原有 BoundingBox，则以真实字体度量同步刷新
     old_bb = parse_floats(t_el.get("BoundingBox"), 4)
     tp = parse_floats(t_el.get("p"), 2)
     if old_bb is not None and tp is not None:
-        from .tidy import text_width
-
-        w = max(8.0, text_width(new_text, fs_val))
-        h = max(old_bb[3] - old_bb[1], fs_val * 1.2)
-        just = (t_el.get("Justification") or "Center").lower()
-        if just == "left":
-            left, right = tp[0], tp[0] + w
-        elif just == "right":
-            left, right = tp[0] - w, tp[0]
+        fmap_live = (
+            {str(f.get("id")): str(f.get("name") or "") for f in root.findall("./fonttable/font") if f.get("id")}
+            if root is not None
+            else {}
+        )
+        run_specs = [
+            (
+                el.text or "",
+                int(el.get("face") or "0"),
+                fmap_live.get(str(el.get("font") or "")) or None,
+                fs_val,
+            )
+            for el in created
+            if el.text
+        ]
+        if run_specs:
+            w, _ = measure_runs(run_specs, default_font=fmap_live.get(font_id, "Arial") or "Arial", font_size=fs_val)
         else:
-            left, right = tp[0] - w / 2.0, tp[0] + w / 2.0
-        top = old_bb[1]
-        t_el.set("BoundingBox", f"{_fmt(left)} {_fmt(top)} {_fmt(right)} {_fmt(top + h)}")
+            w = 8.0
+        w = max(8.0, w)
+        n_lines = max(1, (new_text or "").count("\n") + 1)
+        just = (t_el.get("Justification") or "Center").strip()
+        left, top, right, bottom = text_bbox_from_baseline(tp[0], tp[1], w, fs_val, justification=just, n_lines=n_lines)
+        t_el.set("BoundingBox", f"{_fmt(left)} {_fmt(top)} {_fmt(right)} {_fmt(bottom)}")
 
 
 def _patch_replace_fragment(
@@ -436,6 +492,7 @@ def _patch_replace_fragment(
     native_labels: bool,
     font_size: float,
     resolver,
+    root: ET.Element | None = None,
 ) -> str:
     mol = resolver(op.new_smiles, op.new_name) if resolver else _default_resolve_mol(op.new_smiles, op.new_name)
     target_bl = _fragment_median_bond_length(old_frag)
@@ -468,14 +525,18 @@ def _patch_replace_fragment(
     parent.remove(old_frag)
     parent.insert(idx, new_frag)
 
-    # 若指定了新标签且定位到所属标题文本，原地更新标题
+    # 若指定了新标签（或 new_name 非空）且定位到所属标题文本，原地更新标题（绝不残留旧英文标题）
     new_lbl = (getattr(op, "new_label", "") or "").strip()
+    if not new_lbl:
+        new_lbl = (getattr(op, "new_name", "") or "").strip()
     if new_lbl and cap_t is not None:
         _update_text_element_in_place(
             cap_t,
             new_lbl,
             format_formulas=False,
             default_font_size=font_size,
+            root=root,
+            id_iter=id_iter,
         )
 
     _refresh_parent_group_bbox(parent)
@@ -488,6 +549,8 @@ def _patch_update_text(
     op,
     *,
     font_size: float,
+    root: ET.Element | None = None,
+    id_iter: itertools.count | None = None,
 ) -> str:
     raw = "".join(t_el.itertext())
     old_sub = getattr(op, "old_text", "") or ""
@@ -508,6 +571,8 @@ def _patch_update_text(
         updated,
         format_formulas=bool(getattr(op, "format_formulas", True)),
         default_font_size=font_size,
+        root=root,
+        id_iter=id_iter,
     )
     _refresh_parent_group_bbox(parent_map.get(t_el))
     return str(t_el.get("id") or "")
@@ -649,6 +714,7 @@ def apply_patch_to_cdxml(
                     native_labels=native_labels,
                     font_size=font_size,
                     resolver=resolver,
+                    root=root,
                 )
             elif op.op == "update_text":
                 cid = _patch_update_text(
@@ -656,6 +722,8 @@ def apply_patch_to_cdxml(
                     parent_map,
                     op,
                     font_size=font_size,
+                    root=root,
+                    id_iter=id_iter,
                 )
             elif op.op == "resize_arrow":
                 cid = _patch_resize_arrow(target_el, parent_map, op)

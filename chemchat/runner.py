@@ -74,6 +74,11 @@ from .prepare import Unit, prepare_units
 from .styles import get_style, resolve_style, supported_style_names
 
 _LOG = get_logger(__name__)
+_RUNNER_CJK_RE = re.compile(r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]")
+
+
+def _has_cjk(text: str) -> bool:
+    return bool(text and _RUNNER_CJK_RE.search(text))
 
 
 @dataclass
@@ -112,6 +117,15 @@ class Runner:
         self.last_memory_update: dict | None = None
 
     def _commit_memory_update(self, update: dict | None, rep=None) -> None:
+        if isinstance(update, dict) and self.session_memory is not None:
+            lang = getattr(self.session_memory, "label_language", "")
+            pref = getattr(self.session_memory, "preferred_show_english", None)
+            if (lang and not update.get("label_language")) or (pref is not None and update.get("preferred_show_english") is None):
+                update = dict(update)
+                if lang and not update.get("label_language"):
+                    update["label_language"] = lang
+                if pref is not None and update.get("preferred_show_english") is None:
+                    update["preferred_show_english"] = pref
         self.last_memory_update = update
         if rep is not None and isinstance(getattr(rep, "meta", None), dict):
             rep.meta["memory_update"] = update
@@ -304,7 +318,10 @@ class Runner:
                     compact_rows=bool(self.cfg.get("compact_rows", False)),
                     style=cycle_ir.style or self.cfg.get("style", "ACS 1996"),
                 )
-                return self._run_cycle(cycle_ir, p, base, out_dir, t0, target_snapshot=target_snap, raw_request=raw_request)
+                opts = agent.options_from_plan(p, base, request=raw_request, memory=self.session_memory)
+                if cycle_ir.style:
+                    opts.style = cycle_ir.style
+                return self._run_cycle(cycle_ir, p, opts, out_dir, t0, target_snapshot=target_snap, raw_request=raw_request)
 
         if p and (p.get("action") == "draw_mechanism" or p.get("draw_mechanism") or p.get("mechanism")):
             p, target_snap = backfill_mechanism_plan(p, self.session_memory, raw_request)
@@ -320,7 +337,10 @@ class Runner:
                     compact_rows=bool(self.cfg.get("compact_rows", False)),
                     style=mech_ir.style or self.cfg.get("style", "ACS 1996"),
                 )
-                return self._run_mechanism(mech_ir, p, base, out_dir, t0, target_snapshot=target_snap, raw_request=raw_request)
+                opts = agent.options_from_plan(p, base, request=raw_request, memory=self.session_memory)
+                if mech_ir.style:
+                    opts.style = mech_ir.style
+                return self._run_mechanism(mech_ir, p, opts, out_dir, t0, target_snapshot=target_snap, raw_request=raw_request)
 
         if p and (p.get("action") == "edit_canvas" or p.get("edit_canvas")):
             try:
@@ -356,7 +376,7 @@ class Runner:
         base = RenderOptions(native_labels=bool(self.cfg.get("native_labels", True)),
                              compact_rows=bool(self.cfg.get("compact_rows", False)),
                              style=self.cfg.get("style", "ACS 1996"))
-        opts = agent.options_from_plan(p, base, request=raw_request)
+        opts = agent.options_from_plan(p, base, request=raw_request, memory=self.session_memory)
 
         # ---- 化学反应式排版支持（支持单步/多步 IR、严格未解析拦截、离线反应式文件降级与结构自检）----
         if p.get("reaction_steps") or p.get("reaction"):
@@ -422,9 +442,12 @@ class Runner:
 
     @staticmethod
     def _species_to_compound(sp: SpeciesIR) -> Compound:
+        disp = sp.label
+        if not disp and _has_cjk(sp.name):
+            disp = sp.name
         return Compound(
             query=sp.name,
-            display=sp.label,
+            display=disp,
             sub=sp.sublabel,
             smiles=sp.smiles,
             placeholder=sp.placeholder,
@@ -442,10 +465,16 @@ class Runner:
     @staticmethod
     def _resolved_species(sp: SpeciesIR, unit: Unit | None) -> SpeciesIR:
         smi = unit.smiles if (unit is not None and not unit.is_placeholder and unit.smiles) else sp.smiles
+        lbl = sp.label
+        if not lbl:
+            if unit is not None and unit.name and _has_cjk(unit.name):
+                lbl = unit.name
+            elif _has_cjk(sp.name):
+                lbl = sp.name
         return SpeciesIR(
             name=sp.name,
             smiles=smi,
-            label=sp.label,
+            label=lbl,
             sublabel=sp.sublabel,
             placeholder=sp.placeholder,
         )
@@ -1021,6 +1050,7 @@ class Runner:
         ops_applied = meta.get("operations_applied") or []
         changed_ids = list(meta.get("changed_ids") or [])
         edited_fragments: list[dict] = []
+        edited_texts: list[dict] = []
         frag_idx = 0
         for op in (edit_ir.operations or []):
             if op.op == "replace_fragment":
@@ -1029,15 +1059,29 @@ class Runner:
                     "old_id": op.target_id,
                     "new_id": new_id,
                     "target_name": op.target_name,
+                    "target_smiles": getattr(op, "target_smiles", ""),
                     "new_smiles": op.new_smiles,
                     "new_name": op.new_name,
                     "new_label": op.new_label,
                 })
                 frag_idx += 1
-            elif op.op in ("update_text", "resize_arrow"):
+            elif op.op == "update_text":
+                edited_texts.append({
+                    "target_id": op.target_id,
+                    "target_text": getattr(op, "target_text", ""),
+                    "old_text": getattr(op, "old_text", ""),
+                    "new_text": getattr(op, "new_text", ""),
+                })
                 frag_idx += 1
-        if edited_fragments:
-            self._commit_memory_update({"edited_fragments": edited_fragments}, rep)
+            elif op.op == "resize_arrow":
+                frag_idx += 1
+        if edited_fragments or edited_texts:
+            upd: dict = {}
+            if edited_fragments:
+                upd["edited_fragments"] = edited_fragments
+            if edited_texts:
+                upd["edited_texts"] = edited_texts
+            self._commit_memory_update(upd, rep)
 
         op_names = {
             "replace_fragment": "替换结构",
@@ -1092,7 +1136,7 @@ class Runner:
             compact_rows=bool(self.cfg.get("compact_rows", False)),
             style=self.cfg.get("style", "ACS 1996"),
         )
-        opts = agent.options_from_plan(p, base, request=request)
+        opts = agent.options_from_plan(p, base, request=request, memory=self.session_memory)
         if imp_ir.title and not opts.title:
             opts.title = imp_ir.title
 
@@ -1860,7 +1904,7 @@ class Runner:
                     EntityRecord(
                         code=code,
                         name=(sp.name if sp else u.query) or u.name,
-                        label=outer_lbl or (sp.label if sp else ""),
+                        label=outer_lbl or (sp.label if sp else "") or (u.name if _has_cjk(u.name) else ""),
                         sublabel=(sp.sublabel if sp else ""),
                         smiles=u.smiles,
                         canvas_ids=[fid] if fid else [],

@@ -1477,12 +1477,105 @@ def compounds_from_plan(p: dict) -> list[Compound]:
     return out
 
 
-def options_from_plan(p: dict, base: RenderOptions | None = None, request: str = "") -> RenderOptions:
+_AGENT_CJK_RE = re.compile(r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]")
+_CHINESE_ONLY_CUES = (
+    "只要中文",
+    "仅中文",
+    "纯中文",
+    "不要英文",
+    "不显示英文",
+    "不用英文",
+    "全中文",
+    "中文标签",
+    "用中文",
+)
+_BILINGUAL_OR_ENGLISH_CUES = (
+    "中英文",
+    "中英双语",
+    "双语",
+    "带英文",
+    "加英文",
+    "英文名",
+    "in english",
+    "english name",
+    "english label",
+    "bilingual",
+)
+
+
+def _plan_has_cjk_species_labels(p: dict) -> bool:
+    """检查催化循环或反应机理 plan 中是否包含中文物种名称/标签。"""
+    if not isinstance(p, dict):
+        return False
+
+    def _walk(obj) -> bool:
+        if isinstance(obj, str):
+            return bool(_AGENT_CJK_RE.search(obj))
+        if isinstance(obj, list):
+            return any(_walk(x) for x in obj)
+        if isinstance(obj, dict):
+            for k in ("name", "label", "text", "species", "nodes", "edges", "entering", "leaving",
+                      "branches", "off_cycle", "cycles", "bridges", "stages",
+                      "draw_catalytic_cycle", "catalytic_cycle", "draw_mechanism", "mechanism"):
+                if k in obj and _walk(obj[k]):
+                    return True
+        return False
+
+    return _walk(p)
+
+
+def options_from_plan(
+    p: dict,
+    base: RenderOptions | None = None,
+    request: str = "",
+    memory=None,
+) -> RenderOptions:
     """模型只能设置白名单里的选项（列数、英文名、分子式、紧凑行距、标题）；native_labels 等用户偏好来自 base。
-    严格防误触：若用户提问未明确要求'分子式'或'化学式'，强制关闭 show_formula。"""
+    严格防误触：若用户提问未明确要求'分子式'或'化学式'，强制关闭 show_formula；
+    同时遵守中文/双语标签语言偏好并在多轮 SessionMemory 中持续保持一致。"""
     opts = RenderOptions.from_args(p, base)
-    if request:
-        req_lower = request.lower()
+    req_text = (request or "").strip()
+    req_lower = req_text.lower()
+    if req_text:
         if not any(k in req_lower for k in ("分子式", "化学式", "formula")):
             opts.show_formula = False
+
+    explicit_show_english: bool | None = None
+    explicit_lang = ""
+    if req_text:
+        if any(k in req_lower for k in _CHINESE_ONLY_CUES):
+            explicit_show_english = False
+            explicit_lang = "zh"
+        elif any(k in req_lower for k in _BILINGUAL_OR_ENGLISH_CUES):
+            explicit_show_english = True
+            explicit_lang = "bilingual" if any(k in req_lower for k in ("中英", "双语", "bilingual")) else "en"
+
+    is_cycle_or_mech = bool(
+        isinstance(p, dict)
+        and (
+            p.get("action") in ("draw_catalytic_cycle", "draw_mechanism")
+            or p.get("draw_catalytic_cycle")
+            or p.get("catalytic_cycle")
+            or p.get("draw_mechanism")
+            or p.get("mechanism")
+        )
+    )
+    plan_explicit_eng = isinstance(p, dict) and p.get("show_english") is not None
+    mem_pref = getattr(memory, "preferred_show_english", None) if memory is not None else None
+
+    if explicit_show_english is not None:
+        opts.show_english = explicit_show_english
+        if memory is not None and hasattr(memory, "set_language_preference"):
+            memory.set_language_preference(explicit_lang, explicit_show_english, commit=False)
+    elif plan_explicit_eng:
+        if memory is not None and hasattr(memory, "set_language_preference"):
+            memory.set_language_preference("bilingual" if opts.show_english else "zh", opts.show_english, commit=False)
+    elif mem_pref is not None:
+        opts.show_english = bool(mem_pref)
+    elif is_cycle_or_mech:
+        if _plan_has_cjk_species_labels(p) or bool(_AGENT_CJK_RE.search(req_text)):
+            opts.show_english = False
+            if memory is not None and hasattr(memory, "set_language_preference"):
+                memory.set_language_preference("zh", False, commit=False)
+
     return opts
