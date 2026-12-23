@@ -2689,6 +2689,15 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
         ]
         self.assertEqual(len(pre_dash_lens), 2)
 
+        pre_cov_lens = []
+        for frag in root.iter("fragment"):
+            pos = {n.get("id"): [float(v) for v in n.get("p").split()[:2]] for n in frag.findall("n") if n.get("id") and n.get("p")}
+            for b in frag.findall("b"):
+                if b.get("Display") == "Dash":
+                    continue
+                pa, pb = pos[b.get("B")], pos[b.get("E")]
+                pre_cov_lens.append(math.hypot(pb[0] - pa[0], pb[1] - pa[1]))
+
         # 应用 Wiley 样式（14.4 -> 17.0，1.1806x 放大）
         rep1 = apply_style_to_cdxml(exported_cdxml, "Wiley")
         out_root = ET.fromstring(extract_xml_header(rep1.cdxml)[1])
@@ -2698,7 +2707,7 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
         self.assertEqual(len(out_groups), 2)
         g1, g2 = out_groups[0], out_groups[1]
 
-        # 1. 所有共价键长精确变为 17.0 pt
+        # 1. 所有共价键按精确 17.0/14.4 比例缩放（常规键变为 17.0 pt，显式标号保护键同比例放大）
         cov_lens = []
         for frag in out_root.iter("fragment"):
             pos = {n.get("id"): [float(v) for v in n.get("p").split()[:2]] for n in frag.findall("n") if n.get("id") and n.get("p")}
@@ -2707,9 +2716,15 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
                     continue
                 pa, pb = pos[b.get("B")], pos[b.get("E")]
                 cov_lens.append(math.hypot(pb[0] - pa[0], pb[1] - pa[1]))
+        self.assertEqual(len(cov_lens), len(pre_cov_lens))
         self.assertTrue(cov_lens)
-        for bl in cov_lens:
-            self.assertAlmostEqual(bl, 17.0, delta=0.15)
+        normal_count = 0
+        for pre_bl, post_bl in zip(pre_cov_lens, cov_lens):
+            self.assertAlmostEqual(post_bl / pre_bl, 17.0 / 14.4, delta=0.015)
+            if abs(pre_bl - 14.4) < 0.2:
+                self.assertAlmostEqual(post_bl, 17.0, delta=0.15)
+                normal_count += 1
+        self.assertGreater(normal_count, 0)
 
         # 2. 伴生虚线 <arrow LineType="Dashed"> 同步放大 17.0/14.4，且端点距 HO/CH3/Br 净空 >= 3.0 pt
         dash_arrows = sorted(

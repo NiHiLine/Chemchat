@@ -430,8 +430,15 @@ class TestWave1ComPortAndScalingBoundary(unittest.TestCase):
         rep_root = ET.fromstring(extract_xml_header(rep.cdxml)[1])
         cov_lens = _cov_bond_lengths(rep_root)
         self.assertTrue(cov_lens)
+        # W2.1 显式标号键长保护：H3C—Br 在 ACS 14.4 下自动扩展以保证可见键长 >= 10 pt；
+        # 替换为 ACS 画布后应严格等于 ACS 14.4 原生键长（无 14.4/17.0 双重缩放失真）
+        ref_ch3br = depict_mechanism_smiles("[CH3:2][Br:3]", bond_length=14.4).mol2d
+        ref_a, ref_b = ref_ch3br.atoms[0], ref_ch3br.atoms[1]
+        expected_acs_ch3br_bl = math.hypot(ref_b.x - ref_a.x, ref_b.y - ref_a.y)
         for bl in cov_lens:
-            self.assertAlmostEqual(bl, 14.4, delta=0.25, msg=f"Double-scaling detected in replace: {cov_lens}")
+            self.assertAlmostEqual(
+                bl, expected_acs_ch3br_bl, delta=0.25, msg=f"Double-scaling detected in replace: {cov_lens}"
+            )
         dashes = [
             abs(float(g.get("BoundingBox").split()[2]) - float(g.get("BoundingBox").split()[0]))
             for g in rep_root.iter("graphic")

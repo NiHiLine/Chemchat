@@ -17,6 +17,54 @@ def needs_label(a: Atom2D, has_nbrs: bool) -> bool:
     return not (a.z == 6 and a.charge == 0 and has_nbrs)
 
 
+def explicit_single_carbon_labels(mol: Mol2D, size: float) -> dict[int, tuple[str, str, float]]:
+    """为单碳多原子分子（如 H3C—Br、H3C—OH、H3C—Cl）的碳原子生成显式方向性标签（H3C 右对齐 / CH3 左对齐）。"""
+    atoms = mol.atoms
+    n = len(atoms)
+    if n < 2:
+        return {}
+    carbon_count = sum(1 for a in atoms if a.z == 6)
+    if carbon_count != 1:
+        return {}
+
+    all_nbrs: list[list[int]] = [[] for _ in range(n)]
+    explicit_h_nbrs = [0] * n
+    for b in mol.bonds:
+        if 0 <= b.a < n and 0 <= b.b < n and b.a != b.b:
+            all_nbrs[b.a].append(b.b)
+            all_nbrs[b.b].append(b.a)
+            if atoms[b.b].z == 1:
+                explicit_h_nbrs[b.a] += 1
+            if atoms[b.a].z == 1:
+                explicit_h_nbrs[b.b] += 1
+
+    out: dict[int, tuple[str, str, float]] = {}
+    half = size * 0.36
+    for i, a in enumerate(atoms):
+        if a.z != 6 or a.charge != 0 or a.h <= 0:
+            continue
+        nbrs = all_nbrs[i]
+        if not nbrs or explicit_h_nbrs[i] > 0:
+            continue
+        sym = a.symbol or "C"
+        hs = "H" if a.h == 1 else f"H{a.h}"
+        dxs = [atoms[j].x - a.x for j in nbrs]
+        mean_dx = sum(dxs) / len(dxs)
+        if all(dx > 0.5 for dx in dxs) or (min(dxs) >= -0.5 and mean_dx > 0.5):
+            text = f"{hs}{sym}"
+            just = "Right"
+        elif all(dx < -0.5 for dx in dxs) or (max(dxs) <= 0.5 and mean_dx < -0.5):
+            text = f"{sym}{hs}"
+            just = "Left"
+        else:
+            text = f"{sym}{hs}"
+            just = "Center"
+        width = sum(char_width(c, size) for c in text)
+        pdx = -width / 2 if just == "Center" else ((half - width) if just == "Right" else -half)
+        out[i] = (text, just, pdx)
+    return out
+
+
 def _build_text(a: Atom2D, h_first: bool) -> str:
     if a.h == 0:
         return a.symbol

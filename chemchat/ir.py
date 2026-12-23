@@ -20,6 +20,7 @@ ARROW_TYPES: tuple[str, ...] = (
     "resonance",
     "dashed",
     "retrosynthesis",
+    "failed",
 )
 
 _ARROW_ALIASES: dict[str, str] = {
@@ -39,8 +40,13 @@ _ARROW_ALIASES: dict[str, str] = {
     "↔": "resonance",
     "dashed": "dashed",
     "dotted": "dashed",
-    "no_go": "dashed",
     "-->": "dashed",
+    "failed": "failed",
+    "no_go": "failed",
+    "no-go": "failed",
+    "no_reaction": "failed",
+    "no reaction": "failed",
+    "cross": "failed",
     "retrosynthesis": "retrosynthesis",
     "retro": "retrosynthesis",
     "=>": "retrosynthesis",
@@ -162,6 +168,8 @@ class ReactionStepIR:
     conditions_below: list[str] = field(default_factory=list)
     yield_text: str = ""
     arrow_type: str = "single"
+    structures_above: list[SpeciesIR] = field(default_factory=list)
+    structures_below: list[SpeciesIR] = field(default_factory=list)
 
     @property
     def yield_pct(self) -> str:
@@ -178,6 +186,10 @@ class ReactionStepIR:
             sp.validate()
         for sp in self.products:
             sp.validate()
+        for sp in self.structures_above:
+            sp.validate()
+        for sp in self.structures_below:
+            sp.validate()
 
     @classmethod
     def from_dict(cls, d: dict) -> "ReactionStepIR":
@@ -185,8 +197,12 @@ class ReactionStepIR:
             raise IRValidationError(f"反应步骤必须为字典，收到 {type(d).__name__}")
         raw_reactants = d.get("reactants") or []
         raw_products = d.get("products") or []
+        raw_struct_above = d.get("structures_above") or []
+        raw_struct_below = d.get("structures_below") or []
         if not isinstance(raw_reactants, list) or not isinstance(raw_products, list):
             raise IRValidationError("reactants 与 products 必须为列表")
+        if not isinstance(raw_struct_above, list) or not isinstance(raw_struct_below, list):
+            raise IRValidationError("structures_above 与 structures_below 必须为列表")
         raw_above = d.get("reagents_above") if "reagents_above" in d else d.get("reagents")
         raw_below = d.get("conditions_below") if "conditions_below" in d else d.get("conditions")
         raw_yield = d.get("yield")
@@ -201,10 +217,12 @@ class ReactionStepIR:
             conditions_below=split_condition_items(raw_below),
             yield_text=normalize_yield(raw_yield),
             arrow_type=normalize_arrow_type(d.get("arrow_type")),
+            structures_above=[SpeciesIR.from_dict(x) for x in raw_struct_above],
+            structures_below=[SpeciesIR.from_dict(x) for x in raw_struct_below],
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "reactants": [r.to_dict() for r in self.reactants],
             "products": [p.to_dict() for p in self.products],
             "reagents_above": list(self.reagents_above),
@@ -212,6 +230,11 @@ class ReactionStepIR:
             "yield": self.yield_text,
             "arrow_type": self.arrow_type,
         }
+        if self.structures_above:
+            out["structures_above"] = [s.to_dict() for s in self.structures_above]
+        if self.structures_below:
+            out["structures_below"] = [s.to_dict() for s in self.structures_below]
+        return out
 
 
 @dataclass
@@ -359,6 +382,9 @@ class SubstrateScopeIR:
     on_invalid: str = "skip"
     title: str = ""
     style: str = ""
+    header_reaction: ReactionStepIR | None = None
+    highlight_substituents: bool = False
+    highlight_color: str = ""
 
     def validate(self) -> None:
         if not isinstance(self.core_smiles, str):
@@ -431,6 +457,16 @@ class SubstrateScopeIR:
 
         self.title = str(self.title or "").strip()
         self.style = str(self.style or "").strip()
+        self.highlight_substituents = bool(self.highlight_substituents)
+        self.highlight_color = str(self.highlight_color or "").strip()
+        if self.header_reaction is not None:
+            if isinstance(self.header_reaction, dict):
+                self.header_reaction = ReactionStepIR.from_dict(self.header_reaction)
+            elif not isinstance(self.header_reaction, ReactionStepIR):
+                raise IRValidationError(
+                    f"header_reaction 必须为 ReactionStepIR 或字典，收到 {type(self.header_reaction).__name__}"
+                )
+            self.header_reaction.validate(step_index=0, allow_implicit_reactant=False)
 
     @classmethod
     def from_dict(cls, d: dict) -> "SubstrateScopeIR":
@@ -445,6 +481,14 @@ class SubstrateScopeIR:
         yp = d.get("yield_placeholder")
         raw_yields = d.get("yields")
         raw_show_sub = d.get("show_substituent")
+        raw_hdr = d.get("header_reaction")
+        hdr_ir: ReactionStepIR | None = None
+        if isinstance(raw_hdr, ReactionStepIR):
+            hdr_ir = raw_hdr
+        elif isinstance(raw_hdr, dict):
+            hdr_ir = ReactionStepIR.from_dict(raw_hdr)
+        elif raw_hdr is not None:
+            raise IRValidationError(f"header_reaction 必须为字典，收到 {type(raw_hdr).__name__}")
         ir = cls(
             core_smiles=str(d.get("core_smiles") or ""),
             use_selection=bool(d.get("use_selection", True)),
@@ -460,12 +504,15 @@ class SubstrateScopeIR:
             on_invalid=str(d.get("on_invalid") or "skip"),
             title=str(d.get("title") or ""),
             style=str(d.get("style") or ""),
+            header_reaction=hdr_ir,
+            highlight_substituents=bool(d.get("highlight_substituents", False)),
+            highlight_color=str(d.get("highlight_color") or ""),
         )
         ir.validate()
         return ir
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "core_smiles": self.core_smiles,
             "use_selection": self.use_selection,
             "substituents": self.substituents,
@@ -481,6 +528,13 @@ class SubstrateScopeIR:
             "title": self.title,
             "style": self.style,
         }
+        if self.header_reaction is not None:
+            out["header_reaction"] = self.header_reaction.to_dict()
+        if self.highlight_substituents:
+            out["highlight_substituents"] = True
+        if self.highlight_color:
+            out["highlight_color"] = self.highlight_color
+        return out
 
 
 def scope_from_plan(plan: dict) -> SubstrateScopeIR | None:

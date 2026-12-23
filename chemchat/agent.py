@@ -59,8 +59,10 @@ _RXN_STEP_ITEM = {
         "reagents_above": {"type": "array", "items": {"type": "string"}, "description": "箭头上方条目列表：试剂/催化剂/配体/酸碱/小分子酰化试剂（如 [\"dil. HNO3\", \"H2SO4\"]、[\"H2\", \"10% Pd/C\"]、[\"Ac2O\"]），不要再在 reactants 里重复画结构"},
         "conditions_below": {"type": "array", "items": {"type": "string"}, "description": "箭头下方条目列表：溶剂/温度/时间（如 [\"H2O\", \"20 °C\", \"2 h\"]、[\"H2O/AcOH\", \"60 °C\", \"1 h\"]）"},
         "yield": {"type": "string", "description": "收率（如 \"88%\"），无则留空"},
-        "arrow_type": {"type": "string", "enum": ["single", "equilibrium", "resonance", "dashed", "retrosynthesis"],
-                       "description": "箭头类型：single(单向), equilibrium(可逆), resonance(共振), dashed(虚线), retrosynthesis(逆合成)"},
+        "arrow_type": {"type": "string", "enum": ["single", "equilibrium", "resonance", "dashed", "retrosynthesis", "failed"],
+                       "description": "箭头类型：single(单向), equilibrium(可逆), resonance(共振), dashed(虚线), retrosynthesis(逆合成), failed(未反应/交叉)"},
+        "structures_above": {"type": "array", "items": _ITEM, "description": "箭头上方绘制为 2D 结构的试剂/催化剂"},
+        "structures_below": {"type": "array", "items": _ITEM, "description": "箭头下方绘制为 2D 结构的试剂/配体"},
     },
     "required": ["products"],
 }
@@ -130,6 +132,9 @@ TOOLS = [
          "show_ee": {"type": "boolean", "description": "是否同时标注对映体过量占位符（XX% ee），默认 false"},
          "on_invalid": {"type": "string", "enum": ["skip", "abort"], "description": "遇到非法取代基时的策略：skip=跳过并提示（默认），abort=整表中止"},
          "style": {"type": "string", "description": "期刊排版样式预设，如 ACS 1996, RSC, Wiley, Nature"},
+         "header_reaction": {"type": "object", "description": "可选顶部通用反应式（含 reactants, products, reagents_above, conditions_below, arrow_type）"},
+         "highlight_substituents": {"type": "boolean", "description": "是否对可变取代基施加克制单色高亮（<=15% 面积），默认 false"},
+         "highlight_color": {"type": "string", "description": "可选单色高亮名称（如 blue, red, teal）"},
          "title": {"type": "string", "description": "仅当用户明确要求表格标题时填写（严禁填 SMILES）"},
          "notes": {"type": "string", "description": "简要说明"}
      }, "required": ["substituents"]}},
@@ -804,6 +809,7 @@ _JSON_CONTAINER_FIELDS = (
     "formats",
     "rules",
     "yields",
+    "header_reaction",
 )
 
 
@@ -872,6 +878,10 @@ def normalize_tool_args(name: str, args: dict, request: str = "") -> dict:
                         st_copy["reagents_above"] = _as_str_list(st_copy["reagents_above"])
                     if "conditions_below" in st_copy:
                         st_copy["conditions_below"] = _as_str_list(st_copy["conditions_below"])
+                    if "structures_above" in st_copy:
+                        st_copy["structures_above"] = _as_species_list(st_copy["structures_above"])
+                    if "structures_below" in st_copy:
+                        st_copy["structures_below"] = _as_species_list(st_copy["structures_below"])
                     norm_steps.append(st_copy)
                 else:
                     norm_steps.append(st)
@@ -1167,7 +1177,7 @@ def _find_unrescuable_invalid_smiles(args: dict) -> list[str]:
     if isinstance(args.get("reaction_steps"), list):
         for st in args["reaction_steps"]:
             if isinstance(st, dict):
-                for key in ("reactants", "products"):
+                for key in ("reactants", "products", "structures_above", "structures_below"):
                     if isinstance(st.get(key), list):
                         species_list.extend(x for x in st[key] if isinstance(x, dict))
 
@@ -1446,6 +1456,10 @@ def compounds_from_plan(p: dict) -> list[Compound]:
     if p.get("reaction_steps"):
         for step in p["reaction_steps"]:
             for c in step.get("reactants") or []:
+                out.append(_compound_from_item(c))
+            for c in step.get("structures_above") or []:
+                out.append(_compound_from_item(c))
+            for c in step.get("structures_below") or []:
                 out.append(_compound_from_item(c))
             for c in step.get("products") or []:
                 out.append(_compound_from_item(c))

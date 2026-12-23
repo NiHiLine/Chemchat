@@ -618,12 +618,8 @@ def audit_chemical_notation(cdxml: str) -> ChemicalNotationReport:
 # ------------------------------------------------------------------ 5. Scheme Hygiene
 
 def _is_curved_or_fishhook_arrow(ar: ET.Element) -> bool:
-    if ar.get("AngularSize") is not None:
+    if ar.get("AngularSize") is not None or ar.get("Center3D") is not None:
         return True
-    for attr in ("ArrowheadHead", "ArrowheadTail"):
-        val = (ar.get(attr) or "").strip()
-        if val.startswith("Half"):
-            return True
     return False
 
 

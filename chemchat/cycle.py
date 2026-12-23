@@ -1994,7 +1994,17 @@ def _solve_single_loop(
                 _rotate_dir(ex, ey, -60.0),
             ]
             if compact_dual:
-                cand_dirs.extend([_rotate_dir(ex, ey, 75.0), _rotate_dir(ex, ey, -75.0)])
+                cand_dirs.extend([
+                    _rotate_dir(ex, ey, 75.0),
+                    _rotate_dir(ex, ey, -75.0),
+                    _rotate_dir(ex, ey, 95.0),
+                    _rotate_dir(ex, ey, -95.0),
+                    _rotate_dir(ex, ey, 115.0),
+                    _rotate_dir(ex, ey, -115.0),
+                    _rotate_dir(ex, ey, 135.0),
+                    _rotate_dir(ex, ey, -135.0),
+                    (-tan_x, -tan_y),
+                ])
             best_txt: tuple[float, float, str, Rect] | None = None
             best_txt_score = float("inf")
             for dx_c, dy_c in cand_dirs:

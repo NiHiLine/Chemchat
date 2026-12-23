@@ -2043,6 +2043,7 @@ def replace_ir_block_in_cdxml(
     drawable_tags = ("group", "fragment", "t", "arrow", "graphic", "curve")
     doc_children = [c for c in doc_page if c.tag in drawable_tags]
     new_children = [copy.deepcopy(c) for c in new_page if c.tag in drawable_tags]
+    new_schemes = [copy.deepcopy(c) for c in new_page if c.tag == "scheme"]
     if not new_children:
         return IRReplaceResult(replaced=False, cdxml=doc_cdxml, warnings=["新 IR 未生成可替换图块。"])
 
@@ -2167,6 +2168,39 @@ def replace_ir_block_in_cdxml(
                 if obj in id_map:
                     el.set("object", id_map[obj])
 
+    _step_ref_attrs = (
+        "ReactionStepReactants",
+        "ReactionStepProducts",
+        "ReactionStepArrows",
+        "ReactionStepObjectsAboveArrow",
+        "ReactionStepObjectsBelowArrow",
+    )
+    for sc in new_schemes:
+        for el in sc.iter():
+            old_eid = el.get("id")
+            if old_eid:
+                new_eid = str(next_id_box[0])
+                next_id_box[0] += 1
+                el.set("id", new_eid)
+            if el.tag == "step":
+                for attr in _step_ref_attrs:
+                    raw = (el.get(attr) or "").strip()
+                    if raw:
+                        el.set(attr, " ".join(id_map.get(tok, tok) for tok in raw.split()))
+
+    # 清理指向被替换旧节点的陈旧 <scheme>
+    old_id_set = {el.get("id") for old_el in matched_old for el in old_el.iter() if el.get("id")}
+    if old_id_set:
+        for sc in list(doc_page.findall("scheme")):
+            refs = {
+                tok
+                for st in sc.findall("step")
+                for attr in _step_ref_attrs
+                for tok in (st.get(attr) or "").split()
+            }
+            if refs & old_id_set:
+                doc_page.remove(sc)
+
     # 在原位置原子替换旧节点
     page_list = list(doc_page)
     insert_idx = page_list.index(matched_old[0])
@@ -2174,6 +2208,8 @@ def replace_ir_block_in_cdxml(
         doc_page.remove(old_el)
     for offset, new_el in enumerate(new_children):
         doc_page.insert(insert_idx + offset, new_el)
+    for sc in new_schemes:
+        doc_page.append(sc)
 
     new_group_ids = [str(el.get("id")) for el in new_children if el.tag == "group" and el.get("id")]
     new_frag_ids: list[str] = []

@@ -20,6 +20,7 @@ class Atom2D:
     radical: int = 0       # 未成对电子数（0=闭壳层，1=自由基，2=卡宾/双自由基）
     atom_map: int = 0      # SMILES 原子映射号（供机理局部键与电荷/偶极标注定位）
     isotope: int = 0       # 同位素质量数（0=自然丰度，如 2=氘 D、13=13C）
+    color: int | None = None  # 可选 CDXML <colortable> 颜色索引（默认 None = 黑色）
 
 
 @dataclass
@@ -29,6 +30,7 @@ class Bond2D:
     order: int = 1
     stereo: str | None = None   # None | "wedge" | "hash"
     partial: str = ""           # "" | "forming" | "breaking" | "partial"（虚线部分成键/断键）
+    color: int | None = None    # 可选 CDXML <colortable> 颜色索引（默认 None = 黑色）
 
 
 @dataclass

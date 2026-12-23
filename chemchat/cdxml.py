@@ -12,7 +12,7 @@ from __future__ import annotations
 import itertools
 from xml.sax.saxutils import escape
 
-from .labels import compute_labels, needs_label
+from .labels import compute_labels, explicit_single_carbon_labels, needs_label
 from .layout import Layout, arrange
 from .model import BOND_LEN, Atom2D, Bond2D, Mol2D          # noqa: F401  （Atom2D 等供外部便利导入）
 from .richtext import Run, rich_runs, runs_to_cdxml
@@ -117,10 +117,16 @@ def _fragment(mol: Mol2D, dx: float, dy: float, ids, size: float, native_labels:
     for b in mol.bonds:
         has_nbrs[b.a] = has_nbrs[b.b] = True
     labels = {} if native_labels else compute_labels(mol, size)
+    single_c = explicit_single_carbon_labels(mol, size)
+    if not native_labels and single_c:
+        for idx_c, info_c in single_c.items():
+            if idx_c not in labels:
+                labels[idx_c] = info_c
     x0, y0, x1, y1 = mol.bbox()
     atom_id = {}
     parts = [f'<fragment id="{next(ids)}" BoundingBox="{_fmt(x0+dx)} {_fmt(y0+dy)} '
              f'{_fmt(x1+dx)} {_fmt(y1+dy)}">']
+    half = size * 0.36
     for i, a in enumerate(mol.atoms):
         atom_id[i] = next(ids)
         ax, ay = a.x + dx, a.y + dy
@@ -137,7 +143,20 @@ def _fragment(mol: Mol2D, dx: float, dy: float, ids, size: float, native_labels:
             attrs += ' Radical="Doublet"'
         elif rad >= 2:
             attrs += ' Radical="Triplet"'
-        if native_labels:                               # 只写化学属性，标签交给 ChemDraw
+        acol = getattr(a, "color", None)
+        if acol is not None:
+            attrs += f' color="{int(acol)}"'
+        if native_labels:                               # 只写化学属性，标签交给 ChemDraw（单碳分子显式标 H3C/CH3）
+            if i in single_c:
+                text, just, _ = single_c[i]
+                t_pdx = half if just == "Right" else (0.0 if just == "Center" else -half)
+                attrs += f' NumHydrogens="{a.h}"'
+                runs = f'<s font="{FONT_ID}" size="{size}" face="96">{escape(text)}</s>'
+                parts.append(
+                    f'<n {attrs}><t id="{next(ids)}" p="{_fmt(ax+t_pdx)} {_fmt(ay+size*0.36)}" '
+                    f'Justification="{just}" LabelJustification="{just}" LabelAlignment="{just}">{runs}</t></n>'
+                )
+                continue
             if needs_label(a, has_nbrs[i]) or rad > 0 or iso > 0:
                 attrs += f' NumHydrogens="{a.h}"'
             parts.append(f"<n {attrs}/>")
@@ -147,19 +166,22 @@ def _fragment(mol: Mol2D, dx: float, dy: float, ids, size: float, native_labels:
                 attrs += f' NumHydrogens="{a.h}"'
             parts.append(f"<n {attrs}/>")
             continue
-        text, just, pdx = labels[i]
+        text, just, _ = labels[i]
+        t_pdx = half if just == "Right" else (0.0 if just == "Center" else -half)
         attrs += f' NumHydrogens="{a.h}"'
         runs = f'<s font="{FONT_ID}" size="{size}" face="96">{escape(text)}</s>'
         if a.charge:
-            sign = (str(abs(a.charge)) if abs(a.charge) > 1 else "") + ("+" if a.charge > 0 else "-")
-            # CDXML face 位：32=下标，64=上标，96=化学式。电荷应为上标(64)，用 ASCII 的 +/-
+            sign = (str(abs(a.charge)) if abs(a.charge) > 1 else "") + ("+" if a.charge > 0 else "\u2212")
+            # CDXML face 位：32=下标，64=上标，96=化学式。负电荷使用真减号 U+2212
             runs += f'<s font="{FONT_ID}" size="{size}" face="64">{sign}</s>'
         parts.append(
-            f'<n {attrs}><t id="{next(ids)}" p="{_fmt(ax+pdx)} {_fmt(ay+size*0.36)}" '
-            f'LabelJustification="{just}" LabelAlignment="{just}">{runs}</t></n>')
+            f'<n {attrs}><t id="{next(ids)}" p="{_fmt(ax+t_pdx)} {_fmt(ay+size*0.36)}" '
+            f'Justification="{just}" LabelJustification="{just}" LabelAlignment="{just}">{runs}</t></n>')
     for b in mol.bonds:
         disp = {"wedge": ' Display="WedgeBegin"', "hash": ' Display="WedgedHashBegin"'}.get(b.stereo, "")
-        parts.append(f'<b id="{next(ids)}" B="{atom_id[b.a]}" E="{atom_id[b.b]}" Order="{b.order}"{disp}/>')
+        bcol = getattr(b, "color", None)
+        col_attr = f' color="{int(bcol)}"' if bcol is not None else ""
+        parts.append(f'<b id="{next(ids)}" B="{atom_id[b.a]}" E="{atom_id[b.b]}" Order="{b.order}"{disp}{col_attr}/>')
     parts.append("</fragment>")
     return "".join(parts)
 

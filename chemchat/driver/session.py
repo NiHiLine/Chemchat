@@ -703,7 +703,9 @@ class DrawSession:
 
     # ------------------------------------------------------------ 底物拓展表整表原子写入
     def draw_scope(self, units: list[Unit], opts: RenderOptions, *, cols: int | None = None,
-                   title: str = "") -> DrawReport:
+                   title: str = "", header_reaction=None,
+                   highlight_substituents: bool = False,
+                   highlight_color: str = "") -> DrawReport:
         if not units:
             raise ValueError("没有要画的底物")
         t0 = time.monotonic()
@@ -733,6 +735,9 @@ class DrawSession:
             native_labels=self.native,
             style=getattr(opts, "style", None),
             title=title,
+            header_reaction=header_reaction,
+            highlight_substituents=highlight_substituents,
+            highlight_color=highlight_color,
         )
         rep.cols = plan.cols
         need_w = max(plan.content.right, existing.right if existing else 0.0) + MARGIN
@@ -768,17 +773,28 @@ class DrawSession:
 
         self._emit("fixing")
         self._emit("verifying")
+        check_units = list(units)
+        if header_reaction is not None:
+            from ..reactions import ReactionPathwayScheme, ReactionStepSpec, reaction_drawn_units
+
+            hdr_scheme = (
+                ReactionPathwayScheme(steps=[header_reaction])
+                if isinstance(header_reaction, ReactionStepSpec)
+                else header_reaction
+            )
+            check_units = reaction_drawn_units(hdr_scheme) + check_units
         after_xml = ""
         try:
             after_xml = self.port.export_cdxml()
             new_group_ids = [i for i in _page_top_ids(after_xml) if i not in before_top_ids]
-            rep.checks = _check_with_subdocument(
+            all_checks = _check_with_subdocument(
                 self.checker,
-                units,
+                check_units,
                 after_xml,
                 group_ids=new_group_ids,
                 frags_before=frags_before,
             )
+            rep.checks = all_checks[-len(units):] if len(all_checks) >= len(units) else all_checks
         except ChemDrawError as e:
             rep.checks = [dict(status="unverified", detail=str(e)) for _ in units]
         if after_xml:

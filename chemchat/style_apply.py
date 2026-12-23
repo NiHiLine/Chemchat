@@ -476,26 +476,60 @@ def _update_bond_styles(frag: ET.Element, preset: StylePreset, *, is_selection_m
                 b.set("MarginWidth", _fmt_num(preset.margin_width))
 
 
-def _group_covalent_bond_lengths(grp: ET.Element) -> list[float]:
-    """收集机理组内所有非部分键共价 <b> 的键长列表。"""
-    lens: list[float] = []
+def _is_labeled_cdxml_node(n: ET.Element | None) -> bool:
+    if n is None:
+        return False
+    if n.find("t") is not None:
+        return True
+    elem = (n.get("Element") or "6").strip()
+    if elem and elem != "6":
+        return True
+    if n.get("NumHydrogens") is not None or n.get("Charge") or n.get("Radical") or n.get("Isotope"):
+        return True
+    return False
+
+
+def _group_covalent_bond_lengths(
+    grp: ET.Element,
+    *,
+    fallback_doc_bl: float | None = None,
+) -> list[float]:
+    """收集机理组内所有非部分键共价 <b> 的键长列表（过滤已为多字符标签拓宽的双标签键，防误缩放）。"""
+    regular_lens: list[float] = []
+    all_lens: list[float] = []
     for frag in grp.iter("fragment"):
         pos: dict[str, tuple[float, float]] = {}
+        nodes_by_id: dict[str, ET.Element] = {}
         for n in frag.findall("n"):
             nid = n.get("id")
             p = _floats(n.get("p"), 2)
             if nid and p:
                 pos[nid] = (p[0], p[1])
+                nodes_by_id[nid] = n
         for b in frag.findall("b"):
             if _is_mech_partial_bond(b):
                 continue
-            pa = pos.get(b.get("B") or "")
-            pb = pos.get(b.get("E") or "")
+            bid_a = b.get("B") or ""
+            bid_b = b.get("E") or ""
+            pa = pos.get(bid_a)
+            pb = pos.get(bid_b)
             if pa and pb:
                 d = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
                 if d > 0.1:
-                    lens.append(d)
-    return lens
+                    all_lens.append(d)
+                    is_expanded_labeled = (
+                        fallback_doc_bl is not None
+                        and d > 1.30 * fallback_doc_bl
+                        and _is_labeled_cdxml_node(nodes_by_id.get(bid_a))
+                        and _is_labeled_cdxml_node(nodes_by_id.get(bid_b))
+                    )
+                    if not is_expanded_labeled:
+                        regular_lens.append(d)
+    if regular_lens:
+        return regular_lens
+    if fallback_doc_bl is not None and fallback_doc_bl > 0.1 and all_lens:
+        return []
+    return all_lens
 
 
 def _scale_mechanism_group(
@@ -780,26 +814,43 @@ def _style_fragment(
     """对单个 <fragment> 应用质心锚定键长缩放与键参数，返回 (是否有效, 缩放前外框, 缩放后外框, 应用的缩放倍率)。"""
     nodes = frag.findall("n")
     pos: dict[str, tuple[float, float]] = {}
+    nodes_by_id: dict[str, ET.Element] = {}
     for n in nodes:
         nid = n.get("id")
         p = _floats(n.get("p"), 2)
         if nid and p:
             pos[nid] = (p[0], p[1])
+            nodes_by_id[nid] = n
 
     old_bbox = _element_bbox(frag) if nodes else None
     new_bbox = old_bbox
     non_partial_lengths: list[float] = []
+    regular_lengths: list[float] = []
     bonds = frag.findall("b")
     for b in bonds:
-        pa = pos.get(b.get("B") or "")
-        pb = pos.get(b.get("E") or "")
+        bid_a = b.get("B") or ""
+        bid_b = b.get("E") or ""
+        pa = pos.get(bid_a)
+        pb = pos.get(bid_b)
         if pa and pb:
             d = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
             if d > 0.1 and not _is_mech_partial_bond(b):
                 non_partial_lengths.append(d)
+                is_expanded_labeled = (
+                    fallback_doc_bl is not None
+                    and d > 1.30 * fallback_doc_bl
+                    and _is_labeled_cdxml_node(nodes_by_id.get(bid_a))
+                    and _is_labeled_cdxml_node(nodes_by_id.get(bid_b))
+                )
+                if not is_expanded_labeled:
+                    regular_lengths.append(d)
 
     scale = 1.0
-    if non_partial_lengths and pos:
+    if regular_lengths and pos:
+        scale = preset.bond_length / statistics.median(regular_lengths)
+    elif non_partial_lengths and fallback_doc_bl is not None and fallback_doc_bl > 0.1 and pos:
+        scale = preset.bond_length / fallback_doc_bl
+    elif non_partial_lengths and pos:
         scale = preset.bond_length / statistics.median(non_partial_lengths)
     elif not is_selection_mode and fallback_doc_bl is not None and fallback_doc_bl > 0.1 and len(pos) >= 2:
         scale = preset.bond_length / fallback_doc_bl
@@ -1400,15 +1451,38 @@ def _fragment_caption_texts(
     return captions
 
 
+def _arrow_attached_fragments(
+    container: ET.Element,
+    arrow: ET.Element,
+    targets: set[ET.Element],
+) -> list[ET.Element]:
+    """识别位于反应箭头正上方或正下方的 2D 试剂结构 <fragment>（如 structures_above/below）。"""
+    ab = _element_bbox(arrow)
+    if ab is None:
+        return []
+    out: list[ET.Element] = []
+    for child in container:
+        if child.tag != "fragment" or child not in targets or _has_mech_tag(child):
+            continue
+        fb = _element_bbox(child)
+        if fb is None:
+            continue
+        if (ab.left - 12.0) <= fb.cx <= (ab.right + 12.0):
+            if fb.bottom <= ab.cy - 2.0 or fb.top >= ab.cy + 2.0:
+                out.append(child)
+    return out
+
+
 def _reflow_arrow_condition_stack(
     arrow: ET.Element,
     cond_texts: list[ET.Element],
     font_map: dict[str, str],
     preset: StylePreset,
+    arrow_frags: list[ET.Element] | None = None,
 ) -> None:
-    """样式字号放大后，展开箭头上下堆叠条件文本行的垂直间距，避免相邻条件行重叠或贴箭杆。"""
+    """样式字号放大后，展开箭头上下堆叠条件文本行与 2D 试剂结构的垂直间距，避免重叠或贴箭杆。"""
     ab = _element_bbox(arrow)
-    if ab is None or not cond_texts:
+    if ab is None or (not cond_texts and not arrow_frags):
         return
     shaft_pad = max(3.2, 0.24 * preset.bond_length)
     line_gap = max(2.2, 0.20 * preset.condition_size)
@@ -1435,6 +1509,13 @@ def _reflow_arrow_condition_stack(
             rect = rect.moved(0.0, dy)
         ceiling = rect.top - line_gap
 
+    if arrow_frags:
+        for fr in arrow_frags:
+            fb = _element_bbox(fr)
+            if fb is not None and fb.cy < ab.cy and fb.bottom > ceiling - 3.0:
+                dy = (ceiling - 3.0) - fb.bottom
+                _shift_element(fr, 0.0, dy)
+
     # 下方堆叠：按离箭杆由近及远（y 升序）向下推开
     below.sort(key=lambda pair: pair[1].top)
     floor_y = ab.cy + shaft_pad
@@ -1444,6 +1525,13 @@ def _reflow_arrow_condition_stack(
             _shift_element(t, 0.0, dy)
             rect = rect.moved(0.0, dy)
         floor_y = rect.bottom + line_gap
+
+    if arrow_frags:
+        for fr in arrow_frags:
+            fb = _element_bbox(fr)
+            if fb is not None and fb.cy > ab.cy and fb.top < floor_y + 3.0:
+                dy = (floor_y + 3.0) - fb.top
+                _shift_element(fr, 0.0, dy)
 
 
 def _align_rows_and_arrows(
@@ -1457,6 +1545,8 @@ def _align_rows_and_arrows(
     fmap = font_map or {}
     items: list[dict] = []
     arrow_text_set: set[ET.Element] = set()
+    arrow_frag_set: set[ET.Element] = set()
+    arrow_frags_by_arrow: dict[ET.Element, list[ET.Element]] = {}
     arrow_map: dict[str, ET.Element] = {}
     superseded_graphics: dict[str, list[ET.Element]] = {}
     plus_texts: list[ET.Element] = []
@@ -1467,6 +1557,10 @@ def _align_rows_and_arrows(
             if aid:
                 arrow_map[aid] = child
             arrow_text_set.update(_arrow_attached_texts(container, child, targets))
+            afrags = _arrow_attached_fragments(container, child, targets)
+            if afrags:
+                arrow_frags_by_arrow[child] = afrags
+                arrow_frag_set.update(afrags)
         elif child.tag == "t" and child in targets and "".join(child.itertext()).strip() == "+":
             plus_texts.append(child)
 
@@ -1479,7 +1573,7 @@ def _align_rows_and_arrows(
     for child in container:
         if child.tag not in ("group", "fragment", "arrow"):
             continue
-        if child not in targets or _has_mech_tag(child):
+        if child not in targets or _has_mech_tag(child) or child in arrow_frag_set:
             continue
         if child.tag == "group":
             frags = child.findall("fragment")
@@ -1508,6 +1602,8 @@ def _align_rows_and_arrows(
             box = _element_bbox(child)
             full_box = box
             extras = _arrow_attached_texts(container, child, targets)
+            afrags = arrow_frags_by_arrow.get(child, [])
+            extras.extend(afrags)
             aid = child.get("id")
             if aid and aid in superseded_graphics:
                 extras.extend(superseded_graphics[aid])
@@ -1527,7 +1623,8 @@ def _align_rows_and_arrows(
         for it in items:
             if it["is_arrow"]:
                 conds = [ex for ex in it["extras"] if ex.tag == "t"]
-                _reflow_arrow_condition_stack(it["el"], conds, fmap, preset)
+                afrags = [ex for ex in it["extras"] if ex.tag == "fragment"]
+                _reflow_arrow_condition_stack(it["el"], conds, fmap, preset, arrow_frags=afrags)
         return 0, 0
 
     tol_y = max(25.0, preset.bond_length * 2.0)
@@ -1548,7 +1645,13 @@ def _align_rows_and_arrows(
         if len(row) < 2:
             for it in row:
                 if it["is_arrow"]:
-                    _reflow_arrow_condition_stack(it["el"], [ex for ex in it["extras"] if ex.tag == "t"], fmap, preset)
+                    _reflow_arrow_condition_stack(
+                        it["el"],
+                        [ex for ex in it["extras"] if ex.tag == "t"],
+                        fmap,
+                        preset,
+                        arrow_frags=[ex for ex in it["extras"] if ex.tag == "fragment"],
+                    )
             continue
         arrows = [it for it in row if it["is_arrow"]]
         ref_cy = (
@@ -1572,7 +1675,13 @@ def _align_rows_and_arrows(
         # 展开本行每支箭头的上下条件堆叠，避免放大至 12pt 后条件行重叠
         for it in row:
             if it["is_arrow"]:
-                _reflow_arrow_condition_stack(it["el"], [ex for ex in it["extras"] if ex.tag == "t"], fmap, preset)
+                _reflow_arrow_condition_stack(
+                    it["el"],
+                    [ex for ex in it["extras"] if ex.tag == "t"],
+                    fmap,
+                    preset,
+                    arrow_frags=[ex for ex in it["extras"] if ex.tag == "fragment"],
+                )
 
         row.sort(key=lambda it: it["box"].left)
         row_pluses = [
@@ -1731,7 +1840,7 @@ def apply_style_to_cdxml(
                 continue
             if not all(sub in targets for sub in grp.iter() if sub.tag in _DRAWABLE_TAGS):
                 continue
-            cov_lens = _group_covalent_bond_lengths(grp)
+            cov_lens = _group_covalent_bond_lengths(grp, fallback_doc_bl=fallback_doc_bl)
             if cov_lens:
                 m_scale = preset.bond_length / statistics.median(cov_lens)
             elif fallback_doc_bl is not None and fallback_doc_bl > 0.1:

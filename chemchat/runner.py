@@ -485,15 +485,33 @@ class Runner:
             st0 = pathway.steps[0]
             r_c = [self._species_to_compound(s) for s in st0.reactants]
             p_c = [self._species_to_compound(s) for s in st0.products]
-            self._emit("resolving", total=len(r_c) + len(p_c))
-            r_units, r_err = self._prepare(r_c, opts) if r_c else ([], [])
-            p_units, p_err = self._prepare(p_c, opts) if p_c else ([], [])
-            errors = r_err + p_err
-            all_resolved = r_units + p_units
-            if not errors:
+            sa_c = [self._species_to_compound(s) for s in st0.structures_above]
+            sb_c = [self._species_to_compound(s) for s in st0.structures_below]
+            # 使用单一共享 RefPool 解析（产物优先作参考种子），确保单步反应物与产物骨架 MCS 一致
+            combined_c = p_c + r_c + sa_c + sb_c
+            self._emit("resolving", total=len(combined_c))
+            all_u, all_err = self._prepare(combined_c, opts) if combined_c else ([], [])
+            errors = list(all_err)
+            r_units: list[Unit] = []
+            p_units: list[Unit] = []
+            sa_units: list[Unit] = []
+            sb_units: list[Unit] = []
+            if not errors and len(all_u) == len(combined_c):
+                n_p = len(p_c)
+                n_r = len(r_c)
+                n_sa = len(sa_c)
+                p_units = all_u[:n_p]
+                r_units = all_u[n_p : n_p + n_r]
+                sa_units = all_u[n_p + n_r : n_p + n_r + n_sa]
+                sb_units = all_u[n_p + n_r + n_sa :]
+                all_resolved = r_units + sa_units + sb_units + p_units
                 for sp, u in zip(st0.reactants, r_units):
                     unit_to_sp[id(u)] = sp
                 for sp, u in zip(st0.products, p_units):
+                    unit_to_sp[id(u)] = sp
+                for sp, u in zip(st0.structures_above, sa_units):
+                    unit_to_sp[id(u)] = sp
+                for sp, u in zip(st0.structures_below, sb_units):
                     unit_to_sp[id(u)] = sp
                 resolved_steps.append(
                     ReactionStepIR(
@@ -503,8 +521,12 @@ class Runner:
                         conditions_below=list(st0.conditions_below),
                         yield_text=st0.yield_text,
                         arrow_type=st0.arrow_type,
+                        structures_above=[self._resolved_species(sp, u) for sp, u in zip(st0.structures_above, sa_units)],
+                        structures_below=[self._resolved_species(sp, u) for sp, u in zip(st0.structures_below, sb_units)],
                     )
                 )
+            else:
+                all_resolved = list(all_u)
             scheme = ReactionScheme(
                 reactants=r_units,
                 products=p_units,
@@ -515,12 +537,14 @@ class Runner:
                 arrow_type=st0.arrow_type,
                 reagents_above=list(st0.reagents_above),
                 conditions_below=list(st0.conditions_below),
+                structures_above=sa_units,
+                structures_below=sb_units,
             )
         else:
             unique_species: list[SpeciesIR] = []
             seen_keys: dict[tuple[str, str, bool, str], int] = {}
             for st in pathway.steps:
-                for sp in st.reactants + st.products:
+                for sp in st.reactants + st.products + st.structures_above + st.structures_below:
                     k = self._species_key(sp)
                     if k not in seen_keys:
                         seen_keys[k] = len(unique_species)
@@ -539,6 +563,8 @@ class Runner:
                 for st in pathway.steps:
                     r_u = [resolved_map[self._species_key(s)] for s in st.reactants]
                     p_u = [resolved_map[self._species_key(s)] for s in st.products]
+                    sa_u = [resolved_map[self._species_key(s)] for s in st.structures_above]
+                    sb_u = [resolved_map[self._species_key(s)] for s in st.structures_below]
                     step_specs.append(
                         ReactionStepSpec(
                             reactants=r_u,
@@ -547,6 +573,8 @@ class Runner:
                             conditions_below=list(st.conditions_below),
                             yield_text=st.yield_text,
                             arrow_type=st.arrow_type,
+                            structures_above=sa_u,
+                            structures_below=sb_u,
                         )
                     )
                     resolved_steps.append(
@@ -557,6 +585,8 @@ class Runner:
                             conditions_below=list(st.conditions_below),
                             yield_text=st.yield_text,
                             arrow_type=st.arrow_type,
+                            structures_above=[self._resolved_species(s, u) for s, u in zip(st.structures_above, sa_u)],
+                            structures_below=[self._resolved_species(s, u) for s, u in zip(st.structures_below, sb_u)],
                         )
                     )
             scheme = ReactionPathwayScheme(steps=step_specs, title=pathway.title)
@@ -1109,20 +1139,51 @@ class Runner:
                 show_ee=scope_ir.show_ee,
                 on_invalid=scope_ir.on_invalid,
                 opts=opts,
+                highlight_substituents=scope_ir.highlight_substituents,
+                highlight_color=scope_ir.highlight_color,
             )
         except (ScopeNeedsSite, ScopeNeedsCombination, ScopeCoreError, ScopeError, IRValidationError) as e:
             self.last_snapshot = None
             return RunResult(False, str(e), notes=p.get("notes", ""), elapsed=time.monotonic() - t0)
 
-        units = built.units
+        header_scheme = None
         warnings = list(built.warnings)
+        if scope_ir.header_reaction is not None:
+            from .reactions import ReactionStepSpec
+
+            hr = scope_ir.header_reaction
+            hr_c = (
+                [self._species_to_compound(s) for s in hr.products]
+                + [self._species_to_compound(s) for s in hr.reactants]
+                + [self._species_to_compound(s) for s in hr.structures_above]
+                + [self._species_to_compound(s) for s in hr.structures_below]
+            )
+            hr_u, hr_err = self._prepare(hr_c, opts) if hr_c else ([], [])
+            if hr_err:
+                warnings.append("顶部通用反应式部分物种未能解析，已跳过表头反应式。")
+            elif len(hr_u) == len(hr_c):
+                n_p = len(hr.products)
+                n_r = len(hr.reactants)
+                n_sa = len(hr.structures_above)
+                header_scheme = ReactionStepSpec(
+                    reactants=hr_u[n_p : n_p + n_r],
+                    products=hr_u[:n_p],
+                    reagents_above=list(hr.reagents_above),
+                    conditions_below=list(hr.conditions_below),
+                    yield_text=hr.yield_text,
+                    arrow_type=hr.arrow_type,
+                    structures_above=hr_u[n_p + n_r : n_p + n_r + n_sa],
+                    structures_below=hr_u[n_p + n_r + n_sa :],
+                )
+
+        units = built.units
         self._emit("drawing", total=len(units))
         try:
-            res = self._draw_scope_live(units, opts, scope_ir, out_dir, p, warnings, t0)
+            res = self._draw_scope_live(units, opts, scope_ir, out_dir, p, warnings, t0, header_reaction=header_scheme)
         except (LiveUnavailable, NotAvailable) as e:
             self.last_snapshot = None
             warnings.append(f"无法实时画进 ChemDraw（{e}），已改为生成底物拓展表文件再打开。")
-            res = self._draw_scope_file(units, opts, scope_ir, out_dir, p, warnings, t0)
+            res = self._draw_scope_file(units, opts, scope_ir, out_dir, p, warnings, t0, header_reaction=header_scheme)
         except (WedgedError, ChemDrawError) as e:
             self.last_snapshot = None
             return RunResult(False, str(e), warnings=warnings, notes=p.get("notes", ""),
@@ -1149,7 +1210,8 @@ class Runner:
         return res
 
     def _draw_scope_live(self, units, opts: RenderOptions, scope_ir: SubstrateScopeIR,
-                         out_dir: str, p: dict, warnings: list, t0: float) -> RunResult:
+                         out_dir: str, p: dict, warnings: list, t0: float,
+                         *, header_reaction=None) -> RunResult:
         port = self._port_factory()
         try:
             fmt = self.cfg.get("insert_format")
@@ -1162,7 +1224,15 @@ class Runner:
                 checker=self.checker,
                 backup_dir=str(pathlib.Path(out_dir) / "backups"),
             )
-            rep = session.draw_scope(units, opts, cols=scope_ir.columns, title=scope_ir.title)
+            rep = session.draw_scope(
+                units,
+                opts,
+                cols=scope_ir.columns,
+                title=scope_ir.title,
+                header_reaction=header_reaction,
+                highlight_substituents=scope_ir.highlight_substituents,
+                highlight_color=scope_ir.highlight_color,
+            )
             self.last_snapshot = getattr(rep, "snapshot", None) or getattr(session, "last_snapshot", None)
             self._save_preferred_format(session, fmt)
             saved = self._save_copy(port, out_dir)
@@ -1183,10 +1253,31 @@ class Runner:
                          rep.checks_ok, checked, elapsed, p.get("notes", ""), saved, warnings, [], rep)
 
     def _draw_scope_file(self, units, opts: RenderOptions, scope_ir: SubstrateScopeIR,
-                         out_dir: str, p: dict, warnings: list, t0: float) -> RunResult:
-        path, xml = write_scope_file_mode(units, opts, out_dir, cols=scope_ir.columns, title=scope_ir.title)
+                         out_dir: str, p: dict, warnings: list, t0: float,
+                         *, header_reaction=None) -> RunResult:
+        path, xml = write_scope_file_mode(
+            units,
+            opts,
+            out_dir,
+            cols=scope_ir.columns,
+            title=scope_ir.title,
+            header_reaction=header_reaction,
+            highlight_substituents=scope_ir.highlight_substituents,
+            highlight_color=scope_ir.highlight_color,
+        )
         opened = self._open_file_in_chemdraw(path)
-        checks = self.checker(units, xml, 0)
+        check_units = list(units)
+        if header_reaction is not None:
+            from .reactions import ReactionPathwayScheme, ReactionStepSpec, reaction_drawn_units
+
+            hdr_scheme = (
+                ReactionPathwayScheme(steps=[header_reaction])
+                if isinstance(header_reaction, ReactionStepSpec)
+                else header_reaction
+            )
+            check_units = reaction_drawn_units(hdr_scheme) + check_units
+        all_checks = self.checker(check_units, xml, 0)
+        checks = all_checks[-len(units):] if len(all_checks) >= len(units) else all_checks
         ok = sum(1 for c in checks if c.get("status") == "ok")
         checked = sum(1 for c in checks if c.get("status") != "unverified")
         if not opened:

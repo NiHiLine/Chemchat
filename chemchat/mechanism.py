@@ -3938,31 +3938,66 @@ def plan_mechanism_layout(
         ar_margin=ar_margin,
     )
 
-    # 单栏紧凑优先策略（Q2）：单步线性机理（<= 2 阶段无分支）若默认间距略超单栏目标宽，尝试紧凑间距
-    if (
-        mode == "linear"
-        and len(work_stages) <= 2
-        and AESTHETIC_DEFAULTS.get("prefer_single_col_for_compact", True)
-    ):
-        pc = preset.publisher_constraints or {}
-        sc_pt = float(pc.get("single_col_pt", 240.0))
-        nom_scale = max(0.3, float(pc.get("nominal_scale", 0.75)))
-        single_col_target_w = max(sc_pt / nom_scale, 340.0 * (eff_bl / 14.4))
-        if doc_scene.overall_rect.width > single_col_target_w:
-            compact_scene, compact_warns = _solve_document_scene(
-                sep_pad=6.0,
-                arrow_pad=6.0,
-                min_ar_len=34.0,
-                base_ar_len=min(base_ar_len, 38.0),
-                ar_margin=10.0,
-                res_arrow_len=30.0,
-                res_gap_override=8.0,
+    # 单栏紧凑优先策略（Q2）、3 阶段单行防折行、以及跨 BondLength 单行溢出保护：
+    # 1) 单步线性机理（<= 2 阶段无分支）若默认间距略超单栏目标宽，尝试紧凑间距；
+    # 2) 短线性机理（<= 3 阶段，如 SM -> [TS] -> Product）若因几 pt 溢出被迫折为多行，尝试紧凑间距使其保单行；
+    # 3) 跨 BondLength 预补偿（bl_ratio > 1）若单行总宽缩放后超过版宽，尝试紧凑间距以保持单页单行。
+    def _scene_row_count(scn: _MechDocumentScene) -> int:
+        cys = sorted(round(sc.bbox.cy, 1) for sc in scn.stages.values())
+        if not cys:
+            return 1
+        rows_c = 1
+        prev_y = cys[0]
+        for y in cys[1:]:
+            if abs(y - prev_y) > 20.0:
+                rows_c += 1
+                prev_y = y
+        return rows_c
+
+    orig_rows = _scene_row_count(doc_scene)
+    _need_compact_try = False
+    _single_col_target_w = usable_w
+    _post_scale_overflow = False
+    _wrapped_short_linear = False
+    if mode == "linear":
+        if len(work_stages) <= 2 and AESTHETIC_DEFAULTS.get("prefer_single_col_for_compact", True):
+            pc = preset.publisher_constraints or {}
+            sc_pt = float(pc.get("single_col_pt", 240.0))
+            nom_scale = max(0.3, float(pc.get("nominal_scale", 0.75)))
+            _single_col_target_w = max(sc_pt / nom_scale, 340.0 * (eff_bl / 14.4))
+            if doc_scene.overall_rect.width > _single_col_target_w:
+                _need_compact_try = True
+        if len(work_stages) <= 3 and orig_rows > 1:
+            _need_compact_try = True
+            _wrapped_short_linear = True
+        if bl_ratio > 1.0 + 1e-3 and (MARGIN + doc_scene.overall_rect.width * bl_ratio) > page_w - 0.5:
+            _need_compact_try = True
+            _post_scale_overflow = True
+
+    if _need_compact_try:
+        compact_scene, compact_warns = _solve_document_scene(
+            sep_pad=6.0,
+            arrow_pad=6.0,
+            min_ar_len=34.0,
+            base_ar_len=min(base_ar_len, 38.0),
+            ar_margin=10.0,
+            res_arrow_len=30.0,
+            res_gap_override=8.0,
+        )
+        compact_rows = _scene_row_count(compact_scene)
+        if (
+            (_wrapped_short_linear and compact_rows < orig_rows and compact_scene.overall_rect.width <= usable_w + 0.5)
+            or (
+                compact_rows <= orig_rows
+                and compact_scene.overall_rect.width < doc_scene.overall_rect.width
+                and (
+                    compact_scene.overall_rect.width <= _single_col_target_w
+                    or _post_scale_overflow
+                    or doc_scene.overall_rect.width > usable_w
+                )
             )
-            if compact_scene.overall_rect.width < doc_scene.overall_rect.width and (
-                compact_scene.overall_rect.width <= single_col_target_w
-                or doc_scene.overall_rect.width > usable_w
-            ):
-                doc_scene, warnings = compact_scene, compact_warns
+        ):
+            doc_scene, warnings = compact_scene, compact_warns
 
     # 输出边界单次统一坐标预补偿（仅在跨 BondLength 粘贴到异构既有文档时触发）
     if abs(bl_ratio - 1.0) > 1e-3:
