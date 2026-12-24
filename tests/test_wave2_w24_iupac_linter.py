@@ -539,14 +539,18 @@ class TestValenceIupacRules(unittest.TestCase):
         self.assertEqual(lint_cdxml(nitro_ok, rules=["valence", "valence_iupac"]).issues, [])
 
     def test_gr8_02_dative_coordination_bond_and_coord_tag_exemption(self):
-        untagged = _doc(
-            '<fragment id="2">'
-            '<n id="10" p="100 100" Element="46"/><n id="11" p="120 100" Element="15"/>'
-            '<b id="20" B="10" E="11" Order="1" Display="Dative"/>'
-            '</fragment>'
-        )
-        rep = lint_cdxml(untagged, rules=["valence_iupac"])
-        self.assertIn("GR8-02", _rule_ids(rep))
+        for bond_xml in (
+            '<b id="20" B="10" E="11" Order="dative"/>',
+            '<b id="20" B="10" E="11" Order="1" Display="Dative"/>',
+        ):
+            untagged = _doc(
+                '<fragment id="2">'
+                '<n id="10" p="100 100" Element="46"/><n id="11" p="120 100" Element="15"/>'
+                f'{bond_xml}'
+                '</fragment>'
+            )
+            rep = lint_cdxml(untagged, rules=["valence_iupac"])
+            self.assertIn("GR8-02", _rule_ids(rep), bond_xml)
 
         # All 6 ISSUE-016 coord templates are tagged with ChemChat_Coord -> ZERO GR8-02 warnings
         for tpl, params in (

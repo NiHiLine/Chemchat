@@ -14,7 +14,7 @@ from xml.sax.saxutils import escape
 
 from .labels import compute_labels, explicit_single_carbon_labels, needs_label
 from .layout import Layout, arrange
-from .model import BOND_LEN, Atom2D, Bond2D, Mol2D, bond_display_attr          # noqa: F401  （Atom2D 等供外部便利导入）
+from .model import BOND_LEN, Atom2D, Bond2D, Mol2D, bond_display_attr, bond_xml_order_display  # noqa: F401
 from .richtext import Run, rich_runs, runs_to_cdxml
 from .styles import DEFAULT_STYLE, StylePreset, get_style
 from .tidy import text_width
@@ -111,6 +111,88 @@ def _rich_text_el(
     )
 
 
+_RIGHT_ALIGN_CANONICAL_LABELS: dict[str, str] = {
+    "H3C": "CH3",
+    "H2C": "CH2",
+    "HC": "CH",
+    "HO": "OH",
+    "H2N": "NH2",
+    "HN": "NH",
+    "H3N": "NH3",
+    "Ph3P": "PPh3",
+    "Me3P": "PMe3",
+    "Et3P": "PEt3",
+    "Cy3P": "PCy3",
+    "R3P": "PR3",
+    "OC": "CO",
+    "NC": "CN",
+    "F3C": "CF3",
+    "O2N": "NO2",
+    "HS": "SH",
+    "MeO": "OMe",
+    "EtO": "OEt",
+    "AcO": "OAc",
+    "TfO": "OTf",
+    "TsO": "OTs",
+    "MsO": "OMs",
+    "HOOC": "COOH",
+    "OHC": "CHO",
+    "H2O": "OH2",
+}
+
+# ChemDraw 23.1.1 原生可无警告解析的单价有机/无机基团与中性配位给体标签
+_CHEMDRAW_NATIVE_MONO_LABELS: frozenset[str] = frozenset({
+    "Me", "Et", "Pr", "iPr", "nPr", "Bu", "nBu", "sBu", "tBu", "Ph", "Bn", "Bz",
+    "Ac", "OAc", "OTf", "OTs", "OMs", "OMe", "OEt", "OH", "NH2", "CN", "NO2",
+    "CF3", "CH3", "SH", "TMS", "TBS", "TBDMS", "TIPS", "Boc", "Cbz", "Fmoc",
+    "COOH", "CHO", "COOMe", "COOEt", "Mes", "Cy", "t-Bu", "i-Pr", "n-Bu", "n-Pr", "s-Bu",
+})
+_CHEMDRAW_NATIVE_DATIVE_DONORS: frozenset[str] = frozenset({
+    "PPh3", "PMe3", "PEt3", "PCy3", "NH3", "CO", "H2O", "OH2",
+})
+
+
+def _cdxml_atom_label_text(text: str, just: str) -> str:
+    """ChemDraw 23.1.1 在 `LabelAlignment="Right"` 下会自动反序渲染化学式，故右侧对齐须输出正向标准式。"""
+    if just == "Right":
+        return _RIGHT_ALIGN_CANONICAL_LABELS.get(text, text)
+    return text
+
+
+def _coord_objecttag_xml(tid: int, coord_tag: str) -> str:
+    return (
+        f'<objecttag id="{tid}" TagType="String" Visible="no" Persistent="yes" '
+        f'Name="ChemChat_Coord" Value="{escape(coord_tag)}"/>'
+    )
+
+
+def _needs_nickname_wrapper(label: str, *, has_dative_bond: bool) -> bool:
+    """判断自定义配体缩写是否需要包裹为 ChemDraw 原生 `NodeType="Nickname"` 合法子片段以消除全部 Warning。"""
+    s = (label or "").strip()
+    if not s:
+        return False
+    if s in _CHEMDRAW_NATIVE_MONO_LABELS:
+        return False
+    if has_dative_bond and s in _CHEMDRAW_NATIVE_DATIVE_DONORS:
+        return False
+    return True
+
+
+def _nickname_inner_fragment_xml(ids, ax: float, ay: float, nbr_x: float, nbr_y: float) -> str:
+    """生成 ChemDraw 23.1.1 合法的最小 Nickname 隐藏子片段（C(H3)-ExternalConnectionPoint），确保零 Warning。"""
+    fid = next(ids)
+    n1 = next(ids)
+    ecp = next(ids)
+    bid = next(ids)
+    return (
+        f'<fragment id="{fid}">'
+        f'<n id="{n1}" p="{_fmt(ax)} {_fmt(ay)}" Element="6" NumHydrogens="3"/>'
+        f'<n id="{ecp}" p="{_fmt(nbr_x)} {_fmt(nbr_y)}" NodeType="ExternalConnectionPoint"/>'
+        f'<b id="{bid}" B="{n1}" E="{ecp}" Order="1"/>'
+        f"</fragment>"
+    )
+
+
 def _custom_label_just(mol: Mol2D, idx: int) -> str:
     """根据配体/自定义标签原子的邻接方向推断对齐方式。"""
     ax = mol.atoms[idx].x
@@ -147,15 +229,25 @@ def _fragment(mol: Mol2D, dx: float, dy: float, ids, size: float, native_labels:
     parts = [f'<fragment id="{next(ids)}" BoundingBox="{_fmt(x0+dx)} {_fmt(y0+dy)} '
              f'{_fmt(x1+dx)} {_fmt(y1+dy)}">']
     if coord_tag:
-        parts.append(
-            f'<objecttag id="{next(ids)}" Name="ChemChat_Coord" Value="{escape(coord_tag)}"/>'
-        )
+        parts.append(_coord_objecttag_xml(next(ids), coord_tag))
+    dative_atoms = {idx for b in mol.bonds if bond_xml_order_display(b)[0] == "dative" for idx in (b.a, b.b)}
+    first_nbr: dict[int, int] = {}
+    for b in mol.bonds:
+        first_nbr.setdefault(b.a, b.b)
+        first_nbr.setdefault(b.b, b.a)
     half = size * 0.36
     for i, a in enumerate(mol.atoms):
         atom_id[i] = next(ids)
         ax, ay = a.x + dx, a.y + dy
         attrs = f'id="{atom_id[i]}" p="{_fmt(ax)} {_fmt(ay)}"'
-        if a.z != 6:
+        custom_lbl = (getattr(a, "label", "") or "").strip()
+        use_nick = bool(custom_lbl) and _needs_nickname_wrapper(
+            _cdxml_atom_label_text(custom_lbl, _custom_label_just(mol, i)),
+            has_dative_bond=(i in dative_atoms),
+        )
+        if use_nick:
+            attrs += ' NodeType="Nickname"'
+        elif a.z != 6:
             attrs += f' Element="{a.z}"'
         if a.charge:
             attrs += f' Charge="{a.charge}"'
@@ -172,25 +264,32 @@ def _fragment(mol: Mol2D, dx: float, dy: float, ids, size: float, native_labels:
         acol = getattr(a, "color", None)
         if acol is not None:
             attrs += f' color="{int(acol)}"'
-        custom_lbl = (getattr(a, "label", "") or "").strip()
         if custom_lbl:
             just = _custom_label_just(mol, i)
+            emit_lbl = _cdxml_atom_label_text(custom_lbl, just)
             t_pdx = half if just == "Right" else (0.0 if just == "Center" else -half)
-            runs = f'<s font="{FONT_ID}" size="{size}" face="96">{escape(custom_lbl)}</s>'
+            runs = f'<s font="{FONT_ID}" size="{size}" face="96">{escape(emit_lbl)}</s>'
             if a.charge:
                 sign = (str(abs(a.charge)) if abs(a.charge) > 1 else "") + ("+" if a.charge > 0 else "\u2212")
                 runs += f'<s font="{FONT_ID}" size="{size}" face="64">{sign}</s>'
+            nick_frag = ""
+            if use_nick:
+                nb_i = first_nbr.get(i)
+                nb_x = (mol.atoms[nb_i].x + dx) if nb_i is not None else (ax + 14.4)
+                nb_y = (mol.atoms[nb_i].y + dy) if nb_i is not None else ay
+                nick_frag = _nickname_inner_fragment_xml(ids, ax, ay, nb_x, nb_y)
             parts.append(
-                f'<n {attrs}><t id="{next(ids)}" p="{_fmt(ax+t_pdx)} {_fmt(ay+size*0.36)}" '
+                f'<n {attrs}>{nick_frag}<t id="{next(ids)}" p="{_fmt(ax+t_pdx)} {_fmt(ay+size*0.36)}" '
                 f'Justification="{just}" LabelJustification="{just}" LabelAlignment="{just}">{runs}</t></n>'
             )
             continue
-        if native_labels:                               # 只写化学属性，标签交给 ChemDraw（单碳分子显式标 H3C/CH3）
+        if native_labels:                               # 只写化学属性，标签交给 ChemDraw（单碳分子显式标 CH3+Right/Left）
             if i in single_c:
                 text, just, _ = single_c[i]
+                emit_text = _cdxml_atom_label_text(text, just)
                 t_pdx = half if just == "Right" else (0.0 if just == "Center" else -half)
                 attrs += f' NumHydrogens="{a.h}"'
-                runs = f'<s font="{FONT_ID}" size="{size}" face="96">{escape(text)}</s>'
+                runs = f'<s font="{FONT_ID}" size="{size}" face="96">{escape(emit_text)}</s>'
                 parts.append(
                     f'<n {attrs}><t id="{next(ids)}" p="{_fmt(ax+t_pdx)} {_fmt(ay+size*0.36)}" '
                     f'Justification="{just}" LabelJustification="{just}" LabelAlignment="{just}">{runs}</t></n>'
@@ -206,9 +305,10 @@ def _fragment(mol: Mol2D, dx: float, dy: float, ids, size: float, native_labels:
             parts.append(f"<n {attrs}/>")
             continue
         text, just, _ = labels[i]
+        emit_text = _cdxml_atom_label_text(text, just)
         t_pdx = half if just == "Right" else (0.0 if just == "Center" else -half)
         attrs += f' NumHydrogens="{a.h}"'
-        runs = f'<s font="{FONT_ID}" size="{size}" face="96">{escape(text)}</s>'
+        runs = f'<s font="{FONT_ID}" size="{size}" face="96">{escape(emit_text)}</s>'
         if a.charge:
             sign = (str(abs(a.charge)) if abs(a.charge) > 1 else "") + ("+" if a.charge > 0 else "\u2212")
             # CDXML face 位：32=下标，64=上标，96=化学式。负电荷使用真减号 U+2212
@@ -217,18 +317,18 @@ def _fragment(mol: Mol2D, dx: float, dy: float, ids, size: float, native_labels:
             f'<n {attrs}><t id="{next(ids)}" p="{_fmt(ax+t_pdx)} {_fmt(ay+size*0.36)}" '
             f'Justification="{just}" LabelJustification="{just}" LabelAlignment="{just}">{runs}</t></n>')
     for b in mol.bonds:
-        disp_val = bond_display_attr(b)
+        ord_val, disp_val = bond_xml_order_display(b)
         disp = f' Display="{disp_val}"' if disp_val else ""
         bcol = getattr(b, "color", None)
         col_attr = f' color="{int(bcol)}"' if bcol is not None else ""
-        if coord_tag and disp_val in ("Dative", "Dash", "Bold", "Wavy", "WedgeBegin", "WedgedHashBegin"):
+        if coord_tag and (ord_val == "dative" or disp_val in ("Dash", "Bold", "Wavy", "WedgeBegin", "WedgedHashBegin")):
             parts.append(
-                f'<b id="{next(ids)}" B="{atom_id[b.a]}" E="{atom_id[b.b]}" Order="{b.order}"{disp}{col_attr}>'
-                f'<objecttag id="{next(ids)}" Name="ChemChat_Coord" Value="{escape(coord_tag)}"/></b>'
+                f'<b id="{next(ids)}" B="{atom_id[b.a]}" E="{atom_id[b.b]}" Order="{ord_val}"{disp}{col_attr}>'
+                f'{_coord_objecttag_xml(next(ids), coord_tag)}</b>'
             )
         else:
             parts.append(
-                f'<b id="{next(ids)}" B="{atom_id[b.a]}" E="{atom_id[b.b]}" Order="{b.order}"{disp}{col_attr}/>'
+                f'<b id="{next(ids)}" B="{atom_id[b.a]}" E="{atom_id[b.b]}" Order="{ord_val}"{disp}{col_attr}/>'
             )
     parts.append("</fragment>")
     return "".join(parts)
@@ -260,7 +360,7 @@ def write_cdxml(layout: Layout, native_labels: bool = True, style: str | StylePr
         grp = [f'<group id="{next(ids)}">']
         ctag = (getattr(m, "coord_tag", "") or "").strip()
         if ctag:
-            grp.append(f'<objecttag id="{next(ids)}" Name="ChemChat_Coord" Value="{escape(ctag)}"/>')
+            grp.append(_coord_objecttag_xml(next(ids), ctag))
         grp.append(_fragment(m, c.dx, c.dy, ids, fs, native_labels))
         for lx, ly, ltext, lface, lratio in getattr(m, "extra_labels", []) or []:
             grp.append(_text_el(next(ids), c.dx + lx, c.dy + ly, ltext, max(6.0, fs * lratio), face=lface, font_id=cap_fid))

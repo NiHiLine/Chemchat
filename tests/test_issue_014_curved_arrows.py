@@ -825,11 +825,13 @@ class TestAgentRunnerUndoAndMemory(unittest.TestCase):
         ]
         self.assertEqual(bc_texts, ["\u2212"])
 
-        # (b) Left attacking [OH-] rendered explicitly as "HO−" in default superscript mode (O facing right toward CH3Br)
+        # (b) Left attacking [OH-] rendered as explicit "HO" + native bare SymbolType="Minus" (zero ChemDraw label warnings)
         first_frag = next(root.iter("fragment"))
         first_n_t = first_frag.find("n/t")
         self.assertIsNotNone(first_n_t)
-        self.assertEqual("".join(first_n_t.itertext()), "HO\u2212")
+        self.assertEqual("".join(first_n_t.itertext()), "HO")
+        first_sym = first_frag.find("graphic[@SymbolType='Minus']")
+        self.assertIsNotNone(first_sym)
 
         # (c) All 3 stage captions share the exact same horizontal baseline
         cap_ys = {}

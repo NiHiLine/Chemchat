@@ -17,7 +17,16 @@ import math
 from typing import Any
 from xml.sax.saxutils import escape
 
-from .cdxml import _custom_label_just, _fmt, _rich_text_el, _text_el, _wrap_width
+from .cdxml import (
+    _cdxml_atom_label_text,
+    _custom_label_just,
+    _fmt,
+    _needs_nickname_wrapper,
+    _nickname_inner_fragment_xml,
+    _rich_text_el,
+    _text_el,
+    _wrap_width,
+)
 from .chem2d import expand_starved_labeled_bonds, match_mechanism_endpoint
 from .coord_templates import COORD_TAG_NAME
 from .geom.metrics import FACE_FORMULA, measure_run_width
@@ -35,7 +44,7 @@ from .ir import (
     normalize_mech_stage_kind,
 )
 from .labels import compute_labels, needs_label
-from .model import Atom2D, Bond2D, Mol2D, Rect, bond_display_attr
+from .model import Atom2D, Bond2D, Mol2D, Rect, bond_display_attr, bond_xml_order_display
 from .prepare import Unit
 from .reactions import (
     _ArrowSpec,
@@ -259,7 +268,7 @@ def _atom_label_box(
         h = fs * 0.95
         half = fs * 0.36
         pad_r = fs * 0.06
-        chg_w = (fs * 0.42 * len(_charge_sign_str(q))) if (q and charge_style == "superscript") else 0.0
+        chg_w = (fs * 0.42 * len(_charge_sign_str(q))) if (abs(q) >= 2) else 0.0
         w = max(fs * 0.65, _formula_text_width(custom_lbl, fs)) + chg_w
         sub_drop = fs * 0.16 if any(ch.isdigit() for ch in custom_lbl) else 0.0
         if just == "Right":
@@ -277,7 +286,7 @@ def _atom_label_box(
     h = fs * 0.95
     half = fs * 0.36
     pad_r = fs * 0.06
-    add_sup = bool(q and (charge_style == "superscript" or abs(q) >= 2))
+    add_sup = bool(abs(q) >= 2)
     chg_w = (fs * 0.42 * len(_charge_sign_str(q))) if add_sup else 0.0
     if native_labels and not has_nbr and not force_label:
         # 孤立多字符原子（如 OH-、NH2-、Br-、CH3•）按左对齐横向展开
@@ -976,11 +985,16 @@ def _collect_atom_overlays(
                 csym = "plus_circle" if a.charge > 0 else "minus_circle"
                 if csym not in existing:
                     per_atom.setdefault(idx, []).append((csym, "auto"))
-            elif a.z == 6 and has_nbrs[idx] and not (getattr(a, "label", "") or "").strip():
-                # 裸碳成键离子（如 t-Bu+、[CH2-]）：单电荷用无圈原生 Plus/Minus，多电荷用裸上标文本
-                csym = ("plus_bare" if a.charge > 0 else "minus_bare") if abs(a.charge) == 1 else "multi_charge"
+            elif abs(a.charge) == 1:
+                # 统一使用 ChemDraw 原生无圈 <graphic SymbolType="Plus"/"Minus"><represent attribute="Charge"/></graphic>：
+                # 零 "ChemDraw can't interpret this label." 警告、真减号字形、零圆圈混排、同行电荷高度差 <= 0.5pt
+                csym = "plus_bare" if a.charge > 0 else "minus_bare"
                 if csym not in existing:
                     per_atom.setdefault(idx, []).append((csym, "auto"))
+            elif a.z == 6 and has_nbrs[idx] and not (getattr(a, "label", "") or "").strip():
+                # 多电荷裸碳离子（|q|>=2）：裸上标文本（GR5-01 严禁圆圈）
+                if "multi_charge" not in existing:
+                    per_atom.setdefault(idx, []).append(("multi_charge", "auto"))
         if show_radicals and a.radical > 0:
             if "radical" not in existing:
                 per_atom.setdefault(idx, []).append(("radical", "auto"))
@@ -1107,17 +1121,25 @@ class _AtomNodeScene:
     explicit_label_show_charge: bool
     fs: float
     isotope: int = 0
+    use_nickname_wrapper: bool = False
+    nick_nbr_xy: tuple[float, float] | None = None
 
     def shift(self, dx: float, dy: float) -> None:
         self.x += dx
         self.y += dy
+        if self.nick_nbr_xy is not None:
+            self.nick_nbr_xy = (self.nick_nbr_xy[0] + dx, self.nick_nbr_xy[1] + dy)
 
     def scale_around(self, ox: float, oy: float, scale: float) -> None:
         self.x, self.y = _scale_pt((self.x, self.y), ox, oy, scale)
+        if self.nick_nbr_xy is not None:
+            self.nick_nbr_xy = _scale_pt(self.nick_nbr_xy, ox, oy, scale)
 
     def emit_xml(self, ids, atom_id: int) -> str:
         attrs = f'id="{atom_id}" p="{_fmt(self.x)} {_fmt(self.y)}"'
-        if self.include_element:
+        if self.use_nickname_wrapper:
+            attrs += ' NodeType="Nickname"'
+        elif self.include_element:
             attrs += f' Element="{self.z}"'
         if self.include_charge:
             attrs += f' Charge="{self.eff_charge}"'
@@ -1132,16 +1154,21 @@ class _AtomNodeScene:
         node_tags = "".join(_mech_tag(next(ids), tv) for tv in self.node_tag_values)
         if self.explicit_label_text is not None:
             eff_just = self.explicit_label_just
-            t_attrs = attrs + f' NumHydrogens="{self.h}"'
-            runs_xml = f'<s font="{FONT_ID}" size="{self.fs}" face="96">{escape(self.explicit_label_text)}</s>'
+            emit_text = _cdxml_atom_label_text(self.explicit_label_text, eff_just)
+            t_attrs = attrs if self.use_nickname_wrapper else (attrs + f' NumHydrogens="{self.h}"')
+            runs_xml = f'<s font="{FONT_ID}" size="{self.fs}" face="96">{escape(emit_text)}</s>'
             if self.explicit_label_show_charge and self.eff_charge:
                 sign = _charge_sign_str(self.eff_charge)
                 runs_xml += f'<s font="{FONT_ID}" size="{self.fs}" face="64">{sign}</s>'
             half = self.fs * 0.36
             t_pdx = half if eff_just == "Right" else (0.0 if eff_just == "Center" else -half)
             just_extra = f' Justification="{eff_just}"' if eff_just != "Left" else ""
+            nick_frag = ""
+            if self.use_nickname_wrapper:
+                nb_x, nb_y = self.nick_nbr_xy if self.nick_nbr_xy is not None else (self.x + 14.4, self.y)
+                nick_frag = _nickname_inner_fragment_xml(ids, self.x, self.y, nb_x, nb_y)
             return (
-                f'<n {t_attrs}><t id="{next(ids)}" p="{_fmt(self.x + t_pdx)} {_fmt(self.y + self.fs * 0.36)}" '
+                f'<n {t_attrs}>{nick_frag}<t id="{next(ids)}" p="{_fmt(self.x + t_pdx)} {_fmt(self.y + self.fs * 0.36)}" '
                 f'LabelJustification="{eff_just}"{just_extra} LabelAlignment="{eff_just}">{runs_xml}</t>{node_tags}</n>'
             )
 
@@ -1227,15 +1254,15 @@ class _FragmentSceneItem:
             atom_id[a.atom_idx] = aid
             parts.append(a.emit_xml(ids, aid))
         for b in self.covalent_bonds:
-            disp_val = bond_display_attr(b)
+            ord_val, disp_val = bond_xml_order_display(b)
             disp = f' Display="{disp_val}"' if disp_val else ""
-            if self.coord_tag and disp_val in ("Dative", "Dash", "Bold", "Wavy", "WedgeBegin", "WedgedHashBegin"):
+            if self.coord_tag and (ord_val == "dative" or disp_val in ("Dash", "Bold", "Wavy", "WedgeBegin", "WedgedHashBegin")):
                 parts.append(
-                    f'<b id="{next(ids)}" B="{atom_id[b.a]}" E="{atom_id[b.b]}" Order="{b.order}"{disp}>'
+                    f'<b id="{next(ids)}" B="{atom_id[b.a]}" E="{atom_id[b.b]}" Order="{ord_val}"{disp}>'
                     f'{_coord_tag(next(ids), self.coord_tag)}</b>'
                 )
             else:
-                parts.append(f'<b id="{next(ids)}" B="{atom_id[b.a]}" E="{atom_id[b.b]}" Order="{b.order}"{disp}/>')
+                parts.append(f'<b id="{next(ids)}" B="{atom_id[b.a]}" E="{atom_id[b.b]}" Order="{ord_val}"{disp}/>')
         for pb in self.partial_bonds:
             pkind = str(pb.partial or "partial")
             pb_tag = _mech_tag(next(ids), f"partial_bond:{pkind}")
@@ -1681,6 +1708,15 @@ def _build_fragment_scene(
     atom_map_coords: dict[int, tuple[float, float]] = {}
     ho_left_atoms: set[int] = set()
     charge_sym_centers: dict[int, tuple[float, float]] = {}
+    dative_atoms = {
+        idx for b in work_mol.bonds
+        if not b.partial and bond_xml_order_display(b)[0] == "dative"
+        for idx in (b.a, b.b)
+    }
+    first_nbr: dict[int, int] = {}
+    for b in work_mol.bonds:
+        first_nbr.setdefault(b.a, b.b)
+        first_nbr.setdefault(b.b, b.a)
 
     for i, a in enumerate(work_mol.atoms):
         ax, ay = a.x + dx, a.y + dy
@@ -1735,7 +1771,7 @@ def _build_fragment_scene(
             show_formal_charges
             and eff_charge != 0
             and not bare_carbon_charged
-            and not (has_circled_charge and use_native_charge_sym)
+            and not use_native_charge_sym
         )
         show_exp_chg = need_superscript_label
 
@@ -1785,6 +1821,13 @@ def _build_fragment_scene(
             if lb_i is not None:
                 charge_sym_centers[i] = (lb_i.right - fs * 0.22, lb_i.top + fs * 0.16)
 
+        use_nick = bool(custom_lbl) and _needs_nickname_wrapper(
+            _cdxml_atom_label_text(custom_lbl, exp_just),
+            has_dative_bond=(i in dative_atoms),
+        )
+        nb_i = first_nbr.get(i)
+        nick_nbr = ((work_mol.atoms[nb_i].x + dx, work_mol.atoms[nb_i].y + dy) if nb_i is not None else None)
+
         atom_nodes.append(
             _AtomNodeScene(
                 atom_idx=i,
@@ -1805,6 +1848,8 @@ def _build_fragment_scene(
                 explicit_label_show_charge=show_exp_chg,
                 fs=fs,
                 isotope=int(getattr(a, "isotope", 0) or 0),
+                use_nickname_wrapper=use_nick,
+                nick_nbr_xy=nick_nbr,
             )
         )
 
@@ -1878,6 +1923,30 @@ def _build_fragment_scene(
                         if not hit_prev:
                             break
                         ox += 1.2 * scale
+                elif lbl_box is not None and stype in ("Plus", "Minus"):
+                    # 无圈原生 Plus/Minus 上标：紧贴标签右上角（同行孤立离子 HO−/Br− 共享精确 top+1.4*scale 高度，零警告）
+                    ur_clear = all(nx * 0.78 + ny * (-0.62) < 0.55 for nx, ny in all_nbr_dirs)
+                    ul_clear = all(nx * (-0.78) + ny * (-0.62) < 0.55 for nx, ny in all_nbr_dirs)
+                    if not has_nbrs[idx] or ur_clear:
+                        ox = lbl_box.right + (2.0 if not has_nbrs[idx] else 1.8) * scale
+                        oy = lbl_box.top + 1.4 * scale
+                        step_x, step_y = 0.9 * scale, 0.0
+                    elif ul_clear:
+                        ox = lbl_box.left - 1.8 * scale
+                        oy = lbl_box.top + 1.4 * scale
+                        step_x, step_y = -0.9 * scale, 0.0
+                    else:
+                        dist = (5.6 if is_single_char_lbl else max(8.2 * scale, fs * 0.82))
+                        ox = ax + dux * dist
+                        oy = ay + duy * dist
+                        step_x, step_y = dux * step, duy * step
+                    for _ in range(24):
+                        sbox = Rect(ox - 2.2 * scale, oy - 2.2 * scale, ox + 2.2 * scale, oy + 2.2 * scale)
+                        hit_prev = any(_boxes_overlap(sbox, pb, pad=1.2) for pb in placed_atom_boxes)
+                        if not hit_prev:
+                            break
+                        ox += step_x
+                        oy += step_y
                 else:
                     if lbl_box is None:
                         dist = (5.8 if stype in ("Plus", "Minus") else 6.2) * scale
@@ -1913,7 +1982,7 @@ def _build_fragment_scene(
                     )
                 )
                 charge_sym_centers[idx] = (ox, oy)
-                placed_r = 4.2 * scale
+                placed_r = (2.4 if stype in ("Plus", "Minus") else 4.2) * scale
                 placed_box = Rect(ox - placed_r, oy - placed_r, ox + placed_r, oy + placed_r)
                 placed_atom_boxes.append(placed_box)
                 placed_frag_boxes.append(placed_box)
@@ -1961,8 +2030,8 @@ def _build_fragment_scene(
                         cx_dot += dux * 1.5 * scale
                         cy_dot += duy * 1.5 * scale
                 elif not has_nbrs[idx] and lbl_box is not None:
-                    cx_dot = lbl_box.right + 1.4 * scale
-                    cy_dot = lbl_box.top + 0.3 * scale
+                    cx_dot = lbl_box.right + 2.6 * scale
+                    cy_dot = lbl_box.top + 0.8 * scale
                     for _ in range(12):
                         dbox = Rect(cx_dot - dot_half, cy_dot - dot_half, cx_dot + dot_half, cy_dot + dot_half)
                         if not any(_boxes_overlap(dbox, pb, pad=1.2) for pb in placed_atom_boxes):
@@ -1982,13 +2051,14 @@ def _build_fragment_scene(
                         cx_dot += dux * 1.2 * scale
                         cy_dot += duy * 1.2 * scale
                 # 单一真源自由基电子点（GF-04）：a.radical > 0 仅发射原生 Electron 符号，严禁重复发射独立 <t>•</t>
+                # ChemDraw 23.1.1 按 BoundingBox 半径等比渲染 Electron 圆点，7.0*scale 呈现清晰出版级实心点（2.0 仅为 1px 噪点）
                 if a.radical > 0:
                     frag_graphics.append(
                         _SymbolGraphicScene(
                             cx=cx_dot,
                             cy=cy_dot,
                             symbol_type="Electron",
-                            radius=2.0 * scale,
+                            radius=7.0 * scale,
                             attr="Radical",
                             target_atom_idx=idx,
                             tag_value="radical_rep",
@@ -2369,8 +2439,9 @@ def _resolve_stage_endpoint(
                 # 左侧 HO- 亲核试剂：O 在 H 右侧，弯箭头直接锚定到 O 字母（不受右上角上标 - 偏移影响）
                 pt_x = lbl_b.left + _formula_text_width("H", fs) + 0.5 * _formula_text_width("O", fs)
             elif a.z == 6 and a.h > 0 and lbl_b is not None and lbl_b.width > 12.0:
-                # 显式 CH3 为 C 在左、H3 在右：弯箭头精准锚定到碳字母 C 而非 H3
-                pt_x = lbl_b.left + 3.8
+                # 仅当显式标签为左对齐 CH3（C 在左、H3 在右）时锚定到左端 C；右对齐 H3C 的 C 已在 a.x 处
+                if (a.x - lbl_b.left) <= (lbl_b.right - a.x):
+                    pt_x = lbl_b.left + 3.8
             return _ResolvedCurvedEndpoint(
                 kind="atom",
                 pt=(pt_x, pt_y),

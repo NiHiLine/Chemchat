@@ -563,7 +563,7 @@ def _cycle_text_el(
     tag_xml = ""
     if mech_tag:
         tag_xml = (
-            f'<objecttag id="{next(ids)}" TagType="Unknown" '
+            f'<objecttag id="{next(ids)}" TagType="String" Visible="no" Persistent="yes" '
             f'Name="{MECH_TAG_NAME}" Value="{mech_tag}"/>'
         )
     return (
@@ -4665,7 +4665,7 @@ def plan_catalytic_cycle(
     parts: list[str] = [
         f'<group id="{top_group_id}" '
         f'BoundingBox="{_fmt(full_rect.left)} {_fmt(full_rect.top)} {_fmt(full_rect.right)} {_fmt(full_rect.bottom)}">',
-        f'<objecttag id="{next(ids)}" TagType="Unknown" Name="{MECH_TAG_NAME}" Value="cycle_block"/>',
+        f'<objecttag id="{next(ids)}" TagType="String" Visible="no" Persistent="yes" Name="{MECH_TAG_NAME}" Value="cycle_block"/>',
     ]
     drawn_units: list[Unit] = []
 
@@ -4692,9 +4692,10 @@ def plan_catalytic_cycle(
     cycle_bounds: list[Rect] = []
     all_off_cycle_boxes: list[Rect] = []
 
-    # 双催化循环启用 Okabe–Ito 色盲安全调色板：Cycle 0 = 蓝 (#0072B2, idx=3)，Cycle 1 = 蓝绿 (#009E73, idx=4)；
+    # 双催化循环启用 Okabe–Ito 色盲安全调色板（CDXML <colortable> 严格 2-based 索引：0=bg, 1=fg, 2=palette[0]...）：
+    # Cycle 0 = Blue #0072B2 (palette[3] -> color="5"), Cycle 1 = Vermilion #D55E00 (palette[2] -> color="4")；
     # 单催化循环保持纯黑 standard_8；桥接箭头与所有化学结构均保持清晰纯黑。
-    dual_accent_colors = ("3", "4") if scheme.is_dual else ()
+    dual_accent_colors = ("5", "4") if scheme.is_dual else ()
 
     for loop_idx, (sl, (lox, loy)) in enumerate(zip(solved_loops, offsets)):
         cx, cy = lox + dx, loy + dy

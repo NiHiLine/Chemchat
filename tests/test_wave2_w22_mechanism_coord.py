@@ -263,14 +263,20 @@ class TestW22UnifiedChargeStyleAndHeightVariance(unittest.TestCase):
         self.assertTrue(any("\u2212" in txt for txt in sup_texts), sup_texts)
         self.assertFalse(any(txt.strip() == "-" for txt in sup_texts), sup_texts)
 
-        # Measure row charge height variance between HO- and Br-
+        # Measure row charge height variance between HO- and Br- (native bare SymbolType="Minus" graphics)
+        ion_node_ids = {
+            n.get("id")
+            for n in root.iter("n")
+            if n.get("Element") in ("8", "35") and n.get("Charge") == "-1"
+        }
         ion_ys: list[float] = []
-        for n in root.iter("n"):
-            if n.get("Element") in ("8", "35") and n.get("Charge") == "-1":
-                t = n.find("t")
-                if t is not None and "\u2212" in "".join(t.itertext()):
-                    ion_ys.append(float(t.get("p").split()[1]))
-        self.assertEqual(len(ion_ys), 2, f"Expected HO- and Br- superscript labels, got ys={ion_ys}")
+        for g in root.iter("graphic"):
+            if g.get("GraphicType") == "Symbol" and g.get("SymbolType") == "Minus":
+                rep = g.find("represent")
+                if rep is not None and rep.get("attribute") == "Charge" and rep.get("object") in ion_node_ids:
+                    bb = [float(v) for v in g.get("BoundingBox").split()[:4]]
+                    ion_ys.append(0.5 * (bb[1] + bb[3]))
+        self.assertEqual(len(ion_ys), 2, f"Expected HO- and Br- native Minus symbols, got ys={ion_ys}")
         self.assertLessEqual(abs(ion_ys[0] - ion_ys[1]), 0.5, ion_ys)
 
         # Bare carbon carbocation uses bare SymbolType="Plus" (not CirclePlus)
@@ -449,15 +455,15 @@ class TestW22GF03BranchedForkGeometry(unittest.TestCase):
 class TestW22Issue016CoordTemplates(unittest.TestCase):
     def test_all_6_templates_emit_coord_tags_displays_and_pass_lint_and_5_journals(self):
         cases = [
-            ("square_planar", {"metal": "Pd", "ligands": ["PPh3", "Cl", "Cl", "PPh3"], "dative": "auto"}, {"Dative", "WedgeBegin", "WedgedHashBegin"}),
-            ("octahedral", {"metal": "Ru", "ligands": ["CO", "Cl", "PPh3", "NH3", "NH3", "PPh3"], "dative": [0, 2]}, {"Dative", "WedgeBegin", "WedgedHashBegin"}),
+            ("square_planar", {"metal": "Pd", "ligands": ["PPh3", "Cl", "Cl", "PPh3"], "dative": "auto"}, {"dative", "WedgeBegin", "WedgedHashBegin"}),
+            ("octahedral", {"metal": "Ru", "ligands": ["CO", "Cl", "PPh3", "NH3", "NH3", "PPh3"], "dative": [0, 2]}, {"dative", "WedgeBegin", "WedgedHashBegin"}),
             ("tetrahedral", {"center": "C", "ligands": ["Me", "H", "Cl", "Br"], "bond_displays": ["", "Wavy", "WedgeBegin", "WedgedHashBegin"]}, {"Wavy", "WedgeBegin", "WedgedHashBegin"}),
             ("sn2_tbp", {"center": "C", "ligands": ["HO", "Br", "H", "H", "H"]}, {"Dash", "WedgeBegin", "WedgedHashBegin"}),
             ("chair", {"c1_ax": "H", "c1_eq": "Me", "show_ax_eq": True}, {"Bold"}),
-            ("metalloporphyrin", {"metal": "Fe", "meso_substituent": "Ph"}, {"Dative"}),
+            ("metalloporphyrin", {"metal": "Fe", "meso_substituent": "Ph"}, {"dative"}),
         ]
 
-        for tpl_name, params, required_displays in cases:
+        for tpl_name, params, required_bond_styles in cases:
             mol = build_coord_template(tpl_name, params, name=f"tpl_{tpl_name}")
             self.assertIn(mol.coord_tag, VALID_COORD_TEMPLATES)
 
@@ -470,8 +476,17 @@ class TestW22Issue016CoordTemplates(unittest.TestCase):
                 if ot.get("Name") == COORD_TAG_NAME
             ]
             self.assertIn(mol.coord_tag, coord_tags, tpl_name)
-            obs_disps = {b.get("Display") for b in d_root.iter("b") if b.get("Display")}
-            self.assertTrue(required_displays.issubset(obs_disps), (tpl_name, required_displays, obs_disps))
+            # Persistent ChemChat_Coord objecttag attributes required for ChemDraw 23.1.1 roundtrip
+            for ot in d_root.iter("objecttag"):
+                if ot.get("Name") == COORD_TAG_NAME:
+                    self.assertEqual(ot.get("TagType"), "String", tpl_name)
+                    self.assertEqual(ot.get("Persistent"), "yes", tpl_name)
+                    self.assertEqual(ot.get("Visible"), "no", tpl_name)
+            # Native CDXML dative bond uses Order="dative" (NO Display="Dative")
+            obs_styles = {b.get("Display") for b in d_root.iter("b") if b.get("Display")}
+            obs_styles |= {b.get("Order") for b in d_root.iter("b") if (b.get("Order") or "").lower() == "dative"}
+            self.assertNotIn("Dative", {b.get("Display") for b in d_root.iter("b")}, tpl_name)
+            self.assertTrue(required_bond_styles.issubset(obs_styles), (tpl_name, required_bond_styles, obs_styles))
 
             if mol.coord_tag == "chair":
                 texts = {"".join(t.itertext()).strip() for t in d_root.iter("t")}
@@ -632,6 +647,162 @@ class TestW22Issue016CoordTemplates(unittest.TestCase):
         redone_xml = app.docs[0]._export()
         self.assertIn("square_planar", redone_xml)
         self.assertIn("octahedral", redone_xml)
+
+
+class TestW22Round2LiveChemDrawFixes(unittest.TestCase):
+    """Focused regression suite for all 8 Wave 2 Live ChemDraw 23.1.1 Round 1 -> Round 2 fixes."""
+
+    def test_fix1_dative_order_octahedral_stereo_nickname_and_porphyrin_valence(self):
+        # 1a. Octahedral Ir(ppy)2Cl2 keeps 2 front WedgeBegin + 2 back WedgedHashBegin + axial dative + Nickname wrapper
+        m_oct = build_coord_template(
+            "octahedral",
+            {"metal": "Ir", "ligands": ["ppy", "Cl", "ppy", "Cl", "ppy", "ppy"], "dative": [0, 2, 4, 5]},
+            name="Ir(ppy)2Cl2",
+        )
+        oct_xml, _ = build_cdxml([m_oct], style="ACS 1996")
+        oct_root = ga.parse_cdxml_root(oct_xml)
+        top_frag = next(f for f in oct_root.findall(".//group/fragment"))
+        bonds = top_frag.findall("b")
+        self.assertEqual(sum(1 for b in bonds if b.get("Order") == "dative"), 1)
+        self.assertEqual(sum(1 for b in bonds if b.get("Display") == "WedgeBegin"), 2)
+        self.assertEqual(sum(1 for b in bonds if b.get("Display") == "WedgedHashBegin"), 2)
+        self.assertFalse(any(b.get("Display") == "Dative" for b in bonds))
+        ppy_nodes = [n for n in top_frag.findall("n") if "".join(n.itertext()).strip() == "ppy"]
+        self.assertEqual(len(ppy_nodes), 4)
+        for pn in ppy_nodes:
+            self.assertEqual(pn.get("NodeType"), "Nickname")
+            self.assertEqual(pn.get("IgnoreWarnings"), "yes")
+            self.assertIsNotNone(pn.find("fragment"))
+
+        # 1b. Square-planar PdCl2(PPh3)2 keeps canonical "PPh3" with Right alignment on left donor + Order="dative"
+        m_sq = build_coord_template(
+            "square_planar",
+            {"metal": "Pd", "ligands": ["PPh3", "Cl", "Cl", "PPh3"], "dative": "auto"},
+            name="PdCl2(PPh3)2",
+        )
+        sq_xml, _ = build_cdxml([m_sq], style="ACS 1996")
+        sq_root = ga.parse_cdxml_root(sq_xml)
+        sq_frag = next(f for f in sq_root.findall(".//group/fragment"))
+        self.assertEqual(sum(1 for b in sq_frag.findall("b") if b.get("Order") == "dative"), 2)
+        pph3_nodes = [n for n in sq_frag.findall("n") if "".join(n.itertext()).strip() == "PPh3"]
+        self.assertEqual(len(pph3_nodes), 2)
+        self.assertEqual({n.find("t").get("LabelAlignment") for n in pph3_nodes}, {"Left", "Right"})
+
+        # 1c. Metalloporphyrin has 2 dative imine N->Fe + 2 covalent pyrrole N-Fe and IgnoreWarnings="yes" on all atoms
+        m_porph = build_coord_template("metalloporphyrin", {"metal": "Fe"}, name="Fe-porphyrin")
+        p_xml, _ = build_cdxml([m_porph], style="ACS 1996")
+        p_root = ga.parse_cdxml_root(p_xml)
+        p_frag = next(f for f in p_root.findall(".//group/fragment"))
+        self.assertEqual(sum(1 for b in p_frag.findall("b") if b.get("Order") == "dative"), 2)
+        for n in p_frag.findall("n"):
+            self.assertEqual(n.get("IgnoreWarnings"), "yes")
+
+    def test_fix2_chair_ax_eq_labels_zero_aabb_overlap_with_substituent_labels(self):
+        from chemchat.geom.metrics import FACE_FORMULA, FACE_ITALIC, measure_run_width
+
+        for c1_eq, c4_eq in (("Me", "H"), ("t-Bu", "OH"), ("Et", "Me")):
+            mol = build_coord_template(
+                "chair",
+                {"c1_ax": "H", "c1_eq": c1_eq, "c4_ax": "H", "c4_eq": c4_eq, "show_ax_eq": True},
+                name="Chair",
+            )
+            fs = 10.0
+            half = fs * 0.36
+            # Build exact substituent atom label boxes
+            sub_boxes = []
+            for idx in range(6, len(mol.atoms)):
+                a = mol.atoms[idx]
+                lbl = a.label or a.symbol
+                w = max(fs * 0.65, measure_run_width(lbl, font_name="Arial", font_size=fs, face=FACE_FORMULA))
+                # Determine attachment direction from ring bond
+                nbr = next(b.a if b.b == idx else b.b for b in mol.bonds if b.a == idx or b.b == idx)
+                dx = a.x - mol.atoms[nbr].x
+                if dx > 2.0:
+                    l, r = a.x - half, a.x - half + w
+                elif dx < -2.0:
+                    r, l = a.x + half, a.x + half - w
+                else:
+                    l, r = a.x - 0.5 * w, a.x + 0.5 * w
+                sub_boxes.append((lbl, l, a.y - fs * 0.55, r, a.y + fs * 0.50))
+
+            self.assertEqual(len(mol.extra_labels), 4)
+            for lx, ly, ltext, _, lratio in mol.extra_labels:
+                afs = max(6.0, fs * lratio)
+                aw = measure_run_width(ltext, font_name="Arial", font_size=afs, face=FACE_ITALIC)
+                al, ar = lx - 0.5 * aw, lx + 0.5 * aw
+                at, ab = ly - 0.85 * afs, ly + 0.20 * afs
+                for slbl, sl, st, sr, sb in sub_boxes:
+                    ox = min(ar, sr) - max(al, sl)
+                    oy = min(ab, sb) - max(at, st)
+                    self.assertFalse(
+                        ox > 0.0 and oy > 0.0,
+                        f"chair {ltext} ({al:.1f},{at:.1f},{ar:.1f},{ab:.1f}) overlaps {slbl} ({sl:.1f},{st:.1f},{sr:.1f},{sb:.1f})",
+                    )
+
+    def test_fix4_br_radical_electron_symbol_has_publication_grade_radius(self):
+        cdxml = _make_gf04_homolysis_cdxml()
+        root = ga.parse_cdxml_root(cdxml)
+        elec = [g for g in root.iter("graphic") if g.get("SymbolType") == "Electron"]
+        self.assertEqual(len(elec), 1)
+        bb = [float(v) for v in elec[0].get("BoundingBox").split()[:4]]
+        radius = math.hypot(bb[2] - bb[0], bb[3] - bb[1])
+        self.assertGreaterEqual(radius, 6.0, f"Electron radius too small ({radius:.2f} pt)")
+        self.assertTrue(ga.audit_radical_dedup(cdxml).passed)
+
+    def test_fix7_coord_gallery_and_asc_upscale_width_pages_1_and_complex_subscripts(self):
+        from chemchat.richtext import FACE_SUBSCRIPT, rich_runs
+
+        # 7a. 08a 4-column coord gallery fits on WidthPages="1" + subscripts Ir(ppy)2Cl2
+        gallery = [
+            build_coord_template("square_planar", {"metal": "Pd", "ligands": ["PPh3", "Cl", "Cl", "PPh3"], "dative": "auto"}, name="PdCl2(PPh3)2"),
+            build_coord_template("octahedral", {"metal": "Ir", "ligands": ["ppy", "Cl", "ppy", "Cl", "ppy", "ppy"], "dative": [0, 2, 4, 5]}, name="Ir(ppy)2Cl2"),
+            build_coord_template("chair", {"c1_ax": "H", "c1_eq": "Me", "show_ax_eq": True}, name="Methylcyclohexane"),
+            build_coord_template("metalloporphyrin", {"metal": "Fe"}, name="Fe-porphyrin"),
+        ]
+        xml_08a, _ = build_cdxml(gallery, cols=4, gap_x=24.0, page_w=540.0, style="ACS 1996")
+        pb_08a = ga.audit_page_and_bounds(xml_08a, max_width_pt=504.0, min_left_pt=36.0)
+        self.assertTrue(pb_08a.passed, pb_08a)
+        self.assertEqual(pb_08a.width_pages, 1)
+
+        # 7b. 08b ASC upscale shifts left cleanly within single page (WidthPages="1", min_x >= 36)
+        xml_08b = apply_style_to_cdxml(_make_gf05_cdxml(), "adv_synth_catal", scope="all").cdxml
+        pb_08b = ga.audit_page_and_bounds(xml_08b, max_width_pt=504.0, min_left_pt=36.0)
+        self.assertTrue(pb_08b.passed, pb_08b)
+        self.assertEqual(pb_08b.width_pages, 1)
+        self.assertLessEqual(pb_08b.max_x, 540.0)
+
+        # 7c. richtext subscripts parenthesized organometallic complexes while protecting SN1/SN2/E1/E2/isotopes/prose
+        for complex_str in ("Ir(ppy)2Cl2", "Ru(bpy)3Cl2", "Pd(dba)2", "Ni(cod)2"):
+            runs = rich_runs(complex_str, formula_mode="explicit")
+            self.assertIsNotNone(runs, complex_str)
+            self.assertTrue(any((f & FACE_SUBSCRIPT) and txt.isdigit() for txt, f in runs), (complex_str, runs))
+        for safe_str in ("E1", "E2", "Step 2", "Ben2", "Spy2"):
+            self.assertIsNone(rich_runs(safe_str, formula_mode="explicit"), safe_str)
+
+    def test_fix8_auditor_recognizes_chemdraw23_roundtrip_straight_arrow_with_center3d(self):
+        rt_xml = (
+            '<?xml version="1.0" encoding="UTF-8" ?>\n'
+            '<CDXML BondLength="14.4"><fonttable><font id="3" charset="iso-8859-1" name="Arial"/></fonttable>'
+            '<page id="1" BoundingBox="0 0 523.20 769.80" WidthPages="1" HeightPages="1">'
+            '<fragment id="10"><n id="11" NodeType="Nickname" p="50 60"><t p="50 60"><s>PPh3</s></t>'
+            '<fragment id="12"><n id="13" p="12 60"/></fragment></n></fragment>'
+            '<arrow id="423" BoundingBox="245 56.5 295 60" ArrowheadHead="Full" ArrowheadType="Solid" '
+            'Head3D="295 58.5 0" Tail3D="245 58.5 0" Center3D="417.5 87.75 0" '
+            'MajorAxisEnd3D="467.5 87.75 0" MinorAxisEnd3D="417.5 137.75 0"/>'
+            '<arrow id="421" BoundingBox="203 50 215 58" ArrowheadHead="HalfRight" ArrowheadType="Solid" '
+            'AngularSize="117" Head3D="203.45 52.15 0" Tail3D="214.65 57.51 0" Center3D="207.41 58.26 0"/>'
+            '</page></CDXML>'
+        )
+        sch = ga.audit_scheme_hygiene(rt_xml)
+        self.assertTrue(sch.passed, sch)
+        self.assertEqual(sch.reaction_arrow_count, 1)
+        tilt = ga.audit_straight_arrow_tilt(rt_xml, max_tilt_deg=0.5)
+        self.assertTrue(tilt.passed, tilt)
+        self.assertEqual(len(tilt.arrows), 1)
+        self.assertEqual(tilt.arrows[0].arrow_id, "423")
+        pb = ga.audit_page_and_bounds(rt_xml, max_width_pt=504.0, min_left_pt=36.0)
+        self.assertTrue(pb.passed, pb)
+        self.assertGreaterEqual(pb.min_x, 49.0)
 
 
 if __name__ == "__main__":

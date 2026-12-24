@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from .geom.metrics import FACE_FORMULA, FACE_ITALIC, measure_run_width
 from .model import BOND_LEN, Atom2D, Bond2D, Mol2D
 
 COORD_TAG_NAME = "ChemChat_Coord"
@@ -119,12 +120,16 @@ def _infer_element(text: str) -> tuple[int, str, bool]:
 
 
 def _orient_ligand_text(raw: str, on_left: bool) -> str:
-    """使配体缩写中直接配位的给体原子朝向中心（例如左侧 PPh3 → Ph3P、OH → HO）。"""
+    """规范化配体缩写为 ChemDraw 原生正向化学式写法（例如 Ph3P → PPh3、HO → OH、H3C → CH3）。
+
+    在 ChemDraw 23.1.1 CDXML 中，当原子位于键左侧且标注 `LabelAlignment="Right"` 时，
+    ChemDraw 会自动将正向化学式反转渲染为给体朝向中心的形式（`PPh3` → `Ph₃P`、`OH` → `HO`、`CH3` → `H₃C`）；
+    若预先手工反转再附 `LabelAlignment="Right"`，会被 ChemDraw 二次反转回错方向并触发价态警告。
+    """
     s = (raw or "").strip()
     if not s:
         return "L"
-    if on_left:
-        return _LEFT_FLIP_LABELS.get(s, s)
+    _ = on_left
     return _RIGHT_FLIP_LABELS.get(s, s)
 
 
@@ -265,6 +270,13 @@ def _build_octahedral(params: dict[str, Any], bl: float) -> Mol2D:
         lx, ly = rad_len * math.cos(rad), rad_len * math.sin(rad)
         atoms.append(_make_ligand_atom(ligs[idx], lx, ly, on_left=on_left))
         disp, donor_to_center = _resolve_display(idx, ligs[idx], def_disp, params)
+        # 八面体赤道面 4 条立体键（idx 2,3 后虚楔 WedgedHashBegin；idx 4,5 前实楔 WedgeBegin）
+        # 默认保留三维楔/虚楔透视，不被 `dative` 覆盖掉立体感（除非显式通过 bond_displays 指定）。
+        explicit_bds = params.get("bond_displays")
+        has_explicit_bd = isinstance(explicit_bds, (list, tuple)) and idx < len(explicit_bds) and bool(str(explicit_bds[idx] or "").strip())
+        if idx >= 2 and donor_to_center and not has_explicit_bd:
+            disp = def_disp
+            donor_to_center = False
         st = "wedge" if disp.lower().startswith("wedge") and "hash" not in disp.lower() else (
             "hash" if "hash" in disp.lower() else None
         )
@@ -429,6 +441,10 @@ def _build_chair(params: dict[str, Any], bl: float) -> Mol2D:
     show_ax_eq = bool(params.get("show_ax_eq", True))
     extra_labels: list[tuple[float, float, str, int, float]] = []
     sub_len = 0.96 * bl
+    nom_fs = 10.0 * (bl / BOND_LEN)
+    ann_ratio = 0.72
+    ann_fs = max(6.0, nom_fs * ann_ratio)
+    ann_gap = max(4.0, 0.28 * bl)
 
     for ci in sorted(sub_map.keys()):
         cx, cy = atoms[ci].x, atoms[ci].y
@@ -443,10 +459,39 @@ def _build_chair(params: dict[str, Any], bl: float) -> Mol2D:
             atoms.append(_make_ligand_atom(lbl_text, sx, sy, on_left=(dx < -0.2)))
             bonds.append(Bond2D(ci, s_idx, order=1))
             if show_ax_eq:
-                # 将 ax / eq 斜体角标放在取代基末端外侧，避开原子字符自身
-                lx = sx + dx * (0.55 * bl) + (0.45 * bl if abs(dx) < 0.2 and cx >= 0 else (-0.45 * bl if abs(dx) < 0.2 else 0.0))
-                ly = sy + dy * (0.55 * bl)
-                extra_labels.append((lx, ly, kind, 2, 0.72))
+                # 精确度量取代基实际标签宽与斜体 ax/eq 宽度，严格将角标置于取代基标签外框之外，零碰撞
+                sub_w = max(
+                    nom_fs * 0.65,
+                    measure_run_width(lbl_text, font_name="Arial", font_size=nom_fs, face=FACE_FORMULA),
+                )
+                ann_w = max(
+                    6.0,
+                    measure_run_width(kind, font_name="Arial", font_size=ann_fs, face=FACE_ITALIC),
+                )
+                half_c = nom_fs * 0.36
+                if dx > 0.2:
+                    sub_l, sub_r = sx - half_c, sx - half_c + sub_w
+                elif dx < -0.2:
+                    sub_r, sub_l = sx + half_c, sx + half_c - sub_w
+                else:
+                    sub_l, sub_r = sx - 0.5 * sub_w, sx + 0.5 * sub_w
+                sub_t = sy - nom_fs * 0.55
+                sub_b = sy + nom_fs * 0.50
+
+                if abs(dx) < 0.2:
+                    # 直立键 ax：严格置于取代基外框上方或下方并轻微向环外侧偏移
+                    side_sign = 1.0 if cx >= 0.0 else -1.0
+                    lx = sx + side_sign * max(0.45 * bl, 0.5 * sub_w + 0.5 * ann_w + 1.5)
+                    ly = (sub_t - 2.0) if dy < 0.0 else (sub_b + ann_fs + 1.5)
+                elif dx > 0.0:
+                    # 右侧平伏键 eq：严格置于取代基右边界外侧 + ann_gap
+                    lx = sub_r + ann_gap + 0.5 * ann_w
+                    ly = sy + nom_fs * 0.22
+                else:
+                    # 左侧平伏键 eq：严格置于取代基左边界外侧 - ann_gap
+                    lx = sub_l - ann_gap - 0.5 * ann_w
+                    ly = sy + nom_fs * 0.22
+                extra_labels.append((lx, ly, kind, 2, ann_ratio))
 
     # 未挂显式取代基的环碳补足隐式氢数（不产生额外标签，保持经典骨骼式）
     deg = [0] * len(atoms)
@@ -492,9 +537,9 @@ def _build_metalloporphyrin(params: dict[str, Any], bl: float) -> Mol2D:
             if j == 0:
                 atoms.append(Atom2D(z=7, symbol="N", x=rx, y=ry, h=0, ignore_warnings=True))
             elif j in (2, 3):
-                atoms.append(Atom2D(z=6, symbol="C", x=rx, y=ry, h=1))
+                atoms.append(Atom2D(z=6, symbol="C", x=rx, y=ry, h=1, ignore_warnings=True))
             else:
-                atoms.append(Atom2D(z=6, symbol="C", x=rx, y=ry, h=0))
+                atoms.append(Atom2D(z=6, symbol="C", x=rx, y=ry, h=0, ignore_warnings=True))
             ids_k.append(idx)
         pyr_ids.append(ids_k)
 
@@ -503,12 +548,17 @@ def _build_metalloporphyrin(params: dict[str, Any], bl: float) -> Mol2D:
     meso_ids: list[int] = []
     for sx, sy in meso_signs:
         mid = len(atoms)
-        atoms.append(Atom2D(z=6, symbol="C", x=sx * m_coord, y=sy * m_coord, h=1))
+        atoms.append(Atom2D(z=6, symbol="C", x=sx * m_coord, y=sy * m_coord, h=1, ignore_warnings=True))
         meso_ids.append(mid)
 
-    # 4 条 N -> M 配位键（Display="Dative"）
+    # 4 条 N - M 配位键：2 个亚胺氮（k=0, 2，环内含 C=N 双键）为中性配位键 N -> M (Order="dative")，
+    # 2 个去质子化吡咯氮（k=1, 3，环内两条单键）为共价单键 N - M (Order="1")，
+    # 严格符合二价卟啉配体化学价态，确保 ChemDraw 23.1.1 对全部 4 个氮原子零价态警告。
     for k in range(4):
-        bonds.append(Bond2D(a=pyr_ids[k][0], b=0, order=1, display="Dative"))
+        if k in (0, 2):
+            bonds.append(Bond2D(a=pyr_ids[k][0], b=0, order=1, display="Dative"))
+        else:
+            bonds.append(Bond2D(a=pyr_ids[k][0], b=0, order=1))
 
     # 11 条化学等价 Kekule 共轭双键 + 单键闭合 4 个吡咯与 4 个 meso 桥
     # k=0: N0=Ca1_0, Cb1_0=Cb2_0, Ca2_0=meso0

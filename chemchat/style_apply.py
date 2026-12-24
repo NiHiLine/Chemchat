@@ -399,6 +399,7 @@ def _scale_fragment_tree(
     """以 (cx, cy) 为锚点缩放 fragment 内所有 <n> 坐标，并同步平移内嵌原子标签 <t> 的 p 与 BoundingBox。"""
     pts: list[tuple[float, float]] = []
     extra_rects: list[Rect] = []
+    atom_deltas: dict[str, tuple[float, float]] = {}
 
     for n in frag.findall("n"):
         p = _floats(n.get("p"), 2)
@@ -408,6 +409,9 @@ def _scale_fragment_tree(
             new_y = cy + (old_y - cy) * scale
             dx_a = new_x - old_x
             dy_a = new_y - old_y
+            nid = n.get("id")
+            if nid:
+                atom_deltas[nid] = (dx_a, dy_a)
             n.set("p", f"{_fmt(new_x)} {_fmt(new_y)}")
             pts.append((new_x, new_y))
 
@@ -428,17 +432,24 @@ def _scale_fragment_tree(
             if sub_rect is not None:
                 extra_rects.append(sub_rect)
 
-    # 机理片段内嵌的原生电荷/自由基 <graphic GraphicType="Symbol"> 或其他内嵌 <graphic> 同步以同一质心缩放
+    # 机理片段内嵌的原生电荷/自由基 <graphic GraphicType="Symbol"> 或其他内嵌 <graphic> 同步跟随宿主原子平移或缩放
     for gr in frag.findall("graphic"):
         gbb = _floats(gr.get("BoundingBox"), 4)
         if gbb:
             if (gr.get("GraphicType") or "").strip() == "Symbol":
                 old_gx, old_gy = gbb[0], gbb[1]
-                new_gx = cx + (old_gx - cx) * scale
-                new_gy = cy + (old_gy - cy) * scale
+                rep = gr.find("represent")
+                host_delta = atom_deltas.get(rep.get("object") or "") if rep is not None else None
+                if host_delta is not None:
+                    new_gx = old_gx + host_delta[0]
+                    new_gy = old_gy + host_delta[1]
+                else:
+                    new_gx = cx + (old_gx - cx) * scale
+                    new_gy = cy + (old_gy - cy) * scale
                 vx, vy = gbb[2] - gbb[0], gbb[3] - gbb[1]
                 gr.set("BoundingBox", f"{_fmt(new_gx)} {_fmt(new_gy)} {_fmt(new_gx + vx)} {_fmt(new_gy + vy)}")
-                extra_rects.append(Rect(new_gx - 4.5, new_gy - 4.5, new_gx + 4.5, new_gy + 4.5))
+                pad_s = 2.4 if (gr.get("SymbolType") or "").strip() in ("Plus", "Minus", "Electron") else 4.5
+                extra_rects.append(Rect(new_gx - pad_s, new_gy - pad_s, new_gx + pad_s, new_gy + pad_s))
             else:
                 nx0 = cx + (gbb[0] - cx) * scale
                 ny0 = cy + (gbb[1] - cy) * scale
@@ -1248,9 +1259,20 @@ def _shift_element(el: ET.Element, dx: float, dy: float) -> None:
                 sub.set("CurvePoints", " ".join(shifted_pts))
 
 
-def _update_page_bounds_if_needed(page: ET.Element, margin: float = 36.0) -> None:
-    """当内容超出当前页面外框时，按单页尺寸自动扩展 <page> BoundingBox 与页数。"""
-    content = _children_bbox(page)
+def _update_page_bounds_if_needed(
+    page: ET.Element,
+    margin: float = 36.0,
+    *,
+    font_map: dict[str, str] | None = None,
+    preset: StylePreset | None = None,
+    root: ET.Element | None = None,
+) -> None:
+    """当内容超出当前页面外框时，优先水平居中左移收进单页（严守左缘 >= margin），必要时再扩展 <page> 边界。"""
+    content = (
+        _live_container_bbox(page, font_map or {}, preset)
+        if preset is not None
+        else _children_bbox(page)
+    ) or _children_bbox(page)
     if content is None:
         return
     pbb = _floats(page.get("BoundingBox"), 4)
@@ -1260,7 +1282,26 @@ def _update_page_bounds_if_needed(page: ET.Element, margin: float = 36.0) -> Non
     cur_ph = max(pbb[1], pbb[3]) - min(pbb[1], pbb[3])
     if cur_pw <= 1.0 or cur_ph <= 1.0:
         return
-    need_w = content.right + margin
+    # 若内容宽度可放入单页（<= cur_pw - margin）但右侧溢出且左侧有余量，先左移居中收进单页（严守 left >= margin）
+    right_pad = min(margin, 18.0)
+    if content.right > cur_pw - right_pad and content.left > margin + 0.5 and content.width <= cur_pw - margin + 0.5:
+        target_left = max(margin, (cur_pw - content.width) / 2.0)
+        if target_left + content.width > cur_pw - right_pad:
+            target_left = max(margin, cur_pw - right_pad - content.width)
+        dx_shift = target_left - content.left
+        if dx_shift < -0.5:
+            for ch in page:
+                if ch.tag in _DRAWABLE_TAGS:
+                    _shift_element(ch, dx_shift, 0.0)
+            content = content.moved(dx_shift, 0.0)
+
+    # 当全画布放大后右缘落在 [514, 552] pt（接近 A4 36pt 打印边距 523.2pt）时，
+    # 同步收窄水平打印边距 PrintMargins="18 36 18 36"（A4 可印宽 559.2pt），防止 ChemDraw 将最右端原子标签折行或拆分 WidthPages="2"
+    if root is not None and 514.0 < content.right <= 552.0:
+        root.set("PrintMargins", "18 36 18 36")
+
+    # 只要右缘仍在当前页面宽 cur_pw 内（不强行多加 36pt 导致海报宽越界拆分为 WidthPages="2"），保持单页
+    need_w = content.right if content.right <= cur_pw + 0.5 else (content.right + margin)
     need_h = content.bottom + margin
     if need_w <= cur_pw + 0.5 and need_h <= cur_ph + 0.5:
         return
@@ -1344,7 +1385,7 @@ def _reflow_scaled_top_groups(
                     for ch in page:
                         if ch.tag in _DRAWABLE_TAGS:
                             _shift_element(ch, dx, 0.0)
-            _update_page_bounds_if_needed(page, margin=min_left)
+            _update_page_bounds_if_needed(page, margin=min_left, font_map=fmap, preset=preset, root=root)
             continue
         any_scaled = any(abs(top_group_scales.get(g, 1.0) - 1.0) > 1.5e-3 for g in top_groups)
         if not any_scaled:
@@ -1390,7 +1431,7 @@ def _reflow_scaled_top_groups(
                         if cur_bbs[k] is not None:
                             cur_bbs[k] = cur_bbs[k].moved(0.0, dy)
 
-        _update_page_bounds_if_needed(page, margin=min_left)
+        _update_page_bounds_if_needed(page, margin=min_left, font_map=fmap, preset=preset, root=root)
 
 
 def _refresh_group_bounds_and_caption(

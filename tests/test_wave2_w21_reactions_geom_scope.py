@@ -279,7 +279,7 @@ class TestW21ReactionsGeomAndScope(unittest.TestCase):
                     self.assertIsNotNone(vis.min_visible_pt)
                     self.assertGreaterEqual(vis.min_visible_pt or 0.0, 10.0)
 
-        # H3C—Br and H3C—OH: carbon on left (x_C < x_X) and H3C label with Right alignment
+        # H3C—Br and H3C—OH: carbon on left (x_C < x_X); ChemDraw 23.1.1 renders canonical "CH3" + LabelAlignment="Right" as "H₃C"
         for smi, hetero_z in (("CBr", "35"), ("CO", "8")):
             for native in (True, False):
                 with self.subTest(left_h3c=smi, native=native):
@@ -292,9 +292,9 @@ class TestW21ReactionsGeomAndScope(unittest.TestCase):
                     xx = float(x_node.get("p").split()[0])
                     self.assertLess(cx, xx, f"{smi} carbon should be on the left of heteroatom")
                     t_el = c_node.find("t")
-                    self.assertIsNotNone(t_el, f"{smi} carbon should carry explicit H3C <t>")
+                    self.assertIsNotNone(t_el, f"{smi} carbon should carry explicit CH3 <t> with Right alignment")
                     txt = "".join(s.text or "" for s in t_el.findall("s"))
-                    self.assertEqual(txt, "H3C")
+                    self.assertEqual(txt, "CH3")
                     self.assertEqual(t_el.get("Justification"), "Right")
                     self.assertEqual(t_el.get("LabelJustification"), "Right")
                     self.assertEqual(t_el.get("LabelAlignment"), "Right")

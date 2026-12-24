@@ -89,10 +89,41 @@ def arrange(mols: list[Mol2D], cols: int = 4, title: str | None = None,
     content_w, content_h = cols * cell_w, y - gap_y
 
     # ---- 页面与整体居中 ----
-    wp = max(1, math.ceil((content_w + 2 * min_margin) / page_w))
-    hp = max(1, math.ceil((content_h + 2 * min_margin) / page_h))
+    # 计算实际视觉跨度（扣除单元格两侧空白 gap_x/2），当视觉内容可放入单页 36pt 边距内时保持 WidthPages=1
+    vis_left = min(
+        min(
+            dx + boxes[i][0],
+            cx - max(
+                text_width(mols[i].name, font_size),
+                text_width(mols[i].sub, font_size - 1),
+                text_width(mols[i].formula, font_size - 1),
+            ) / 2.0,
+        )
+        for i, cx, _, _, _, dx, _ in rel
+    )
+    vis_right = max(
+        max(
+            dx + boxes[i][2],
+            cx + max(
+                text_width(mols[i].name, font_size),
+                text_width(mols[i].sub, font_size - 1),
+                text_width(mols[i].formula, font_size - 1),
+            ) / 2.0,
+        )
+        for i, cx, _, _, _, dx, _ in rel
+    )
+    vis_w = vis_right - vis_left
+    fits_single_w = vis_w <= page_w - 36.0 - 18.0 + 1e-6
+    eff_margin_y = min(min_margin, 36.0) if content_h <= page_h - 2 * 36.0 + 1e-6 else min_margin
+    wp = 1 if fits_single_w else max(1, math.ceil((content_w + 2 * min_margin) / page_w))
+    hp = max(1, math.ceil((content_h + 2 * eff_margin_y) / page_h))
     pw, ph = wp * page_w, hp * page_h
-    ox, oy = ((pw - content_w) / 2, (ph - content_h) / 2) if center_page else (min_margin, min_margin)
+    if center_page:
+        ox = max(36.0 - vis_left, (pw - (vis_left + vis_right)) / 2.0) if fits_single_w else (pw - content_w) / 2.0
+        oy = (ph - content_h) / 2.0
+    else:
+        ox = (36.0 - vis_left) if fits_single_w else min_margin
+        oy = eff_margin_y
 
     cells = []
     for i, cx, name_y, sub_y, formula_y, dx, dy in rel:

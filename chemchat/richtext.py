@@ -120,12 +120,16 @@ _CHEM_ELEMENTS_OR_ABBR = (
     r"(?:He|Li|Be|Ne|Na|Mg|Al|Si|Cl|Ar|Ca|Sc|Ti|Cr|Mn|Fe|Co|Ni|Cu|Zn|Ga|Ge|As|Se|Br|Kr|"
     r"Rb|Sr|Zr|Nb|Mo|Tc|Ru|Rh|Pd|Ag|Cd|In|Sn|Sb|Te|Xe|Cs|Ba|La|Ce|Pr|Nd|Pm|Sm|Eu|Gd|Tb|Dy|"
     r"Ho|Er|Tm|Yb|Lu|Hf|Ta|Re|Os|Ir|Pt|Au|Hg|Tl|Pb|Bi|Po|At|Rn|Fr|Ra|Ac|Th|Pa|Np|Pu|"
-    r"i-Pr|n-Pr|n-Bu|s-Bu|t-Bu|iPr|nPr|nBu|sBu|tBu|Me|Et|Pr|Bu|Ph|Ac|Bn|Ts|Tf|Ms|Piv|Ns|Tr|"
-    r"Boc|Fmoc|Cbz|Alloc|TMS|TBS|TBDMS|TIPS|MOM|THP|PMB|Cp|Cy|Mes|acac|cod|dba|dppf|bpy|phen|Ar|"
+    r"i-Pr|n-Pr|n-Bu|s-Bu|t-Bu|iPr|nPr|nBu|sBu|tBu|MeCN|Me|Et|Pr|Bu|Ph|Ac|Bn|Ts|Tf|Ms|Piv|Ns|Tr|"
+    r"Boc|Fmoc|Cbz|Alloc|TMS|TBS|TBDMS|TIPS|MOM|THP|PMB|Cp|Cy|Mes|IMes|IPr|NHC|TPP|OEP|"
+    r"Xantphos|BrettPhos|RuPhos|XPhos|SPhos|BINAP|binap|dtbbpy|terpy|salen|"
+    r"acac|bipy|bpy|cod|dba|dppb|dppe|dppf|dppm|dppp|phen|ppy|tpy|dmso|DMSO|dmf|DMF|thf|THF|Ar|"
     r"[BCNOFPSIWKUVYH])"
 )
+# 支持金属配合物括号内小写配体缩写（如 Ir(ppy)2Cl2, Ru(bpy)3Cl2, [Ir(dfppy)2(dtbbpy)]+）
+_PAREN_LOWER_LIGAND = r"\([a-z][a-z0-9]{1,10}\)(?=\d|\)|\]|[A-Z])"
 _FORMULA_BODY_RE = re.compile(
-    rf"^(?:{_CHEM_ELEMENTS_OR_ABBR}|\(|\)|\[|\])(?:{_CHEM_ELEMENTS_OR_ABBR}|\d|\(|\)|\[|\]|=)*$"
+    rf"^(?:{_CHEM_ELEMENTS_OR_ABBR}|\(|\)|\[|\])(?:{_PAREN_LOWER_LIGAND}|{_CHEM_ELEMENTS_OR_ABBR}|\d|\(|\)|\[|\]|=)*$"
 )
 _ION_CHARGE_RE = re.compile(
     r"^(?P<body>.+?)(?:\^(?P<c1>[+-]?\d*[+-])|(?P<c2>\d*[+-]))$"

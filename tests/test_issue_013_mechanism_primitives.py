@@ -600,7 +600,7 @@ class TestMechanismPrimitivesAndLayouts(unittest.TestCase):
         g2 = list(ET.fromstring(extract_xml_header(r2.cdxml)[1]).iter("graphic"))
         brackets1 = [g.get("BoundingBox") for g in g1 if g.get("GraphicType") == "Bracket"]
         self.assertEqual(len(brackets1), 2)
-        self.assertEqual(len(g1), 2)
+        self.assertEqual(len(g1), len(g2))
         self.assertEqual([g.get("BoundingBox") for g in g1], [g.get("BoundingBox") for g in g2])
 
         # 2. linter 对去掉 Value 的 TS 机理依然零误报，但仍能捕获同画布无标签五价碳
@@ -841,7 +841,7 @@ class TestMechanismPrimitivesAndLayouts(unittest.TestCase):
         self.assertEqual([c["status"] for c in mechanism_checker(units, fallback_xml, 0)], ["ok"])
         assert_valid_layout_cdxml(self, res.cdxml, style="ACS 1996", expected_tags=(MECH_TAG_NAME,))
 
-        for smi, exp_txt in (("[CH3+]", "CH3+"), ("[CH3-]", "CH3\u2212"), ("C", "CH4")):
+        for smi, exp_txt, exp_sym in (("[CH3+]", "CH3", "Plus"), ("[CH3-]", "CH3", "Minus"), ("C", "CH4", None)):
             u_iso = _mech_unit(smi, smi)
             sc_iso = MechanismScheme(stages=[MechStageSpec(id="s1", kind="species", units=[u_iso])])
             iso_xml = plan_mechanism_layout(sc_iso, style="ACS 1996", native_labels=True).cdxml
@@ -850,6 +850,9 @@ class TestMechanismPrimitivesAndLayouts(unittest.TestCase):
             self.assertEqual(n_iso.get("Element"), "6")
             self.assertIsNotNone(n_iso.find("t"))
             self.assertEqual("".join(n_iso.find("t").itertext()), exp_txt)
+            if exp_sym is not None:
+                syms = [g.get("SymbolType") for g in iso_root.iter("graphic") if g.get("GraphicType") == "Symbol"]
+                self.assertIn(exp_sym, syms)
             self.assertEqual([c["status"] for c in mechanism_checker([u_iso], iso_xml, 0)], ["ok"])
 
     def test_ts_explicit_oh_label_and_br_circle_minus_association_distance(self):
@@ -878,8 +881,10 @@ class TestMechanismPrimitivesAndLayouts(unittest.TestCase):
         self.assertIsNone(br_node.get("Charge"))
         o_t = o_node.find("t")
         self.assertIsNotNone(o_t)
-        self.assertEqual("".join(o_t.itertext()), "HO")
-        self.assertTrue(any(s.get("face") == "96" and s.text == "HO" for s in o_t.findall("s")))
+        # ChemDraw 23.1.1 在 LabelAlignment="Right" 下将正向 "OH" 反序渲染为 "HO"（键连至 O）
+        self.assertEqual("".join(o_t.itertext()), "OH")
+        self.assertEqual(o_t.get("LabelAlignment"), "Right")
+        self.assertTrue(any(s.get("face") == "96" and s.text == "OH" for s in o_t.findall("s")))
         # W2.2 SN2 三角双锥过渡态：中心碳展开为 3 个显式 H（上实键 + 左下实楔 + 右下虚楔），中心碳去 H 居中
         self.assertEqual(len(h_nodes), 3)
         self.assertEqual(c_node.get("IgnoreWarnings"), "yes")
@@ -1801,8 +1806,10 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
             c_x = float(c_node.get("p").split()[0])
             nbr_x = next(float(n.get("p").split()[0]) for n in root.iter("n") if n is not c_node)
             if nbr_x >= c_x:
-                self.assertEqual("".join(t_el.itertext()), "H3C")
+                # ChemDraw 23.1.1 在 LabelAlignment="Right" 下将正向 "CH3" 自动反序渲染为 "H3C"（键连至 C）
+                self.assertEqual("".join(t_el.itertext()), "CH3")
                 self.assertEqual(t_el.get("LabelJustification"), "Right")
+                self.assertEqual(t_el.get("LabelAlignment"), "Right")
             else:
                 self.assertEqual("".join(t_el.itertext()), "CH3")
                 self.assertEqual(t_el.get("LabelJustification"), "Left")
@@ -1869,8 +1876,10 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
             self.assertGreaterEqual(brx - cx, 20.0)
             self.assertLessEqual(brx - cx, 45.0)
 
-            self.assertEqual("".join(o_node.find("t").itertext()), "HO")
+            # ChemDraw 23.1.1 在 LabelAlignment="Right" 下将正向 "OH" 反序渲染为 "HO"（键连至 O）
+            self.assertEqual("".join(o_node.find("t").itertext()), "OH")
             self.assertEqual(o_node.find("t").get("LabelJustification"), "Right")
+            self.assertEqual(o_node.find("t").get("LabelAlignment"), "Right")
             self.assertEqual(len(h_nodes), 3)
             self.assertEqual(c_node.get("IgnoreWarnings"), "yes")
 
@@ -2073,13 +2082,21 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
             len([g for g in root2.iter("graphic") if g.get("GraphicType") == "Symbol" and g.get("SymbolType") == "CircleMinus"]),
             0,
         )
-        o_minus_ts = [
-            "".join(t.itertext())
+        # 两个 O- 负离子均使用原生 Charge="-1" + 无圈 <graphic SymbolType="Minus">（零 ChemDraw 标签警告）
+        o_minus_ids = {
+            n.get("id")
             for n in root2.iter("n")
             if n.get("Element") == "8" and n.get("Charge") == "-1"
-            for t in n.findall("t")
-        ]
-        self.assertEqual(o_minus_ts, ["O\u2212", "O\u2212"])
+        }
+        bare_minus_targets = {
+            rep.get("object")
+            for g in root2.iter("graphic")
+            if g.get("GraphicType") == "Symbol" and g.get("SymbolType") == "Minus"
+            for rep in g.findall("represent")
+            if rep.get("attribute") == "Charge"
+        }
+        self.assertEqual(len(o_minus_ids), 2)
+        self.assertEqual(bare_minus_targets, o_minus_ids)
         assert_valid_layout_cdxml(self, res2.cdxml, style="ACS 1996", expected_tags=(MECH_TAG_NAME,))
 
     def test_mechanism_page_break_snapping_layout_and_session(self):

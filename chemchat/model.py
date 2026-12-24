@@ -60,6 +60,18 @@ def bond_display_attr(b: Bond2D) -> str:
     return BOND_DISPLAY_MAP.get(st, "")
 
 
+def bond_xml_order_display(b: Bond2D) -> tuple[str, str]:
+    """返回 CDXML `<b>` 的 (Order, Display) 属性值。
+
+    在 ChemDraw 23.1.1 CDXML 中，配位键必须序列化为 `Order="dative"` 且不写 `Display="Dative"`
+    （ChemDraw 会将 `Order="1" Display="Dative"` 剥离为普通共价单键）。
+    """
+    disp = bond_display_attr(b)
+    if disp == "Dative":
+        return ("dative", "")
+    return (str(b.order), disp)
+
+
 @dataclass
 class Mol2D:
     atoms: list[Atom2D]
@@ -78,12 +90,18 @@ class Mol2D:
         if not valid:
             return (-12.0, -pad, 12.0, pad)
         bonded = {idx for b in self.bonds for idx in (b.a, b.b)}
-        return (
-            min(a.x - label_half_width(a, has_nbr=(i in bonded)) for i, a in valid),
-            min(a.y for _, a in valid) - pad,
-            max(a.x + label_half_width(a, has_nbr=(i in bonded)) for i, a in valid),
-            max(a.y for _, a in valid) + pad,
-        )
+        x0 = min(a.x - label_half_width(a, has_nbr=(i in bonded)) for i, a in valid)
+        y0 = min(a.y for _, a in valid) - pad
+        x1 = max(a.x + label_half_width(a, has_nbr=(i in bonded)) for i, a in valid)
+        y1 = max(a.y for _, a in valid) + pad
+        for lx, ly, ltext, _, lratio in (self.extra_labels or ()):
+            lfs = max(6.0, 10.0 * float(lratio))
+            hw = max(4.0, len(str(ltext)) * lfs * 0.32 + 1.5)
+            x0 = min(x0, lx - hw)
+            x1 = max(x1, lx + hw)
+            y0 = min(y0, ly - lfs * 0.9)
+            y1 = max(y1, ly + lfs * 0.35)
+        return (x0, y0, x1, y1)
 
 
 @dataclass

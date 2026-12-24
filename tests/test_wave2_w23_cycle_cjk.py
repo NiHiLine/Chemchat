@@ -259,15 +259,16 @@ class TestW23GF07DualCycleClearanceAndPalette(unittest.TestCase):
         self.assertNotIn("Iodobenzene", texts)
         self.assertFalse(any(float(s.get("size") or "0") >= 11.0 for s in root.findall(".//t/s")))
 
-        # 3. Okabe–Ito 色盲安全调色板：Cycle 0 = #0072B2 (idx 3), Cycle 1 = #009E73 (idx 4)，桥接与结构纯黑
+        # 3. Okabe–Ito 色盲安全调色板（CDXML 2-based 索引: palette[int(color) - 2]）：
+        #    Cycle 0 = Blue #0072B2 (color="5" -> palette[3]), Cycle 1 = Vermilion #D55E00 (color="4" -> palette[2])
         col_els = root.findall("./colortable/color")
         self.assertGreaterEqual(len(col_els), 9)
-        self.assertAlmostEqual(float(col_els[3].get("r")), 0.0, places=3)
-        self.assertAlmostEqual(float(col_els[3].get("g")), 0.4471, places=3)
-        self.assertAlmostEqual(float(col_els[3].get("b")), 0.6980, places=3)
-        self.assertAlmostEqual(float(col_els[4].get("r")), 0.0, places=3)
-        self.assertAlmostEqual(float(col_els[4].get("g")), 0.6196, places=3)
-        self.assertAlmostEqual(float(col_els[4].get("b")), 0.4510, places=3)
+        self.assertAlmostEqual(float(col_els[5 - 2].get("r")), 0.0, places=3)
+        self.assertAlmostEqual(float(col_els[5 - 2].get("g")), 0.4471, places=3)
+        self.assertAlmostEqual(float(col_els[5 - 2].get("b")), 0.6980, places=3)
+        self.assertAlmostEqual(float(col_els[4 - 2].get("r")), 0.8353, places=3)
+        self.assertAlmostEqual(float(col_els[4 - 2].get("g")), 0.3686, places=3)
+        self.assertAlmostEqual(float(col_els[4 - 2].get("b")), 0.0, places=3)
 
         main_arc_colors_by_loop: dict[int, set[str]] = {0: set(), 1: set()}
         branch_arcs: list[tuple[int, dict[str, float]]] = []
@@ -288,7 +289,7 @@ class TestW23GF07DualCycleClearanceAndPalette(unittest.TestCase):
                 ci = min(range(2), key=lambda k: math.hypot(m["acx"] - res.cycle_centers[k][0], m["acy"] - res.cycle_centers[k][1]))
                 branch_arcs.append((ci, m))
 
-        self.assertEqual(main_arc_colors_by_loop[0], {"3"})
+        self.assertEqual(main_arc_colors_by_loop[0], {"5"})
         self.assertEqual(main_arc_colors_by_loop[1], {"4"})
 
         # 4. 全部支路弧切触误差 <= 2.0 pt，弦长 >= 18.0 pt，sagitta/chord ∈ [0.14, 0.22]
@@ -869,14 +870,16 @@ class TestW23CrossModuleCompatibility(unittest.TestCase):
             self.assertEqual(lint_cdxml(s6, scope="all").error_count, 0, journal)
             self.assertEqual(lint_cdxml(s7, scope="all").error_count, 0, journal)
 
-            # GF-07 跨 5 刊保留 Okabe–Ito 双环配色（#0072B2 与 #009E73）
+            # GF-07 跨 5 刊保留 Okabe–Ito 2-based 双环配色（color="5" -> Blue #0072B2, color="4" -> Vermilion #D55E00）
             _, b7 = extract_xml_header(s7)
             r7 = ET.fromstring(b7)
             cols = r7.findall("./colortable/color")
-            self.assertAlmostEqual(float(cols[3].get("g")), 0.4471, places=3, msg=journal)
-            self.assertAlmostEqual(float(cols[4].get("g")), 0.6196, places=3, msg=journal)
+            self.assertAlmostEqual(float(cols[5 - 2].get("g")), 0.4471, places=3, msg=journal)
+            self.assertAlmostEqual(float(cols[5 - 2].get("b")), 0.6980, places=3, msg=journal)
+            self.assertAlmostEqual(float(cols[4 - 2].get("r")), 0.8353, places=3, msg=journal)
+            self.assertAlmostEqual(float(cols[4 - 2].get("g")), 0.3686, places=3, msg=journal)
             arc_cols = {a.get("color") for a in r7.findall(".//arrow") if a.get("AngularSize") and a.get("color")}
-            self.assertEqual(arc_cols, {"3", "4"}, journal)
+            self.assertEqual(arc_cols, {"5", "4"}, journal)
 
     def test_panel_controller_undo_redo_atomicity_with_chinese_cycle(self):
         app = fakecom.FakeApp()

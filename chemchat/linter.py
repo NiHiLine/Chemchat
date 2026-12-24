@@ -856,19 +856,23 @@ def _check_labels(
                     dy = pos[1] - nb_pos[1]
                     dist = math.hypot(dx, dy)
                     if dist > 1e-3 and abs(dx) > 3.0 and abs(dx) >= 0.4 * dist:
+                        t_el = n.find("t")
+                        lbl_align = (t_el.get("LabelAlignment") or "").strip() if t_el is not None else ""
                         if nb_pos[0] > pos[0] and core in _RIGHT_FACING_TO_LEFT:
-                            suggested = _RIGHT_FACING_TO_LEFT[core] + charge
-                            issues.append(
-                                LintIssue(
-                                    rule="label",
-                                    code="label_direction",
-                                    severity="warning",
-                                    message=f"基团「{raw}」(#{nid}) 键连方向疑反（键从右侧连入，通常应写作「{suggested}」）",
-                                    element_ids=[nid],
-                                    pos=pos,
-                                    fixable=False,
+                            # ChemDraw CDXML 中 LabelAlignment="Right" 会自动将正向化学式（CH3/OH/OMe/PPh3）反序渲染为 H3C/HO/MeO/Ph3P
+                            if lbl_align != "Right":
+                                suggested = _RIGHT_FACING_TO_LEFT[core] + charge
+                                issues.append(
+                                    LintIssue(
+                                        rule="label",
+                                        code="label_direction",
+                                        severity="warning",
+                                        message=f"基团「{raw}」(#{nid}) 键连方向疑反（键从右侧连入，通常应写作「{suggested}」）",
+                                        element_ids=[nid],
+                                        pos=pos,
+                                        fixable=False,
+                                    )
                                 )
-                            )
                         elif nb_pos[0] < pos[0] and core in _LEFT_FACING_TO_RIGHT:
                             suggested = _LEFT_FACING_TO_RIGHT[core] + charge
                             issues.append(
@@ -1877,6 +1881,8 @@ def _check_style_pub(
     if scope_applied == "all":
         boxes: list[BBox] = []
         for n in root.iter("n"):
+            if _is_embedded_text(n, parent_map):
+                continue
             p = _node_pos(n)
             if p:
                 boxes.append(BBox(p[0], p[1], p[0], p[1]))
@@ -2725,13 +2731,15 @@ def _check_valence_iupac(
                         )
                     )
 
-        # GR8-02: dative_coordination_bond（豁免 ChemChat_Coord 配位模板）
+        # GR8-02: dative_coordination_bond（豁免 ChemChat_Coord 配位模板；兼容 Order="dative" 与旧式 Display="Dative"/"Dash"）
         if not in_coord:
             for b in frag.findall("b"):
                 if b not in targets or _has_coord_tag(b):
                     continue
                 disp = (b.get("Display") or "").strip()
-                if disp not in ("Dash", "Dative"):
+                ord_low = (b.get("Order") or "1").strip().lower()
+                is_dative_order = ord_low == "dative"
+                if disp not in ("Dash", "Dative") and not is_dative_order:
                     continue
                 a_id = b.get("B") or ""
                 b_id = b.get("E") or ""
@@ -2739,6 +2747,7 @@ def _check_valence_iupac(
                     continue
                 if z_by_id[a_id] in _ALL_METALS or z_by_id[b_id] in _ALL_METALS:
                     bid = b.get("id") or ""
+                    style_desc = 'Order="dative"' if is_dative_order else f'Display="{disp}"'
                     issues.append(
                         LintIssue(
                             rule="valence_iupac",
@@ -2746,7 +2755,7 @@ def _check_valence_iupac(
                             code="dative_coordination_bond",
                             severity="warning",
                             message=(
-                                f"金属配位键 #{bid or '?'} 使用了 Display=\"{disp}\""
+                                f"金属配位键 #{bid or '?'} 使用了 {style_desc}"
                                 "（IUPAC GR-1.7.1 Software Caution：建议优先使用普通单键，或为配位模板打标 ChemChat_Coord）"
                             ),
                             element_ids=[bid] if bid else [a_id, b_id],
