@@ -237,9 +237,15 @@ class TestPatcherEngine(unittest.TestCase):
         g_bb = parse_floats(gr.get("BoundingBox"), 4)
         self.assertAlmostEqual(g_bb[2], 270.0, places=2)
 
+        # 绑定在箭头正上方的条件文本 22 随箭头中心同步平移 +20.0 pt（190 -> 210）
+        t22 = next(t for t in root.iter("t") if t.get("id") == "22")
+        t22_pt = parse_floats(t22.get("p"), 2)
+        self.assertAlmostEqual(t22_pt[0], 210.0, places=2)
+        self.assertAlmostEqual(t22_pt[1], 92.0, places=2)
+
         # 非目标对象零位移
         after_coords = _snapshot_coords(rep.cdxml)
-        for untouched_id in ("11", "12", "22", "30", "31"):
+        for untouched_id in ("11", "12", "19", "30", "31", "37"):
             self.assertEqual(after_coords[untouched_id], before_coords[untouched_id])
 
     def test_multi_candidate_triggers_confirmation_without_mutating_cdxml(self):

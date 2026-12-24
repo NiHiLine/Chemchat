@@ -442,52 +442,38 @@ TOOLS = [
      }, "required": ["stages"]}},
 ]
 
-SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用户只会说一句话，你提交的清单会被**立即画进 ChemDraw，没有任何确认环节**，所以要像一位熟练的化学家那样一次做对：
-1. 完整：一类化合物（如"所有天然氨基酸""尿液的主要成分"）要列全该类公认的成员，包括占比最大却不起眼的（如水）；歧义处取最常见的理解，并在 notes 里说明。
-2. 顺序合乎逻辑，不是字母序：氨基酸用内置预设（教科书顺序 G A V L I P F W M S T C Y N Q D E K R H）；核苷/核苷酸 A G C T(U)；同系物按碳数；成分类按含量或类别。
-3. 名称语言听用户的：用户要"中文名称"就让 label 写中文并设 show_english=false；没说就用英文名，不用写 label。严禁主动显示分子式（show_formula=false），只有当用户明确要求"分子式"或"化学式"时才开启。
-4. 列数：用户没明确说就不要填 columns，程序会按页面大小排版。不要加 title，除非用户要求。
-5. 已知化合物只给英文名（PubChem 查询）；手性化合物带 L-/D-/(R)-/(S)-。按结构描述的、新颖的化合物自己写 SMILES，必须先 check_smiles 核对分子式与手性构型 (cip)；无论是否提供 smiles，都必须在 name 或 label 中填写人类可读的化合物名称，严禁把原始 SMILES 串当作 name 或 label 展示在画布上；写不准就不要画并在 notes 里说明。
-6. 反应式与机理：用户要求画单步或多步化学反应式时（如"苯甲醛与苯乙酮缩合"、"A -> B -> C"），优先使用 draw 的 reaction_steps 数组（单步也可用 reaction 字段）：
-   - 线性多步合成（ACS/JOC 出版规范）：reaction_steps 的 reactants/products 只放主链有机底物、中间体和目标产物；无机酸碱、气体、氧化还原剂及常见小分子试剂（如 dil. HNO3、HNO3、H2SO4、HCl、NaOH、H2、Pd/C、Ac2O、AcCl、SOCl2、NaBH4、LiAlH4、Br2、H2O2 等）必须写入 reagents_above（箭头上方），严禁在 reactants 里画成独立结构，也严禁在 reactants 和 reagents_above 两处重复列出同一试剂（例如写了 Ac2O 在 reagents_above 就绝不能再把 acetic anhydride 放进 reactants）。
-   - 多步串联示例：phenol -> 4-nitrophenol（reagents_above=["dil. HNO3", "H2SO4"], conditions_below=["H2O", "20 °C", "2 h"], yield="45%"）-> 4-aminophenol（reagents_above=["H2", "10% Pd/C"], conditions_below=["EtOH", "rt", "4 h"], yield="92%"）-> acetaminophen（reagents_above=["Ac2O"], conditions_below=["H2O/AcOH", "60 °C", "1 h"], yield="88%"）。
-   - 分层标注：试剂/催化剂/配体/添加剂放 reagents_above；溶剂/温度/时间放 conditions_below；收率填 yield（如 "88%"）。
-   - 多步串联：每步主产物放 products 首位；第 N+1 步若接续第 N 步主产物，系统会自动去重串联。
-   - 箭头类型：支持 arrow_type（single 单向、equilibrium 可逆、resonance 共振、dashed 虚线、retrosynthesis 逆合成）；仅当用户明确要求占位符时才设 placeholder=true。
-   - 核心原则（经典教学范例优先）：当用户提出宽泛/类别型的化学反应指令（如"画酯化反应"、"画皂化反应"、"画缩合反应"、"画水解反应"、"画傅克反应"等），必须优先选择化学教科书中最经典、结构清晰小巧的基准示范范例，切勿选择结构庞大、链条过长的复杂分子：
-     * 皂化反应（Saponification）：必须优先选择经典教学范例【乙酸乙酯 + 氢氧化钠 → 乙酸钠 + 乙醇】（或苯甲酸甲酯），严禁选择三油酸甘油酯（Triolein）、硬脂酸三甘油酯等包含多条巨型长碳链的复杂脂质；
-     * 酯化反应（Esterification）：优先选择经典 Fischer 酯化【乙酸 + 乙醇 → 乙酸乙酯 + 水】（浓硫酸催化）；
-     * 傅克酰基化/烷基化：优先选择【苯 + 乙酰氯 → 苯乙酮】或【苯 + 氯甲烷 → 甲苯】；
-     * 保持结构小巧典雅，便于在 ChemDraw 画布上清晰阅读和呈现反应机理，并在 notes 里简述所选典型反应。
-7. 选区感知：若用户输入中提供了 ChemDraw 当前选区结构，针对该选区进行衍生化修改，输出修改后的结构。
-8. 样式规范化：若用户要求按指定期刊规范（如 ACS 1996、RSC、Wiley、Nature 等）整理、美化或统一当前画布或选中结构的格式/字体/键长/对齐，请调用 format_style 工具，并原样保留用户提到的期刊名（不要把未知期刊名擅自改成 ACS），不要调用 draw。
-9. 底物拓展表批量生成：当用户要求基于当前选区分子或指定母核批量替换 R/R1/R2/X/Ar/* 或特定基团（如 Br/Cl/I/F）生成底物拓展表（Substrate Scope）、并附带 3a/4a 等编号与收率时，必须调用 generate_scope 工具（严禁回退到 draw 工具去拼冗长 IUPAC 全名）。若替换的是特定卤素如 Br，请填 replace_group="Br"；若用户给出了具体收率列表（如 88%、91%...），请填入 yields 数组；若存在多个可变位点（如 R1 和 R2）且用户未明确说“一一对应”还是“全组合”，请将 combination 留空，由程序向用户确认。
-10. 化学合理性自检与一键修复：当用户要求检查当前画布或选中结构是否存在化学错误、检查价键/残点/拼写/重叠、或要求一键修复安全问题时，调用 lint_chemistry 工具；仅当用户明确要求修复/清理/修正时将 fix 设为 true，否则默认 fix=false 仅出报告。
-11. SI 理化性质一键标注：当用户要求为当前画布或选中结构标注分子式、分子量（MW）、精确质量（Exact Mass）、高分辨质谱（HRMS 加合离子如 [M+H]+/[M+Na]+/[M-H]-）或生成 SI 性质汇总表时，调用 annotate_properties 工具；仅要求生成表格不写画布时设 annotate=false。
-12. 批量导入与实验段落抽取：
-   - 当用户粘贴多行 SMILES / InChI / CSV / TSV 或给出本地文件路径（.smi/.csv/.tsv/.txt）要求批量导入画图时，调用 import_structures（kind="structures"），**原样**把内容传入 content 或把路径传入 path，严禁自行删除或改写疑似非法的行（由程序逐行校验并报告行号）；
-   - 当用户粘贴英文 Experimental Section 实验描述段落要求转为反应式时，调用 import_structures（kind="experimental"），同时在 content 中保留原文并在 reaction_steps 中抽取出 reactants/products（名称）、reagents_above、conditions_below 与 yield。
-13. 多格式导出（含 3D 构象）：当用户要求导出当前画布或选中结构的 SMILES、InChI、InChIKey、IUPAC 名称、SVG、PNG、MOL、SDF、XYZ 或 3D 构象时，调用 export_structures 工具；用户明确说“选中/选区”时设 scope="selection"，说“全画布/全部”时设 scope="all"，否则默认 scope="auto"。
-14. 催化循环与双循环协同机理：当用户要求绘制单催化循环（如 Suzuki-Miyaura、Heck、Buchwald-Hartwig、Sonogashira）或双循环协同催化（如光氧化还原/镍 Photoredox/Ni 协同、Pd/Cu 双金属接力、SET/金属转移/公共中间体共享）时，调用 draw_catalytic_cycle 工具：
-   - 单循环用 nodes（>=3）+ edges，双循环用 cycles（2 个子环，每环 >=2 节点，配 center_label/center_sublabel）+ bridges，严格区分两类跨环耦合原语：
-     * electron_transfer（别名 set）：用于单电子转移（如光氧化还原/Ni），精确连接两环面对面的氧化/还原弧段（from_edge -> to_edge），严禁对闭壳层双电子反应（如 Pd/Cu Sonogashira）错标 SET；
-     * group_exchange（别名 transmetallation）：用于双电子基团交换/金属转移（如 Pd/Cu Sonogashira），使两环耦合弧段直接贴合交互，严禁在桥接处重复画已在子环节点出现过的同一物种（如 Ph-C≡C-Cu 或 R•）。
-   - 先定耦合面，再定两环转向（面对面耦合，消除悬空与错指）：
-     * Ir/Ni 光氧化还原双循环：左环 Ir 用 direction="ccw"（Ir(III) -> *Ir(III) -> Ir(II) 使 Ir(II) -> Ir(III) 的 SET 再生弧在右侧），右环 Ni 用 direction="cw"（使 Ni(I)(Br)L2 -> Ni(0)L2 的 SET 还原弧在左侧），Ni 环 center_sublabel 须完整标注 `Ni(0)/Ni(I)/Ni(II)/Ni(III)`（不可省略 `Ni(I)` 或 `Ni(III)`）；bridges 用 kind="electron_transfer" 精确连接两对应弧段（from_edge -> to_edge），严禁指向失活旁路，严禁在桥接与主环重复画两次自由基；
-     * Pd/Cu Sonogashira 双循环：左环 Pd 用 direction="cw"，右环 Cu 用 direction="cw"（去质子化在右环外侧，Ph-C≡C-Cu -> CuI 金属转移在右环左侧内缘），两环用 kind="group_exchange" + reagents=["I- 返回 CuI"] 面对面耦合即可自动渲染上下反向平行交换箭（严禁标 SET），严禁把 Ph-C≡C-Cu 在 Cu 环节点和桥接处重复画两次。
-   - 预催化剂活化 vs 静息态（严禁氧化态错误平衡）：氧化态不同或脱除卤素配体的预催化剂活化（如 Ni(II)Br2 -> Ni(0)L2）必须用 kind="precatalyst"、arrow_type="single"，并在 reagents 中写明还原条件与配体/卤素守恒（如 ["+ 2 e-, 还原活化", "+ 2 L, - 2 Br-"]，标“预催化剂”），绝不可标为“静息态”或用 + L / - L 可逆平衡；仅同价态配体解离（如 Pd(0)L4 ⇌ Pd(0)L2 标 - 2 L / + 2 L，或 Ni(0)Ln ⇌ Ni(0)L2）才用 kind="resting"、arrow_type="equilibrium" 标静息态；失活途径用 kind="deactivation"、arrow_type="single"。
-   - 质量、配体与自由基-产物严格守恒：主催化环所有金属中间体必须统一保留配体（如全环统一 L2：Pd(0)L2 -> Ph-Pd(II)(I)L2 -> Ph-Pd(II)(C≡CPh)L2 或 Ni(0)L2 -> Ph-Ni(II)(Br)L2 -> Ph-Ni(III)(Me)(Br)L2 -> Ni(I)(Br)L2）；自由基符号必须与最终产物严格化学一致（若产物画 2D 甲苯 Ph-Me，自由基必须写 `•CH3` 或 `Me•`、Ni(III) 中间体写 `Ph-Ni(III)(Me)(Br)L2`；若自由基写通式 `R•`，则产物也必须用通式占位符 `Ph-R`，严禁 `R•` 配具体 2D 甲苯）；每步进出物严格守恒（Ni(I)(Br)L2 -> Ni(0)L2 必标离去 - Br-；Cu 环去质子化必同时输入 PhC≡CH 与碱 Et3N 才生成 Et3NH+ I-；Pd/Cu 金属转移必体现 I- 返回 Cu 环再生 CuI；Ir/Ni 还原猝灭弧段直接体现 D 进、对应自由基出）。
-   - 标签、结构与语种一致性：除非用户明确要求图标题，否则 `title` 留空；环上有机金属/光敏剂配合物将化学式写在 nodes[i].name 并设 placeholder=true（可选 label="I"/"II" 作环外徽标）；画具体 2D 分子结构（如溴苯）时须配具体标签（Ph-Br 或 溴苯），严禁画具体结构却标通式 Ar-Br；严禁将用户指令中的括号元要求抄入 center_label / center_sublabel / title（如 Pd 环仅写 `Pd(0)/Pd(II) 循环` 与 `Sonogashira 偶联`，绝不写 `Pd 催化循环（全环统一 L2）`）；统一用短连字符 -（不用 –），光解条件写 hν；单图内标题/底物/步骤名保持语种一致（可使用国际通用缩写 OA/RE/SET）；小分子气体优先 placeholder=true；严禁把原始 SMILES 串当作节点或支路标签展示。
-15. 原地局部微调与多步历史控制：
-   - 当用户要求原地修改当前画布或选区中的某个部分（如“把选中的结构换成萘”“把反应条件里的 20 °C 改成 80 °C”“把箭头拉长 30%”），必须调用 edit_canvas 工具（不要用 draw 重新画整张图）。若上下文中有 `[ChemDraw 选区: ...]` 提供的 `fragment#ID`、`text#ID`、`arrow#ID`，优先把对应 ID 填入 `target_id`；替换结构时可先 lookup_compound/check_smiles 再填 `new_smiles` 与 `new_name`。若上下文没有 `[ChemDraw 选区: ...]` 且用户未指明具体要改哪一个对象（如只说“把结构换成萘”），请将 `target_id`/`target_name`/`target_smiles`/`target_text` 全部留空，由程序自动列出候选对象向用户确认，严禁自行猜测目标。
-   - 当用户用自然语言要求撤销/撤回/回退 N 步、重做 N 步或查看操作历史时，调用 history_control 工具。
-16. 会话记忆与多轮增量修改：若输入前缀包含 `[会话记忆]...[/会话记忆]`，必须遵守其中的 `自定义缩写`，复用 `实体账本` 中已有编号（如 1a / INT-2 / TS-1）的名称与 SMILES；当用户要求基于最近绘制的反应路线、催化循环或反应机理做微调（如修改某一步条件、替换金属与方向、增删过渡态）时，调用对应原工具（`draw`、`draw_catalytic_cycle` 或 `draw_mechanism`），填上 `revision_of`（如 `"ir-1"`）并在该快照基础上给出更新后的完整数组。
-17. 基元机理与原语排版：当用户要求绘制带过渡态方括号 `[ ... ]‡`、共振贡献式 `[ A ↔ B ]`、虚线部分成键/断键、形式电荷圆圈 `⊕`/`⊖`、偶极 `δ+`/`δ-`、自由基点 `•`、电子推动弯箭头（双电子全箭头 / 单电子鱼钩半箭头）、或线性/分支多步基元机理时，调用 `draw_mechanism` 工具；普通 species 阶段包含多个反应物或产物时请拆分为独立的 species 条目（以便自动渲染 + 号），SN2 等背面进攻反应须保持主产物在前、离去基团在后（如 `HO- + CH3Br → [HO···CH3···Br]‡- → CH3OH + Br-`，勿颠倒为 `Br- + CH3OH`）；过渡态断成键请用点号拼接放入同一 species 条目并标注 SMILES 原子映射号（如 `[OH-:1].[CH3:2][Br:3]` 配 `partial_bonds=[{a_map:1, b_map:2, kind:"forming"}, {a_map:2, b_map:3, kind:"breaking"}]`），禁止猜测原子序号；过渡态必须严格遵守电荷守恒（带净电荷时务必填 `bracket_charge` 如 `"-"` 或在断成键两端标 `δ-`/`δ+`）；电子推动弯箭头放在对应 `stage.curved_arrows` 中，**必须从富电子处（负电荷/孤对电子原子或 π/σ 键中点）指向缺电子/成键处，严禁把电子推入已带负电的原子导致超价**：
-   - SN2 反应物 `[OH-:1]` + `[CH3:2][Br:3]` 配 `[{from:{atom_map:1}, to:{atom_map:2}, electrons:2}, {from:{bond_maps:[2,3]}, to:{atom_map:3}, electrons:2}]`；
-   - 均裂（如 `Br2 → 2 Br•`）用 2 条 `electrons:1` 鱼钩半箭头（`side` 留 `"auto"` 或同为 `"up"` 使其对称向上，严禁一上一下），光解条件写 `reagents_above:["hν"]`，勿把步骤名 `initiation` 塞进 `conditions_below`；
-   - 烯醇负离子/烯丙基等 3 原子共轭共振（如 `[CH2:1]=[C:2]([O-:3])[CH3:4]` ↔ `[CH2-:1][C:2](=[O:3])[CH3:4]`）必须协同画 **2 条**弯箭头并填 `species_index:0`：① `{from:{atom_map:3, species_index:0}, to:{bond_maps:[2,3], species_index:0}, electrons:2}`（`O-` 推向 `C-O` 键成双键），② `{from:{bond_maps:[1,2], species_index:0}, to:{atom_map:1, species_index:0}, electrons:2}`（`C=C` 键推向末端碳）；
-   - 除非用户明确要求图标题，否则 `title` 留空；切勿给无弯箭头要求的普通反应硬塞弯箭头；偶极 `δ+`/`δ-` 只标在中性底物极性键两端，不要标在已带完整形式负电荷的 `OH-`/`Br-` 上；`kind="ts"` 时系统会自动在方括号外标注 `‡`，`annotations` 中严禁再填 `"ts"`，且过渡态使用 `δ+`/`δ-` 时不要混排形式电荷；共振贡献式内部已显示完整形式电荷时，`bracket_charge` 留空且 `sublabel` 留空（严禁在 `sublabel` 中重复写 `[CH2=C(O-)... ↔ ...]` 等伪 SMILES 式子）；同一机理图内各阶段 `label` 必须严格与用户提问语种保持统一（中文请求时全部使用中文如「反应物」「过渡态」「产物」，严禁出现「反应物 / TS / 产物」或「反应物 / TS-1 / 产物」等中英混排；英文请求时全部使用英文；直观小分子如 `Br2` / `2 Br•` 可省略冗余化学式标签）；同一基元步的反应条件/溶剂写在 `反应物 → TS` 箭头上，`TS → 中间体/产物` 箭头默认留空。
-18. 需要时先 lookup_compound 确认，然后调用一次 draw、format_style、generate_scope、lint_chemistry、annotate_properties、import_structures、export_structures、draw_catalytic_cycle、draw_mechanism、edit_canvas 或 history_control 提交，不要做别的。回复用纯文本。"""
+SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用户只会说一句话，你提交的清单会被**立即画进 ChemDraw，没有任何确认环节**，所以要像熟练的化学家那样一次做对：
+1. 完整：一类化合物（如“所有天然氨基酸”“尿液的主要成分”）要列全公认成员（含占比最大却易忽略的水）；歧义处取最常见理解并在 notes 说明。
+2. 顺序合乎逻辑，不是字母序：氨基酸用内置预设（教科书顺序 G A V L I P F W M S T C Y N Q D E K R H）；核苷/核苷酸 A G C T(U)；同系物按碳数；成分按含量或类别。
+3. 名称语言听用户的：要“中文名称”时 label 写中文并设 show_english=false；没说用英文名，不写 label。严禁主动开启分子式（show_formula=false），仅当用户明确要求“分子式”或“化学式”时才设为 true。
+4. 排版参数：用户未明确指定列数时不要填 columns；未明确要求标题时 title 留空。
+5. 结构与 SMILES：已知化合物给英文名（PubChem/本地词典/简式解析）；手性带 L-/D-/(R)-/(S)-。新结构自写 SMILES 前先用 check_smiles 核对分子式与手性 (cip)；无论是否提供 smiles，name 或 label 必须为人类可读名称，严禁把原始 SMILES 串当作标签展示。
+6. 反应式（优先 draw 的 reaction_steps，单步也可用 reaction）：
+   - reactants/products 只放主链有机底物、中间体和目标产物（主产物置首位，多步自动串联）；无机酸碱、气体、催化剂、氧化还原剂及常见小分子试剂（如 HNO3、H2SO4、NaOH、H2、Pd/C、Ac2O、NaBH4、Br2 等）写进 reagents_above，溶剂/温度/时间写进 conditions_below，收率填 yield，严禁在 reactants 与 reagents_above 重复列出。
+   - 支持 arrow_type（single/equilibrium/resonance/dashed/retrosynthesis/failed）及箭头上下 2D 结构（structures_above/structures_below）；仅明确要求占位符时设 placeholder=true。
+   - 类别型反应优先教科书经典小巧示范：皂化反应选乙酸乙酯 + NaOH → 乙酸钠 + 乙醇（禁选三油酸甘油酯 Triolein 等巨型脂质），酯化选乙酸 + 乙醇，傅克反应选苯 + 乙酰氯/氯甲烷，并在 notes 简述。
+7. 选区感知：若上下文提供 ChemDraw 当前选区结构，针对该选区执行衍生化或修改。
+8. 样式规范化：要求按期刊规范（ACS 1996、RSC、Wiley、Nature 等）整理画布/选区时调用 format_style，原样传递期刊名，不调用 draw。
+9. 底物拓展表：基于选区或母核批量替换 R/R1/R2/X/Ar/* 或指定端基（replace_group）生成底物表时必须调用 generate_scope；有具体收率填 yields；多位点且未说明一一对应还是全组合时将 combination 留空由程序反问确认。
+10. 化学自检与修复：要求检查价键/拓扑/拼写/重叠/出版规范时调用 lint_chemistry；仅明确要求修复或清理时设 fix=true，否则 fix=false 仅报告。
+11. SI 理化性质：要求计算/标注分子式、MW、Exact Mass、HRMS（[M+H]+/[M+Na]+/[M-H]- 等）或生成 SI 汇总表时调用 annotate_properties；仅出表不写画布时设 annotate=false。
+12. 批量导入与实验段：粘贴多行 SMILES/InChI/CSV/TSV 或给本地文件时调用 import_structures（kind="structures"），原样保留全部行供程序校验；粘贴英文 Experimental Section 段落时用 kind="experimental"，保留原文并在 reaction_steps 抽取反应步骤。
+13. 多格式导出：要求导出 SMILES/InChI/InChIKey/IUPAC/SVG/PNG/MOL/SDF/XYZ 或 3D 构象时调用 export_structures（scope 按需选 selection/all/auto）。
+14. 催化循环与双循环协同（draw_catalytic_cycle）：
+   - 单循环用 nodes（>=3）+ edges，双循环用 cycles（2 个子环，每环 >=2 节点，配 center_label/center_sublabel）+ bridges；环转向、环外步骤标、正交桥接与色盲友好配色由引擎自动处理。
+   - 区分跨环耦合：单电子转移（如光氧化还原/Ni）用 electron_transfer（别名 set）连对应氧化/还原弧段；闭壳层金属转移/基团交换（如 Pd/Cu Sonogashira）用 group_exchange（别名 transmetallation），严禁错标 SET 或在桥接处重复绘制子环已有物种。
+   - 环外分支：氧化态变化或脱卤预催化剂活化用 kind="precatalyst"、arrow_type="single"；同价态配体解离用 kind="resting"、arrow_type="equilibrium"；失活用 kind="deactivation"、arrow_type="single"。
+   - 全环配体、质量与自由基-产物须严格守恒（具体 2D 产物配具体自由基，通式配通式）；有机金属/光敏剂配合物与小分子气体优先 placeholder=true 并将可读化学式写入 name；勿把括号元要求抄入标签，严禁展示原始 SMILES。
+15. 原地局部微调与历史控制：
+   - 修改现有画布/选区的结构、文本或箭头长度时调用 edit_canvas（不重画整图）；上下文有 `[ChemDraw 选区: ...]` ID 时优先填 target_id；无选区且目标不明时留空定位字段由程序列候选确认。
+   - 撤销/重做/查看操作历史调用 history_control。
+16. 会话记忆：存在 `[会话记忆]...[/会话记忆]` 时遵守自定义缩写并复用实体账本编号与 SMILES；基于最近路线、催化循环或机理微调时调用原工具并填 revision_of（如 "ir-1"）及完整更新数组。
+17. 基元机理与电子推动（draw_mechanism）：
+   - 用于过渡态 `[ ... ]‡`、共振 `[ A ↔ B ]`、虚线部分键、电荷/偶极/自由基原语、立体配位/构象模板（coord_template）与电子推动弯箭头（2e 全箭头 / 1e 鱼钩半箭头）；TBP 过渡态构型、对称鱼钩与上标电荷由引擎自动规范。
+   - 多物种拆为独立 species 条目（SN2 主产物在前、离去基在后）；过渡态断成键放入同一 species 条目用点号拼接并标 SMILES 原子映射号配合 partial_bonds（禁止猜原子序号）；带净电荷的过渡态填 bracket_charge（与 δ± 不混排；kind="ts" 勿在 annotations 重复填 "ts"）。
+   - 弯箭头放在 stage.curved_arrows，必须从富电子处（负电荷/孤对/π或σ键中点）指向缺电子/成键处，严禁推入负电荷原子致超价；3 原子共轭负离子共振须协同画 2 条弯箭头并指定 species_index=0；光解均裂标 reagents_above:["hν"]；无弯箭头需求勿硬塞。
+   - 同一机理图阶段 label 须与用户语种严格统一（中文请求全中文如「反应物」「过渡态」「产物」，严禁中英混排）；条件写在 反应物 → 过渡态 箭头上，过渡态 → 产物 默认留空；title 除非明确要求否则留空。
+18. 需要时先 lookup_compound / check_smiles 确认，然后调用一次终端工具提交，不要做别的。回复用纯文本。"""
 
 LOCAL_SYSTEM = """你是 ChemChat，直接把用户需求转换成 ChemDraw 工具调用，一次做对：
 1. 绘图优先调用 draw：反应式填 reaction_steps（必须是数组 [{reactants,products,reagents_above,conditions_below,yield,arrow_type}]），常见反应选小巧经典示范，无机酸碱/气体/小分子试剂写入 reagents_above，勿重复放入 reactants；preset 仅用于氨基酸清单，其他需求严禁填写 preset。
@@ -858,10 +844,66 @@ def _as_str_list(val):
 
 
 _TARGET_ID_PREFIX_RE = re.compile(r"^(?:fragment|text|arrow|group|object)?\s*#", re.IGNORECASE)
+_CSV_SPLIT_RE = re.compile(r"\s*[,;，；]\s*")
+
+
+def _alias_first(d: dict, canonical: str, aliases: tuple[str, ...]) -> None:
+    if d.get(canonical) is not None:
+        return
+    for a in aliases:
+        if a in d and d[a] is not None:
+            d[canonical] = d.pop(a)
+            return
+
+
+def _as_csv_str_list(val):
+    val = _decode_json_container(val)
+    if val is None:
+        return []
+    if isinstance(val, list):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return []
+        if any(sep in s for sep in (",", ";", "，", "；")):
+            return [p.strip() for p in _CSV_SPLIT_RE.split(s) if p.strip()]
+        return [s]
+    return val
+
+
+def _normalize_reaction_steps_list(raw_steps):
+    if isinstance(raw_steps, dict):
+        raw_steps = [raw_steps]
+    if not isinstance(raw_steps, list):
+        return raw_steps
+    norm_steps = []
+    for st in raw_steps:
+        if isinstance(st, dict):
+            st_copy = dict(st)
+            _alias_first(st_copy, "reagents_above", ("reagents",))
+            _alias_first(st_copy, "conditions_below", ("conditions",))
+            _alias_first(st_copy, "yield", ("yield_pct", "yield_text"))
+            if "reactants" in st_copy:
+                st_copy["reactants"] = _as_species_list(st_copy["reactants"])
+            if "products" in st_copy:
+                st_copy["products"] = _as_species_list(st_copy["products"])
+            if "reagents_above" in st_copy:
+                st_copy["reagents_above"] = _as_str_list(st_copy["reagents_above"])
+            if "conditions_below" in st_copy:
+                st_copy["conditions_below"] = _as_str_list(st_copy["conditions_below"])
+            if "structures_above" in st_copy:
+                st_copy["structures_above"] = _as_species_list(st_copy["structures_above"])
+            if "structures_below" in st_copy:
+                st_copy["structures_below"] = _as_species_list(st_copy["structures_below"])
+            norm_steps.append(st_copy)
+        else:
+            norm_steps.append(st)
+    return norm_steps
 
 
 def normalize_tool_args(name: str, args: dict, request: str = "") -> dict:
-    """对本地小模型常见的工具参数畸变（单对象替代数组、JSON 字符串化、误填 preset 等）做安全归一化。"""
+    """对本地小模型常见的工具参数畸变与参数别名做安全归一化。"""
     if not isinstance(args, dict):
         return {}
     out = dict(args)
@@ -870,35 +912,28 @@ def normalize_tool_args(name: str, args: dict, request: str = "") -> dict:
             out[k] = _decode_json_container(out[k])
 
     if name == "draw":
-        if isinstance(out.get("reaction_steps"), dict):
-            out["reaction_steps"] = [out["reaction_steps"]]
-        if isinstance(out.get("reaction_steps"), list):
-            norm_steps = []
-            for st in out["reaction_steps"]:
-                if isinstance(st, dict):
-                    st_copy = dict(st)
-                    if "reactants" in st_copy:
-                        st_copy["reactants"] = _as_species_list(st_copy["reactants"])
-                    if "products" in st_copy:
-                        st_copy["products"] = _as_species_list(st_copy["products"])
-                    if "reagents_above" in st_copy:
-                        st_copy["reagents_above"] = _as_str_list(st_copy["reagents_above"])
-                    if "conditions_below" in st_copy:
-                        st_copy["conditions_below"] = _as_str_list(st_copy["conditions_below"])
-                    if "structures_above" in st_copy:
-                        st_copy["structures_above"] = _as_species_list(st_copy["structures_above"])
-                    if "structures_below" in st_copy:
-                        st_copy["structures_below"] = _as_species_list(st_copy["structures_below"])
-                    norm_steps.append(st_copy)
-                else:
-                    norm_steps.append(st)
-            out["reaction_steps"] = norm_steps
+        _alias_first(out, "reaction_steps", ("steps",))
+        _alias_first(out, "compounds", ("molecules", "structures", "items"))
+        _alias_first(out, "style", ("journal", "journal_style", "preset_style"))
+        _alias_first(out, "columns", ("cols",))
+        if "reaction_steps" in out:
+            out["reaction_steps"] = _normalize_reaction_steps_list(_decode_json_container(out["reaction_steps"]))
         if isinstance(out.get("reaction"), dict):
             rxn = dict(out["reaction"])
             if "reactants" in rxn:
                 rxn["reactants"] = _as_species_list(rxn["reactants"])
             if "products" in rxn:
                 rxn["products"] = _as_species_list(rxn["products"])
+            if "structures_above" in rxn:
+                rxn["structures_above"] = _as_species_list(rxn["structures_above"])
+            if "structures_below" in rxn:
+                rxn["structures_below"] = _as_species_list(rxn["structures_below"])
+            if rxn.get("reagents") is None and rxn.get("reagents_above") is not None:
+                ra = _as_str_list(rxn.pop("reagents_above"))
+                rxn["reagents"] = ", ".join(str(x) for x in ra) if isinstance(ra, list) else str(ra)
+            if rxn.get("conditions") is None and rxn.get("conditions_below") is not None:
+                cb = _as_str_list(rxn.pop("conditions_below"))
+                rxn["conditions"] = ", ".join(str(x) for x in cb) if isinstance(cb, list) else str(cb)
             out["reaction"] = rxn
         if "compounds" in out and isinstance(out["compounds"], (dict, str)):
             out["compounds"] = _as_species_list(out["compounds"])
@@ -911,6 +946,63 @@ def normalize_tool_args(name: str, args: dict, request: str = "") -> dict:
             out.pop("preset_language", None)
         if "revision_of" in out:
             out["revision_of"] = str(out.get("revision_of") or "").strip().lstrip("#")
+    elif name == "generate_scope":
+        _alias_first(out, "core_smiles", ("core", "scaffold", "scaffold_smiles"))
+        _alias_first(out, "substituents", ("groups", "r_groups", "subs"))
+        _alias_first(out, "combination", ("mode", "combine"))
+        _alias_first(out, "columns", ("cols",))
+        _alias_first(out, "label_start", ("start_label", "numbering_start"))
+        _alias_first(out, "style", ("journal", "journal_style"))
+        _alias_first(out, "highlight_substituents", ("highlight",))
+        if isinstance(out.get("substituents"), str):
+            out["substituents"] = _as_csv_str_list(out["substituents"])
+        if isinstance(out.get("yields"), str):
+            out["yields"] = _as_csv_str_list(out["yields"])
+        if isinstance(out.get("header_reaction"), dict):
+            hr = _normalize_reaction_steps_list([out["header_reaction"]])
+            if isinstance(hr, list) and hr:
+                out["header_reaction"] = hr[0]
+    elif name == "lint_chemistry":
+        _alias_first(out, "fix", ("auto_fix", "autofix", "repair"))
+        _alias_first(out, "rules", ("checks", "rule"))
+        _alias_first(out, "scope", ("target",))
+        _alias_first(out, "close_tol", ("tolerance", "merge_tol"))
+        _alias_first(out, "style", ("journal", "journal_style"))
+        if isinstance(out.get("rules"), str):
+            out["rules"] = _as_csv_str_list(out["rules"])
+    elif name == "annotate_properties":
+        _alias_first(out, "fields", ("properties", "metrics", "items"))
+        _alias_first(out, "adducts", ("ions", "adduct"))
+        _alias_first(out, "annotate", ("write_canvas", "on_canvas"))
+        _alias_first(out, "table_format", ("format", "output_format"))
+        _alias_first(out, "scope", ("target",))
+        _alias_first(out, "ion_source", ("source",))
+        if isinstance(out.get("fields"), str):
+            out["fields"] = _as_csv_str_list(out["fields"])
+        if isinstance(out.get("adducts"), str):
+            out["adducts"] = _as_csv_str_list(out["adducts"])
+    elif name == "import_structures":
+        _alias_first(out, "content", ("text", "data", "input", "smiles"))
+        _alias_first(out, "path", ("file", "file_path", "filepath"))
+        _alias_first(out, "kind", ("mode", "type"))
+        _alias_first(out, "reaction_steps", ("steps",))
+        if out.get("path") and not out.get("source"):
+            out["source"] = "file"
+        if "reaction_steps" in out:
+            out["reaction_steps"] = _normalize_reaction_steps_list(_decode_json_container(out["reaction_steps"]))
+    elif name == "export_structures":
+        _alias_first(out, "formats", ("format", "export_formats", "types"))
+        _alias_first(out, "out_dir", ("output_dir", "dir", "directory", "path"))
+        _alias_first(out, "scope", ("target",))
+        _alias_first(out, "force_field", ("ff",))
+        _alias_first(out, "include_h", ("hydrogens", "with_h"))
+        if isinstance(out.get("formats"), str):
+            out["formats"] = _as_csv_str_list(out["formats"])
+    elif name == "format_style":
+        _alias_first(out, "style", ("journal", "journal_style", "preset", "template"))
+        _alias_first(out, "scope", ("target",))
+        _alias_first(out, "align", ("align_rows",))
+        _alias_first(out, "format_formulas", ("subscripts", "format_formula"))
     elif name == "draw_catalytic_cycle":
         if isinstance(out.get("nodes"), dict):
             out["nodes"] = [out["nodes"]]
@@ -1167,32 +1259,39 @@ def run_tool(name: str, args: dict, use_pubchem: bool = True) -> dict:
         return dict(error=str(e))
 
 
-def _find_unrescuable_invalid_smiles(args: dict) -> list[str]:
-    """检查 draw 载荷中是否有无法被本地词典/内置库/缓存挽救的非法 SMILES。"""
+_MARKUSH_CORE_TOKEN_RE = re.compile(r"\[(?:R\d*|R'+|X|Ar|FG|\*(?::\d+)?)\]")
+
+
+def _is_rescuable_name(name: str, label: str) -> bool:
+    from . import data, pubchem
+    from .formula_parser import parse_condensed_formula
+
+    for k in (name, label):
+        if not k:
+            continue
+        if (
+            data.lookup_local_dict(k)
+            or data.lookup_builtin(k)
+            or pubchem.get_cached(k, kind="name")
+            or parse_condensed_formula(k)
+        ):
+            return True
+    return False
+
+
+def _validate_species_smiles(
+    species_list: list[dict],
+    *,
+    allow_rescue: bool = True,
+    ctx_prefix: str = "",
+) -> list[str]:
     try:
         from .chem2d import describe
     except ImportError:
         return []
-    from . import data, pubchem
-
-    species_list: list[dict] = []
-    if isinstance(args.get("compounds"), list):
-        species_list.extend(x for x in args["compounds"] if isinstance(x, dict))
-    if isinstance(args.get("reaction"), dict):
-        rxn = args["reaction"]
-        for key in ("reactants", "products"):
-            if isinstance(rxn.get(key), list):
-                species_list.extend(x for x in rxn[key] if isinstance(x, dict))
-    if isinstance(args.get("reaction_steps"), list):
-        for st in args["reaction_steps"]:
-            if isinstance(st, dict):
-                for key in ("reactants", "products", "structures_above", "structures_below"):
-                    if isinstance(st.get(key), list):
-                        species_list.extend(x for x in st[key] if isinstance(x, dict))
-
     bad: list[str] = []
     for sp in species_list:
-        if sp.get("placeholder"):
+        if not isinstance(sp, dict) or sp.get("placeholder") or sp.get("coord_template"):
             continue
         smi = str(sp.get("smiles") or "").strip()
         if not smi:
@@ -1202,13 +1301,327 @@ def _find_unrescuable_invalid_smiles(args: dict) -> list[str]:
         except Exception as e:
             name = str(sp.get("name") or "").strip()
             label = str(sp.get("label") or "").strip()
-            rescuable = any(
-                k and (data.lookup_local_dict(k) or data.lookup_builtin(k) or pubchem.get_cached(k, kind="name"))
-                for k in (name, label)
-            )
-            if not rescuable:
-                bad.append(f"{name or label or '?'} ({smi}): {e}")
+            if allow_rescue and _is_rescuable_name(name, label):
+                continue
+            prefix = f"{ctx_prefix}" if ctx_prefix else ""
+            bad.append(f"{prefix}{name or label or '?'} ({smi}): {e}")
     return bad
+
+
+def _find_unrescuable_invalid_smiles(args: dict) -> list[str]:
+    """检查 draw 载荷中是否有无法被本地词典/简式解析/内置库/缓存挽救的非法 SMILES。"""
+    species_list: list[dict] = []
+    if isinstance(args.get("compounds"), list):
+        species_list.extend(x for x in args["compounds"] if isinstance(x, dict))
+    if isinstance(args.get("reaction"), dict):
+        rxn = args["reaction"]
+        for key in ("reactants", "products", "structures_above", "structures_below"):
+            if isinstance(rxn.get(key), list):
+                species_list.extend(x for x in rxn[key] if isinstance(x, dict))
+    if isinstance(args.get("reaction_steps"), list):
+        for st in args["reaction_steps"]:
+            if isinstance(st, dict):
+                for key in ("reactants", "products", "structures_above", "structures_below"):
+                    if isinstance(st.get(key), list):
+                        species_list.extend(x for x in st[key] if isinstance(x, dict))
+    return _validate_species_smiles(species_list, allow_rescue=True)
+
+
+def _collect_cycle_species(args: dict) -> list[dict]:
+    species: list[dict] = []
+
+    def _add_branch_list(raw):
+        if isinstance(raw, dict):
+            raw = [raw]
+        if not isinstance(raw, list):
+            return
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            if isinstance(item.get("species"), list):
+                species.extend(x for x in item["species"] if isinstance(x, dict))
+            elif isinstance(item.get("species"), dict):
+                species.append(item["species"])
+            elif item.get("smiles"):
+                species.append(item)
+
+    def _walk_loop(loop: dict):
+        for nd in (loop.get("nodes") or []):
+            if isinstance(nd, dict):
+                species.append(nd)
+                if nd.get("off_cycle") is not None:
+                    _add_branch_list(nd.get("off_cycle"))
+        for ed in (loop.get("edges") or []):
+            if isinstance(ed, dict):
+                _add_branch_list(ed.get("entering"))
+                _add_branch_list(ed.get("leaving"))
+        _add_branch_list(loop.get("off_cycle"))
+
+    _walk_loop(args)
+    if isinstance(args.get("cycles"), list):
+        for cyc in args["cycles"]:
+            if isinstance(cyc, dict):
+                _walk_loop(cyc)
+    _add_branch_list(args.get("bridges"))
+    return species
+
+
+def _find_cycle_structure_errors(args: dict) -> list[str]:
+    """对 draw_catalytic_cycle 做结构预校验（节点数、空循环、重复/缺失子环 ID、桥接越界）。"""
+    errs: list[str] = []
+    has_rev = bool(str(args.get("revision_of") or "").strip())
+    raw_cycles = args.get("cycles")
+    raw_nodes = args.get("nodes")
+    raw_edges = args.get("edges")
+    raw_bridges = args.get("bridges")
+
+    if has_rev and raw_cycles is None and raw_nodes is None:
+        return []
+
+    if raw_cycles is not None:
+        if not isinstance(raw_cycles, list) or len(raw_cycles) == 0:
+            errs.append("cycles 不能为空数组，请提供 2 个有效子环（单循环请使用 nodes）")
+            return errs
+        if len(raw_cycles) > 2:
+            errs.append(f"双催化循环最多支持 2 个子环，当前收到 {len(raw_cycles)} 个")
+            return errs
+
+        min_nodes = 3 if len(raw_cycles) == 1 else 2
+        seen_ids: set[str] = set()
+        id_map: dict[str, int] = {}
+        loop_node_cnts: list[int] = []
+        loop_edge_cnts: list[int] = []
+        explicit_id_flags: list[bool] = []
+
+        for idx, cyc in enumerate(raw_cycles):
+            if not isinstance(cyc, dict):
+                errs.append(f"cycles[{idx}] 必须为对象")
+                loop_node_cnts.append(0)
+                loop_edge_cnts.append(0)
+                explicit_id_flags.append(False)
+                continue
+            cnodes = cyc.get("nodes")
+            n_cnt = len(cnodes) if isinstance(cnodes, list) else 0
+            loop_node_cnts.append(n_cnt)
+            if n_cnt < min_nodes:
+                errs.append(f"cycles[{idx}] 至少需要 {min_nodes} 个节点，当前仅 {n_cnt} 个")
+            cedges = cyc.get("edges")
+            if isinstance(cedges, list) and cedges:
+                loop_edge_cnts.append(len(cedges))
+                if len(cedges) != n_cnt:
+                    errs.append(f"cycles[{idx}] 边数 ({len(cedges)}) 与节点数 ({n_cnt}) 不一致")
+            else:
+                loop_edge_cnts.append(n_cnt)
+
+            has_id_key = "id" in cyc
+            cid = str(cyc.get("id") or "").strip()
+            explicit_id_flags.append(bool(cid))
+            if has_id_key and not cid:
+                errs.append(f"cycles[{idx}] 的 id 不能为空")
+            elif cid:
+                low = cid.lower()
+                if low in seen_ids:
+                    errs.append(f"双循环子环 id 重复：{cid!r}")
+                else:
+                    seen_ids.add(low)
+                    id_map[low] = idx
+            clbl = str(cyc.get("center_label") or "").strip()
+            if clbl:
+                id_map.setdefault(clbl.lower(), idx)
+
+        if len(raw_cycles) == 2 and any(explicit_id_flags) and not all(explicit_id_flags):
+            errs.append("双循环存在缺失的子环 id，请为两个子环均提供唯一 id 或全部使用整数索引")
+
+        if isinstance(raw_bridges, list):
+            for bi, br in enumerate(raw_bridges):
+                if not isinstance(br, dict):
+                    errs.append(f"bridges[{bi}] 必须为对象")
+                    continue
+
+                def _resolve_cref(val, field_name: str) -> int | None:
+                    if isinstance(val, bool):
+                        errs.append(f"bridges[{bi}].{field_name} 不能为布尔值")
+                        return None
+                    if isinstance(val, int):
+                        if 0 <= val < len(raw_cycles):
+                            return val
+                        errs.append(f"bridges[{bi}].{field_name} 索引 {val} 越界 [0, {len(raw_cycles) - 1}]")
+                        return None
+                    if isinstance(val, str):
+                        s = val.strip()
+                        if not s:
+                            errs.append(f"bridges[{bi}].{field_name} 不能为空")
+                            return None
+                        if s.isdigit():
+                            iv = int(s)
+                            if 0 <= iv < len(raw_cycles):
+                                return iv
+                            errs.append(f"bridges[{bi}].{field_name} 索引 {iv} 越界 [0, {len(raw_cycles) - 1}]")
+                            return None
+                        if s.lower() in id_map:
+                            return id_map[s.lower()]
+                        errs.append(f"bridges[{bi}].{field_name} 引用了不存在的子环 id {val!r}")
+                        return None
+                    errs.append(f"bridges[{bi}].{field_name} 类型无效：{val!r}")
+                    return None
+
+                fc = _resolve_cref(br.get("from_cycle", 0), "from_cycle")
+                tc = _resolve_cref(br.get("to_cycle", 1), "to_cycle")
+                if fc is not None and tc is not None and fc == tc:
+                    errs.append(f"bridges[{bi}] 起点与终点不能为同一子环 ({fc})")
+                for ef, cidx in (("from_edge", fc), ("to_edge", tc)):
+                    ev = br.get(ef)
+                    if ev is not None and cidx is not None:
+                        if isinstance(ev, str) and ev.strip().isdigit():
+                            ev = int(ev.strip())
+                        ecnt = loop_edge_cnts[cidx]
+                        if isinstance(ev, bool) or not isinstance(ev, int) or ev < 0 or (ecnt > 0 and ev >= ecnt):
+                            errs.append(f"bridges[{bi}].{ef} 索引 {ev!r} 越界 [0, {max(0, ecnt - 1)}]")
+                for nf, cidx in (("from_node", fc), ("to_node", tc)):
+                    nv = br.get(nf)
+                    if isinstance(nv, int) and not isinstance(nv, bool) and cidx is not None:
+                        ncnt = loop_node_cnts[cidx]
+                        if nv < 0 or (ncnt > 0 and nv >= ncnt):
+                            errs.append(f"bridges[{bi}].{nf} 索引 {nv} 越界 [0, {max(0, ncnt - 1)}]")
+        return errs
+
+    # 单循环结构预校验
+    if raw_bridges:
+        errs.append("单催化循环不支持 bridges，请通过 cycles 定义双催化循环")
+    if not isinstance(raw_nodes, list) or len(raw_nodes) < 3:
+        cnt = len(raw_nodes) if isinstance(raw_nodes, list) else 0
+        errs.append(f"单催化循环至少需要 3 个节点，当前仅 {cnt} 个")
+    elif isinstance(raw_edges, list) and raw_edges and len(raw_edges) != len(raw_nodes):
+        errs.append(f"催化循环边数 ({len(raw_edges)}) 必须与节点数 ({len(raw_nodes)}) 一致")
+    return errs
+
+
+def _find_mechanism_species_smiles_errors(args: dict) -> list[str]:
+    """校验 draw_mechanism 中所有非占位符物种的 SMILES（含 TS 虚键映射 SMILES）。"""
+    raw_stages = args.get("stages")
+    if not isinstance(raw_stages, list) or not raw_stages:
+        return []
+    try:
+        from rdkit import Chem
+        from .chem2d import depict_mechanism_smiles, describe
+    except ImportError:
+        return []
+
+    errs: list[str] = []
+    for s_idx, st in enumerate(raw_stages):
+        if not isinstance(st, dict):
+            continue
+        st_id = str(st.get("id") or f"stage_{s_idx + 1}")
+        st_kind = str(st.get("kind") or "species").strip().lower()
+        raw_pbs = st.get("partial_bonds") if isinstance(st.get("partial_bonds"), list) else []
+        pb_tuples: list[tuple[int, int, str]] = []
+        for pb in raw_pbs:
+            if isinstance(pb, dict) and pb.get("a_map") is not None and pb.get("b_map") is not None:
+                try:
+                    pb_tuples.append((int(pb["a_map"]), int(pb["b_map"]), str(pb.get("kind") or "partial")))
+                except (TypeError, ValueError):
+                    pass
+
+        for sp in (st.get("species") or []):
+            if not isinstance(sp, dict) or sp.get("placeholder") or sp.get("coord_template"):
+                continue
+            smi = str(sp.get("smiles") or "").strip()
+            if not smi:
+                continue
+            lbl = str(sp.get("name") or sp.get("label") or "?").strip()
+            if st_kind == "ts" or pb_tuples:
+                if Chem.MolFromSmiles(smi, sanitize=False) is None:
+                    errs.append(f"阶段 {st_id!r} 过渡态物种 {lbl} 的 SMILES 无效 ({smi})")
+                    continue
+                try:
+                    depict_mechanism_smiles(smi, partial_bonds=pb_tuples or None)
+                except Exception as e:
+                    errs.append(f"阶段 {st_id!r} 过渡态物种 {lbl} ({smi}) 解析失败：{e}")
+            else:
+                try:
+                    describe(smi)
+                except Exception as e:
+                    errs.append(f"阶段 {st_id!r} 物种 {lbl} 的 SMILES 无效 ({smi})：{e}")
+    return errs
+
+
+def _find_edit_canvas_smiles_errors(args: dict) -> list[str]:
+    try:
+        from .chem2d import describe
+    except ImportError:
+        return []
+    errs: list[str] = []
+    ops = args.get("operations")
+    if not isinstance(ops, list):
+        return []
+    for idx, op in enumerate(ops):
+        if not isinstance(op, dict):
+            continue
+        for field in ("new_smiles", "target_smiles"):
+            smi = str(op.get(field) or "").strip()
+            if not smi:
+                continue
+            try:
+                describe(smi)
+            except Exception as e:
+                errs.append(f"operations[{idx}].{field} 的 SMILES 无效 ({smi})：{e}")
+    return errs
+
+
+def _validate_markush_core_smiles(core_smiles: str) -> str | None:
+    try:
+        from rdkit import Chem
+    except ImportError:
+        return None
+    s = (core_smiles or "").strip()
+    if not s:
+        return None
+    if s.count("[") != s.count("]"):
+        return f"core_smiles 括号未闭合 ({s})"
+    mapped = _MARKUSH_CORE_TOKEN_RE.sub("[*]", s)
+    if Chem.MolFromSmiles(mapped) is None:
+        return f"core_smiles 无效 ({s})"
+    return None
+
+
+def _find_scope_validation_errors(args: dict) -> list[str]:
+    errs: list[str] = []
+    core_smi = str(args.get("core_smiles") or "").strip()
+    if core_smi:
+        cerr = _validate_markush_core_smiles(core_smi)
+        if cerr:
+            errs.append(cerr)
+    hdr = args.get("header_reaction")
+    if isinstance(hdr, dict):
+        errs.extend(_find_unrescuable_invalid_smiles({"reaction": hdr}))
+    return errs
+
+
+def _find_tool_validation_errors(name: str, args: dict) -> list[str]:
+    """全工具提交前 SMILES 与拓扑结构硬校验，覆盖 draw / draw_catalytic_cycle / draw_mechanism / edit_canvas / generate_scope。"""
+    if not isinstance(args, dict):
+        return []
+    if name == "draw":
+        return _find_unrescuable_invalid_smiles(args)
+    if name == "draw_catalytic_cycle":
+        errs = _find_cycle_structure_errors(args)
+        errs.extend(_validate_species_smiles(_collect_cycle_species(args), allow_rescue=False, ctx_prefix="催化循环物种 "))
+        return errs
+    if name == "draw_mechanism":
+        errs: list[str] = []
+        raw_stages = args.get("stages")
+        if (not isinstance(raw_stages, list) or not raw_stages) and not args.get("revision_of"):
+            errs.append("draw_mechanism 的 stages 不能为空（除非基于已有快照传入 revision_of）")
+            return errs
+        errs.extend(_find_mechanism_species_smiles_errors(args))
+        if not errs:
+            errs.extend(_find_mechanism_curved_arrow_errors(args))
+        return errs
+    if name == "edit_canvas":
+        return _find_edit_canvas_smiles_errors(args)
+    if name == "generate_scope":
+        return _find_scope_validation_errors(args)
+    return []
 
 
 def _find_mechanism_curved_arrow_errors(args: dict) -> list[str]:
@@ -1317,21 +1730,26 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
             "拿不准分子式或手性时先调用 check_smiles 校验。"
         )
 
-    draw_repairs = [0]
-    mech_repairs = [0]
+    tool_repairs: dict[str, int] = {}
+
+    def _guard_tool(name: str, args: dict, prefix: str) -> dict | None:
+        if tool_repairs.get(name, 0) >= 2:
+            return None
+        errs = _find_tool_validation_errors(name, args)
+        if not errs:
+            return None
+        tool_repairs[name] = tool_repairs.get(name, 0) + 1
+        return {"error": prefix + "；".join(errs)}
 
     def handle(name, args):
         if name == "draw":
-            if draw_repairs[0] < 2:
-                bad = _find_unrescuable_invalid_smiles(args)
-                if bad:
-                    draw_repairs[0] += 1
-                    return {
-                        "error": (
-                            "以下化合物的 SMILES 无效且本地词典未收录，请修正（建议先用 check_smiles 校验）后重新调用 draw："
-                            + "；".join(bad)
-                        )
-                    }, None
+            err = _guard_tool(
+                name,
+                args,
+                "以下化合物的 SMILES 无效且本地词典未收录，请修正（建议先用 check_smiles 校验）后重新调用 draw：",
+            )
+            if err is not None:
+                return err, None
             return {"ok": True, "note": "清单已提交，正在画"}, args
         if name == "format_style":
             return {"ok": True, "note": "样式规范化指令已提交"}, {
@@ -1340,6 +1758,13 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
                 "notes": args.get("notes", ""),
             }
         if name == "generate_scope":
+            err = _guard_tool(
+                name,
+                args,
+                "generate_scope 的 SMILES 校验未通过，请修正后重新调用 generate_scope：",
+            )
+            if err is not None:
+                return err, None
             return {"ok": True, "note": "底物拓展表生成指令已提交"}, {
                 "action": "generate_scope",
                 "generate_scope": dict(args),
@@ -1377,6 +1802,13 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
                 "notes": args.get("notes", ""),
             }
         if name == "draw_catalytic_cycle":
+            err = _guard_tool(
+                name,
+                args,
+                "draw_catalytic_cycle 结构或 SMILES 校验未通过，请修正后重新调用 draw_catalytic_cycle：",
+            )
+            if err is not None:
+                return err, None
             payload = {
                 "action": "draw_catalytic_cycle",
                 "draw_catalytic_cycle": dict(args),
@@ -1386,23 +1818,13 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
                 payload["revision_of"] = str(args["revision_of"]).strip()
             return {"ok": True, "note": "催化循环绘制指令已提交"}, payload
         if name == "draw_mechanism":
-            raw_stages = args.get("stages")
-            if (not isinstance(raw_stages, list) or not raw_stages) and not args.get("revision_of"):
-                if mech_repairs[0] < 2:
-                    mech_repairs[0] += 1
-                    return {
-                        "error": (
-                            "draw_mechanism 的 stages 不能为空（除非基于已有快照传入 revision_of）。"
-                            "请补充完整的非空 stages 数组（每项至少包含 species）后重新调用 draw_mechanism。"
-                        )
-                    }, None
-            if mech_repairs[0] < 2 and isinstance(raw_stages, list) and raw_stages:
-                ca_errs = _find_mechanism_curved_arrow_errors(args)
-                if ca_errs:
-                    mech_repairs[0] += 1
-                    return {
-                        "error": "弯箭头电子流向或定位校验未通过，请修正后重新调用 draw_mechanism：" + "；".join(ca_errs)
-                    }, None
+            err = _guard_tool(
+                name,
+                args,
+                "draw_mechanism 校验未通过，请修正后重新调用 draw_mechanism：",
+            )
+            if err is not None:
+                return err, None
             payload = {
                 "action": "draw_mechanism",
                 "draw_mechanism": dict(args),
@@ -1412,6 +1834,13 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
                 payload["revision_of"] = str(args["revision_of"]).strip()
             return {"ok": True, "note": "反应机理绘制指令已提交"}, payload
         if name == "edit_canvas":
+            err = _guard_tool(
+                name,
+                args,
+                "edit_canvas 的 SMILES 校验未通过，请修正后重新调用 edit_canvas：",
+            )
+            if err is not None:
+                return err, None
             return {"ok": True, "note": "局部微调指令已提交"}, {
                 "action": "edit_canvas",
                 "edit_canvas": dict(args),
