@@ -1257,8 +1257,58 @@ _CYCLE_BRIDGE_COUPLING_MAP: dict[str, str] = {
     "common-intermediate": "group_exchange",
 }
 
-_ET_LABEL_HINT_RE = re.compile(r"(?:\b(?:SET|EnT|HAT)\b|电子转移|单电子|e-)", re.IGNORECASE)
+_ET_LABEL_HINT_RE = re.compile(r"(?:\b(?:SET|EnT|HAT)\b|电子转移|单电子|电子|e[-\u2212])", re.IGNORECASE)
 _GE_LABEL_HINT_RE = re.compile(r"(?:transmetal|金属转移|转金属|基团交换|group[\s_-]?exchange)", re.IGNORECASE)
+
+_BARE_OX_BRACKET_RE = re.compile(r"\[([A-Z][a-z]?\((?:0|[IVX]{1,4})\))\](?![+-]|\d)")
+_COMPOUND_BADGE_RE = re.compile(r"^(?:\d+[A-Za-z]?|[A-Za-z]|[IVX]{1,4})$")
+_OUTER_BADGE_UNICODE_TRANS = str.maketrans("₀₁₂₃₄₅₆₇₈₉⁺⁻\u2212", "0123456789+--")
+
+
+def clean_bare_oxidation_brackets(text: str) -> str:
+    """去除裸氧化态外冗余方括号（如 '[Ir(III)] 基态光催化剂' -> 'Ir(III) 基态光催化剂'），保留带配体或电荷的配合物括号（如 '[Ir(ppy)2(dtbbpy)]+'）。"""
+    if not text or "[" not in text:
+        return text
+    return _BARE_OX_BRACKET_RE.sub(r"\1", text)
+
+
+def is_redundant_cycle_outer_label(outer_badge: str, main_disp: str) -> bool:
+    """判断节点外标是否已冗余包含在主显示文本中（忽略空白、方括号与大小写；保留独立化合物编号如 'A'/'1'/'I'/'II'）。"""
+    raw_outer = (outer_badge or "").strip()
+    raw_main = (main_disp or "").strip()
+    if not raw_outer or not raw_main:
+        return False
+    norm_outer = re.sub(r"[\s\[\]]+", "", raw_outer.translate(_OUTER_BADGE_UNICODE_TRANS)).lower()
+    norm_main = re.sub(r"[\s\[\]]+", "", raw_main.translate(_OUTER_BADGE_UNICODE_TRANS)).lower()
+    if not norm_outer or not norm_main:
+        return False
+    if norm_outer == norm_main:
+        return True
+    if _COMPOUND_BADGE_RE.fullmatch(raw_outer):
+        return False
+    if len(norm_outer) >= 2 and norm_outer in norm_main:
+        return True
+    if "*" in norm_outer and "*" in norm_main:
+        stripped_outer = norm_outer.replace("*", "")
+        if len(stripped_outer) >= 2 and stripped_outer in norm_main.replace("*", ""):
+            return True
+    return False
+
+
+def _parse_bool_flag(val: Any, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return default
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("true", "1", "yes", "y", "on"):
+            return True
+        if s in ("false", "0", "no", "n", "off", ""):
+            return False
+    return bool(val)
 
 _CYCLE_META_NOTE_RE = re.compile(
     r"(?:（[^）]*(?:全环统一|中文统一|英文统一|统一标注|统一配体|全图统一|含\s*2D|结构一致|保持一致|语种一致|配体守恒|质量守恒|不要重复|严禁重复)[^）]*）"
@@ -1550,6 +1600,12 @@ class CycleNodeIR:
             raise IRValidationError(f"node sublabel 必须为字符串，收到 {type(self.sublabel).__name__}")
         self.label = self.label.strip()
         self.sublabel = self.sublabel.strip()
+        if self.species.placeholder:
+            self.species.name = clean_bare_oxidation_brackets(self.species.name)
+            self.species.label = clean_bare_oxidation_brackets(self.species.label)
+            main_disp = self.species.name or self.species.label
+            if self.label and is_redundant_cycle_outer_label(self.label, main_disp):
+                self.label = ""
 
     @classmethod
     def from_dict(cls, d: dict | str) -> "CycleNodeIR":
@@ -1573,13 +1629,24 @@ class CycleNodeIR:
             if not is_ph and not raw_smiles and raw_name and _METAL_OR_COMPLEX_RE.search(raw_name):
                 is_ph = True
             if is_ph and raw_name and raw_label and raw_label != raw_name:
-                sp = SpeciesIR(name=raw_name, smiles=raw_smiles, label="", sublabel="", placeholder=True)
-                outer_label = str(d.get("node_label") or raw_label).strip()
+                clean_name = clean_bare_oxidation_brackets(raw_name)
+                cand_outer = str(d.get("node_label") or raw_label).strip()
+                if is_redundant_cycle_outer_label(cand_outer, clean_name):
+                    cand_outer = ""
+                sp = SpeciesIR(name=clean_name, smiles=raw_smiles, label="", sublabel="", placeholder=True)
+                outer_label = cand_outer
                 outer_sub = str(d.get("oxidation_state") or raw_sub).strip()
             else:
                 sp = SpeciesIR.from_dict(d)
+                if is_ph:
+                    sp.placeholder = True
                 outer_label = str(d.get("node_label") or "").strip()
                 outer_sub = str(d.get("oxidation_state") or "").strip()
+        if sp.placeholder:
+            sp.name = clean_bare_oxidation_brackets(sp.name)
+            sp.label = clean_bare_oxidation_brackets(sp.label)
+            if outer_label and is_redundant_cycle_outer_label(outer_label, sp.name or sp.label):
+                outer_label = ""
         ir = cls(species=sp, label=outer_label, sublabel=outer_sub)
         ir.validate()
         return ir
@@ -2030,6 +2097,7 @@ class CatalyticCycleIR:
     off_cycle: list[OffCycleBranchIR] = field(default_factory=list)
     cycles: list[CycleSubLoopIR] = field(default_factory=list)
     bridges: list[CycleBridgeIR] = field(default_factory=list)
+    color_cycles: bool = False
 
     @property
     def is_dual(self) -> bool:
@@ -2037,6 +2105,7 @@ class CatalyticCycleIR:
 
     def validate(self) -> None:
         self.direction = normalize_cycle_direction(self.direction)
+        self.color_cycles = _parse_bool_flag(self.color_cycles, False)
         for attr in ("title", "center_label", "center_sublabel", "style"):
             val = getattr(self, attr)
             if not isinstance(val, str):
@@ -2182,6 +2251,7 @@ class CatalyticCycleIR:
                     off_cycle=off_cycle,
                     cycles=cycles,
                     bridges=bridges,
+                    color_cycles=_parse_bool_flag(d.get("color_cycles"), False),
                 )
                 ir.validate()
                 return ir
@@ -2209,6 +2279,7 @@ class CatalyticCycleIR:
             off_cycle=off_cycle,
             cycles=[],
             bridges=bridges,
+            color_cycles=_parse_bool_flag(d.get("color_cycles"), False),
         )
         ir.validate()
         return ir
@@ -2230,6 +2301,8 @@ class CatalyticCycleIR:
                 out["style"] = self.style
             if self.revision_of:
                 out["revision_of"] = self.revision_of
+            if self.color_cycles:
+                out["color_cycles"] = True
             return out
 
         out = {
@@ -2249,6 +2322,8 @@ class CatalyticCycleIR:
             out["style"] = self.style
         if self.revision_of:
             out["revision_of"] = self.revision_of
+        if self.color_cycles:
+            out["color_cycles"] = True
         return out
 
 

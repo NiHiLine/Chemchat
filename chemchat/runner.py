@@ -1810,6 +1810,7 @@ class Runner:
                 center_sublabel=cycle_ir.center_sublabel,
                 cycles=sub_specs,
                 bridges=bridge_specs,
+                color_cycles=cycle_ir.color_cycles,
             )
         else:
             ns, es, ocs, resolved_nodes, resolved_edges, resolved_off = _build_loop_specs(
@@ -1824,6 +1825,7 @@ class Runner:
                 center_label=cycle_ir.center_label,
                 center_sublabel=cycle_ir.center_sublabel,
                 off_cycle=ocs,
+                color_cycles=cycle_ir.color_cycles,
             )
 
         drawn_units = cycle_drawn_units(scheme)
@@ -1941,6 +1943,7 @@ class Runner:
                 cycles=resolved_cycles,
                 bridges=resolved_bridges,
                 style=cycle_ir.style,
+                color_cycles=cycle_ir.color_cycles,
             )
             snap_obj = IRSnapshot(
                 uid=ir_uid,

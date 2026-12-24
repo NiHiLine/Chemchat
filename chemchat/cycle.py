@@ -30,7 +30,9 @@ from .geom.primitives import (
     segments_intersect as _prim_segments_intersect,
 )
 from .ir import (
+    clean_bare_oxidation_brackets,
     clean_cycle_meta_label,
+    is_redundant_cycle_outer_label,
     normalize_arrow_type,
     normalize_bridge_coupling_mode,
     normalize_cycle_direction,
@@ -45,6 +47,7 @@ from .richtext import (
     FACE_PLAIN,
     FACE_SUPERSCRIPT,
     Run,
+    _HV_TOKEN_RE,
     _expand_greek_nu_runs,
     rich_runs_detailed,
     runs_to_cdxml,
@@ -99,6 +102,12 @@ _METAL_DIRECT_R_LIGAND_RE = re.compile(
     rf"\((?P<r>R)\)"
 )
 _CHIRAL_ORGANIC_FOLLOW_RE = re.compile(r"^-(?:[A-Za-z]{3,}|\d+-[A-Za-z])")
+_CJK_CHAR_RE = re.compile(r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]")
+_ET_BRIDGE_TEXT_RE = re.compile(r"(?:\b(?:SET|EnT|HAT)\b|e[-\u2212]|单电子|电子转移|电子|redox)", re.IGNORECASE)
+_REDOX_EDGE_HINT_RE = re.compile(
+    r"(?:\b(?:SET|redox)\b|单电子|电子转移|电子|猝灭|quench|再生|还原(?!消除)|氧化(?!加成)|reduction(?!\s+elimination)|oxidation(?!\s+addition))",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -189,6 +198,7 @@ class CatalyticCycleScheme:
     off_cycle: list[OffCycleBranchSpec] = field(default_factory=list)
     cycles: list[CycleSubLoopSpec] = field(default_factory=list)
     bridges: list[CycleBridgeSpec] = field(default_factory=list)
+    color_cycles: bool = False
 
     @property
     def is_dual(self) -> bool:
@@ -238,25 +248,36 @@ def _iter_scheme_loops(scheme: CatalyticCycleScheme) -> list[CycleSubLoopSpec]:
     ]
 
 
+def _is_visible_unit(u: Unit | None) -> bool:
+    """过滤无原子且无名称的空白 Unit，杜绝空单元留下孤立 '+' 号。"""
+    if u is None:
+        return False
+    return bool(u.mol.atoms) or bool((u.mol.name or "").strip())
+
+
+def _visible_units(units: list[Unit]) -> list[Unit]:
+    return [u for u in units if _is_visible_unit(u)]
+
+
 def cycle_drawn_units(scheme: CatalyticCycleScheme) -> list[Unit]:
     """按 XML 发射顺序返回催化循环中所有非占位符 Unit（供 default_checker 1:1 核对）。"""
     units: list[Unit] = []
     for loop in _iter_scheme_loops(scheme):
         for node in loop.nodes:
-            if not node.unit.is_placeholder:
+            if not node.unit.is_placeholder and _is_visible_unit(node.unit):
                 units.append(node.unit)
         for edge in loop.edges:
             for br in list(edge.entering) + list(edge.leaving):
-                for u in br.units:
+                for u in _visible_units(br.units):
                     if not u.is_placeholder:
                         units.append(u)
         for oc in loop.off_cycle:
-            for u in oc.units:
+            for u in _visible_units(oc.units):
                 if not u.is_placeholder:
                     units.append(u)
     if scheme.is_dual:
         for bridge in scheme.bridges:
-            for u in bridge.units:
+            for u in _visible_units(bridge.units):
                 if not u.is_placeholder:
                     units.append(u)
     return units
@@ -265,13 +286,15 @@ def cycle_drawn_units(scheme: CatalyticCycleScheme) -> list[Unit]:
 # ------------------------------------------------------------ 统一富文本渲染（richtext.py）
 
 def _normalize_cycle_text(text: str) -> str:
-    """规范化催化循环文本：统一希腊前缀、化学结构 en-dash 为短连字符 '-'、Unicode 上下标为标准可排版字符。"""
+    """规范化催化循环文本：统一希腊前缀、化学结构 en-dash 为短连字符 '-'、hv 为真希腊 hν、Unicode 上下标为标准可排版字符。"""
     if not text:
         return ""
     s = _format_chem_label(text)
     if "\u2013" in s:
         s = _CHEM_ENDASH_RE.sub("-", s)
     s = s.translate(_CYCLE_UNICODE_NORM_TRANS)
+    if _HV_TOKEN_RE.search(s):
+        s = _HV_TOKEN_RE.sub(lambda m: f"{m.group('stoich') or ''}h\u03bd", s)
     return s
 
 
@@ -631,66 +654,133 @@ def _wrap_cycle_text(text: str, fs: float, max_w: float) -> list[str]:
         cur = words[0]
         for w in words[1:]:
             cand = f"{cur} {w}"
-            if text_width(cand, fs) <= max_w:
+            if cur in ("+", "-", "\u2212") or text_width(cand, fs) <= max_w:
                 cur = cand
             else:
                 lines.append(cur)
                 cur = w
         if cur:
-            lines.append(cur)
+            if cur in ("+", "-", "\u2212") and lines:
+                lines[-1] = f"{lines[-1]} {cur}"
+            else:
+                lines.append(cur)
     return lines
 
 
 def _wrap_complex_node_text(text: str, fs: float, max_w: float) -> list[str]:
-    """双循环紧凑模式下，对超长配合物占位符节点按化学配体边界智能折为两行（绝不拆断短节点或金属-(R) 配体）。"""
+    """化学式 nowrap 智能折行：绝不在化学式连字符 '-' 后或配体括号内断行。
+
+    断行优先级：
+      1. 顶层空白（分离化学式与中/英文说明，如 'Ph-Ni(II)-I 氧化加成中间体' -> ['Ph-Ni(II)-I', '氧化加成中间体']）；
+      2. 无空格时的 CJK <-> ASCII 边界（如 'Ph-Ni(II)-I氧化加成' -> ['Ph-Ni(II)-I', '氧化加成']）；
+      3. 括号外斜杠/逗号/分号边界（如 'Ni(0) / Ni(II) / Ni(III) / Ni(I)'）；
+      4. 仅当纯化学式超长（> 28 字符）且无任何上述断点时，允许在顶层 ')' 后且非 '(' 处断行，严禁行尾残留 '-'。
+    """
     s = (text or "").strip()
     if not s:
         return []
-    has_ligand_sub = bool(re.search(r"L\d+$", s))
-    if len(s) < 17 and not (len(s) >= 15 and has_ligand_sub):
-        return [s]
     orig_w = text_width(s, fs)
-    eff_max_w = min(max_w, 64.0) if has_ligand_sub else max_w
-    if orig_w <= eff_max_w:
+    if orig_w <= max_w:
         return [s]
 
-    candidates: list[int] = []
-    for idx in range(4, len(s) - 3):
-        ch = s[idx]
-        prev = s[idx - 1]
-        # 优先在配体括号边界 ')(' 或数字后 '(' 处断行，避免把 '(R)' 与前面金属分离
-        if ch == "(" and prev in ")0123456789":
-            if s[idx : idx + 3] == "(R)":
+    # 计算每个字符位置之前的括号/方括号嵌套深度，确保绝不在配体括号内断行
+    depths: list[int] = [0] * (len(s) + 1)
+    d = 0
+    for i, ch in enumerate(s):
+        if ch in "([":
+            d += 1
+        elif ch in ")]" and d > 0:
+            d -= 1
+        depths[i + 1] = d
+
+    # Priority 1: 顶层空白分隔化学式与说明文字
+    ws_cands: list[tuple[int, float, str, str]] = []
+    for m in re.finditer(r"\s+", s):
+        ws_s, ws_e = m.span()
+        if ws_s <= 0 or ws_e >= len(s) or depths[ws_s] != 0:
+            continue
+        l1 = s[:ws_s].strip()
+        l2 = s[ws_e:].strip()
+        if not l1 or not l2:
+            continue
+        if l1.endswith("-") or l2[0] in "/,;，；)]":
+            continue
+        # 优先在化学式与中文描述之间断开
+        l1_cjk = bool(_CJK_CHAR_RE.search(l1))
+        l2_cjk = bool(_CJK_CHAR_RE.search(l2))
+        is_formula_desc = int(not (not l1_cjk and l2_cjk))
+        score = max(text_width(l1, fs), text_width(l2, fs))
+        ws_cands.append((is_formula_desc, score, l1, l2))
+    if ws_cands:
+        ws_cands.sort(key=lambda item: (item[0], item[1]))
+        return [ws_cands[0][2], ws_cands[0][3]]
+
+    # Priority 2: 无空格时的顶层 CJK <-> ASCII 边界
+    cjk_cands: list[tuple[float, str, str]] = []
+    for idx in range(1, len(s)):
+        if depths[idx] != 0:
+            continue
+        prev_cjk = bool(_CJK_CHAR_RE.match(s[idx - 1]))
+        cur_cjk = bool(_CJK_CHAR_RE.match(s[idx]))
+        if prev_cjk == cur_cjk:
+            continue
+        l1 = s[:idx].strip()
+        l2 = s[idx:].strip()
+        if not l1 or not l2 or l1.endswith("-"):
+            continue
+        cjk_cands.append((max(text_width(l1, fs), text_width(l2, fs)), l1, l2))
+    if cjk_cands:
+        cjk_cands.sort(key=lambda item: item[0])
+        return [cjk_cands[0][1], cjk_cands[0][2]]
+
+    # Priority 3: 括号外斜杠 / 逗号 / 分号边界
+    delim_cands: list[tuple[float, str, str]] = []
+    for idx in range(1, len(s) - 1):
+        if depths[idx] != 0:
+            continue
+        if s[idx - 1] in "/,;，；":
+            l1 = s[:idx].strip()
+            l2 = s[idx:].strip()
+            if not l1 or not l2 or l1.endswith("-"):
                 continue
-            candidates.append(idx)
-        elif prev == "-" and ch.isupper():
-            candidates.append(idx)
+            delim_cands.append((max(text_width(l1, fs), text_width(l2, fs)), l1, l2))
+    if delim_cands:
+        delim_cands.sort(key=lambda item: item[0])
+        if delim_cands[0][0] < 0.88 * orig_w:
+            return [delim_cands[0][1], delim_cands[0][2]]
 
-    if not candidates:
-        return [s]
+    # Priority 4: 仅当单个纯化学式超过 28 字符时，允许在顶层 ')' 后且非 '(' 处断行，严禁行尾残留 '-'
+    if len(s) > 28 and not _CJK_CHAR_RE.search(s):
+        extreme_cands: list[tuple[float, str, str]] = []
+        for idx in range(4, len(s) - 3):
+            if depths[idx] != 0:
+                continue
+            if s[idx - 1] == ")" and s[idx] not in "( )]0123456789+-*\u2022\u2212":
+                l1 = s[:idx]
+                l2 = s[idx:]
+                if l1.endswith("-"):
+                    continue
+                extreme_cands.append((max(text_width(l1, fs), text_width(l2, fs)), l1, l2))
+        if extreme_cands:
+            extreme_cands.sort(key=lambda item: item[0])
+            if extreme_cands[0][0] < 0.85 * orig_w:
+                return [extreme_cands[0][1], extreme_cands[0][2]]
 
-    best_idx = min(
-        candidates,
-        key=lambda idx: max(text_width(s[:idx], fs), text_width(s[idx:], fs)),
-    )
-    l1, l2 = s[:best_idx], s[best_idx:]
-    if max(text_width(l1, fs), text_width(l2, fs)) < 0.80 * orig_w:
-        return [l1, l2]
     return [s]
 
 
 def _node_display_and_outer(node: CycleNodeSpec) -> tuple[str, str, str]:
-    """返回 (占位符主显示文本, 环外主标签, 环外副标签)。"""
+    """返回 (占位符主显示文本, 环外主标签, 环外副标签)，自动清洗裸氧化态方括号并抑制冗余外标。"""
     u = node.unit
     if u.is_placeholder:
         if u.query and u.name and u.name != u.query and not node.outer_label:
-            main_disp = _normalize_cycle_text(u.query)
+            main_disp = _normalize_cycle_text(clean_bare_oxidation_brackets(u.query))
             outer_badge = _normalize_cycle_text(u.name)
         else:
-            main_disp = _normalize_cycle_text(u.name or u.query or "Species")
+            main_disp = _normalize_cycle_text(clean_bare_oxidation_brackets(u.name or u.query or "Species"))
             outer_badge = _normalize_cycle_text(node.outer_label)
         sub = _normalize_cycle_text(node.outer_sublabel)
-        if outer_badge == main_disp:
+        if outer_badge == main_disp or is_redundant_cycle_outer_label(outer_badge, main_disp):
             outer_badge = ""
         return main_disp, outer_badge, sub
     outer_badge = _normalize_cycle_text(node.outer_label or u.name)
@@ -1072,10 +1162,11 @@ def _node_outer_label_layout(
     *,
     prefer_vertical: bool = False,
 ) -> list[tuple[float, float, str, str, float, bool, Rect]]:
-    """统一计算节点径向外偏移主标签与副标签的位置、对齐方式与精确包围盒。"""
+    """统一计算节点径向外偏移主标签与副标签的位置、对齐方式与精确包围盒（中文外标不加粗）。"""
     cos_t = math.cos(theta)
     sin_t = math.sin(theta)
     items: list[tuple[float, float, str, str, float, bool, Rect]] = []
+    lbl_bold = bool(lbl) and not bool(_CJK_CHAR_RE.search(lbl))
 
     if abs(cos_t) < 0.35 or prefer_vertical:
         if prefer_vertical and cos_t <= -0.35:
@@ -1092,11 +1183,11 @@ def _node_outer_label_layout(
             if lbl and sub:
                 sub_y = core_box.top - v_gap
                 lbl_y = sub_y - _line_height(cfs)
-                items.append((x, lbl_y, just, lbl, fs, True, _text_rect(x, lbl_y, lbl, fs, just)))
+                items.append((x, lbl_y, just, lbl, fs, lbl_bold, _text_rect(x, lbl_y, lbl, fs, just, bold=lbl_bold)))
                 items.append((x, sub_y, just, sub, cfs, False, _text_rect(x, sub_y, sub, cfs, just)))
             elif lbl:
                 y = core_box.top - v_gap
-                items.append((x, y, just, lbl, fs, True, _text_rect(x, y, lbl, fs, just)))
+                items.append((x, y, just, lbl, fs, lbl_bold, _text_rect(x, y, lbl, fs, just, bold=lbl_bold)))
             elif sub:
                 y = core_box.top - v_gap
                 items.append((x, y, just, sub, cfs, False, _text_rect(x, y, sub, cfs, just)))
@@ -1104,11 +1195,11 @@ def _node_outer_label_layout(
             if lbl and sub:
                 lbl_y = core_box.bottom + v_gap + fs
                 sub_y = lbl_y + _line_height(cfs)
-                items.append((x, lbl_y, just, lbl, fs, True, _text_rect(x, lbl_y, lbl, fs, just)))
+                items.append((x, lbl_y, just, lbl, fs, lbl_bold, _text_rect(x, lbl_y, lbl, fs, just, bold=lbl_bold)))
                 items.append((x, sub_y, just, sub, cfs, False, _text_rect(x, sub_y, sub, cfs, just)))
             elif lbl:
                 y = core_box.bottom + v_gap + fs
-                items.append((x, y, just, lbl, fs, True, _text_rect(x, y, lbl, fs, just)))
+                items.append((x, y, just, lbl, fs, lbl_bold, _text_rect(x, y, lbl, fs, just, bold=lbl_bold)))
             elif sub:
                 y = core_box.bottom + v_gap + cfs
                 items.append((x, y, just, sub, cfs, False, _text_rect(x, y, sub, cfs, just)))
@@ -1118,11 +1209,11 @@ def _node_outer_label_layout(
         if lbl and sub:
             lbl_y = core_box.cy - 2.0
             sub_y = core_box.cy + cfs + 2.0
-            items.append((x, lbl_y, just, lbl, fs, True, _text_rect(x, lbl_y, lbl, fs, just)))
+            items.append((x, lbl_y, just, lbl, fs, lbl_bold, _text_rect(x, lbl_y, lbl, fs, just, bold=lbl_bold)))
             items.append((x, sub_y, just, sub, cfs, False, _text_rect(x, sub_y, sub, cfs, just)))
         elif lbl:
             y = core_box.cy + fs * 0.35
-            items.append((x, y, just, lbl, fs, True, _text_rect(x, y, lbl, fs, just)))
+            items.append((x, y, just, lbl, fs, lbl_bold, _text_rect(x, y, lbl, fs, just, bold=lbl_bold)))
         elif sub:
             y = core_box.cy + cfs * 0.35
             items.append((x, y, just, sub, cfs, False, _text_rect(x, y, sub, cfs, just)))
@@ -1271,27 +1362,58 @@ def _rect_outside_circle(r: Rect, min_radius: float) -> bool:
     return True
 
 
-def _units_row_size(units: list[Unit], fs: float, cfs: float) -> tuple[float, float, list[tuple[float, float]]]:
-    """估算水平排列的一组物种 Unit（含下方名称与 '+' 间隔）总尺寸 (w, h, [(uw, uh), ...])。"""
+def _units_row_layout(
+    units: list[Unit],
+    fs: float,
+    cfs: float,
+) -> tuple[list[Unit], float, float, list[tuple[float, float, float]]]:
+    """统一计算过滤空单元后的水平物种行几何：(visible_units, total_w, max_h, [(uw, uh, struct_h), ...])。"""
+    vis = _visible_units(units)
     total_w = 0.0
     max_h = 0.0
-    sizes: list[tuple[float, float]] = []
-    for idx, u in enumerate(units):
+    metrics: list[tuple[float, float, float]] = []
+    for idx, u in enumerate(vis):
         if u.is_placeholder:
             disp = _format_chem_label(u.name or u.query or "Species")
             uw = max(28.0, text_width(disp, fs) + 8.0)
-            uh = fs + 8.0
+            struct_h = fs + 8.0
+            uh = struct_h
         else:
             bx0, by0, bx1, by1 = u.mol.bbox()
-            uw = max(14.0, bx1 - bx0)
-            uh = max(14.0, by1 - by0)
-            if u.name:
-                uw = max(uw, text_width(_format_chem_label(u.name), cfs))
-                uh += cfs + 8.0
-        sizes.append((uw, uh))
-        total_w += uw + (14.0 if idx < len(units) - 1 else 0.0)
+            struct_w = max(14.0, bx1 - bx0)
+            struct_h = max(14.0, by1 - by0)
+            cap_w = text_width(_format_chem_label(u.name), cfs) if u.name else 0.0
+            uw = max(struct_w, cap_w)
+            uh = struct_h + (cfs + 8.0 if u.name else 0.0)
+        metrics.append((uw, uh, struct_h))
+        total_w += uw + (14.0 if idx < len(vis) - 1 else 0.0)
         max_h = max(max_h, uh)
+    return vis, total_w, max_h, metrics
+
+
+def _units_row_size(units: list[Unit], fs: float, cfs: float) -> tuple[float, float, list[tuple[float, float]]]:
+    """估算水平排列的一组物种 Unit（含下方名称与 '+' 间隔）总尺寸 (w, h, [(uw, uh), ...])。"""
+    vis, total_w, max_h, metrics = _units_row_layout(units, fs, cfs)
+    sizes = [(uw, uh) for uw, uh, _ in metrics]
+    if not vis:
+        return 0.0, 0.0, []
     return max(26.0, total_w), max(18.0, max_h), sizes
+
+
+def _units_row_plus_rects(units: list[Unit], cx: float, cy: float, fs: float, cfs: float) -> list[Rect]:
+    """返回水平物种行中所有 '+' 符号的精确包围盒列表，供求解器注册障碍物避免推挤碰撞。"""
+    vis, total_w, _, metrics = _units_row_layout(units, fs, cfs)
+    if len(vis) <= 1:
+        return []
+    plus_rects: list[Rect] = []
+    cur_x = cx - total_w / 2.0
+    plus_y = cy + 0.36 * fs
+    for idx, (uw, _, _) in enumerate(metrics):
+        cur_x += uw
+        if idx < len(vis) - 1:
+            plus_rects.append(_text_rect(cur_x + 7.0, plus_y, "+", fs, "Center", bold=False))
+            cur_x += 14.0
+    return plus_rects
 
 
 def _emit_units_row(
@@ -1304,24 +1426,15 @@ def _emit_units_row(
     native_labels: bool,
     parts: list[str],
     drawn_units: list[Unit],
-) -> None:
-    """将一组物种 Unit 水平居中渲染在 (cx, cy)，同步记录非占位符 drawn_units。"""
-    total_bw = 0.0
-    sizes: list[tuple[float, float]] = []
-    for u in units:
-        if u.is_placeholder:
-            disp = _format_chem_label(u.name or u.query or "Species")
-            uw = max(28.0, text_width(disp, fs) + 8.0)
-            uh = fs + 8.0
-        else:
-            bx0, by0, bx1, by1 = u.mol.bbox()
-            uw = max(14.0, bx1 - bx0)
-            uh = max(14.0, by1 - by0)
-        sizes.append((uw, uh))
-        total_bw += uw
-    total_bw += 14.0 * max(0, len(units) - 1)
+) -> list[Rect]:
+    """将一组可见物种 Unit 水平居中渲染在 (cx, cy)，同步记录非占位符 drawn_units 并返回发射的 '+' 包围盒列表。"""
+    vis, total_bw, _, metrics = _units_row_layout(units, fs, cfs)
+    if not vis:
+        return []
+    plus_rects: list[Rect] = []
     cur_x = cx - total_bw / 2.0
-    for idx, (u, (uw, uh)) in enumerate(zip(units, sizes)):
+    plus_y = cy + 0.36 * fs
+    for idx, (u, (uw, _, struct_h)) in enumerate(zip(vis, metrics)):
         ucx = cur_x + uw / 2.0
         if u.is_placeholder:
             disp = _format_chem_label(u.name or u.query or "Species")
@@ -1341,26 +1454,31 @@ def _emit_units_row(
             )
             drawn_units.append(u)
             if u.name:
+                cap_lbl = _format_chem_label(u.name)
+                cap_bold = not bool(_CJK_CHAR_RE.search(cap_lbl))
                 parts.append(
                     _cycle_text_el(
                         next(ids),
                         ucx,
-                        struct_cy + uh / 2.0 + cfs + 4.0,
-                        _format_chem_label(u.name),
+                        struct_cy + struct_h / 2.0 + cfs + 4.0,
+                        cap_lbl,
                         cfs,
                         ids,
-                        bold=True,
+                        bold=cap_bold,
                     )
                 )
         cur_x += uw
-        if idx < len(units) - 1:
-            parts.append(_cycle_text_el(next(ids), cur_x + 7.0, cy + 3.0, "+", fs, ids, bold=True))
+        if idx < len(vis) - 1:
+            plus_x = cur_x + 7.0
+            parts.append(_cycle_text_el(next(ids), plus_x, plus_y, "+", fs, ids, bold=False))
+            plus_rects.append(_text_rect(plus_x, plus_y, "+", fs, "Center", bold=False))
             cur_x += 14.0
+    return plus_rects
 
 
 def _branch_species_size(br: CycleBranchSpec, fs: float, cfs: float) -> tuple[float, float]:
     """估算单个支路（可能含多个物种+下方名称或纯文本）的总包围盒尺寸 (w, h)。"""
-    if br.units:
+    if _visible_units(br.units):
         w, h, _ = _units_row_size(br.units, fs, cfs)
         return w, h
     txt = _format_chem_label(br.text)
@@ -1375,9 +1493,10 @@ def _off_cycle_block_size(
     max_wrap_w: float = 112.0,
 ) -> tuple[float, float, float, list[str], list[str]]:
     """估算环外静息态/失活分支末端物种与标注总尺寸，返回 (w, h, species_h, label_lines, sublabel_lines)。"""
-    lbl_lines = _wrap_cycle_text(_format_chem_label(oc.label), cfs if oc.units else fs, max_wrap_w) if oc.label else []
+    has_vis_units = bool(_visible_units(oc.units))
+    lbl_lines = _wrap_cycle_text(_format_chem_label(oc.label), cfs if has_vis_units else fs, max_wrap_w) if oc.label else []
     sub_lines = _wrap_cycle_text(_format_chem_label(oc.sublabel), cfs, max_wrap_w) if oc.sublabel else []
-    if oc.units:
+    if has_vis_units:
         sp_w, sp_h, _ = _units_row_size(oc.units, fs, cfs)
         lbl_w = max((text_width(ln, cfs) for ln in lbl_lines), default=0.0)
         sub_w = max((text_width(ln, cfs) for ln in sub_lines), default=0.0)
@@ -1469,12 +1588,123 @@ class _SolvedLoop:
     branch_arc_pts_list: list[list[tuple[float, float]]] = field(default_factory=list)
 
 
+def _is_electron_transfer_bridge(br: CycleBridgeSpec) -> bool:
+    """判断桥接是否为电子转移 / 氧化还原桥接（如 SET / e- / 电子 / electron_transfer）。"""
+    if br.kind == "shared_node" or _visible_units(br.units):
+        return False
+    cmode = normalize_bridge_coupling_mode(br.coupling_mode, raw_kind=br.kind, label=br.label)
+    if cmode == "electron_transfer":
+        return True
+    combined = f"{br.label or ''} {' '.join(br.reagents or [])}"
+    return bool(_ET_BRIDGE_TEXT_RE.search(combined))
+
+
+def _map_redox_node_to_edge(
+    loop: CycleSubLoopSpec,
+    node_idx: int,
+    *,
+    require_explicit_redox_edge: bool = False,
+) -> int | None:
+    """将 SET/氧化还原桥接的节点引用映射为该节点相邻的氧化还原弧段（默认优先出发弧 node_idx -> (node_idx+1)%n）。"""
+    n = len(loop.nodes)
+    if n <= 0:
+        return None if require_explicit_redox_edge else 0
+    out_e = node_idx % n
+    in_e = (node_idx - 1) % n
+    edges = loop.edges
+    if not edges or len(edges) != n:
+        return None if require_explicit_redox_edge else out_e
+
+    def _edge_txt(e_idx: int) -> str:
+        ed = edges[e_idx]
+        return f"{ed.label or ''} {' '.join(ed.reagents or [])}"
+
+    out_is_redox = bool(_REDOX_EDGE_HINT_RE.search(_edge_txt(out_e)))
+    in_is_redox = bool(_REDOX_EDGE_HINT_RE.search(_edge_txt(in_e)))
+    if out_is_redox:
+        return out_e
+    if in_is_redox:
+        return in_e
+    if require_explicit_redox_edge:
+        return None
+    return out_e
+
+
+def _normalize_dual_bridges_for_layout(
+    cycles: list[CycleSubLoopSpec],
+    bridges: list[CycleBridgeSpec],
+) -> list[CycleBridgeSpec]:
+    """将仅指定 from_node/to_node 的电子转移（SET）桥接自动映射为对应氧化还原弧段（arc-to-arc 耦合），绝不指向物种节点。"""
+    # 识别同高反向成对节点桥（如 A1->B3 与 B3->A1 的双弯桥），保留其显式节点锚点
+    node_pair_keys = {
+        (br.from_cycle, br.from_node, br.to_cycle, br.to_node)
+        for br in bridges
+        if br.from_edge is None and br.to_edge is None and br.from_node is not None and br.to_node is not None
+    }
+    multi_bridge = len(bridges) >= 2
+    resolved: list[CycleBridgeSpec] = []
+    for br in bridges:
+        is_opposing_pair = (
+            br.from_edge is None
+            and br.to_edge is None
+            and br.from_node is not None
+            and br.to_node is not None
+            and (br.to_cycle, br.to_node, br.from_cycle, br.from_node) in node_pair_keys
+        )
+        if _is_electron_transfer_bridge(br) and not is_opposing_pair:
+            fe = br.from_edge
+            fn = br.from_node
+            te = br.to_edge
+            tn = br.to_node
+            if fe is None and fn is not None and 0 <= br.from_cycle < len(cycles):
+                mapped_fe = _map_redox_node_to_edge(
+                    cycles[br.from_cycle], fn, require_explicit_redox_edge=multi_bridge
+                )
+            else:
+                mapped_fe = fe
+            if te is None and tn is not None and 0 <= br.to_cycle < len(cycles):
+                mapped_te = _map_redox_node_to_edge(
+                    cycles[br.to_cycle], tn, require_explicit_redox_edge=multi_bridge
+                )
+            else:
+                mapped_te = te
+            # 多桥模式下仅当两端均明确对应氧化还原弧段时才切换为 arc-to-arc，避免半边/半节点错位旋转
+            if (not multi_bridge) or (mapped_fe is not None and mapped_te is not None):
+                if fe is None and mapped_fe is not None:
+                    fe = mapped_fe
+                    fn = None
+                if te is None and mapped_te is not None:
+                    te = mapped_te
+                    tn = None
+            resolved.append(
+                CycleBridgeSpec(
+                    kind=br.kind,
+                    from_cycle=br.from_cycle,
+                    from_node=fn,
+                    from_edge=fe,
+                    to_cycle=br.to_cycle,
+                    to_node=tn,
+                    to_edge=te,
+                    label=br.label,
+                    reagents=list(br.reagents),
+                    arrow_type=br.arrow_type,
+                    units=list(br.units),
+                    coupling_mode=br.coupling_mode,
+                )
+            )
+        else:
+            resolved.append(br)
+    return resolved
+
+
 def _choose_dual_loop_start_angle(
     loop: CycleSubLoopSpec,
     loop_idx: int,
     bridges: list[CycleBridgeSpec],
+    *,
+    target_y_sin: float | None = None,
 ) -> float:
-    """双循环先定耦合面再定相位：保证被 bridges 引用的耦合弧段/节点天然面向中央通道。"""
+    """双循环先定耦合面再定相位：保证被 bridges 引用的耦合弧段/节点正对中央通道（cos_face >= 0.55）。"""
     if loop.start_angle_deg is not None:
         return math.radians(loop.start_angle_deg)
     default_theta0 = -math.pi / 2.0
@@ -1505,25 +1735,45 @@ def _choose_dual_loop_start_angle(
     def _score(t0: float) -> float:
         return sum(math.cos(t0 + s_dir * step_angle * off) * facing_x for _, off in anchors) / len(anchors)
 
+    def _mean_sin(t0: float) -> float:
+        return sum(math.sin(t0 + s_dir * step_angle * off) for _, off in anchors) / len(anchors)
+
     default_score = _score(default_theta0)
     has_edge_anchor = any(is_e for is_e, _ in anchors)
-    if (has_edge_anchor and default_score >= 0.35) or (not has_edge_anchor and default_score >= -0.15):
+    default_y_ok = True
+    if has_edge_anchor and target_y_sin is not None and len(anchors) == 1:
+        # 若另一环的面对弧明显处于相反垂直半球，则检查是否需要旋转以对齐同一垂直半球
+        if abs(target_y_sin) >= 0.45 and abs(_mean_sin(default_theta0)) >= 0.45 and (_mean_sin(default_theta0) * target_y_sin < 0.0):
+            default_y_ok = False
+    if (has_edge_anchor and default_score >= 0.55 and default_y_ok) or (not has_edge_anchor and default_score >= -0.15):
         return default_theta0
 
     best_t0 = default_theta0
-    best_obj = default_score
+    best_key: tuple[int, float] = (-1, -1e9)
     oc_nodes = {oc.node_index for oc in loop.off_cycle}
-    for deg in (0, -30, 30, -60, 60, -90, 90, -120, 120, -150, 150, 180):
+    cand_degs = (
+        0, -30, 30, -60, 60, -90, 90, -120, 120, -150, 150, 180,
+        -15, 15, -45, 45, -75, 75, -105, 105, -135, 135, -165, 165,
+    )
+    for deg in cand_degs:
         cand_t0 = default_theta0 + math.radians(deg)
-        # 优先让耦合面直接面向中央通道，同时尽量避免把挂有 off_cycle 的节点转到纯水平外侧拉宽画布
+        sc = _score(cand_t0)
+        meets_face = 1 if sc >= 0.55 else 0
         oc_vert_bonus = (
             0.35 * sum(abs(math.sin(cand_t0 + s_dir * step_angle * ni)) for ni in oc_nodes) / len(oc_nodes)
             if oc_nodes
             else 0.0
         )
-        obj = _score(cand_t0) + oc_vert_bonus - 0.0005 * abs(deg)
-        if obj > best_obj:
-            best_obj = obj
+        y_align_bonus = (
+            -0.30 * abs(_mean_sin(cand_t0) - target_y_sin)
+            if target_y_sin is not None
+            else 0.0
+        )
+        fine_pen = 0.02 if (deg % 30 != 0) else 0.0
+        obj = sc + oc_vert_bonus + y_align_bonus - fine_pen - 0.0005 * abs(deg)
+        cand_key = (meets_face, obj)
+        if cand_key > best_key:
+            best_key = cand_key
             best_t0 = cand_t0
     return best_t0
 
@@ -1569,9 +1819,10 @@ def _solve_single_loop(
 
     node_displays = [_node_display_and_outer(nd) for nd in loop.nodes]
     node_main_lines: list[list[str]] = []
+    node_wrap_w = 70.0 if tight_dual else (84.0 if compact_dual else (92.0 if compact_single else 110.0))
     for nd, (main_disp, _, _) in zip(loop.nodes, node_displays):
-        if nd.unit.is_placeholder and tight_dual:
-            node_main_lines.append(_wrap_complex_node_text(main_disp, fs, 70.0))
+        if nd.unit.is_placeholder and main_disp:
+            node_main_lines.append(_wrap_complex_node_text(main_disp, fs, node_wrap_w))
         else:
             node_main_lines.append([main_disp] if main_disp else [])
     core_sizes = [
@@ -1868,11 +2119,11 @@ def _solve_single_loop(
         all_rects.append(_arc_bbox(0.0, 0.0, radius, a_start, sweep, 5.0))
 
     # 预计算每条边的外切支路几何与防侵入物种位置
-    # 支路弧弦长 >= max(18.0, 1.25 * BL)，矢高/弦长 ∈ [0.14, 0.22]（单向扫角 76° -> 0.172；双向 U 弧 84° -> 0.192）
-    chord_min = max(18.0, 1.25 * bond_length)
-    single_br_alpha = math.radians(76.0)
+    # 支路弧弦长 >= max(20.0, 1.40 * BL)，矢高/弦长 ∈ [0.14, 0.22]（单向扫角 84° -> 0.192；双向 U 弧 84° -> 0.192）
+    chord_min = max(20.0, 1.40 * bond_length)
+    single_br_alpha = math.radians(84.0)
     dual_br_half_alpha = math.radians(42.0)
-    r_b_floor = (chord_min + 0.6) / (2.0 * math.sin(0.5 * single_br_alpha))
+    r_b_floor = (chord_min + 0.2) / (2.0 * math.sin(0.5 * single_br_alpha))
     if tight_dual:
         r_b = max(r_b_floor, min(16.2, 0.25 * radius))
     elif compact_dual:
@@ -1996,7 +2247,8 @@ def _solve_single_loop(
 
         base_x = cbx + r_b * tx_dir
         base_y = cby + r_b * ty_dir
-        is_text_only = (not br.units) and bool(br.text)
+        vis_br_units = _visible_units(br.units)
+        is_text_only = (not vis_br_units) and bool(br.text)
 
         # 同一边存在多个 entering（或 leaving）支路时，紧贴首个支路盒上下/旁侧搜索距离弧端点最近的合法无碰撞位置
         if anchor_box is not None:
@@ -2229,15 +2481,16 @@ def _solve_single_loop(
             best_2d: tuple[float, float, Rect] | None = None
             best_2d_score = float("inf")
 
-            # Leaving 2D 支路结构 Phase 1：严格优先落于前向切线 ±24° 且箭尖到外框 <= max_leaving_tip_gap
+            # Leaving 2D 支路结构 Phase 1：严格优先落于前向切线 ±24° 且箭尖到外框 <= 10.0 pt
             if not is_entering:
+                max_leaving_2d_gap = min(10.0, max_leaving_tip_gap)
                 for deg_off in (0.0, 5.0, -5.0, 10.0, -10.0, 15.0, -15.0, 20.0, -20.0, 23.5, -23.5):
                     dx_c, dy_c = _rotate_dir(fwd_x, fwd_y, deg_off)
                     dlen = math.hypot(dx_c, dy_c) or 1.0
                     dx_c, dy_c = dx_c / dlen, dy_c / dlen
                     half_ext = _ray_box_half_dist(bw, bh, dx_c, dy_c)
-                    for gap_k in (3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0):
-                        if gap_k > max_leaving_tip_gap:
+                    for gap_k in (2.8, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5):
+                        if gap_k > max_leaving_2d_gap:
                             continue
                         cx_c = base_x + dx_c * (half_ext + gap_k)
                         cy_c = base_y + dy_c * (half_ext + gap_k)
@@ -2249,7 +2502,7 @@ def _solve_single_loop(
                             if inward_p1 > 12.0 or max(abs(b_c.left), abs(b_c.right)) > radius + 54.0:
                                 continue
                         end_gap = _point_to_rect_dist(base_x, base_y, b_c)
-                        if end_gap > max_leaving_tip_gap + 0.05:
+                        if end_gap > max_leaving_2d_gap - 0.05:
                             continue
                         vx_b, vy_b = b_c.cx - base_x, b_c.cy - base_y
                         vlen_b = math.hypot(vx_b, vy_b) or 1.0
@@ -2307,7 +2560,7 @@ def _solve_single_loop(
                         )
                     )
                     far_pen = (
-                        (2.8 * max(0.0, end_gap - 19.0))
+                        ((8.5 if bw <= 80.0 else 2.8) * max(0.0, end_gap - (16.0 if bw <= 80.0 else 19.0)))
                         if squeeze_branches
                         else (3.5 * max(0.0, end_gap - 18.0) if tight_dual else 0.0)
                     )
@@ -2357,6 +2610,9 @@ def _solve_single_loop(
 
         placed_branch_boxes.append(box)
         all_rects.append(box)
+        if not is_text_only and len(vis_br_units) > 1:
+            for pr in _units_row_plus_rects(vis_br_units, ax, ay, fs, cfs):
+                all_rects.append(pr)
         return ax, ay, just, box
 
     def _edge_label_clear(r_cand: Rect, *, pad: float = 4.0) -> bool:
@@ -2912,6 +3168,10 @@ def _solve_single_loop(
         placed_off_cycle_segs.append([(best_choice["tx"], best_choice["ty"]), (best_choice["hx"], best_choice["hy"])])
         all_rects.append(best_choice["oc_box"])
         all_rects.append(best_choice["arr_box"])
+        if len(_visible_units(oc.units)) > 1:
+            sp_cy_oc = best_choice["oc_box"].top + 0.5 * best_choice["sp_h"]
+            for pr in _units_row_plus_rects(oc.units, best_choice["oc_box"].cx, sp_cy_oc, fs, cfs):
+                all_rects.append(pr)
         if best_choice["reag_box"] is not None:
             off_cycle_reag_boxes.append(best_choice["reag_box"])
             all_rects.append(best_choice["reag_box"])
@@ -3033,7 +3293,7 @@ def _emit_solved_loop(
             )
         for br, bx, by, bjust in meta["in_positions"] + meta["out_positions"]:
             abx, aby = bx + ox, by + oy
-            if br.units:
+            if _visible_units(br.units):
                 _emit_units_row(br.units, abx, aby, fs, cfs, ids, native_labels, parts, drawn_units)
             elif br.text:
                 parts.append(
@@ -3072,7 +3332,7 @@ def _emit_solved_loop(
         lbl_lines: list[str] = ocm["lbl_lines"]
         sub_lines: list[str] = ocm["sub_lines"]
 
-        if oc.units:
+        if _visible_units(oc.units):
             sp_h: float = ocm["sp_h"]
             sp_cy = oc_box.top + 0.5 * sp_h
             _emit_units_row(oc.units, oc_box.cx, sp_cy, fs, cfs, ids, native_labels, parts, drawn_units)
@@ -3131,7 +3391,7 @@ def _bridge_effective_spec(
     cmode = normalize_bridge_coupling_mode(br.coupling_mode, raw_kind=br.kind, label=br.label)
     eff_units: list[Unit] = []
     dropped_dup = False
-    for u in br.units:
+    for u in _visible_units(br.units):
         if u.is_placeholder:
             uk = _norm_species_key(u.name or u.query)
             if uk and uk in loop_node_keys:
@@ -3436,22 +3696,39 @@ def _plan_dual_bridges(
         e_flank: bool,
         has_center_box: bool,
     ) -> tuple[float, float, float, float]:
-        """将跨环直桥接箭头严格水平拉平（sy == ey == level_y，|tilt| == 0.000°），并水平投影至面对面圆弧/节点外缘。"""
+        """将跨环直桥接箭头严格水平拉平（sy == ey == level_y，|tilt| == 0.000°），并保持与面对面节点盒 >= 10 pt 垂直净空。"""
         s_lo, s_hi = _facing_y_band(solved_loops[fc], offsets[fc][0], offsets[fc][1], (1.0 if fc == 0 else -1.0), br.from_node, br.from_edge, sy0)
         e_lo, e_hi = _facing_y_band(solved_loops[tc], offsets[tc][0], offsets[tc][1], (1.0 if tc == 0 else -1.0), br.to_node, br.to_edge, ey0)
         y_mid = 0.5 * (sy0 + ey0)
         ov_lo, ov_hi = max(s_lo, e_lo), min(s_hi, e_hi)
 
+        # 收集被边锚定桥接两端的面对面节点盒（如 Ir(II)/Ir(III)/Ni(I)/Ni(0)），确保水平桥箭与节点垂直净空 >= 10 pt
+        facing_node_boxes: list[Rect] = []
+        for c_idx, e_idx in ((fc, br.from_edge), (tc, br.to_edge)):
+            if e_idx is None:
+                continue
+            sl_c = solved_loops[c_idx]
+            ox_c, oy_c = offsets[c_idx]
+            facing_c = 1.0 if c_idx == 0 else -1.0
+            n_c = len(sl_c.core_boxes)
+            end_nodes = {e_idx % n_c, (e_idx + 1) % n_c} if n_c > 0 else set()
+            for ni_c in range(n_c):
+                if ni_c in end_nodes or (math.cos(sl_c.angles[ni_c]) * facing_c > 0.10):
+                    nb_s = sl_c.core_boxes[ni_c].moved(ox_c, oy_c)
+                    for nr_s in sl_c.node_outer_by_node[ni_c]:
+                        nb_s = nb_s.union(nr_s.moved(ox_c, oy_c))
+                    facing_node_boxes.append(nb_s)
+
         if ov_lo <= ov_hi:
             y_pref = max(ov_lo, min(ov_hi, y_mid))
-            y_cands = [y_pref] + [ov_lo + (ov_hi - ov_lo) * (k / 14.0) for k in range(15)]
+            y_cands = [y_pref] + [ov_lo + (ov_hi - ov_lo) * (k / 24.0) for k in range(25)]
         else:
             y_min_c = max(offsets[0][1] - 0.88 * solved_loops[0].radius, offsets[1][1] - 0.88 * solved_loops[1].radius)
             y_max_c = min(offsets[0][1] + 0.88 * solved_loops[0].radius, offsets[1][1] + 0.88 * solved_loops[1].radius)
             y_lo = max(y_min_c, min(sy0, ey0))
             y_hi = min(y_max_c, max(sy0, ey0))
             y_pref = max(y_min_c, min(y_max_c, y_mid))
-            y_cands = [y_pref] + [y_lo + (y_hi - y_lo) * (k / 10.0) for k in range(11)]
+            y_cands = [y_pref] + [y_lo + (y_hi - y_lo) * (k / 16.0) for k in range(17)]
 
         best_quad: tuple[float, float, float, float] | None = None
         best_cost = float("inf")
@@ -3482,6 +3759,11 @@ def _plan_dual_bridges(
             cost = abs(yk - y_mid)
             p_s = (sx_k, yk)
             p_e = (ex_k, yk)
+            # 边锚定桥接：严格保持与面对面节点盒的垂直净空 >= 10.0 pt，杜绝水平箭指向 Ni(I)/Ir(II) 节点盒
+            for fnb in facing_node_boxes:
+                v_clear = max(fnb.top - yk, yk - fnb.bottom, 0.0)
+                if v_clear < 10.0:
+                    cost += 15000.0 + 400.0 * (10.0 - v_clear)
             # 端点与两环核心节点盒保持 >= 7.5 pt 净空
             for cb in loop_core_boxes:
                 if _point_to_rect_dist(sx_k, yk, cb) < 7.5 or _point_to_rect_dist(ex_k, yk, cb) < 7.5:
@@ -3644,6 +3926,8 @@ def _plan_dual_bridges(
             sp_box = Rect(cx - sp_w / 2.0, my - sp_h / 2.0, cx + sp_w / 2.0, my + sp_h / 2.0)
             p["species_box"] = sp_box
             boxes.append(sp_box)
+            if len(_visible_units(p["eff_units"])) > 1:
+                boxes.extend(_units_row_plus_rects(p["eff_units"], cx, my, fs, cfs))
             left_x = min(sx, ex)
             right_x = max(sx, ex)
             left_y = sy if sx <= ex else ey
@@ -4310,6 +4594,176 @@ def _relax_cycle_text_overlaps(
     return group_xml, union_r
 
 
+def _sanitize_orphan_plus(
+    group_xml: str,
+    preset: StylePreset,
+    fallback_rect: Rect,
+) -> tuple[str, Rect]:
+    """最终孤立 '+' 净化器：任何严格等于 '+' 的独立 <t> 若左右两侧 [1, 45] pt、同水平带 |dy| <= 18 pt 内
+    不同时存在可见 <fragment>/<t>，或与其他 <t> 发生重叠且无法安全居中重锚，则立即剥离。"""
+    root = ET.fromstring(group_xml)
+    parent_map = {ch: par for par in root.iter() for ch in par}
+    default_font = preset.caption_font or preset.font_name or "Arial"
+    font_map = {
+        str(FONT_ID): default_font,
+        str(GREEK_FONT_ID): GREEK_FONT_NAME,
+        str(CJK_FONT_ID): CJK_FONT_NAME,
+    }
+
+    def _parse_f(raw: str | None, cnt: int) -> list[float] | None:
+        if not raw:
+            return None
+        parts_s = raw.split()
+        if len(parts_s) < cnt:
+            return None
+        try:
+            return [float(parts_s[k]) for k in range(cnt)]
+        except ValueError:
+            return None
+
+    def _is_inside_node(el: ET.Element) -> bool:
+        cur = parent_map.get(el)
+        while cur is not None:
+            if cur.tag in ("n", "objecttag"):
+                return True
+            cur = parent_map.get(cur)
+        return False
+
+    def _measure_t_bbox(t_el: ET.Element) -> Rect | None:
+        raw_txt = "".join(t_el.itertext())
+        if not raw_txt.strip():
+            return None
+        tp = _parse_f(t_el.get("p"), 2)
+        if tp is None:
+            return None
+        s_els = t_el.findall("s")
+        max_fs = 0.0
+        run_specs: list[tuple] = []
+        for s in s_els:
+            stxt = s.text or ""
+            if not stxt:
+                continue
+            try:
+                sz = float(s.get("size") or 10.0)
+            except ValueError:
+                sz = 10.0
+            try:
+                face = int(s.get("face") or "0")
+            except ValueError:
+                face = 0
+            max_fs = max(max_fs, sz)
+            fname = font_map.get(str(s.get("font") or ""), default_font)
+            run_specs.append((stxt, face, fname, sz))
+        eff_fs = max_fs if max_fs > 0.0 else 10.0
+        w, _ = measure_runs(run_specs, default_font=default_font, font_size=eff_fs) if run_specs else (8.0, eff_fs)
+        w = max(2.0, w)
+        n_lines = max(1, raw_txt.count("\n") + 1)
+        just = (t_el.get("Justification") or "Center").strip()
+        l, t_y, r, b_y = text_bbox_from_baseline(tp[0], tp[1], w, eff_fs, justification=just, n_lines=n_lines)
+        return Rect(l, t_y, r, b_y)
+
+    frag_boxes: list[Rect] = []
+    for frag in root.iter("fragment"):
+        pts = [p for n in frag.findall("n") if (p := _parse_f(n.get("p"), 2)) is not None]
+        if pts:
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            frag_boxes.append(Rect(min(xs) - 2.0, min(ys) - 2.0, max(xs) + 2.0, max(ys) + 2.0))
+        else:
+            fbb = _parse_f(frag.get("BoundingBox"), 4)
+            if fbb is not None:
+                frag_boxes.append(Rect(min(fbb[0], fbb[2]), min(fbb[1], fbb[3]), max(fbb[0], fbb[2]), max(fbb[1], fbb[3])))
+
+    t_items: list[tuple[ET.Element, str, Rect]] = []
+    for t_el in root.iter("t"):
+        if _is_inside_node(t_el):
+            continue
+        bb = _measure_t_bbox(t_el)
+        if bb is None:
+            continue
+        t_items.append((t_el, "".join(t_el.itertext()).strip(), bb))
+
+    plus_items = [(el, bb) for el, txt, bb in t_items if txt == "+"]
+    if not plus_items:
+        return group_xml, fallback_rect
+
+    other_t_boxes = [bb for _, txt, bb in t_items if txt != "+"]
+    visible_boxes = other_t_boxes + frag_boxes
+
+    def _strict_overlap(a: Rect, b: Rect) -> bool:
+        return (min(a.right, b.right) - max(a.left, b.left) > 0.0) and (
+            min(a.bottom, b.bottom) - max(a.top, b.top) > 0.0
+        )
+
+    modified = False
+    for p_el, pb in plus_items:
+        band_boxes = [b for b in visible_boxes if abs(b.cy - pb.cy) <= 18.0]
+        overlaps_t = any(_strict_overlap(pb, ob) for ob in other_t_boxes)
+        left_ok = [b for b in band_boxes if 1.0 <= (pb.left - b.right) <= 45.0]
+        right_ok = [b for b in band_boxes if 1.0 <= (b.left - pb.right) <= 45.0]
+
+        if not overlaps_t and left_ok and right_ok:
+            continue
+
+        # 尝试在左右近邻之间居中重锚；若无法同时满足 [1, 45] pt 间隔与零重叠，则判定为孤立 '+' 并剥离
+        reanchored = False
+        cand_left = [b for b in band_boxes if 0.0 <= (pb.cx - b.right) <= 45.0]
+        cand_right = [b for b in band_boxes if 0.0 <= (b.left - pb.cx) <= 45.0]
+        if cand_left and cand_right:
+            nearest_l = min(cand_left, key=lambda b: pb.cx - b.right)
+            nearest_r = min(cand_right, key=lambda b: b.left - pb.cx)
+            mid_x = 0.5 * (nearest_l.right + nearest_r.left)
+            ddx = mid_x - pb.cx
+            cand_pb = pb.moved(ddx, 0.0)
+            if (
+                1.0 <= (cand_pb.left - nearest_l.right) <= 45.0
+                and 1.0 <= (nearest_r.left - cand_pb.right) <= 45.0
+                and not any(_strict_overlap(cand_pb, ob) for ob in other_t_boxes)
+                and not any(_strict_overlap(cand_pb, fb) for fb in frag_boxes)
+            ):
+                tp = _parse_f(p_el.get("p"), 2)
+                if tp is not None:
+                    p_el.set("p", f"{_fmt(tp[0] + ddx)} {_fmt(tp[1])}")
+                pbb = _parse_f(p_el.get("BoundingBox"), 4)
+                if pbb is not None:
+                    p_el.set(
+                        "BoundingBox",
+                        f"{_fmt(pbb[0] + ddx)} {_fmt(pbb[1])} {_fmt(pbb[2] + ddx)} {_fmt(pbb[3])}",
+                    )
+                reanchored = True
+                modified = True
+
+        if not reanchored:
+            par = parent_map.get(p_el)
+            if par is not None:
+                par.remove(p_el)
+                modified = True
+
+    if not modified:
+        return group_xml, fallback_rect
+
+    all_boxes: list[Rect] = list(frag_boxes)
+    for t_el in root.iter("t"):
+        if not _is_inside_node(t_el):
+            bb = _measure_t_bbox(t_el)
+            if bb is not None:
+                all_boxes.append(bb)
+    for ar in root.iter("arrow"):
+        abb = _parse_f(ar.get("BoundingBox"), 4)
+        if abb is not None:
+            all_boxes.append(Rect(min(abb[0], abb[2]), min(abb[1], abb[3]), max(abb[0], abb[2]), max(abb[1], abb[3])))
+    if all_boxes:
+        union_r = all_boxes[0]
+        for b in all_boxes[1:]:
+            union_r = union_r.union(b)
+        root.set(
+            "BoundingBox",
+            f"{_fmt(union_r.left)} {_fmt(union_r.top)} {_fmt(union_r.right)} {_fmt(union_r.bottom)}",
+        )
+        return ET.tostring(root, encoding="unicode"), union_r
+    return ET.tostring(root, encoding="unicode"), fallback_rect
+
+
 # ------------------------------------------------------------ 公开主入口
 
 def plan_catalytic_cycle(
@@ -4321,9 +4775,11 @@ def plan_catalytic_cycle(
     style: str | StylePreset | None = None,
     font_size: float = 10.0,
     native_labels: bool = True,
+    color_cycles: bool | None = None,
 ) -> CycleLayoutResult:
     """规划单/双催化循环几何排版并生成单顶层 <group>（含 ChemChat_Mech=cycle_block）的完整 CDXML。"""
     preset = style if isinstance(style, StylePreset) else get_style(style)
+    use_color_cycles = bool(scheme.color_cycles if color_cycles is None else color_cycles)
     bl = float(preset.bond_length or 14.4)
     # 硬字号底线：当 preset.label_size >= 9.0（ACS 10pt / Wiley 12pt / ASC 10pt）时，
     # 物种标签严格 >= 9.0 pt、次级步骤标签严格 >= 8.0 pt（绝不在双循环溢出中跌至 6.5/7.0 pt）
@@ -4348,10 +4804,32 @@ def plan_catalytic_cycle(
     if scheme.is_dual:
         if len(scheme.cycles) != 2:
             raise ValueError(f"双催化循环仅支持 2 个子环，当前收到 {len(scheme.cycles)} 个")
-        start_angs = [
-            _choose_dual_loop_start_angle(scheme.cycles[0], 0, scheme.bridges),
-            _choose_dual_loop_start_angle(scheme.cycles[1], 1, scheme.bridges),
-        ]
+        work_bridges = _normalize_dual_bridges_for_layout(scheme.cycles, scheme.bridges)
+        t0_left = _choose_dual_loop_start_angle(scheme.cycles[0], 0, work_bridges)
+        # 计算左环桥接锚点的垂直方位 sin，供右环在需要旋转时对齐同一垂直半球
+        left_target_y_sin: float | None = None
+        if work_bridges:
+            n_l0 = len(scheme.cycles[0].nodes)
+            s_dir_0 = 1.0 if normalize_cycle_direction(scheme.cycles[0].direction) == "cw" else -1.0
+            step_0 = (2.0 * math.pi / n_l0) if n_l0 > 0 else 0.0
+            l0_sins: list[float] = []
+            for br_i in work_bridges:
+                if br_i.from_cycle == 0:
+                    if br_i.from_edge is not None:
+                        l0_sins.append(math.sin(t0_left + s_dir_0 * step_0 * (br_i.from_edge + 0.5)))
+                    elif br_i.from_node is not None:
+                        l0_sins.append(math.sin(t0_left + s_dir_0 * step_0 * br_i.from_node))
+                if br_i.to_cycle == 0:
+                    if br_i.to_edge is not None:
+                        l0_sins.append(math.sin(t0_left + s_dir_0 * step_0 * (br_i.to_edge + 0.5)))
+                    elif br_i.to_node is not None:
+                        l0_sins.append(math.sin(t0_left + s_dir_0 * step_0 * br_i.to_node))
+            if l0_sins:
+                left_target_y_sin = sum(l0_sins) / len(l0_sins)
+        t0_right = _choose_dual_loop_start_angle(
+            scheme.cycles[1], 1, work_bridges, target_y_sin=left_target_y_sin
+        )
+        start_angs = [t0_left, t0_right]
         coupled_edges_by_loop: list[set[int]] = [set(), set()]
         redundant_labels_by_loop: list[dict[int, set[str]]] = [{}, {}]
         forbidden_bridge_y_signs_by_loop: list[set[int]] = [set(), set()]
@@ -4362,7 +4840,7 @@ def plan_catalytic_cycle(
                     k = _norm_species_key(raw_n)
                     if k:
                         loop_node_keys.add(k)
-        for br in scheme.bridges:
+        for br in work_bridges:
             _, _, eff_lbl, cmode = _bridge_effective_spec(br, loop_node_keys)
             bk = _norm_species_key(eff_lbl)
             ck = _canonical_coupling_label(eff_lbl)
@@ -4514,9 +4992,9 @@ def plan_catalytic_cycle(
 
             bridge_channel = max(36.0 if tight else 46.0, 0.35 * bl)
             arc_gap_floor = 0.0
-            has_ge_only = bool(scheme.bridges)
+            has_ge_only = bool(work_bridges)
             any_center_box = False
-            for br in scheme.bridges:
+            for br in work_bridges:
                 eff_units, has_center_box, eff_label, cmode = _bridge_effective_spec(br, loop_node_keys)
                 txt_w = text_width(eff_label, cfs_try) if eff_label else 0.0
                 reag_w = max((text_width(_normalize_cycle_text(r), cfs_try) for r in br.reagents if r), default=0.0)
@@ -4549,13 +5027,13 @@ def plan_catalytic_cycle(
                     if tight:
                         arc_gap_floor = max(arc_gap_floor, need + 16.0)
 
-            if len(scheme.bridges) >= 2:
+            if len(work_bridges) >= 2:
                 bridge_channel += 4.0 if tight else 8.0
 
             min_cross_clear = max(0.35 * bl, 14.0)
             bounds_gap = (
                 min_cross_clear
-                if (tight and not any_center_box and len(scheme.bridges) <= 1 and (has_ge_only or squeeze))
+                if (tight and not any_center_box and len(work_bridges) <= 1 and (has_ge_only or squeeze))
                 else max(min_cross_clear, bridge_channel)
             )
             sep_bounds = sls[0].local_bounds.right - sls[1].local_bounds.left + bounds_gap
@@ -4566,7 +5044,7 @@ def plan_catalytic_cycle(
             ch_r = sls[1].local_bounds.left + sep
 
             bps = _plan_dual_bridges(
-                scheme.bridges,
+                work_bridges,
                 sls,
                 offs,
                 ch_l,
@@ -4692,10 +5170,9 @@ def plan_catalytic_cycle(
     cycle_bounds: list[Rect] = []
     all_off_cycle_boxes: list[Rect] = []
 
-    # 双催化循环启用 Okabe–Ito 色盲安全调色板（CDXML <colortable> 严格 2-based 索引：0=bg, 1=fg, 2=palette[0]...）：
-    # Cycle 0 = Blue #0072B2 (palette[3] -> color="5"), Cycle 1 = Vermilion #D55E00 (palette[2] -> color="4")；
-    # 单催化循环保持纯黑 standard_8；桥接箭头与所有化学结构均保持清晰纯黑。
-    dual_accent_colors = ("5", "4") if scheme.is_dual else ()
+    # 默认严格黑白单色出版（standard_8、零彩色属性）；仅当显式启用 color_cycles=True 且为双循环时，
+    # 才启用 Okabe–Ito 色盲安全调色板（Cycle 0 = Blue #0072B2 color="5", Cycle 1 = Vermilion #D55E00 color="4"）。
+    dual_accent_colors = ("5", "4") if (scheme.is_dual and use_color_cycles) else ()
 
     for loop_idx, (sl, (lox, loy)) in enumerate(zip(solved_loops, offsets)):
         cx, cy = lox + dx, loy + dy
@@ -4723,6 +5200,9 @@ def plan_catalytic_cycle(
         group_xml, preset, cycle_centers, cycle_radii, origin_y=origin_y
     )
 
+    # 最终孤立 '+' 净化器（剥离任何非双侧物种居中的幽灵 '+'）
+    group_xml, full_rect = _sanitize_orphan_plus(group_xml, preset, full_rect)
+
     # 始终保持原生 BondLength（fit_scale=1.0），严禁后置缩放 <fragment> 键长以防 ChemDraw 23.1.1 回弹放大
     applied_fit_scale = 1.0
 
@@ -4745,7 +5225,7 @@ def plan_catalytic_cycle(
         width_pages=width_pages,
         height_pages=height_pages,
         drawing_space="poster",
-        palette_id=("okabe_ito_8" if scheme.is_dual else None),
+        palette_id=("okabe_ito_8" if (scheme.is_dual and use_color_cycles) else None),
     )
 
     if len(cycle_centers) == 1:

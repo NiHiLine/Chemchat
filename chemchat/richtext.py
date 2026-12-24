@@ -168,7 +168,7 @@ _STEREO_PREFIX_RE = re.compile(
 _OMP_PREFIX_RE = re.compile(
     r"(?<![A-Za-z0-9-])(?P<prefix>[omp])(?=-(?:[A-Za-z0-9(]))"
 )
-_HV_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])h[v\u03bd](?![A-Za-z0-9])")
+_HV_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])(?P<stoich>\d+)?h[v\u03bd](?![A-Za-z0-9])", re.IGNORECASE)
 _HV_OR_NU_RE = re.compile(r"(?<![A-Za-z0-9])h\u03bd(?![A-Za-z0-9])|\u03bd")
 _IN_SITU_RE = re.compile(r"(?<![A-Za-z])in\s+situ(?![A-Za-z])", re.IGNORECASE)
 _VIA_WORD_RE = re.compile(r"(?<![A-Za-z])via(?![A-Za-z])")
@@ -649,7 +649,7 @@ def italicize_descriptors(text: str, *, base_face: int = FACE_PLAIN) -> list[Run
 
 
 def _format_hv_runs(text: str, base_face: int) -> tuple[list[Run], bool]:
-    """将独立光解条件 hv / hν 规范化为统一斜体 hν（序列化时整体绑定 Times New Roman 斜体）。"""
+    """将独立光解条件 hv / Hv / HV / hν（含可选前置化学计量数字如 2hv）规范化为统一斜体 hν（序列化时整体绑定 Times New Roman 斜体）。"""
     if not text or not _HV_TOKEN_RE.search(text):
         return [(text, base_face)], False
     out: list[Run] = []
@@ -659,6 +659,9 @@ def _format_hv_runs(text: str, base_face: int) -> tuple[list[Run], bool]:
         s, e = m.span()
         if s > pos:
             out.append((text[pos:s], base_face))
+        stoich = m.group("stoich") or ""
+        if stoich:
+            out.append((stoich, base_face))
         out.append(("h\u03bd", italic_face))
         pos = e
     if pos < len(text):
@@ -724,19 +727,20 @@ def rich_runs_detailed(
     for seg_txt, seg_face, is_formula_run in tagged:
         if not seg_txt:
             continue
-        if italics and not is_formula_run and seg_face == base_face:
-            it_runs = italicize_descriptors(seg_txt, base_face=base_face)
-            if it_runs is not None:
-                has_italic = True
-                for rt, rf in it_runs:
-                    if rf == base_face:
-                        hv_runs, did_hv = _format_hv_runs(rt, rf)
-                        if did_hv:
-                            has_italic = True
-                        final_runs.extend(hv_runs)
-                    else:
-                        final_runs.append((rt, rf))
-                continue
+        if not is_formula_run and seg_face == base_face:
+            if italics:
+                it_runs = italicize_descriptors(seg_txt, base_face=base_face)
+                if it_runs is not None:
+                    has_italic = True
+                    for rt, rf in it_runs:
+                        if rf == base_face:
+                            hv_runs, did_hv = _format_hv_runs(rt, rf)
+                            if did_hv:
+                                has_italic = True
+                            final_runs.extend(hv_runs)
+                        else:
+                            final_runs.append((rt, rf))
+                    continue
             hv_runs, did_hv = _format_hv_runs(seg_txt, seg_face)
             if did_hv:
                 has_italic = True

@@ -1043,6 +1043,9 @@ def normalize_tool_args(name: str, args: dict, request: str = "") -> dict:
             out["bridges"] = norm_bridges
         if "revision_of" in out:
             out["revision_of"] = str(out.get("revision_of") or "").strip().lstrip("#")
+        if "color_cycles" in out and isinstance(out["color_cycles"], str):
+            cv = out["color_cycles"].strip().lower()
+            out["color_cycles"] = cv in ("true", "1", "yes", "on")
     elif name == "draw_mechanism":
         if isinstance(out.get("stages"), dict):
             out["stages"] = [out["stages"]]
