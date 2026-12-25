@@ -100,13 +100,22 @@ class TestWave1SourceHygiene(unittest.TestCase):
                 self.assertNotEqual(node.arg, "inv_scale")
 
     def test_cycle_dead_scale_group_xml_removed(self):
-        src_path = ROOT / "chemchat" / "cycle.py"
-        src = src_path.read_text(encoding="utf-8")
-        tree = ast.parse(src, filename=str(src_path))
+        pkg_dir = ROOT / "chemchat" / "cycle"
+        py_files = sorted(pkg_dir.glob("*.py"))
+        self.assertTrue(py_files, "chemchat/cycle/ subpackage must contain .py modules")
+        for src_path in py_files:
+            src = src_path.read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=str(src_path))
 
-        self.assertNotIn("_scale_cycle_group_xml", src)
-        fn_names = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
-        self.assertNotIn("_scale_cycle_group_xml", fn_names)
+            self.assertNotIn("_scale_cycle_group_xml", src, msg=str(src_path))
+            self.assertNotIn("inv_scale", src, msg=str(src_path))
+            fn_names = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+            self.assertNotIn("_scale_cycle_group_xml", fn_names, msg=str(src_path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Name):
+                    self.assertNotEqual(node.id, "inv_scale", msg=str(src_path))
+                elif isinstance(node, ast.arg):
+                    self.assertNotEqual(node.arg, "inv_scale", msg=str(src_path))
 
 
 class TestWave1MechanismSceneGraph(unittest.TestCase):
