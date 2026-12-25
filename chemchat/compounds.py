@@ -187,7 +187,13 @@ def _cross_check_builtin(c: Compound, builtin: dict, describe_fn) -> None:
     c.source = "built-in (replaced mismatched SMILES)"
 
 
-def resolve(c: Compound, use_pubchem: bool = True, prefetched: dict | None = None) -> Compound:
+def resolve(
+    c: Compound,
+    use_pubchem: bool = True,
+    prefetched: dict | None = None,
+    *,
+    prefer_chinese: bool = False,
+) -> Compound:
     from .chem2d import cip_labels, describe, invert_single_stereocenter
     local = (data.lookup_local_dict(c.query) if c.query else None) or (
         data.lookup_local_dict(c.display) if c.display else None
@@ -205,6 +211,8 @@ def resolve(c: Compound, use_pubchem: bool = True, prefetched: dict | None = Non
     if meta and not c.display:
         if _has_cjk(c.query):
             c.display = c.query
+        elif prefer_chinese and meta.get("zh") and _has_cjk(meta.get("zh", "")):
+            c.display = meta["zh"]
         else:
             c.display = meta["display"]
             if meta.get("abbr3") or meta.get("abbr1"):
@@ -389,13 +397,24 @@ def _pretty(name: str) -> str:
     return name[:1].upper() + name[1:]
 
 
-def name_lines(c: Compound, show_english: bool = True) -> tuple[str, str]:
+def name_lines(
+    c: Compound,
+    show_english: bool = True,
+    *,
+    prefer_chinese: bool = False,
+) -> tuple[str, str]:
     """决定名称区前两行：(第一行名称, 第二行)。
     严禁将原始 SMILES 字符串回退为画布展示名称，亦严禁在中文查询/标签下被英文名覆写。"""
     eng_raw = "" if is_raw_smiles_label(c.query, c.smiles) else (c.query or "").strip()
     disp_raw = "" if is_raw_smiles_label(c.display, c.smiles) else (c.display or "").strip()
     if not show_english and _has_cjk(eng_raw) and not _has_cjk(disp_raw):
         return eng_raw, ""
+    if prefer_chinese and not show_english and not _has_cjk(disp_raw):
+        lookup_key = eng_raw or disp_raw
+        if lookup_key:
+            meta = data.lookup_local_dict(lookup_key) or data.lookup_builtin(lookup_key)
+            if meta and meta.get("zh") and _has_cjk(meta.get("zh", "")):
+                return meta["zh"], ""
     eng = _pretty(eng_raw) if eng_raw else ""
     if _has_cjk(disp_raw):
         name = disp_raw

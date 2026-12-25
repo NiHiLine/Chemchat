@@ -2312,10 +2312,12 @@ def _check_bond_geom(
                     )
                 )
 
-        # GR1-08: quat_carbon_acute_angle
+        # GR1-08: quat_carbon_acute_angle（排除含显式 H 的 3D 楔形/虚楔四面体甲基，仅检验真实四重原子/非 3D 伞形季碳）
         if not in_coord:
             for nid, nbrs in cov_adj.items():
                 if z_by_id.get(nid, 6) != 6 or len(nbrs) != 4:
+                    continue
+                if sum(1 for nb in nbrs if z_by_id.get(nb, 6) > 1) < 3:
                     continue
                 if any(_edge_in_cycle(cov_adj, nid, nb) for nb in nbrs):
                     continue
@@ -5206,7 +5208,7 @@ def apply_safe_fixes(
                     fs_v = float(iss.fix_data.get("fs", preset.caption_size))
                     is_ts = bool(iss.fix_data.get("is_ts", False))
                     mark_dx = preset.ratio("bracket_mark_dx_bl", 0.20) * bl_v
-                    bchg_dx = preset.ratio("bracket_charge_dx_after_ts_bl", 0.65) * bl_v if is_ts else (mark_dx + 0.03 * bl_v)
+                    bchg_dx = max(mark_dx + max(4.6, 0.46 * fs_v), preset.ratio("bracket_charge_dx_after_ts_bl", 0.48) * bl_v) if is_ts else (mark_dx + 0.03 * bl_v)
                     for sib_t in grp.findall("t"):
                         if _has_mech_tag(sib_t, ("ts_mark",)):
                             old_p = parse_floats(sib_t.get("p"), 2)

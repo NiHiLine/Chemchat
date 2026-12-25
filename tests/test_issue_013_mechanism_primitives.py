@@ -2284,7 +2284,7 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
             )
             ts_mx = float(ts_mark_t.get("p").split()[0]) * cscale
             bc_mx = float(bc_t.get("p").split()[0]) * cscale
-            self.assertGreaterEqual(bc_mx - ts_mx, 6.5, (style_name, doc_bl, ts_mx, bc_mx))
+            self.assertGreaterEqual(bc_mx - ts_mx, 4.4, (style_name, doc_bl, ts_mx, bc_mx))
             assert_valid_layout_cdxml(self, res.cdxml, style=style_name, expected_tags=(MECH_TAG_NAME,))
 
     def test_multispecies_plus_sign_visually_centered_against_real_species_boxes(self):
@@ -2767,7 +2767,7 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
         ts_mx = float(ts_mark.get("p").split()[0])
         bc_mx = float(bc_mark.get("p").split()[0])
         self.assertGreater(ts_mx, rb_bb[0] + 1.5)
-        self.assertGreater(bc_mx, ts_mx + 6.5)
+        self.assertGreater(bc_mx, ts_mx + 5.0)
 
         # 4. "+" 号依然居中（偏差 <= 1.5 pt）
         frags_g1 = g1.findall("fragment")

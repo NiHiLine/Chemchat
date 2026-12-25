@@ -1263,6 +1263,11 @@ _GE_LABEL_HINT_RE = re.compile(r"(?:transmetal|金属转移|转金属|基团交�
 _BARE_OX_BRACKET_RE = re.compile(r"\[([A-Z][a-z]?\((?:0|[IVX]{1,4})\))\](?![+-]|\d)")
 _COMPOUND_BADGE_RE = re.compile(r"^(?:\d+[A-Za-z]?|[A-Za-z]|[IVX]{1,4})$")
 _OUTER_BADGE_UNICODE_TRANS = str.maketrans("₀₁₂₃₄₅₆₇₈₉⁺⁻\u2212", "0123456789+--")
+_METAL_OX_CORE_RE = re.compile(r"\*?\b([A-Z][a-z]?)\((?:0|[IVX]{1,4})\)\*?")
+_CYCLE_STATE_GLOSS_RE = re.compile(
+    r"(?:激发态|光激发|基态|还原态|氧化态|催化物种|光催化剂|活性催化剂|中间体|excited|ground|reduced|oxidized|catalyst)",
+    re.IGNORECASE,
+)
 
 
 def clean_bare_oxidation_brackets(text: str) -> str:
@@ -1272,8 +1277,21 @@ def clean_bare_oxidation_brackets(text: str) -> str:
     return _BARE_OX_BRACKET_RE.sub(r"\1", text)
 
 
+def outer_label_contains_main(outer_badge: str, main_disp: str) -> bool:
+    """判断节点外标是否严格包含主显示文本并附带更完整说明（如 outer='Ni(0)L2 催化物种', main='Ni(0)L2'）。"""
+    raw_outer = (outer_badge or "").strip()
+    raw_main = (main_disp or "").strip()
+    if not raw_outer or not raw_main or _COMPOUND_BADGE_RE.fullmatch(raw_outer):
+        return False
+    norm_outer = re.sub(r"[\s\[\]]+", "", raw_outer.translate(_OUTER_BADGE_UNICODE_TRANS)).lower()
+    norm_main = re.sub(r"[\s\[\]]+", "", raw_main.translate(_OUTER_BADGE_UNICODE_TRANS)).lower()
+    if not norm_outer or not norm_main or norm_outer == norm_main:
+        return False
+    return len(norm_main) >= 2 and norm_main in norm_outer
+
+
 def is_redundant_cycle_outer_label(outer_badge: str, main_disp: str) -> bool:
-    """判断节点外标是否已冗余包含在主显示文本中（忽略空白、方括号与大小写；保留独立化合物编号如 'A'/'1'/'I'/'II'）。"""
+    """双向判断节点外标是否与主显示文本冗余重叠（忽略空白、方括号与大小写；保留独立化合物编号如 'A'/'1'/'I'/'II' 与纯氧化态角标）。"""
     raw_outer = (outer_badge or "").strip()
     raw_main = (main_disp or "").strip()
     if not raw_outer or not raw_main:
@@ -1288,9 +1306,20 @@ def is_redundant_cycle_outer_label(outer_badge: str, main_disp: str) -> bool:
         return False
     if len(norm_outer) >= 2 and norm_outer in norm_main:
         return True
+    if len(norm_main) >= 2 and norm_main in norm_outer:
+        return True
     if "*" in norm_outer and "*" in norm_main:
         stripped_outer = norm_outer.replace("*", "")
-        if len(stripped_outer) >= 2 and stripped_outer in norm_main.replace("*", ""):
+        stripped_main = norm_main.replace("*", "")
+        if (len(stripped_outer) >= 2 and stripped_outer in stripped_main) or (
+            len(stripped_main) >= 2 and stripped_main in stripped_outer
+        ):
+            return True
+    # 共享金属氧化态核心 + 激发/基态/催化物种说明（如 outer='激发态 *Ir(III)' 与 main='*[Ir(ppy)2(dtbbpy)]+'）
+    m_ox = _METAL_OX_CORE_RE.search(raw_outer)
+    if m_ox and _CYCLE_STATE_GLOSS_RE.search(raw_outer):
+        metal = m_ox.group(1)
+        if re.search(rf"(?:^|[\s*\[\-(]){re.escape(metal)}(?:\(|\[)", raw_main):
             return True
     return False
 
@@ -1604,8 +1633,14 @@ class CycleNodeIR:
             self.species.name = clean_bare_oxidation_brackets(self.species.name)
             self.species.label = clean_bare_oxidation_brackets(self.species.label)
             main_disp = self.species.name or self.species.label
-            if self.label and is_redundant_cycle_outer_label(self.label, main_disp):
-                self.label = ""
+            if self.label:
+                if outer_label_contains_main(self.label, main_disp):
+                    promoted = clean_bare_oxidation_brackets(self.label)
+                    self.species.name = promoted
+                    self.species.label = ""
+                    self.label = ""
+                elif is_redundant_cycle_outer_label(self.label, main_disp):
+                    self.label = ""
 
     @classmethod
     def from_dict(cls, d: dict | str) -> "CycleNodeIR":
@@ -1631,7 +1666,10 @@ class CycleNodeIR:
             if is_ph and raw_name and raw_label and raw_label != raw_name:
                 clean_name = clean_bare_oxidation_brackets(raw_name)
                 cand_outer = str(d.get("node_label") or raw_label).strip()
-                if is_redundant_cycle_outer_label(cand_outer, clean_name):
+                if outer_label_contains_main(cand_outer, clean_name):
+                    clean_name = clean_bare_oxidation_brackets(cand_outer)
+                    cand_outer = ""
+                elif is_redundant_cycle_outer_label(cand_outer, clean_name):
                     cand_outer = ""
                 sp = SpeciesIR(name=clean_name, smiles=raw_smiles, label="", sublabel="", placeholder=True)
                 outer_label = cand_outer
@@ -1645,8 +1683,13 @@ class CycleNodeIR:
         if sp.placeholder:
             sp.name = clean_bare_oxidation_brackets(sp.name)
             sp.label = clean_bare_oxidation_brackets(sp.label)
-            if outer_label and is_redundant_cycle_outer_label(outer_label, sp.name or sp.label):
-                outer_label = ""
+            if outer_label:
+                if outer_label_contains_main(outer_label, sp.name or sp.label):
+                    sp.name = clean_bare_oxidation_brackets(outer_label)
+                    sp.label = ""
+                    outer_label = ""
+                elif is_redundant_cycle_outer_label(outer_label, sp.name or sp.label):
+                    outer_label = ""
         ir = cls(species=sp, label=outer_label, sublabel=outer_sub)
         ir.validate()
         return ir
@@ -3416,6 +3459,7 @@ class MechanismIR:
     style: str = ""
     charge_style: str = ""
     revision_of: str = ""
+    expand_walden_3d: bool = False
 
     def validate(self) -> None:
         if not self.stages:
@@ -3471,6 +3515,7 @@ class MechanismIR:
         self.title = str(self.title or "").strip()
         self.style = str(self.style or "").strip()
         self.revision_of = str(self.revision_of or "").strip().lstrip("#")
+        self.expand_walden_3d = bool(self.expand_walden_3d)
 
     @classmethod
     def from_dict(cls, d: dict) -> "MechanismIR":
@@ -3498,6 +3543,7 @@ class MechanismIR:
             style=str(d.get("style") or "").strip(),
             charge_style=str(d.get("charge_style") or "").strip(),
             revision_of=str(d.get("revision_of") or "").strip().lstrip("#"),
+            expand_walden_3d=_parse_bool_flag(d.get("expand_walden_3d"), False),
         )
         ir.validate()
         return ir
@@ -3516,6 +3562,8 @@ class MechanismIR:
             out["charge_style"] = self.charge_style
         if self.revision_of:
             out["revision_of"] = self.revision_of
+        if self.expand_walden_3d:
+            out["expand_walden_3d"] = True
         return out
 
 

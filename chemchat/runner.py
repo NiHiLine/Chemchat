@@ -81,6 +81,10 @@ _MECH_REACTION_VERB_RE = re.compile(
     r"->|→|⇌|<=>|=>|⇒|\breaction\b|\bmechanism\b|\bconvert|\byield|\bstep\b|\bpathway\b",
     re.IGNORECASE,
 )
+_WALDEN_3D_CUE_RE = re.compile(
+    r"构型翻转|瓦尔登|walden|伞形|立体翻转|立体化学|inversion",
+    re.IGNORECASE,
+)
 
 
 def _has_cjk(text: str) -> bool:
@@ -2815,12 +2819,16 @@ class Runner:
             )
             for ar in eff_arrows_ir
         ]
+        eff_expand_walden_3d = bool(getattr(mech_ir, "expand_walden_3d", False)) or bool(
+            _WALDEN_3D_CUE_RE.search(prompt_text)
+        )
         scheme = MechanismScheme(
             stages=stage_specs,
             arrows=arrow_specs,
             layout=eff_layout,
             title=mech_ir.title,
             charge_style=mech_ir.charge_style,
+            expand_walden_3d=eff_expand_walden_3d,
         )
         drawn_units = mechanism_drawn_units(scheme)
 
@@ -2937,6 +2945,7 @@ class Runner:
                 title=mech_ir.title,
                 style=mech_ir.style,
                 charge_style=mech_ir.charge_style,
+                expand_walden_3d=eff_expand_walden_3d,
             )
             snap_obj = IRSnapshot(
                 uid=ir_uid,

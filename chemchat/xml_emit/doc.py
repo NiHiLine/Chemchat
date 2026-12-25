@@ -12,11 +12,11 @@ from xml.sax.saxutils import escape
 from ..styles import DEFAULT_STYLE, StylePreset, get_color_palette, get_style
 
 FONT_ID = 3          # Primary atom-label & default text font (e.g. Arial)
-GREEK_FONT_ID = 4    # Serif Greek font (Times New Roman for hν / italic ν)
+GREEK_FONT_ID = 4    # Serif Greek font (Georgia for unmistakable curved italic ν in hν)
 CJK_FONT_ID = 5      # Sans-serif CJK font (Microsoft YaHei, prevents SimSun fallback)
 CAPTION_FONT_ID = 6  # Separate caption font (added ONLY when caption_font != label_font)
 
-GREEK_FONT_NAME = "Times New Roman"
+GREEK_FONT_NAME = "Georgia"
 CJK_FONT_NAME = "Microsoft YaHei"
 
 CDXML_XML_DECL = '<?xml version="1.0" encoding="UTF-8" ?>\n'

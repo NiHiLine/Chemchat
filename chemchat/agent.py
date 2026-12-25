@@ -447,7 +447,7 @@ TOOLS = [
 SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用户只会说一句话，你提交的清单会被**立即画进 ChemDraw，没有任何确认环节**，所以要像熟练的化学家那样一次做对：
 1. 完整：一类化合物（如“所有天然氨基酸”“尿液的主要成分”）要列全公认成员（含占比最大却易忽略的水）；歧义处取最常见理解并在 notes 说明。
 2. 顺序合乎逻辑，不是字母序：氨基酸用内置预设（教科书顺序 G A V L I P F W M S T C Y N Q D E K R H）；核苷/核苷酸 A G C T(U)；同系物按碳数；成分按含量或类别。
-3. 名称语言听用户的：要“中文名称”时 label 写中文并设 show_english=false；没说用英文名，不写 label。严禁主动开启分子式（show_formula=false），仅当用户明确要求“分子式”或“化学式”时才设为 true。
+3. 名称语言听用户的：用户用中文化合物名（且未要求英文/双语）时，label 保留中文名并设 show_english=false；纯英文指令不写 label。严禁主动开启分子式（show_formula=false），仅当用户明确要求“分子式”或“化学式”时才设为 true。
 4. 排版参数：用户未明确指定列数时不要填 columns；未明确要求标题时 title 留空。
 5. 结构与 SMILES：已知化合物给英文名（PubChem/本地词典/简式解析）；手性带 L-/D-/(R)-/(S)-。新结构自写 SMILES 前先用 check_smiles 核对分子式与手性 (cip)；无论是否提供 smiles，name 或 label 必须为人类可读名称，严禁把原始 SMILES 串当作标签展示。
    - 展示多个独立配合物/构象（平面四方、八面体、环己烷椅式标 ax/eq、金属卟啉）必须用 draw(compounds=[...]) 并设 coord_template 与 template_params（严禁用 [文本] 占位符，严禁在独立结构间画反应箭头）；核对过渡金属净电荷并补全电荷与方括号（如 [Ir(ppy)2Cl2]⁻）。
@@ -2202,15 +2202,17 @@ _BILINGUAL_OR_ENGLISH_CUES = (
     "带英文",
     "加英文",
     "英文名",
+    "英文",
     "in english",
     "english name",
     "english label",
+    "english",
     "bilingual",
 )
 
 
 def _plan_has_cjk_species_labels(p: dict) -> bool:
-    """检查催化循环或反应机理 plan 中是否包含中文物种名称/标签。"""
+    """检查反应式、催化循环或反应机理 plan 中是否包含中文物种名称/标签。"""
     if not isinstance(p, dict):
         return False
 
@@ -2222,6 +2224,7 @@ def _plan_has_cjk_species_labels(p: dict) -> bool:
         if isinstance(obj, dict):
             for k in ("name", "label", "text", "species", "nodes", "edges", "entering", "leaving",
                       "branches", "off_cycle", "cycles", "bridges", "stages",
+                      "reaction", "reaction_steps", "reactants", "products",
                       "draw_catalytic_cycle", "catalytic_cycle", "draw_mechanism", "mechanism"):
                 if k in obj and _walk(obj[k]):
                     return True
@@ -2246,6 +2249,7 @@ def options_from_plan(
         if not any(k in req_lower for k in ("分子式", "化学式", "formula")):
             opts.show_formula = False
 
+    has_req_cjk = bool(_AGENT_CJK_RE.search(req_text))
     explicit_show_english: bool | None = None
     explicit_lang = ""
     if req_text:
@@ -2266,21 +2270,33 @@ def options_from_plan(
             or p.get("mechanism")
         )
     )
+    is_draw_reaction = bool(
+        isinstance(p, dict)
+        and (p.get("reaction") or p.get("reaction_steps"))
+    )
     plan_explicit_eng = isinstance(p, dict) and p.get("show_english") is not None
     mem_pref = getattr(memory, "preferred_show_english", None) if memory is not None else None
 
     if explicit_show_english is not None:
         opts.show_english = explicit_show_english
+        opts.prefer_chinese = not explicit_show_english
         if memory is not None and hasattr(memory, "set_language_preference"):
             memory.set_language_preference(explicit_lang, explicit_show_english, commit=False)
     elif plan_explicit_eng:
+        if not opts.show_english and (has_req_cjk or _plan_has_cjk_species_labels(p)):
+            opts.prefer_chinese = True
+        else:
+            opts.prefer_chinese = False
         if memory is not None and hasattr(memory, "set_language_preference"):
             memory.set_language_preference("bilingual" if opts.show_english else "zh", opts.show_english, commit=False)
     elif mem_pref is not None:
         opts.show_english = bool(mem_pref)
-    elif is_cycle_or_mech:
-        if _plan_has_cjk_species_labels(p) or bool(_AGENT_CJK_RE.search(req_text)):
+        if not opts.show_english and (has_req_cjk or _plan_has_cjk_species_labels(p)):
+            opts.prefer_chinese = True
+    elif is_cycle_or_mech or is_draw_reaction:
+        if _plan_has_cjk_species_labels(p) or has_req_cjk:
             opts.show_english = False
+            opts.prefer_chinese = True
             if memory is not None and hasattr(memory, "set_language_preference"):
                 memory.set_language_preference("zh", False, commit=False)
 

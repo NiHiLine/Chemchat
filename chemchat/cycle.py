@@ -36,6 +36,7 @@ from .ir import (
     normalize_arrow_type,
     normalize_bridge_coupling_mode,
     normalize_cycle_direction,
+    outer_label_contains_main,
 )
 from .model import Rect
 from .prepare import Unit
@@ -680,7 +681,9 @@ def _wrap_complex_node_text(text: str, fs: float, max_w: float) -> list[str]:
     if not s:
         return []
     orig_w = text_width(s, fs)
-    if orig_w <= max_w:
+    has_mixed_formula_cjk = bool(_CJK_CHAR_RE.search(s)) and bool(re.search(r"[A-Za-z]", s))
+    eff_max_w = min(max_w, 54.0) if (has_mixed_formula_cjk and max_w <= 86.0) else max_w
+    if orig_w <= eff_max_w:
         return [s]
 
     # 计算每个字符位置之前的括号/方括号嵌套深度，确保绝不在配体括号内断行
@@ -780,8 +783,12 @@ def _node_display_and_outer(node: CycleNodeSpec) -> tuple[str, str, str]:
             main_disp = _normalize_cycle_text(clean_bare_oxidation_brackets(u.name or u.query or "Species"))
             outer_badge = _normalize_cycle_text(node.outer_label)
         sub = _normalize_cycle_text(node.outer_sublabel)
-        if outer_badge == main_disp or is_redundant_cycle_outer_label(outer_badge, main_disp):
-            outer_badge = ""
+        if outer_badge:
+            if outer_label_contains_main(outer_badge, main_disp):
+                main_disp = _normalize_cycle_text(clean_bare_oxidation_brackets(outer_badge))
+                outer_badge = ""
+            elif outer_badge == main_disp or is_redundant_cycle_outer_label(outer_badge, main_disp):
+                outer_badge = ""
         return main_disp, outer_badge, sub
     outer_badge = _normalize_cycle_text(node.outer_label or u.name)
     sub = _normalize_cycle_text(node.outer_sublabel or u.mol.sub)
@@ -2119,8 +2126,8 @@ def _solve_single_loop(
         all_rects.append(_arc_bbox(0.0, 0.0, radius, a_start, sweep, 5.0))
 
     # 预计算每条边的外切支路几何与防侵入物种位置
-    # 支路弧弦长 >= max(20.0, 1.40 * BL)，矢高/弦长 ∈ [0.14, 0.22]（单向扫角 84° -> 0.192；双向 U 弧 84° -> 0.192）
-    chord_min = max(20.0, 1.40 * bond_length)
+    # 支路弧弦长 >= max(22.0, 1.55 * BL)，矢高/弦长 ∈ [0.14, 0.22]（单向扫角 84° -> 0.192；双向 U 弧 84° -> 0.192）
+    chord_min = max(22.0, 1.55 * bond_length)
     single_br_alpha = math.radians(84.0)
     dual_br_half_alpha = math.radians(42.0)
     r_b_floor = (chord_min + 0.2) / (2.0 * math.sin(0.5 * single_br_alpha))
@@ -2225,6 +2232,56 @@ def _solve_single_loop(
             return False
         return True
 
+    def _try_leaving_2d_forward(
+        bw: float,
+        bh: float,
+        base_x: float,
+        base_y: float,
+        fwd_x: float,
+        fwd_y: float,
+        arc_pts: list[tuple[float, float]],
+        *,
+        max_gap: float = 10.0,
+    ) -> tuple[float, float, Rect] | None:
+        """Leaving 2D 支路结构严格前向搜索：方向锁定在箭尖切线 ±25° 以内，距离 <= max_gap。"""
+        best_cand: tuple[float, float, Rect] | None = None
+        best_sc = float("inf")
+        for deg_off in (0.0, 4.0, -4.0, 8.0, -8.0, 12.0, -12.0, 16.0, -16.0, 20.0, -20.0, 24.0, -24.0):
+            dx_c, dy_c = _rotate_dir(fwd_x, fwd_y, deg_off)
+            dlen = math.hypot(dx_c, dy_c) or 1.0
+            dx_c, dy_c = dx_c / dlen, dy_c / dlen
+            half_ext = _ray_box_half_dist(bw, bh, dx_c, dy_c)
+            for gap_k in (2.2, 3.0, 3.8, 4.6, 5.4, 6.2, 7.0, 7.8, 8.6, 9.4, 9.9):
+                if gap_k > max_gap:
+                    continue
+                cx_c = base_x + dx_c * (half_ext + gap_k)
+                cy_c = base_y + dy_c * (half_ext + gap_k)
+                b_c = Rect(cx_c - bw / 2.0, cy_c - bh / 2.0, cx_c + bw / 2.0, cy_c + bh / 2.0)
+                if not _branch_box_valid(b_c, arc_pts, is_text=False, arc_pad_override=2.8):
+                    continue
+                end_gap = _point_to_rect_dist(base_x, base_y, b_c)
+                if end_gap > max_gap - 0.02:
+                    continue
+                vx_b, vy_b = b_c.cx - base_x, b_c.cy - base_y
+                vlen_b = math.hypot(vx_b, vy_b) or 1.0
+                cos_a = max(-1.0, min(1.0, (vx_b * fwd_x + vy_b * fwd_y) / vlen_b))
+                ang_dev = math.degrees(math.acos(cos_a))
+                if ang_dev > 24.8:
+                    continue
+                oc_zone_pen = 60.0 if any(_rects_overlap(b_c, oz, pad=2.0) for oz in off_cycle_axis_zones) else 0.0
+                corr_tie = 0.0
+                if compact_dual and forbidden_x_dir != 0.0:
+                    inward_p1 = (b_c.right if forbidden_x_dir > 0 else -b_c.left) - radius
+                    if inward_p1 > 0.0:
+                        corr_tie = (1.80 if squeeze_branches else 0.45) * inward_p1
+                width_tie = (0.35 if squeeze_branches else 0.06) * max(0.0, max(abs(b_c.left), abs(b_c.right)) - (radius + 60.0)) if compact_dual else 0.0
+                sc = end_gap + 0.16 * ang_dev + corr_tie + width_tie + oc_zone_pen
+                if sc < best_sc:
+                    best_sc = sc
+                    best_cand = (cx_c, cy_c, b_c)
+                break
+        return best_cand
+
     def _place_branch_species(
         br: CycleBranchSpec,
         end_ang: float,
@@ -2236,7 +2293,9 @@ def _solve_single_loop(
         *,
         is_entering: bool,
         anchor_box: Rect | None = None,
+        r_b_cur: float | None = None,
     ) -> tuple[float, float, str, Rect]:
+        r_use = r_b if r_b_cur is None else r_b_cur
         tx_dir, ty_dir = math.cos(end_ang), math.sin(end_ang)
         fwd_x = s_dir * ty_dir
         fwd_y = -s_dir * tx_dir
@@ -2245,8 +2304,8 @@ def _solve_single_loop(
         elen = math.hypot(ex, ey) or 1.0
         ex, ey = ex / elen, ey / elen
 
-        base_x = cbx + r_b * tx_dir
-        base_y = cby + r_b * ty_dir
+        base_x = cbx + r_use * tx_dir
+        base_y = cby + r_use * ty_dir
         vis_br_units = _visible_units(br.units)
         is_text_only = (not vis_br_units) and bool(br.text)
 
@@ -2481,38 +2540,81 @@ def _solve_single_loop(
             best_2d: tuple[float, float, Rect] | None = None
             best_2d_score = float("inf")
 
-            # Leaving 2D 支路结构 Phase 1：严格优先落于前向切线 ±24° 且箭尖到外框 <= 10.0 pt
+            # Leaving 2D 支路结构 Phase 1：严格锁定前向切线 ±25° 且箭尖到外框 <= 10.0 pt，严禁退化到 90° 正下方
             if not is_entering:
                 max_leaving_2d_gap = min(10.0, max_leaving_tip_gap)
-                for deg_off in (0.0, 5.0, -5.0, 10.0, -10.0, 15.0, -15.0, 20.0, -20.0, 23.5, -23.5):
-                    dx_c, dy_c = _rotate_dir(fwd_x, fwd_y, deg_off)
+                best_2d = _try_leaving_2d_forward(
+                    bw, bh, base_x, base_y, fwd_x, fwd_y, arc_pts, max_gap=max_leaving_2d_gap
+                )
+                # 仅在双循环紧凑单页模式 (tight_dual) 且超宽结构 (> 65 pt，如二苯乙炔/长链底物) 越出紧凑横宽预算时，
+                # 交由后续 Phase 2 做收拢；所有常规有机小分子（如甲苯 <= 55 pt）严守 ±25° 前向落位
+                allow_wide_leaving_p2 = bool(tight_dual and bw > 65.0)
+                if best_2d is not None and allow_wide_leaving_p2:
+                    b2_box = best_2d[2]
+                    inward_chk = (b2_box.right if forbidden_x_dir > 0 else -b2_box.left) - radius if forbidden_x_dir != 0.0 else 0.0
+                    if inward_chk > 12.0 or max(abs(b2_box.left), abs(b2_box.right)) > radius + 54.0:
+                        best_2d = None
+                if best_2d is None and not allow_wide_leaving_p2:
+                    # 仅在极度拥挤时沿 ±24° 前向扇区小步外延，绝不偏转 ~90° 甩到箭杆下方
+                    for deg_off in (0.0, 6.0, -6.0, 12.0, -12.0, 18.0, -18.0, 24.0, -24.0):
+                        dx_c, dy_c = _rotate_dir(fwd_x, fwd_y, deg_off)
+                        dlen = math.hypot(dx_c, dy_c) or 1.0
+                        dx_c, dy_c = dx_c / dlen, dy_c / dlen
+                        half_ext = _ray_box_half_dist(bw, bh, dx_c, dy_c)
+                        for gap_k in (10.5, 12.0, 14.0, 16.5, 19.5, 23.0):
+                            cx_c = base_x + dx_c * (half_ext + gap_k)
+                            cy_c = base_y + dy_c * (half_ext + gap_k)
+                            b_c = Rect(cx_c - bw / 2.0, cy_c - bh / 2.0, cx_c + bw / 2.0, cy_c + bh / 2.0)
+                            if not _branch_box_valid(b_c, arc_pts, is_text=False, arc_pad_override=2.8):
+                                continue
+                            end_gap = _point_to_rect_dist(base_x, base_y, b_c)
+                            sc = end_gap + 0.16 * abs(deg_off)
+                            if sc < best_2d_score:
+                                best_2d_score = sc
+                                best_2d = (cx_c, cy_c, b_c)
+                            break
+                if best_2d is None and not allow_wide_leaving_p2:
+                    half_ext = _ray_box_half_dist(bw, bh, fwd_x, fwd_y)
+                    cx_f = base_x + fwd_x * (half_ext + 7.5)
+                    cy_f = base_y + fwd_y * (half_ext + 7.5)
+                    best_2d = (cx_f, cy_f, Rect(cx_f - bw / 2.0, cy_f - bh / 2.0, cx_f + bw / 2.0, cy_f + bh / 2.0))
+            elif not squeeze_branches and (not tight_dual or bw <= 58.0):
+                # Entering 2D 支路结构（如碘苯）：优先紧贴进料箭尾 <= 10.0 pt
+                enter_dirs: list[tuple[float, float]] = [
+                    (tan_x, tan_y),
+                    (ex, ey),
+                    (ux, uy),
+                    _rotate_dir(tan_x, tan_y, 18.0),
+                    _rotate_dir(tan_x, tan_y, -18.0),
+                    _rotate_dir(ex, ey, 25.0),
+                    _rotate_dir(ex, ey, -25.0),
+                ]
+                for dx_c, dy_c in enter_dirs:
                     dlen = math.hypot(dx_c, dy_c) or 1.0
                     dx_c, dy_c = dx_c / dlen, dy_c / dlen
                     half_ext = _ray_box_half_dist(bw, bh, dx_c, dy_c)
-                    for gap_k in (2.8, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5):
-                        if gap_k > max_leaving_2d_gap:
-                            continue
+                    for gap_k in (2.6, 3.6, 4.6, 5.6, 6.6, 7.6, 8.6, 9.6):
                         cx_c = base_x + dx_c * (half_ext + gap_k)
                         cy_c = base_y + dy_c * (half_ext + gap_k)
                         b_c = Rect(cx_c - bw / 2.0, cy_c - bh / 2.0, cx_c + bw / 2.0, cy_c + bh / 2.0)
                         if not _branch_box_valid(b_c, arc_pts, is_text=False, arc_pad_override=3.0):
                             continue
-                        if squeeze_branches:
-                            inward_p1 = (b_c.right if forbidden_x_dir > 0 else -b_c.left) - radius if forbidden_x_dir != 0.0 else 0.0
-                            if inward_p1 > 12.0 or max(abs(b_c.left), abs(b_c.right)) > radius + 54.0:
-                                continue
                         end_gap = _point_to_rect_dist(base_x, base_y, b_c)
-                        if end_gap > max_leaving_2d_gap - 0.05:
+                        if end_gap > 10.0:
                             continue
-                        vx_b, vy_b = b_c.cx - base_x, b_c.cy - base_y
-                        vlen_b = math.hypot(vx_b, vy_b) or 1.0
-                        cos_a = max(-1.0, min(1.0, (vx_b * fwd_x + vy_b * fwd_y) / vlen_b))
-                        ang_dev = math.degrees(math.acos(cos_a))
-                        if ang_dev > 24.5:
-                            continue
-                        oc_zone_pen = 60.0 if any(_rects_overlap(b_c, oz, pad=2.0) for oz in off_cycle_axis_zones) else 0.0
-                        width_tie = 0.05 * max(0.0, max(abs(b_c.left), abs(b_c.right)) - (radius + 64.0)) if compact_dual else 0.0
-                        sc = end_gap + 0.15 * ang_dev + width_tie + oc_zone_pen
+                        corr_pen = 0.0
+                        if compact_dual and forbidden_x_dir != 0.0:
+                            inward = (b_c.right if forbidden_x_dir > 0 else -b_c.left) - radius
+                            if inward > 0.0:
+                                corr_pen = (1.60 if tight_dual else 0.55) * inward
+                        width_pen = (
+                            0.18 * max(0.0, max(abs(b_c.left), abs(b_c.right)) - (radius + 64.0))
+                            if compact_dual
+                            else 0.0
+                        )
+                        oc_zone_pen = 75.0 if any(_rects_overlap(b_c, oz, pad=2.5) for oz in off_cycle_axis_zones) else 0.0
+                        dir_pen = 0.35 * (1.0 - (dx_c * ex + dy_c * ey))
+                        sc = end_gap + corr_pen + width_pen + dir_pen + oc_zone_pen
                         if sc < best_2d_score:
                             best_2d_score = sc
                             best_2d = (cx_c, cy_c, b_c)
@@ -2560,7 +2662,7 @@ def _solve_single_loop(
                         )
                     )
                     far_pen = (
-                        ((8.5 if bw <= 80.0 else 2.8) * max(0.0, end_gap - (16.0 if bw <= 80.0 else 19.0)))
+                        ((8.5 if bw <= 80.0 else 5.5) * max(0.0, end_gap - (16.0 if bw <= 80.0 else 18.0)))
                         if squeeze_branches
                         else (3.5 * max(0.0, end_gap - 18.0) if tight_dual else 0.0)
                     )
@@ -2658,6 +2760,41 @@ def _solve_single_loop(
         else:
             ang_fracs = (0.0, 0.16, -0.16, 0.28, -0.28)
 
+        # 耦合桥接边（如 SET 对应的单电子氧化/SET 还原）：优先置于本环内侧，严禁外溢到中央桥接通道或 SET 箭杆下方
+        if is_coupled:
+            best_coupled_in: tuple[float, float, str, Rect] | None = None
+            best_coupled_sc = float("inf")
+            for pad_try in (3.5, 2.5):
+                for af in (0.0, 0.14, -0.14, 0.24, -0.24, 0.34, -0.34):
+                    cand_ang = theta_m + s_dir * af * abs_sw
+                    cux, cuy = math.cos(cand_ang), math.sin(cand_ang)
+                    if cux > 0.28:
+                        in_just = "Right"
+                    elif cux < -0.28:
+                        in_just = "Left"
+                    else:
+                        in_just = "Center"
+                    for r_off in (8.5, 11.5, 15.0, 19.0, 23.0):
+                        in_lr = max(14.0, radius - r_off)
+                        in_lx = in_lr * cux
+                        in_ly = in_lr * cuy
+                        if in_just == "Center":
+                            in_ly -= math.copysign(0.5 * lh + 3.0, cuy if abs(cuy) > 0.1 else 1.0)
+                        r_cand = _multiline_rect(in_lx, in_ly, elines, cfs, in_just)
+                        if forbidden_x_dir > 0.0 and r_cand.right > radius - 2.5:
+                            continue
+                        if forbidden_x_dir < 0.0 and r_cand.left < -radius + 2.5:
+                            continue
+                        if not _edge_label_clear(r_cand, pad=pad_try):
+                            continue
+                        sc = r_off + 18.0 * abs(af)
+                        if sc < best_coupled_sc:
+                            best_coupled_sc = sc
+                            best_coupled_in = (in_lx, in_ly, in_just, r_cand)
+                        break
+                if best_coupled_in is not None:
+                    return best_coupled_in
+
         best_ext: tuple[float, float, str, Rect] | None = None
         best_ext_score = float("inf")
         rad_offsets = (7.5, 11.0, 15.0, 20.0, 26.0, 34.0) if (compact_dual or compact_single) else (10.0, 15.0, 21.0, 28.0, 36.0)
@@ -2682,8 +2819,8 @@ def _solve_single_loop(
                 corr_pen = 0.0
                 if compact_dual and forbidden_x_dir != 0.0:
                     inward = (r_cand.right if forbidden_x_dir > 0 else -r_cand.left) - radius
-                    if is_coupled and inward > 8.0:
-                        # 耦合面向通道的边外侧若深探中央桥区，先尝试内侧合格判定
+                    if is_coupled and inward > 0.0:
+                        # 耦合边严禁外侧探入中央桥接通道
                         continue
                     if inward > 0.0:
                         corr_pen = 1.2 * inward
@@ -2759,6 +2896,7 @@ def _solve_single_loop(
 
         has_in = bool(edge.entering)
         has_out = bool(edge.leaving)
+        r_b_edge = r_b
         b_start = b_sweep = 0.0
         if has_in and has_out:
             alpha = dual_br_half_alpha
@@ -2775,8 +2913,39 @@ def _solve_single_loop(
 
         arc_pts: list[tuple[float, float]] = []
         if has_in or has_out:
-            all_rects.append(_arc_bbox(cbx, cby, r_b, b_start, b_sweep, 4.0))
-            arc_pts = _arc_sample_points(cbx, cby, r_b, b_start, b_sweep, steps=24)
+            arc_pts = _arc_sample_points(cbx, cby, r_b_edge, b_start, b_sweep, steps=24)
+
+        # 若为单出射 2D 支路结构（如甲苯），先校验默认扫角下能否在 ±25° / <=10 pt 内无碰撞落位；
+        # 若不能，在 [64°, 94°]（保持 sagitta/chord ∈ [0.14, 0.22] 与 chord >= 22 pt）内微调出射支路弧端角 ±10°–20°
+        if has_out and not has_in and edge.leaving:
+            br0 = edge.leaving[0]
+            if _visible_units(br0.units):
+                bw0, bh0 = _branch_species_size(br0, fs, cfs)
+                end_ang0 = b_start + b_sweep
+                tx0, ty0 = math.cos(end_ang0), math.sin(end_ang0)
+                fx0, fy0 = s_dir * ty0, -s_dir * tx0
+                bx0_t, by0_t = cbx + r_b_edge * tx0, cby + r_b_edge * ty0
+                if _try_leaving_2d_forward(bw0, bh0, bx0_t, by0_t, fx0, fy0, arc_pts, max_gap=min(10.0, max_leaving_tip_gap)) is None:
+                    for deg_try in (74.0, 92.0, 68.0, 94.0, 64.0):
+                        a_try = math.radians(deg_try)
+                        rb_try = max(r_b, (chord_min + 0.2) / (2.0 * math.sin(0.5 * a_try)))
+                        cbx_try = (radius + rb_try + branch_tangent_gap) * ux
+                        cby_try = (radius + rb_try + branch_tangent_gap) * uy
+                        sw_try = -s_dir * a_try
+                        pts_try = _arc_sample_points(cbx_try, cby_try, rb_try, b_start, sw_try, steps=24)
+                        ea_try = b_start + sw_try
+                        txt, tyt = math.cos(ea_try), math.sin(ea_try)
+                        fxt, fyt = s_dir * tyt, -s_dir * txt
+                        bxt, byt = cbx_try + rb_try * txt, cby_try + rb_try * tyt
+                        if _try_leaving_2d_forward(bw0, bh0, bxt, byt, fxt, fyt, pts_try, max_gap=min(10.0, max_leaving_tip_gap)) is not None:
+                            r_b_edge = rb_try
+                            cbx, cby = cbx_try, cby_try
+                            b_sweep = sw_try
+                            arc_pts = pts_try
+                            break
+
+        if has_in or has_out:
+            all_rects.append(_arc_bbox(cbx, cby, r_b_edge, b_start, b_sweep, 4.0))
             branch_arc_pts_list.append(arc_pts)
 
         in_positions: list[tuple[CycleBranchSpec, float, float, str]] = []
@@ -2785,7 +2954,7 @@ def _solve_single_loop(
             prev_in_box: Rect | None = None
             for br in edge.entering:
                 bx, by, bjust, bbox = _place_branch_species(
-                    br, b_start, cbx, cby, ux, uy, arc_pts, is_entering=True, anchor_box=prev_in_box
+                    br, b_start, cbx, cby, ux, uy, arc_pts, is_entering=True, anchor_box=prev_in_box, r_b_cur=r_b_edge
                 )
                 prev_in_box = bbox
                 in_positions.append((br, bx, by, bjust))
@@ -2794,7 +2963,7 @@ def _solve_single_loop(
             prev_out_box: Rect | None = None
             for br in edge.leaving:
                 bx, by, bjust, bbox = _place_branch_species(
-                    br, b_start + b_sweep, cbx, cby, ux, uy, arc_pts, is_entering=False, anchor_box=prev_out_box
+                    br, b_start + b_sweep, cbx, cby, ux, uy, arc_pts, is_entering=False, anchor_box=prev_out_box, r_b_cur=r_b_edge
                 )
                 prev_out_box = bbox
                 out_positions.append((br, bx, by, bjust))
@@ -2806,6 +2975,7 @@ def _solve_single_loop(
                 "uy": uy,
                 "cbx": cbx,
                 "cby": cby,
+                "r_b": r_b_edge,
                 "b_start": b_start,
                 "b_sweep": b_sweep,
                 "has_in": has_in,
@@ -2832,6 +3002,7 @@ def _solve_single_loop(
             {
                 "cbx": rec["cbx"],
                 "cby": rec["cby"],
+                "r_b": rec.get("r_b", r_b),
                 "b_start": rec["b_start"],
                 "b_sweep": rec["b_sweep"],
                 "has_arc": rec["has_in"] or rec["has_out"],
@@ -3284,7 +3455,7 @@ def _emit_solved_loop(
                 _curved_arrow_el(
                     meta["cbx"] + ox,
                     meta["cby"] + oy,
-                    solved.r_b,
+                    meta.get("r_b", solved.r_b),
                     meta["b_start"],
                     meta["b_sweep"],
                     "single",
@@ -3702,7 +3873,7 @@ def _plan_dual_bridges(
         y_mid = 0.5 * (sy0 + ey0)
         ov_lo, ov_hi = max(s_lo, e_lo), min(s_hi, e_hi)
 
-        # 收集被边锚定桥接两端的面对面节点盒（如 Ir(II)/Ir(III)/Ni(I)/Ni(0)），确保水平桥箭与节点垂直净空 >= 10 pt
+        # 收集被边锚定桥接两端的面对面与上下近通道节点盒（如 Ir(II)/Ir(III)/Ni(I)/Ni(0)），确保水平桥箭与节点垂直净空 >= 14.0 pt
         facing_node_boxes: list[Rect] = []
         for c_idx, e_idx in ((fc, br.from_edge), (tc, br.to_edge)):
             if e_idx is None:
@@ -3713,22 +3884,25 @@ def _plan_dual_bridges(
             n_c = len(sl_c.core_boxes)
             end_nodes = {e_idx % n_c, (e_idx + 1) % n_c} if n_c > 0 else set()
             for ni_c in range(n_c):
-                if ni_c in end_nodes or (math.cos(sl_c.angles[ni_c]) * facing_c > 0.10):
+                if ni_c in end_nodes or (math.cos(sl_c.angles[ni_c]) * facing_c > -0.15):
                     nb_s = sl_c.core_boxes[ni_c].moved(ox_c, oy_c)
                     for nr_s in sl_c.node_outer_by_node[ni_c]:
                         nb_s = nb_s.union(nr_s.moved(ox_c, oy_c))
                     facing_node_boxes.append(nb_s)
 
         if ov_lo <= ov_hi:
-            y_pref = max(ov_lo, min(ov_hi, y_mid))
-            y_cands = [y_pref] + [ov_lo + (ov_hi - ov_lo) * (k / 24.0) for k in range(25)]
+            y_pref = 0.5 * (ov_lo + ov_hi)
+            y_cands = [y_pref] + [ov_lo + (ov_hi - ov_lo) * (k / 32.0) for k in range(33)]
+            u_lo, u_hi = min(s_lo, e_lo), max(s_hi, e_hi)
+            if u_hi - u_lo > (ov_hi - ov_lo) + 2.0:
+                y_cands.extend(u_lo + (u_hi - u_lo) * (k / 16.0) for k in range(17))
         else:
             y_min_c = max(offsets[0][1] - 0.88 * solved_loops[0].radius, offsets[1][1] - 0.88 * solved_loops[1].radius)
             y_max_c = min(offsets[0][1] + 0.88 * solved_loops[0].radius, offsets[1][1] + 0.88 * solved_loops[1].radius)
             y_lo = max(y_min_c, min(sy0, ey0))
             y_hi = min(y_max_c, max(sy0, ey0))
             y_pref = max(y_min_c, min(y_max_c, y_mid))
-            y_cands = [y_pref] + [y_lo + (y_hi - y_lo) * (k / 16.0) for k in range(17)]
+            y_cands = [y_pref] + [y_lo + (y_hi - y_lo) * (k / 20.0) for k in range(21)]
 
         best_quad: tuple[float, float, float, float] | None = None
         best_cost = float("inf")
@@ -3756,14 +3930,16 @@ def _plan_dual_bridges(
                     mx_c = 0.5 * (sx_k + ex_k)
                     sx_k, ex_k = min(channel_right + 4.0, mx_c + 14.0), max(channel_left - 4.0, mx_c - 14.0)
 
-            cost = abs(yk - y_mid)
+            cost = abs(yk - y_pref)
+            if ov_lo <= ov_hi and not (ov_lo <= yk <= ov_hi):
+                cost += 2.5 * min(abs(yk - ov_lo), abs(yk - ov_hi))
             p_s = (sx_k, yk)
             p_e = (ex_k, yk)
-            # 边锚定桥接：严格保持与面对面节点盒的垂直净空 >= 10.0 pt，杜绝水平箭指向 Ni(I)/Ir(II) 节点盒
+            # 边锚定桥接：严格保持与面对面节点盒的垂直净空 >= 14.0 pt，杜绝水平箭指向 Ni(I)/Ni(0)/Ir(II)/Ir(III) 节点盒
             for fnb in facing_node_boxes:
                 v_clear = max(fnb.top - yk, yk - fnb.bottom, 0.0)
-                if v_clear < 10.0:
-                    cost += 15000.0 + 400.0 * (10.0 - v_clear)
+                if v_clear < 14.0:
+                    cost += 20000.0 + 500.0 * (14.0 - v_clear)
             # 端点与两环核心节点盒保持 >= 7.5 pt 净空
             for cb in loop_core_boxes:
                 if _point_to_rect_dist(sx_k, yk, cb) < 7.5 or _point_to_rect_dist(ex_k, yk, cb) < 7.5:
@@ -4954,41 +5130,48 @@ def plan_catalytic_cycle(
                     coupled_edges=coupled_edges_by_loop[0],
                     redundant_edge_labels=redundant_labels_by_loop[0],
                 )
-            elif not tight and n0 >= 3 and n1 >= 3 and abs(n0 - n1) <= 1:
-                if r0 < 0.85 * r1:
-                    sls[0] = _solve_single_loop(
-                        scheme.cycles[0],
-                        min_nodes=2,
-                        fs=fs_try,
-                        cfs=cfs_try,
-                        bond_length=bl,
-                        forbidden_x_dir=1.0,
-                        forbidden_bridge_y_signs=forbidden_bridge_y_signs_by_loop[0],
-                        compact_dual=True,
-                        tight_dual=tight,
-                        squeeze_branches=squeeze,
-                        start_angle_rad=start_angs[0],
-                        r_floor_override=0.88 * r1,
-                        coupled_edges=coupled_edges_by_loop[0],
-                        redundant_edge_labels=redundant_labels_by_loop[0],
-                    )
-                elif r1 < 0.85 * r0:
-                    sls[1] = _solve_single_loop(
-                        scheme.cycles[1],
-                        min_nodes=2,
-                        fs=fs_try,
-                        cfs=cfs_try,
-                        bond_length=bl,
-                        forbidden_x_dir=-1.0,
-                        forbidden_bridge_y_signs=forbidden_bridge_y_signs_by_loop[1],
-                        compact_dual=True,
-                        tight_dual=tight,
-                        squeeze_branches=squeeze,
-                        start_angle_rad=start_angs[1],
-                        r_floor_override=0.88 * r0,
-                        coupled_edges=coupled_edges_by_loop[1],
-                        redundant_edge_labels=redundant_labels_by_loop[1],
-                    )
+            elif n0 >= 3 and n1 >= 3:
+                # 严格双环半径对称均衡（含 tight=True 模式与任意节点数差，保证 0.90 <= R0/R1 <= 1.10）
+                eq_ratio = 0.905 if tight else 0.92
+                for _ in range(2):
+                    cur_r0, cur_r1 = sls[0].radius, sls[1].radius
+                    r_target_min = eq_ratio * max(cur_r0, cur_r1)
+                    if cur_r0 < r_target_min - 1e-3:
+                        sls[0] = _solve_single_loop(
+                            scheme.cycles[0],
+                            min_nodes=2,
+                            fs=fs_try,
+                            cfs=cfs_try,
+                            bond_length=bl,
+                            forbidden_x_dir=1.0,
+                            forbidden_bridge_y_signs=forbidden_bridge_y_signs_by_loop[0],
+                            compact_dual=True,
+                            tight_dual=tight,
+                            squeeze_branches=squeeze,
+                            start_angle_rad=start_angs[0],
+                            r_floor_override=r_target_min,
+                            coupled_edges=coupled_edges_by_loop[0],
+                            redundant_edge_labels=redundant_labels_by_loop[0],
+                        )
+                    elif cur_r1 < r_target_min - 1e-3:
+                        sls[1] = _solve_single_loop(
+                            scheme.cycles[1],
+                            min_nodes=2,
+                            fs=fs_try,
+                            cfs=cfs_try,
+                            bond_length=bl,
+                            forbidden_x_dir=-1.0,
+                            forbidden_bridge_y_signs=forbidden_bridge_y_signs_by_loop[1],
+                            compact_dual=True,
+                            tight_dual=tight,
+                            squeeze_branches=squeeze,
+                            start_angle_rad=start_angs[1],
+                            r_floor_override=r_target_min,
+                            coupled_edges=coupled_edges_by_loop[1],
+                            redundant_edge_labels=redundant_labels_by_loop[1],
+                        )
+                    else:
+                        break
 
             bridge_channel = max(36.0 if tight else 46.0, 0.35 * bl)
             arc_gap_floor = 0.0

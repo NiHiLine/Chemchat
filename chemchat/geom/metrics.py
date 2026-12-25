@@ -423,7 +423,7 @@ def measure_runs(
     default_font: str = "Arial",
     font_size: float = 10.0,
     cjk_font: str = "Microsoft YaHei",
-    greek_font: str = "Times New Roman",
+    greek_font: str = "Georgia",
     *,
     line_height_ratio: float = 1.25,
     use_gdi: bool = True,
@@ -488,7 +488,7 @@ def measure_text_block(
     line_height_ratio: float = 1.25,
     *,
     cjk_font: str = "Microsoft YaHei",
-    greek_font: str = "Times New Roman",
+    greek_font: str = "Georgia",
     use_gdi: bool = True,
 ) -> tuple[float, float]:
     """Measure a plain or multi-line text string as `(max_line_width_pt, total_height_pt)`."""

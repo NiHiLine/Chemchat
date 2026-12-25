@@ -531,7 +531,17 @@ def expand_starved_labeled_bonds(
         return mol
 
     bl = float(bond_length) if bond_length and bond_length > 0 else BOND_LEN
-    min_vis = max(0.72 * bl, 10.5 * (bl / 14.4))
+    is_homonuclear_diatomic = (
+        n == 2
+        and len(bonds) == 1
+        and atoms[0].z == atoms[1].z
+        and atoms[0].z in (8, 9, 16, 17, 35, 53)
+    )
+    if is_homonuclear_diatomic:
+        # 均裂双原子分子（Br—Br、Cl—Cl、I—I、F—F、HO—OH）留出宽裕可见键干（>= 14.2 pt），供镜像鱼钩弯箭头舒展拱起
+        min_vis = max(0.98 * bl, 14.2 * (bl / 14.4))
+    else:
+        min_vis = max(0.72 * bl, 10.5 * (bl / 14.4))
     fixed = fixed_atoms or set()
 
     adj: list[list[int]] = [[] for _ in range(n)]

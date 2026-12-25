@@ -145,6 +145,7 @@ class MechanismScheme:
     gap: float = 12.0
     plus_gap: float = 12.0
     charge_style: str = ""
+    expand_walden_3d: bool = False
 
 
 @dataclass
@@ -1770,6 +1771,23 @@ def _build_fragment_scene(
         if is_ho_left_nuc:
             ho_left_atoms.add(i)
         is_ts_hetero_with_h = ((is_ts or has_partial) and a.z != 6 and a.h > 0)
+        is_walden_left_nu = bool(
+            a.z != 6
+            and a.h > 0
+            and has_nbrs[i]
+            and i in labels
+            and labels[i][1] == "Right"
+            and any(
+                work_mol.atoms[b.b if b.a == i else b.a].z == 6
+                and any(
+                    work_mol.atoms[b2.b if b2.a == (b.b if b.a == i else b.a) else b2.a].z == 1
+                    for b2 in work_mol.bonds
+                    if not b2.partial and (b2.a == (b.b if b.a == i else b.a) or b2.b == (b.b if b.a == i else b.a))
+                )
+                for b in work_mol.bonds
+                if not b.partial and (b.a == i or b.b == i)
+            )
+        )
         is_explicit_carbon = (i in explicit_c_labels)
 
         include_element = (a.z != 6 or is_isolated_carbon or is_explicit_carbon)
@@ -1828,7 +1846,7 @@ def _build_fragment_scene(
                     sym = a.symbol or (_SYMBOLS[a.z - 1] if 1 <= a.z <= len(_SYMBOLS) else "X")
                     exp_text = isolated_atom_formula(a.z, sym, a.h) if not has_nbrs[i] else (f"{sym}H{a.h}" if a.h > 1 else (f"{sym}H" if a.h == 1 else sym))
                     exp_just = "Left"
-            elif is_isolated_carbon or is_ts_hetero_with_h:
+            elif is_isolated_carbon or is_ts_hetero_with_h or is_walden_left_nu:
                 if is_isolated_carbon:
                     sym = a.symbol or "C"
                     exp_text = isolated_atom_formula(a.z, sym, a.h)
@@ -2053,21 +2071,13 @@ def _build_fragment_scene(
                 continue
 
             if sym == "radical":
-                is_wide_iso_rad = (not has_nbrs[idx] and lbl_box is not None and lbl_box.width > fs * 1.3)
+                is_iso_rad = (not has_nbrs[idx] and lbl_box is not None)
+                is_wide_iso_rad = (is_iso_rad and lbl_box.width > fs * 1.3)
                 rad_fs = round(fs + 4.0, 1) if is_wide_iso_rad else round(fs + 1.5, 1)
-                dot_half = (2.2 if is_wide_iso_rad else 1.7) * scale
-                if is_wide_iso_rad:
-                    cx_dot = lbl_box.right + 2.2 * scale
-                    cy_dot = lbl_box.top - 0.5 * scale
-                    for _ in range(12):
-                        dbox = Rect(cx_dot - dot_half, cy_dot - dot_half, cx_dot + dot_half, cy_dot + dot_half)
-                        if not any(_boxes_overlap(dbox, pb, pad=1.5) for pb in placed_atom_boxes):
-                            break
-                        cx_dot += dux * 1.5 * scale
-                        cy_dot += duy * 1.5 * scale
-                elif not has_nbrs[idx] and lbl_box is not None:
-                    cx_dot = lbl_box.right + 2.6 * scale
-                    cy_dot = lbl_box.top + 0.8 * scale
+                dot_half = (2.4 if is_iso_rad else 1.7) * scale
+                if is_iso_rad:
+                    cx_dot = lbl_box.right + 4.2 * scale
+                    cy_dot = lbl_box.top + 0.4 * scale
                     for _ in range(12):
                         dbox = Rect(cx_dot - dot_half, cy_dot - dot_half, cx_dot + dot_half, cy_dot + dot_half)
                         if not any(_boxes_overlap(dbox, pb, pad=1.2) for pb in placed_atom_boxes):
@@ -2087,14 +2097,14 @@ def _build_fragment_scene(
                         cx_dot += dux * 1.2 * scale
                         cy_dot += duy * 1.2 * scale
                 # 单一真源自由基电子点（GF-04）：a.radical > 0 仅发射原生 Electron 符号，严禁重复发射独立 <t>•</t>
-                # ChemDraw 23.1.1 按 BoundingBox 半径等比渲染 Electron 圆点，7.0*scale 呈现清晰出版级实心点（2.0 仅为 1px 噪点）
+                # 孤立自由基（Br•、Cl•、CH3•）使用 10.0*scale 清晰独立实心点（即使双栏缩印亦醒目）
                 if a.radical > 0:
                     frag_graphics.append(
                         _SymbolGraphicScene(
                             cx=cx_dot,
                             cy=cy_dot,
                             symbol_type="Electron",
-                            radius=7.0 * scale,
+                            radius=(10.0 if not has_nbrs[idx] else 7.0) * scale,
                             attr="Radical",
                             target_atom_idx=idx,
                             tag_value="radical_rep",
@@ -2113,7 +2123,7 @@ def _build_fragment_scene(
                             just="Center",
                         )
                     )
-                placed_r = 3.0 * scale
+                placed_r = (3.6 if is_iso_rad else 3.0) * scale
                 placed_box = Rect(cx_dot - placed_r, cy_dot - placed_r, cx_dot + placed_r, cy_dot + placed_r)
                 placed_atom_boxes.append(placed_box)
                 placed_frag_boxes.append(placed_box)
@@ -2266,8 +2276,8 @@ def _build_fragment_scene(
         mark_dx = max(2.8, preset.ratio("bracket_mark_dx_bl", 0.20) * eff_bl)
         bc_x = bx1 + mark_dx + 0.4
         bc_y = by0 + fs * 0.65
-        bc_fs = round(fs + 1.0, 1) if mol_bchg in ("\u2212", "+") else fs
-        bc_face = 65 if mol_bchg in ("\u2212", "+") else 64
+        bc_fs = fs
+        bc_face = 64
         overlay_items.append(
             _BracketChargeSceneItem(
                 x=bc_x,
@@ -2347,6 +2357,7 @@ class _ResolvedCurvedEndpoint:
     bond_endpoints: tuple[tuple[float, float], tuple[float, float]] | None = None
     bond_vis_endpoints: tuple[tuple[float, float], tuple[float, float]] | None = None
     atom_meta: tuple[int, int] | None = None  # (z, h) when kind == "atom"
+    is_ho_left: bool = False
 
 
 @dataclass
@@ -2508,8 +2519,9 @@ def _resolve_stage_endpoint(
             a = pu.mol.atoms[ai]
             lbl_b = pu.atom_label_boxes.get(ai)
             pt_x, pt_y = a.x, a.y
-            if ai in pu.ho_left_atoms and lbl_b is not None:
-                # 左侧 HO- 亲核试剂：O 在 H 右侧，弯箭头直接锚定到 O 字母（不受右上角上标 - 偏移影响）
+            is_ho_left = bool(ai in pu.ho_left_atoms and lbl_b is not None)
+            if is_ho_left and lbl_b is not None:
+                # 左侧 HO- 亲核试剂：O 在 H 右侧，弯箭头直接锚定到 O 中心（紧贴 O / −，绝不飘移到 '+' 上方）
                 pt_x = lbl_b.left + _formula_text_width("H", fs) + 0.5 * _formula_text_width("O", fs)
             elif a.z == 6 and a.h > 0 and lbl_b is not None and lbl_b.width > 12.0:
                 # 仅当显式标签为左对齐 CH3（C 在左、H3 在右）时锚定到左端 C；右对齐 H3C 的 C 已在 a.x 处
@@ -2522,6 +2534,7 @@ def _resolve_stage_endpoint(
                 incident_atoms={(pu.species_index, ai)},
                 charge_center=pu.charge_sym_centers.get(ai),
                 atom_meta=(a.z, a.h),
+                is_ho_left=is_ho_left,
             )
         i1, i2 = idxs[0], idxs[1]
         a1, a2 = pu.mol.atoms[i1], pu.mol.atoms[i2]
@@ -2711,7 +2724,24 @@ def _pick_curved_arrow_arc(
             if is_tail and shared_src_arcs and electrons == 1:
                 along = 0.75
             elif is_tail and is_short_bond_to_atom and electrons == 2:
-                along = -1.2
+                # 若源键一端为裸碳、另一端为带标签离去基（如 3D 伞形 C—Br），可见中点偏近裸碳，
+                # 保持在键中腹（t >= 0.34）确保清晰从 σ 键起笔且不靠到裸碳顶点
+                if ep.bond_endpoints is not None:
+                    p1_e, p2_e = ep.bond_endpoints
+                    bdx_e, bdy_e = p2_e[0] - p1_e[0], p2_e[1] - p1_e[1]
+                    bl_e = math.hypot(bdx_e, bdy_e)
+                    if bl_e > 1e-4:
+                        t_cur = ((ep.pt[0] - p1_e[0]) * bdx_e + (ep.pt[1] - p1_e[1]) * bdy_e) / (bl_e * bl_e)
+                        if t_cur < 0.34:
+                            along = (0.36 - t_cur) * bl_e * (1.0 if (bdx_e * ux + bdy_e * uy) >= 0.0 else -1.0)
+                        elif t_cur > 0.66:
+                            along = (t_cur - 0.64) * bl_e * (-1.0 if (bdx_e * ux + bdy_e * uy) >= 0.0 else 1.0)
+                        else:
+                            along = -1.2
+                    else:
+                        along = -1.2
+                else:
+                    along = -1.2
             else:
                 along = 0.0
             return (ep.pt[0] + normal[0] * off + ux * along, ep.pt[1] + normal[1] * off + uy * along)
@@ -2727,6 +2757,12 @@ def _pick_curved_arrow_arc(
             return (ep.pt[0] + odx * head_r, ep.pt[1] + ody * head_r)
         if ep.label_box is not None:
             pad = pad_tail_lbl if is_tail else pad_head_lbl
+            if is_tail and ep.is_ho_left and abs(normal[1]) > 0.45:
+                # HO- 亲核进攻弯箭头起笔紧贴 O 中心正上方/下方（绝不因斜向退让滑到 '+' 上方）
+                ho_pad = min(pad, 0.13 * eff_bl)
+                anchor_x = min(ep.label_box.right - 0.4, ep.pt[0] + 0.30 * max(0.0, ep.label_box.right - ep.pt[0]))
+                anchor_y = (ep.label_box.top - ho_pad) if normal[1] < 0.0 else (ep.label_box.bottom + ho_pad)
+                return (anchor_x, anchor_y)
             d_exit = _box_exit_dist(ep.pt[0], ep.pt[1], dep_dir[0], dep_dir[1], ep.label_box, pad)
             max_exit = max(2.0, chord_raw * 0.36)
             d_exit = min(d_exit, max_exit)
@@ -3548,22 +3584,125 @@ def _mirror_unit_horizontal(u: Unit) -> Unit:
     )
 
 
+def _build_walden_3d_methyl_unit(
+    u: Unit,
+    c_idx: int,
+    x_idx: int,
+    *,
+    x_on_right: bool,
+    bond_length: float = 14.4,
+) -> Unit:
+    """将 2 重原子甲基物种（CH3—X 或 Nu—CH3）展开为 3D 楔形/虚楔伞形四面体构型（Walden 翻转对比）。
+
+    - x_on_right=True（反应物 H3C—X）：X 水平向右 (+BL, 0)，3 个显式 H 向左呈伞形（-112° 平面内, +128° 实楔, -158° 虚楔）
+    - x_on_right=False（产物 Nu—CH3）：Nu 水平向左 (-BL, 0)，3 个显式 H 向右呈严格镜像伞形（-68° 平面内, +52° 实楔, -22° 虚楔）
+    """
+    bl = float(bond_length) if bond_length and bond_length > 0 else 14.4
+    c_a = u.mol.atoms[c_idx]
+    x_a = u.mol.atoms[x_idx]
+    atoms: list[Atom2D] = [
+        Atom2D(
+            z=6,
+            symbol="C",
+            x=0.0,
+            y=0.0,
+            h=0,
+            charge=c_a.charge,
+            radical=0,
+            atom_map=c_a.atom_map,
+            isotope=getattr(c_a, "isotope", 0),
+            color=getattr(c_a, "color", None),
+        ),
+        Atom2D(
+            z=x_a.z,
+            symbol=x_a.symbol,
+            x=(bl if x_on_right else -bl),
+            y=0.0,
+            h=x_a.h,
+            charge=x_a.charge,
+            radical=x_a.radical,
+            atom_map=x_a.atom_map,
+            isotope=getattr(x_a, "isotope", 0),
+            color=getattr(x_a, "color", None),
+            label=getattr(x_a, "label", ""),
+            ignore_warnings=getattr(x_a, "ignore_warnings", False),
+        ),
+    ]
+    bonds: list[Bond2D] = [Bond2D(a=0, b=1, order=1)]
+    if x_on_right:
+        h_specs = [
+            (-108.0, None, ""),
+            (116.0, "wedge", "WedgeBegin"),
+            (164.0, "hash", "WedgedHashBegin"),
+        ]
+    else:
+        h_specs = [
+            (-72.0, None, ""),
+            (64.0, "wedge", "WedgeBegin"),
+            (16.0, "hash", "WedgedHashBegin"),
+        ]
+    for deg, st, disp in h_specs:
+        rad = math.radians(deg)
+        h_idx = len(atoms)
+        atoms.append(
+            Atom2D(
+                z=1,
+                symbol="H",
+                x=bl * math.cos(rad),
+                y=bl * math.sin(rad),
+                h=0,
+                charge=0,
+                radical=0,
+            )
+        )
+        bonds.append(Bond2D(a=0, b=h_idx, order=1, stereo=st, display=disp))
+
+    new_mol = Mol2D(
+        atoms,
+        bonds,
+        name=u.mol.name,
+        sub=u.mol.sub,
+        formula=u.mol.formula,
+        coord_tag=getattr(u.mol, "coord_tag", ""),
+        extra_labels=list(getattr(u.mol, "extra_labels", []) or []),
+        bracket_charge=getattr(u.mol, "bracket_charge", ""),
+    )
+    return Unit(
+        mol=new_mol,
+        smiles=u.smiles,
+        source=u.source,
+        formula=u.formula,
+        mw=u.mw,
+        warnings=list(u.warnings),
+        is_placeholder=u.is_placeholder,
+        query=u.query,
+    )
+
+
 def _apply_sn2_walden_inversion(
     ordered_stages: list[MechStageSpec],
     arrows: list[MechArrowSpec],
+    *,
+    expand_walden_3d: bool = False,
+    bond_length: float = 14.4,
 ) -> list[MechStageSpec]:
-    """检测从左侧背面进攻甲基底物（CH3—X）的 SN2 路径，并将下游 2 重原子取代产物水平镜像为 Nu—CH3（如 HO—CH3）。"""
+    """检测从左侧背面进攻甲基底物（CH3—X）的 SN2 路径：
+    - 默认模式（expand_walden_3d=False）：将下游 2 重原子取代产物水平镜像为 Nu—CH3（如 HO—CH3）；
+    - 3D 伞形模式（expand_walden_3d=True）：将反应物 CH3—X 展开为朝左 3D 伞形四面体，产物 Nu—CH3 展开为朝右镜像 3D 伞形四面体。
+    """
     if len(ordered_stages) < 2:
         return ordered_stages
 
     by_id = {st.id: st for st in ordered_stages}
     out_adj: dict[str, list[str]] = {st.id: [] for st in ordered_stages}
+    in_adj: dict[str, list[str]] = {st.id: [] for st in ordered_stages}
     for ar in arrows:
         if ar.from_stage in by_id and ar.to_stage in by_id:
             out_adj[ar.from_stage].append(ar.to_stage)
+            in_adj[ar.to_stage].append(ar.from_stage)
 
-    # 收集左侧亲核进攻特征：(src_stage_id, nuc_map, nuc_z, c_map, lg_z)
-    left_attacks: list[tuple[str, int, int, int, int]] = []
+    # 收集左侧亲核进攻特征：(src_stage_id, src_kind, nuc_map, nuc_z, c_map, lg_z)
+    left_attacks: list[tuple[str, str, int, int, int, int]] = []
     for st in ordered_stages:
         kind = normalize_mech_stage_kind(st.kind)
         if kind == "ts":
@@ -3592,7 +3731,7 @@ def _apply_sn2_walden_inversion(
                     left_i, right_i = (i1, i2) if atoms[i1].x <= atoms[i2].x else (i2, i1)
                     if atoms[left_i].x < atoms[c_idx].x - 1.0 and atoms[right_i].x > atoms[c_idx].x + 1.0:
                         left_attacks.append(
-                            (st.id, atoms[left_i].atom_map, atoms[left_i].z, atoms[c_idx].atom_map, atoms[right_i].z)
+                            (st.id, "ts", atoms[left_i].atom_map, atoms[left_i].z, atoms[c_idx].atom_map, atoms[right_i].z)
                         )
         elif kind == "species" and len(st.units) >= 2:
             u0, u1 = st.units[0], st.units[1]
@@ -3610,15 +3749,16 @@ def _apply_sn2_walden_inversion(
                 else:
                     continue
                 if nuc_a.z != 6 or nuc_a.charge < 0:
-                    left_attacks.append((st.id, nuc_a.atom_map, nuc_a.z, c_a.atom_map, lg_a.z))
+                    left_attacks.append((st.id, "species", nuc_a.atom_map, nuc_a.z, c_a.atom_map, lg_a.z))
 
     if not left_attacks:
         return ordered_stages
 
-    # 找每个攻击源下游可达的物种阶段
+    # 找每个攻击源下游可达的产物阶段，以及上游反应物阶段（供 expand_walden_3d 展开反应物 3D 伞形）
     stage_idx = {st.id: idx for idx, st in enumerate(ordered_stages)}
     target_attacks: dict[str, list[tuple[int, int, int, int]]] = {}
-    for src_id, nuc_map, nuc_z, c_map, lg_z in left_attacks:
+    reactant_attacks: dict[str, list[tuple[int, int, int, int]]] = {}
+    for src_id, src_kind, nuc_map, nuc_z, c_map, lg_z in left_attacks:
         reachable: set[str] = set()
         if any(out_adj.values()):
             q: deque[str] = deque(out_adj.get(src_id, ()))
@@ -3637,12 +3777,39 @@ def _apply_sn2_walden_inversion(
         for rid in reachable:
             target_attacks.setdefault(rid, []).append((nuc_map, nuc_z, c_map, lg_z))
 
+        if expand_walden_3d:
+            if src_kind == "species":
+                reactant_attacks.setdefault(src_id, []).append((nuc_map, nuc_z, c_map, lg_z))
+            else:
+                upstream: set[str] = set()
+                if any(in_adj.values()):
+                    qb: deque[str] = deque(in_adj.get(src_id, ()))
+                    while qb:
+                        cur = qb.popleft()
+                        if cur in upstream:
+                            continue
+                        upstream.add(cur)
+                        for prv in in_adj.get(cur, ()):
+                            if prv not in upstream:
+                                qb.append(prv)
+                else:
+                    s_pos = stage_idx[src_id]
+                    for st in ordered_stages[:s_pos]:
+                        upstream.add(st.id)
+                for uid in upstream:
+                    reactant_attacks.setdefault(uid, []).append((nuc_map, nuc_z, c_map, lg_z))
+
     out: list[MechStageSpec] = []
     for st in ordered_stages:
-        attacks = target_attacks.get(st.id)
-        if not attacks or normalize_mech_stage_kind(st.kind) != "species":
+        if normalize_mech_stage_kind(st.kind) != "species":
             out.append(st)
             continue
+        prod_attacks = target_attacks.get(st.id)
+        reac_attacks = reactant_attacks.get(st.id) if expand_walden_3d else None
+        if not prod_attacks and not reac_attacks:
+            out.append(st)
+            continue
+
         new_units: list[Unit] = []
         changed = False
         for u in st.units:
@@ -3656,30 +3823,58 @@ def _apply_sn2_walden_inversion(
             i0, i1 = heavy[0], heavy[1]
             a0, a1 = u.mol.atoms[i0], u.mol.atoms[i1]
             if a0.z == 6 and a0.h == 3 and a1.z != 6:
-                c_a, nu_a = a0, a1
+                c_i, x_i, c_a, x_a = i0, i1, a0, a1
             elif a1.z == 6 and a1.h == 3 and a0.z != 6:
-                c_a, nu_a = a1, a0
+                c_i, x_i, c_a, x_a = i1, i0, a1, a0
             else:
                 new_units.append(u)
                 continue
-            should_invert = False
-            if c_a.x < nu_a.x - 0.5:
-                for nuc_map, nuc_z, c_map, lg_z in attacks:
-                    if nu_a.z != nuc_z:
+
+            did_unit = False
+            if prod_attacks:
+                matched_prod = False
+                for nuc_map, nuc_z, c_map, lg_z in prod_attacks:
+                    if x_a.z != nuc_z:
                         continue
-                    if nuc_map > 0 and nu_a.atom_map > 0 and nu_a.atom_map != nuc_map:
+                    if nuc_map > 0 and x_a.atom_map > 0 and x_a.atom_map != nuc_map:
                         continue
                     if c_map > 0 and c_a.atom_map > 0 and c_a.atom_map != c_map:
                         continue
-                    if nu_a.z == lg_z and not (nuc_map > 0 and nu_a.atom_map == nuc_map):
+                    if x_a.z == lg_z and not (nuc_map > 0 and x_a.atom_map == nuc_map):
                         continue
-                    should_invert = True
+                    matched_prod = True
                     break
-            if should_invert:
-                new_units.append(_mirror_unit_horizontal(u))
-                changed = True
-            else:
+                if matched_prod:
+                    if expand_walden_3d:
+                        new_units.append(
+                            _build_walden_3d_methyl_unit(u, c_i, x_i, x_on_right=False, bond_length=bond_length)
+                        )
+                        changed = True
+                        did_unit = True
+                    elif c_a.x < x_a.x - 0.5:
+                        new_units.append(_mirror_unit_horizontal(u))
+                        changed = True
+                        did_unit = True
+
+            if not did_unit and reac_attacks:
+                matched_reac = False
+                for _, _, c_map, lg_z in reac_attacks:
+                    if x_a.z != lg_z:
+                        continue
+                    if c_map > 0 and c_a.atom_map > 0 and c_a.atom_map != c_map:
+                        continue
+                    matched_reac = True
+                    break
+                if matched_reac:
+                    new_units.append(
+                        _build_walden_3d_methyl_unit(u, c_i, x_i, x_on_right=True, bond_length=bond_length)
+                    )
+                    changed = True
+                    did_unit = True
+
+            if not did_unit:
                 new_units.append(u)
+
         if changed:
             out.append(
                 MechStageSpec(
@@ -3917,7 +4112,7 @@ def _build_stage_scene(
         inner_w = sum(b.width for b in unit_boxes) + max(0, len(unit_boxes) - 1) * item_gap
 
     mark_dx = preset.ratio("bracket_mark_dx_bl", 0.20) * eff_bl
-    bchg_after_ts_dx = max(mark_dx + 6.6, preset.ratio("bracket_charge_dx_after_ts_bl", 0.65) * eff_bl)
+    bchg_after_ts_dx = max(mark_dx + max(4.6, 0.46 * fs), preset.ratio("bracket_charge_dx_after_ts_bl", 0.48) * eff_bl)
     if has_bracket:
         if is_ts and eff_bchg:
             right_mark_pad = bchg_after_ts_dx + 6.8
@@ -4088,8 +4283,8 @@ def _build_stage_scene(
                 bc_face = 0
             else:
                 bc_disp = eff_bchg
-                bc_fs = round(fs + 1.0, 1) if eff_bchg in ("\u2212", "+") else fs
-                bc_face = 65 if eff_bchg in ("\u2212", "+") else 64
+                bc_fs = fs
+                bc_face = 64
             items.append(
                 _BracketChargeSceneItem(
                     x=bc_x,
@@ -4818,6 +5013,7 @@ def plan_mechanism_layout(
     snap_page_break: bool = True,
     start_id: int = 400,
     charge_style: str | None = None,
+    expand_walden_3d: bool | None = None,
 ) -> MechanismLayoutResult:
     """两阶段 SceneGraph 机理排版引擎：纯几何求解布局，边界单次缩放/平移，末尾单次序列化 CDXML。"""
     if not scheme.stages:
@@ -4859,8 +5055,18 @@ def plan_mechanism_layout(
         else:
             ordered_stages.append(st)
 
+    eff_expand_walden_3d = (
+        bool(getattr(scheme, "expand_walden_3d", False))
+        if expand_walden_3d is None
+        else bool(expand_walden_3d)
+    )
     ordered_stages = _infer_ts_conserved_charges(ordered_stages, scheme.arrows)
-    ordered_stages = _apply_sn2_walden_inversion(ordered_stages, scheme.arrows)
+    ordered_stages = _apply_sn2_walden_inversion(
+        ordered_stages,
+        scheme.arrows,
+        expand_walden_3d=eff_expand_walden_3d,
+        bond_length=preset.bond_length,
+    )
     closed_shell_ts_ids = _detect_closed_shell_ts_ids(ordered_stages, scheme.arrows)
 
     drawn_units: list[Unit] = [

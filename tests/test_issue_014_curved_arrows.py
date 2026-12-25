@@ -1047,13 +1047,13 @@ class TestAgentRunnerUndoAndMemory(unittest.TestCase):
         )
         ts_x = parse_floats(ts_t.get("p"), 2)[0]
         bc_x = parse_floats(bc_t.get("p"), 2)[0]
-        self.assertGreaterEqual(bc_x - ts_x, 6.5)
-        self.assertLessEqual(bc_x - ts_x, 6.8)
+        self.assertGreaterEqual(bc_x - ts_x, 4.5)
+        self.assertLessEqual(bc_x - ts_x, 5.2)
         bc_s = bc_t.find("s")
         self.assertEqual(bc_s.text, "\u2212")
-        self.assertEqual(bc_s.get("face"), "65")
+        self.assertEqual(bc_s.get("face"), "64")
 
-        # 3. Greek ν in hv uses Times New Roman italic and survives RSC style_apply
+        # 3. Greek ν in hv uses Georgia italic and survives RSC style_apply
         u_br2 = _mech_unit("[Br:1][Br:2]", "Br2")
         u_br = _mech_unit("[Br:1]", "Br•")
         hv_scheme = MechanismScheme(
@@ -1066,7 +1066,7 @@ class TestAgentRunnerUndoAndMemory(unittest.TestCase):
         res_hv = plan_mechanism_layout(hv_scheme)
         hv_root = ET.fromstring(res_hv.cdxml)
         font_map = {f.get("id"): f.get("name") for f in hv_root.findall("./fonttable/font")}
-        self.assertEqual(font_map.get(str(GREEK_FONT_ID)), "Times New Roman")
+        self.assertEqual(font_map.get(str(GREEK_FONT_ID)), "Georgia")
         hv_t = next(t for t in hv_root.iter("t") if "".join(t.itertext()).strip() == "h\u03bd")
         hv_runs = hv_t.findall("s")
         self.assertEqual(len(hv_runs), 1)
@@ -1077,7 +1077,7 @@ class TestAgentRunnerUndoAndMemory(unittest.TestCase):
         s_fonts = {f.get("id"): f.get("name") for f in shv_root.findall("./fonttable/font")}
         shv_t = next(t for t in shv_root.iter("t") if "".join(t.itertext()).strip() == "h\u03bd")
         nu_s = next(s for s in shv_t.findall("s") if "\u03bd" in (s.text or ""))
-        self.assertEqual(s_fonts.get(nu_s.get("font")), "Times New Roman")
+        self.assertEqual(s_fonts.get(nu_s.get("font")), "Georgia")
         self.assertEqual(int(nu_s.get("face") or "0") & 2, 2)
         self.assertEqual(lint_cdxml(styled_hv.cdxml, scope="all").error_count, 0)
 

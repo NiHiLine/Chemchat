@@ -16,7 +16,7 @@ import re
 import statistics
 import xml.etree.ElementTree as ET
 
-from .cdxml import CJK_FONT_NAME
+from .cdxml import CJK_FONT_NAME, GREEK_FONT_NAME
 from .geom.metrics import measure_runs, text_bbox_from_baseline
 from .model import Rect
 from .richtext import (
@@ -1854,7 +1854,7 @@ def apply_style_to_cdxml(
         if t in targets
     )
     greek_font_id = (
-        _ensure_font_in_table(root, "Times New Roman", next_id_box)
+        _ensure_font_in_table(root, GREEK_FONT_NAME, next_id_box)
         if has_greek_nu
         else None
     )
@@ -2185,13 +2185,17 @@ def apply_style_to_cdxml(
                 else 1.0
             )
             in_cyc_grp = False
+            grp_scale = doc_scale
             cur_anc = parent_map.get(t)
             while cur_anc is not None:
                 if _has_mech_tag(cur_anc, ("cycle_block",)):
                     in_cyc_grp = True
-                    break
+                if cur_anc in top_group_scales:
+                    grp_scale = top_group_scales[cur_anc]
                 cur_anc = parent_map.get(cur_anc)
-            if doc_scale > 1.05 or (in_cyc_grp and doc_scale < 0.95):
+            is_mech_bmark = _is_mech_bracket_mark(t)
+            eff_scale = grp_scale if is_mech_bmark else doc_scale
+            if eff_scale > 1.05 or ((in_cyc_grp or is_mech_bmark) and eff_scale < 0.95):
                 s_pub = float(preset.publisher_constraints.get("nominal_scale", 1.0))
                 pub_floor = max(5.0, float(preset.publisher_constraints.get("min_final_font_pt", 5.0)))
                 resized_any = False
@@ -2207,12 +2211,12 @@ def apply_style_to_cdxml(
                     fac = 0.75 if (cur_face & 96) in (32, 64) else 1.0
                     min_eff = pub_floor * fac
                     floor_src = math.ceil((min_eff / s_pub) * 2.0 - 1e-9) / 2.0
-                    if doc_scale > 1.05:
+                    if eff_scale > 1.05:
                         if cur_sz * s_pub < min_eff - 0.05:
                             s_el.set("size", _fmt_num(floor_src))
                             resized_any = True
-                    elif in_cyc_grp and doc_scale < 0.95:
-                        scaled_sz = max(floor_src, round(cur_sz * doc_scale * 2.0) / 2.0)
+                    elif (in_cyc_grp or is_mech_bmark) and eff_scale < 0.95:
+                        scaled_sz = max(floor_src, round(cur_sz * eff_scale * 2.0) / 2.0)
                         if scaled_sz < cur_sz - 1e-4:
                             s_el.set("size", _fmt_num(scaled_sz))
                             resized_any = True

@@ -150,8 +150,9 @@ def prepare_units(
                               is_placeholder=True, query=c.query))
             continue
         try:
-            resolve(c, opts.use_pubchem, prefetched)
-            name, sub = name_lines(c, opts.show_english)
+            prefer_zh = bool(getattr(opts, "prefer_chinese", False)) and not opts.show_english
+            resolve(c, opts.use_pubchem, prefetched, prefer_chinese=prefer_zh)
+            name, sub = name_lines(c, opts.show_english, prefer_chinese=prefer_zh)
             dep = depict(c.smiles, name, sub, ref=pool.pick(c.smiles), bond_length=preset.bond_length)
             pool.add(dep)
             m = dep.mol2d

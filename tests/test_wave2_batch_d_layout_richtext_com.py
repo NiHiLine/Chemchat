@@ -517,7 +517,8 @@ class TestArea3BalancedMultistepReactionLayoutAndAgentNote(unittest.TestCase):
         self.assertTrue(ga.audit_scheme_hygiene(xml).passed)
         _assert_monochrome(self, xml, "compact 3-step single row")
 
-    def test_gf01_and_chinese_aspirin_amide_strict_2x2_column_aligned_grid(self) -> None:
+    def test_gf01_and_chinese_aspirin_amide_single_row_fit_and_bulky_2x2_fallback(self) -> None:
+        # 4 compact benzene derivatives (GF-01 & CN-Aspirin-Amide) now fit cleanly on ONE horizontal row <= 504 pt
         cases = [
             ("GF-01", ["Salicylic acid", "Aspirin", "Acyl chloride", "Amide"]),
             ("CN-Aspirin-Amide", ["水杨酸", "阿司匹林", "2-乙酰氧基苯甲酰氯", "N-甲基-2-乙酰氧基苯甲酰胺"]),
@@ -554,23 +555,12 @@ class TestArea3BalancedMultistepReactionLayoutAndAgentNote(unittest.TestCase):
                 root = ET.fromstring(xml)
                 frags = list(root.iter("fragment"))
                 self.assertEqual(len(frags), 4)
-                cxs = [
-                    (float(f.get("BoundingBox").split()[0]) + float(f.get("BoundingBox").split()[2])) / 2.0
+                cys = [
+                    (float(f.get("BoundingBox").split()[1]) + float(f.get("BoundingBox").split()[3])) / 2.0
                     for f in frags
                 ]
-                # Strict 2x2 column alignment: A above C, B above D
-                self.assertLessEqual(abs(cxs[0] - cxs[2]), 2.0, f"{label} Col 1 misaligned: {cxs}")
-                self.assertLessEqual(abs(cxs[1] - cxs[3]), 2.0, f"{label} Col 2 misaligned: {cxs}")
-
-                # Arrow 1 aligned vertically above Arrow 3
-                arrows = list(root.iter("arrow"))
-                self.assertEqual(len(arrows), 3)
-                t0x = float(arrows[0].get("Tail3D").split()[0])
-                h0x = float(arrows[0].get("Head3D").split()[0])
-                t2x = float(arrows[2].get("Tail3D").split()[0])
-                h2x = float(arrows[2].get("Head3D").split()[0])
-                self.assertLessEqual(abs(t0x - t2x), 1.0)
-                self.assertLessEqual(abs(h0x - h2x), 1.0)
+                # Single crisp horizontal row!
+                self.assertLessEqual(max(cys) - min(cys), 1.0, f"{label} expected single row, got cys={cys}")
 
                 pb = ga.audit_page_and_bounds(xml, max_width_pt=504.0, min_left_pt=36.0)
                 self.assertTrue(pb.passed, pb)
@@ -586,6 +576,50 @@ class TestArea3BalancedMultistepReactionLayoutAndAgentNote(unittest.TestCase):
                     styled = apply_style_to_cdxml(xml, jid, scope="all")
                     self.assertTrue(ga.audit_root_style_attrs(styled.cdxml, jid, tol=1e-3).passed, jid)
                     self.assertEqual(lint_cdxml(styled.cdxml).error_count, 0, jid)
+
+        # Genuinely bulky 4-molecule route (> 504 pt) falls back to strict 2x2 column-aligned grid
+        bulky_rxn = ReactionPathwayScheme(
+            steps=[
+                ReactionStepSpec(
+                    [_u("O=C(O)c1ccc(-c2ccccc2)cc1", "Biphenyl acid")],
+                    [_u("O=C(Cl)c1ccc(-c2ccccc2)cc1", "Biphenyl chloride")],
+                    ["SOCl2, DMF"],
+                    ["DCM, reflux, 3 h"],
+                    "95%",
+                ),
+                ReactionStepSpec(
+                    [_u("O=C(Cl)c1ccc(-c2ccccc2)cc1", "Biphenyl chloride")],
+                    [_u("CNC(=O)c1ccc(-c2ccccc2)cc1", "Biphenyl amide")],
+                    ["MeNH2, Et3N"],
+                    ["THF, 0 °C to rt, 4 h"],
+                    "89%",
+                ),
+                ReactionStepSpec(
+                    [_u("CNC(=O)c1ccc(-c2ccccc2)cc1", "Biphenyl amide")],
+                    [_u("CNCCc1ccc(-c2ccccc2)cc1", "Biphenyl amine")],
+                    ["LiAlH4"],
+                    ["THF, reflux, 6 h"],
+                    "81%",
+                ),
+            ]
+        )
+        _, b_xml, _ = plan_reaction_layout(bulky_rxn, page_w=540.0, style="ACS 1996")
+        b_root = ET.fromstring(b_xml)
+        b_frags = list(b_root.iter("fragment"))
+        self.assertEqual(len(b_frags), 4)
+        b_cxs = [
+            (float(f.get("BoundingBox").split()[0]) + float(f.get("BoundingBox").split()[2])) / 2.0
+            for f in b_frags
+        ]
+        self.assertLessEqual(abs(b_cxs[0] - b_cxs[2]), 2.0, f"Bulky 2x2 Col 1 misaligned: {b_cxs}")
+        self.assertLessEqual(abs(b_cxs[1] - b_cxs[3]), 2.0, f"Bulky 2x2 Col 2 misaligned: {b_cxs}")
+        b_arrows = list(b_root.iter("arrow"))
+        self.assertEqual(len(b_arrows), 3)
+        self.assertLessEqual(abs(float(b_arrows[0].get("Tail3D").split()[0]) - float(b_arrows[2].get("Tail3D").split()[0])), 1.0)
+        self.assertLessEqual(abs(float(b_arrows[0].get("Head3D").split()[0]) - float(b_arrows[2].get("Head3D").split()[0])), 1.0)
+        self.assertTrue(ga.audit_page_and_bounds(b_xml, max_width_pt=504.0, min_left_pt=36.0).passed)
+        self.assertTrue(ga.audit_pairwise_text_overlaps(b_xml, min_area_pt2=0.0).passed)
+        self.assertEqual(lint_cdxml(b_xml).issues, [])
 
     def test_agent_system_socl2_irreversibility_note_and_budgets(self) -> None:
         self.assertIn("SOCl2", agent.SYSTEM)

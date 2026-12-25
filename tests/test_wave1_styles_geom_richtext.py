@@ -111,7 +111,7 @@ class TestStylesSchemaV2(unittest.TestCase):
 
         self.assertEqual(AESTHETIC_DEFAULTS.get("charge_style"), "superscript")
         self.assertTrue(AESTHETIC_DEFAULTS.get("suppress_internal_title"))
-        self.assertEqual(AESTHETIC_DEFAULTS.get("hnu_font"), "Times New Roman")
+        self.assertEqual(AESTHETIC_DEFAULTS.get("hnu_font"), "Georgia")
         self.assertTrue(AESTHETIC_DEFAULTS.get("prefer_single_col_for_compact"))
 
         self.assertEqual(len(get_color_palette("standard_8")), 8)

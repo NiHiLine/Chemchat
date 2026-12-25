@@ -17,6 +17,7 @@ class RenderOptions:
     title: str | None = None
     show_formula: bool = False    # 第三行：分子式
     show_english: bool = True     # 第二行：英文名
+    prefer_chinese: bool = False  # True：中文语境下当 display 为空且本地/内置库含中文名时优先显示中文
     compact_rows: bool = False    # True：每行按本行最高的结构取行高；False：所有行统一行高
     native_labels: bool = True    # True：原子标签交给 ChemDraw 原生排版（推荐）
     use_pubchem: bool = True

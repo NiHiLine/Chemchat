@@ -45,7 +45,7 @@ _FALLBACK_GEOMETRY_RATIOS: dict[str, float] = {
     "res_bracket_pad_x_bl": 0.49,
     "res_bracket_pad_y_bl": 0.25,
     "bracket_mark_dx_bl": 0.20,
-    "bracket_charge_dx_after_ts_bl": 0.65,
+    "bracket_charge_dx_after_ts_bl": 0.48,
     "partial_bond_min_visible_bl": 0.76,
     "partial_bond_label_pad_bl": 0.21,
     "curved_arrow_head_size": 650.0,
@@ -327,7 +327,7 @@ COLOR_PALETTES: dict[str, list[dict[str, float]]] = {"standard_8": [dict(c) for 
 AESTHETIC_DEFAULTS: dict[str, Any] = {
     "charge_style": "superscript",
     "suppress_internal_title": True,
-    "hnu_font": "Times New Roman",
+    "hnu_font": "Georgia",
     "prefer_single_col_for_compact": True,
 }
 
