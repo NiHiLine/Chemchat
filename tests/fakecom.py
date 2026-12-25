@@ -77,6 +77,7 @@ class FakeMove:
         dx, dy = dx * sx, dy * sy
         self.g.rect = self.g.rect.moved(dx, dy)
         _shift(self.g.el, dx, dy)
+        self.g.doc.has_selection = True
         self.g.doc._mutated()
 
 
@@ -139,7 +140,9 @@ class FakeObjects:
         self.doc._mutated()
 
     def Unselect(self):
-        pass
+        self.doc.unselect_calls += 1
+        self.doc.has_selection = False
+        self.doc.selected_xml = None
 
     def Move(self, dx, dy):
         app = self.doc.app
@@ -150,6 +153,7 @@ class FakeObjects:
         for g in self.doc.groups:
             g.rect = g.rect.moved(dx, dy)
             _shift(g.el, dx, dy)
+        self.doc.has_selection = True
         self.doc._mutated()
 
 
@@ -174,6 +178,8 @@ class FakeDoc:
         self._stale = 0
         self._last = (0, 0)
         self.selected_xml = None
+        self.unselect_calls: int = 0
+        self.has_selection: bool = False
         self._root_attrs: dict[str, str] = {}
         self._fonttable: ET.Element | None = None
 
@@ -250,10 +256,12 @@ class FakeDoc:
             sel_root.append(copy.deepcopy(ft))
         sel_root.append(sel_page)
         self.selected_xml = ET.tostring(sel_root, encoding="unicode")
+        self.has_selection = True
         return self.selected_xml
 
     def clear_selection(self) -> None:
         self.selected_xml = None
+        self.has_selection = False
 
     # 计数（支持"刚改完读到旧值"）
     def _real(self):
@@ -307,6 +315,7 @@ class FakeDoc:
                     rect = content_bounds(ET.tostring(el, encoding="unicode")) or Rect(0, 0, 10, 10)
                     atoms = len(el.findall(".//n"))
                     self.groups.append(FakeGroup(self, el, rect, atoms))
+                self.has_selection = True
                 self._mutated()
                 return
             grp = root.find(".//group")
@@ -336,6 +345,7 @@ class FakeDoc:
             rect = rect.moved(dx, dy)
             _shift(el, dx, dy)
         self.groups.append(FakeGroup(self, el, rect, atoms))
+        self.has_selection = True
         self._mutated()
 
     def _export(self):

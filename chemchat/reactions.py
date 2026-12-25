@@ -228,6 +228,7 @@ def _wrap_cdxml(
     page_w: float = 540.0,
     page_h: float = 720.0,
     pad: float = 50.0,
+    print_margins: str | None = None,
 ) -> str:
     pw_val = max(total_w + pad, page_w)
     ph_val = max(total_h + pad, page_h)
@@ -245,6 +246,7 @@ def _wrap_cdxml(
         include_xml_header=True,
         page_id=next(ids),
         creation_program="ChemChat",
+        print_margins=print_margins,
     )
 
 
@@ -976,6 +978,9 @@ class _VisualRow:
     plus_gap: float
     arrow_pad: float = 8.0
     prod_min_comp_w: float | None = None
+    start_x_offset: float = 0.0
+    react_min_comp_w: float | None = None
+    step_prod_min_comp_w: dict[int, float] = field(default_factory=dict)
 
 
 def _step_segment_width(
@@ -988,6 +993,7 @@ def _step_segment_width(
     is_row_start: bool,
     arrow_pad: float = 8.0,
     part_mode: str = "full",
+    react_min_comp_w: float | None = None,
     prod_min_comp_w: float | None = None,
 ) -> float:
     w = 0.0
@@ -999,7 +1005,12 @@ def _step_segment_width(
                 w += lead_advance
             else:
                 w += plus_gap + gap
-        w += _measure_side(st.drawn_reactants, fs, gap, plus_gap)
+        react_w = _measure_side(st.drawn_reactants, fs, gap, plus_gap)
+        if react_min_comp_w is not None and len(st.drawn_reactants) == 1:
+            orig_rw, _ = _unit_box(st.drawn_reactants[0], fs)
+            if react_min_comp_w > orig_rw:
+                react_w += react_min_comp_w - orig_rw
+        w += react_w
     if part_mode in ("full", "arrow_products"):
         l_pad = 0.0 if (is_row_start and not has_left_reactants) else arrow_pad
         w += l_pad + arrow_spec.eff_arrow_len + gap + arrow_pad
@@ -1018,8 +1029,12 @@ def _visual_row_width(
     arrow_specs: list[_ArrowSpec],
     fs: float,
 ) -> float:
-    total = 0.0
+    total = vrow.start_x_offset
     for pos, (s_idx, mode) in enumerate(vrow.items):
+        prod_mw = vrow.step_prod_min_comp_w.get(
+            s_idx,
+            vrow.prod_min_comp_w if len(vrow.items) == 1 else None,
+        )
         total += _step_segment_width(
             dedup_steps[s_idx],
             arrow_specs[s_idx],
@@ -1029,7 +1044,8 @@ def _visual_row_width(
             is_row_start=(pos == 0),
             arrow_pad=vrow.arrow_pad,
             part_mode=mode,
-            prod_min_comp_w=(vrow.prod_min_comp_w if len(vrow.items) == 1 else None),
+            react_min_comp_w=(vrow.react_min_comp_w if pos == 0 else None),
+            prod_min_comp_w=prod_mw,
         )
     return max(0.0, total - vrow.gap)
 
@@ -1086,91 +1102,205 @@ def plan_reaction_layout(
 
     # 按可用画布宽度自动折行（与页面边距 _PAGE_MARGIN 对齐）
     usable_w = max(220.0, page_w - 2.0 * _PAGE_MARGIN) if page_w >= 300.0 else max(200.0, page_w - 48.0)
-    rows: list[list[int]] = []
-    cur_row: list[int] = []
-    cur_row_w = 0.0
+    max_single_row_w = min(504.0, page_w - 36.0) if page_w >= 300.0 else max(200.0, page_w - 48.0)
 
-    for idx, (st, aspec) in enumerate(zip(dedup_steps, arrow_specs)):
-        is_row_start = len(cur_row) == 0
-        seg_w = _step_segment_width(
-            st, aspec, fs, pathway.gap, pathway.plus_gap, is_row_start=is_row_start
-        )
-        if cur_row and (not st.chained or (cur_row_w + seg_w - pathway.gap) > usable_w):
-            rows.append(cur_row)
-            cur_row = [idx]
-            cur_row_w = _step_segment_width(
-                st, aspec, fs, pathway.gap, pathway.plus_gap, is_row_start=True
-            )
-        else:
-            cur_row.append(idx)
-            cur_row_w += seg_w
-    if cur_row:
-        rows.append(cur_row)
+    is_chained_3step_4mol = (
+        len(dedup_steps) == 3
+        and len(dedup_steps[0].drawn_reactants) == 1
+        and len(dedup_steps[0].products) == 1
+        and dedup_steps[1].chained
+        and not dedup_steps[1].drawn_reactants
+        and len(dedup_steps[1].products) == 1
+        and dedup_steps[2].chained
+        and not dedup_steps[2].drawn_reactants
+        and len(dedup_steps[2].products) == 1
+    )
 
-    # 宽单步防超宽三级压缩（Tier 1 收窄间距 → Tier 2 收紧条件折行与箭头 → Tier 3 断行）
     visual_rows: list[_VisualRow] = []
-    for r_indices in rows:
-        vrow = _VisualRow(
-            items=[(s_idx, "full") for s_idx in r_indices],
+    if is_chained_3step_4mol:
+        # 3 步（4 分子）连续反应：优先单行均衡排版（含温和压缩），超宽时回退严格 2×2 列对齐网格
+        nom_1row = _VisualRow(
+            items=[(0, "full"), (1, "full"), (2, "full")],
             gap=pathway.gap,
             plus_gap=pathway.plus_gap,
             arrow_pad=8.0,
         )
-        if len(vrow.items) == 1 and _visual_row_width(vrow, dedup_steps, arrow_specs, fs) > usable_w:
-            # Tier 1: 收窄水平间距（保持箭头左右 >= 8pt）
-            vrow.gap = min(pathway.gap, 8.0)
-            vrow.plus_gap = min(pathway.plus_gap, 10.0)
-            vrow.arrow_pad = max(0.0, 8.0 - vrow.gap) + 2.0
+        if _visual_row_width(nom_1row, dedup_steps, arrow_specs, fs) <= usable_w + 0.5:
+            visual_rows = [nom_1row]
+        else:
+            min_ar = max(3.2 * preset.bond_length, 36.0)
+            comp_gap = max(8.0, 0.65 * preset.bond_length)
+            comp_specs = [
+                _prepare_arrow_conditions(
+                    st.reagents_above,
+                    st.conditions_below,
+                    st.yield_text,
+                    st.arrow_type,
+                    fs,
+                    min(pathway.arrow_len, max(54.0, min_ar)),
+                    max_cond_width=76.0,
+                    arrow_margin=14.0,
+                    min_arrow_len=min_ar,
+                    structures_above=st.structures_above,
+                    structures_below=st.structures_below,
+                )
+                for st in dedup_steps
+            ]
+            fitted_1row: _VisualRow | None = None
+            for cand_pad in (4.0, 2.0, 0.0):
+                cand_row = _VisualRow(
+                    items=[(0, "full"), (1, "full"), (2, "full")],
+                    gap=comp_gap,
+                    plus_gap=min(pathway.plus_gap, 10.0),
+                    arrow_pad=cand_pad,
+                )
+                if _visual_row_width(cand_row, dedup_steps, comp_specs, fs) <= max_single_row_w + 0.5:
+                    fitted_1row = cand_row
+                    break
+            if fitted_1row is not None:
+                arrow_specs = comp_specs
+                visual_rows = [fitted_1row]
+            else:
+                # 严格 2×2 列对齐网格：Row 1 = A -> B，Row 2 = -> C -> D（A/C 垂直对齐，B/D 垂直对齐，箭头 1/3 对齐）
+                u_a = dedup_steps[0].drawn_reactants[0]
+                u_b = dedup_steps[0].products[0]
+                u_c = dedup_steps[1].products[0]
+                u_d = dedup_steps[2].products[0]
+                col1_w = max(_unit_box(u_a, fs)[0], _unit_box(u_c, fs)[0])
+                col2_w = max(_unit_box(u_b, fs)[0], _unit_box(u_d, fs)[0])
 
-            if _visual_row_width(vrow, dedup_steps, arrow_specs, fs) > usable_w:
-                # Tier 2: 收紧条件换行宽度与箭头长度
-                s_idx = vrow.items[0][0]
-                st = dedup_steps[s_idx]
-                for cond_w, base_len, min_len, a_margin in (
-                    (76.0, min(pathway.arrow_len, 52.0), 48.0, 16.0),
-                    (60.0, min(pathway.arrow_len, 48.0), 44.0, 14.0),
+                def _build_2x2(specs: list[_ArrowSpec], g: float, ap: float) -> tuple[list[_ArrowSpec], list[_VisualRow], float]:
+                    lead_len = specs[1].eff_arrow_len
+                    mid_len = max(specs[0].eff_arrow_len, specs[2].eff_arrow_len)
+                    uni_specs = [
+                        _dc_replace(specs[0], eff_arrow_len=mid_len),
+                        specs[1],
+                        _dc_replace(specs[2], eff_arrow_len=mid_len),
+                    ]
+                    r1 = _VisualRow(
+                        items=[(0, "full")],
+                        gap=g,
+                        plus_gap=pathway.plus_gap,
+                        arrow_pad=ap,
+                        start_x_offset=lead_len + g + ap,
+                        react_min_comp_w=col1_w,
+                        step_prod_min_comp_w={0: col2_w},
+                    )
+                    r2 = _VisualRow(
+                        items=[(1, "full"), (2, "full")],
+                        gap=g,
+                        plus_gap=pathway.plus_gap,
+                        arrow_pad=ap,
+                        start_x_offset=0.0,
+                        step_prod_min_comp_w={1: col1_w, 2: col2_w},
+                    )
+                    w_tot = max(
+                        _visual_row_width(r1, dedup_steps, uni_specs, fs),
+                        _visual_row_width(r2, dedup_steps, uni_specs, fs),
+                    )
+                    return uni_specs, [r1, r2], w_tot
+
+                best_specs, best_rows, best_w = _build_2x2(arrow_specs, pathway.gap, 8.0)
+                if best_w > usable_w + 0.5:
+                    for cand_specs, cg, cap in (
+                        (arrow_specs, max(8.0, 0.75 * preset.bond_length), 4.0),
+                        (arrow_specs, comp_gap, 2.0),
+                        (comp_specs, comp_gap, 2.0),
+                        (comp_specs, comp_gap, 0.0),
+                    ):
+                        u_sp, u_rows, u_w = _build_2x2(cand_specs, cg, cap)
+                        if u_w < best_w:
+                            best_specs, best_rows, best_w = u_sp, u_rows, u_w
+                        if best_w <= usable_w + 0.5:
+                            break
+                arrow_specs = best_specs
+                visual_rows = best_rows
+
+    if not visual_rows:
+        rows: list[list[int]] = []
+        cur_row: list[int] = []
+        cur_row_w = 0.0
+
+        for idx, (st, aspec) in enumerate(zip(dedup_steps, arrow_specs)):
+            is_row_start = len(cur_row) == 0
+            seg_w = _step_segment_width(
+                st, aspec, fs, pathway.gap, pathway.plus_gap, is_row_start=is_row_start
+            )
+            if cur_row and (not st.chained or (cur_row_w + seg_w - pathway.gap) > usable_w):
+                rows.append(cur_row)
+                cur_row = [idx]
+                cur_row_w = _step_segment_width(
+                    st, aspec, fs, pathway.gap, pathway.plus_gap, is_row_start=True
+                )
+            else:
+                cur_row.append(idx)
+                cur_row_w += seg_w
+        if cur_row:
+            rows.append(cur_row)
+
+        # 宽单步防超宽三级压缩（Tier 1 收窄间距 → Tier 2 收紧条件折行与箭头 → Tier 3 断行）
+        for r_indices in rows:
+            vrow = _VisualRow(
+                items=[(s_idx, "full") for s_idx in r_indices],
+                gap=pathway.gap,
+                plus_gap=pathway.plus_gap,
+                arrow_pad=8.0,
+            )
+            if len(vrow.items) == 1 and _visual_row_width(vrow, dedup_steps, arrow_specs, fs) > usable_w:
+                # Tier 1: 收窄水平间距（保持箭头左右 >= 8pt）
+                vrow.gap = min(pathway.gap, 8.0)
+                vrow.plus_gap = min(pathway.plus_gap, 10.0)
+                vrow.arrow_pad = max(0.0, 8.0 - vrow.gap) + 2.0
+
+                if _visual_row_width(vrow, dedup_steps, arrow_specs, fs) > usable_w:
+                    # Tier 2: 收紧条件换行宽度与箭头长度
+                    s_idx = vrow.items[0][0]
+                    st = dedup_steps[s_idx]
+                    for cond_w, base_len, min_len, a_margin in (
+                        (76.0, min(pathway.arrow_len, 52.0), 48.0, 16.0),
+                        (60.0, min(pathway.arrow_len, 48.0), 44.0, 14.0),
+                    ):
+                        arrow_specs[s_idx] = _prepare_arrow_conditions(
+                            st.reagents_above,
+                            st.conditions_below,
+                            st.yield_text,
+                            st.arrow_type,
+                            fs,
+                            base_len,
+                            max_cond_width=cond_w,
+                            arrow_margin=a_margin,
+                            min_arrow_len=min_len,
+                            structures_above=st.structures_above,
+                            structures_below=st.structures_below,
+                        )
+                        if _visual_row_width(vrow, dedup_steps, arrow_specs, fs) <= usable_w:
+                            break
+
+                if (
+                    _visual_row_width(vrow, dedup_steps, arrow_specs, fs) > usable_w
+                    and dedup_steps[vrow.items[0][0]].drawn_reactants
                 ):
-                    arrow_specs[s_idx] = _prepare_arrow_conditions(
-                        st.reagents_above,
-                        st.conditions_below,
-                        st.yield_text,
-                        st.arrow_type,
-                        fs,
-                        base_len,
-                        max_cond_width=cond_w,
-                        arrow_margin=a_margin,
-                        min_arrow_len=min_len,
-                        structures_above=st.structures_above,
-                        structures_below=st.structures_below,
+                    # Tier 3: 极端宽单步在「反应物 | 箭头」处拆分为两行
+                    s_idx = vrow.items[0][0]
+                    visual_rows.append(
+                        _VisualRow(
+                            items=[(s_idx, "reactants_only")],
+                            gap=vrow.gap,
+                            plus_gap=vrow.plus_gap,
+                            arrow_pad=vrow.arrow_pad,
+                        )
                     )
-                    if _visual_row_width(vrow, dedup_steps, arrow_specs, fs) <= usable_w:
-                        break
+                    visual_rows.append(
+                        _VisualRow(
+                            items=[(s_idx, "arrow_products")],
+                            gap=vrow.gap,
+                            plus_gap=vrow.plus_gap,
+                            arrow_pad=vrow.arrow_pad,
+                        )
+                    )
+                    continue
 
-            if (
-                _visual_row_width(vrow, dedup_steps, arrow_specs, fs) > usable_w
-                and dedup_steps[vrow.items[0][0]].drawn_reactants
-            ):
-                # Tier 3: 极端宽单步在「反应物 | 箭头」处拆分为两行
-                s_idx = vrow.items[0][0]
-                visual_rows.append(
-                    _VisualRow(
-                        items=[(s_idx, "reactants_only")],
-                        gap=vrow.gap,
-                        plus_gap=vrow.plus_gap,
-                        arrow_pad=vrow.arrow_pad,
-                    )
-                )
-                visual_rows.append(
-                    _VisualRow(
-                        items=[(s_idx, "arrow_products")],
-                        gap=vrow.gap,
-                        plus_gap=vrow.plus_gap,
-                        arrow_pad=vrow.arrow_pad,
-                    )
-                )
-                continue
-
-        visual_rows.append(vrow)
+            visual_rows.append(vrow)
 
     # 连续纯箭头串联行（如多步无左侧反应物行）统一箭头长度与产物列中心对齐
     arrow_col_rows = [
@@ -1340,7 +1470,7 @@ def plan_reaction_layout(
         max_nlines = row_max_nlines[r_idx]
         name_y = yc + max_sh / 2.0 + name_gap + fs
         name_tail_y = name_y + (max_nlines - 1) * (fs + 2.5)
-        cur_x = block_origin_x
+        cur_x = block_origin_x + vrow.start_x_offset
 
         for pos, (s_idx, mode) in enumerate(vrow.items):
             st = dedup_steps[s_idx]
@@ -1364,6 +1494,7 @@ def plan_reaction_layout(
                     native_labels,
                     leading_plus=st.chained,
                     row_start_plus=(pos == 0 and st.chained),
+                    min_comp_w=(vrow.react_min_comp_w if pos == 0 else None),
                 )
                 steps_out.extend(r_steps)
                 full_body_parts.extend(r_parts)
@@ -1469,6 +1600,10 @@ def plan_reaction_layout(
             cur_x = arrow_x1 + vrow.gap + vrow.arrow_pad
 
             # 3. 排布本步产物
+            prod_mw = vrow.step_prod_min_comp_w.get(
+                s_idx,
+                vrow.prod_min_comp_w if len(vrow.items) == 1 else None,
+            )
             cur_x, p_steps, p_parts, p_ids = _layout_side(
                 st.products,
                 "产物",
@@ -1481,7 +1616,7 @@ def plan_reaction_layout(
                 preset,
                 ids,
                 native_labels,
-                min_comp_w=(vrow.prod_min_comp_w if len(vrow.items) == 1 else None),
+                min_comp_w=prod_mw,
             )
             steps_out.extend(p_steps)
             full_body_parts.extend(p_parts)
@@ -1530,15 +1665,23 @@ def plan_reaction_layout(
     total_w = max(120.0, max_right - block_origin_x)
     total_h = max(max_bottom - origin_y, 60.0)
     full_rect = Rect(block_origin_x, origin_y, block_origin_x + total_w, origin_y + total_h)
+    single_page_cap = min(504.0, page_w - 36.0) if page_w >= 300.0 else max(200.0, page_w - 48.0)
+    if full_rect.width <= single_page_cap + 0.5 and full_rect.right <= page_w + 0.5:
+        wrap_w = min(page_w, full_rect.right + 8.0)
+        rxn_print_margins = "18 36 18 36" if full_rect.right > 514.0 else None
+    else:
+        wrap_w = full_rect.right + _PAGE_MARGIN
+        rxn_print_margins = None
     full_cdxml = _wrap_cdxml(
         "".join(full_body_parts),
         preset,
-        full_rect.right + _PAGE_MARGIN,
+        wrap_w,
         full_rect.bottom + _PAGE_MARGIN,
         ids,
         page_w=page_w,
         page_h=page_h,
         pad=0.0,
+        print_margins=rxn_print_margins,
     )
     return steps_out, full_cdxml, full_rect
 

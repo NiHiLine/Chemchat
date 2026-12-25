@@ -26,6 +26,27 @@ from .worker import WedgedError
 
 _LOG = get_logger(__name__)
 MARGIN = 36.0
+_SINGLE_PAGE_X_PAD = 8.0
+
+
+def _is_poster_cdxml(cdxml: str) -> bool:
+    return bool(cdxml and 'DrawingSpace="poster"' in cdxml)
+
+
+def _needed_page_width(
+    right: float,
+    page_w: float,
+    margin: float = MARGIN,
+    *,
+    is_poster: bool = False,
+) -> float:
+    """ChemDraw 分页模式下 doc.Width 已是可打印区域宽度（不含左右打印边距）。
+    分页模式（is_poster=False）下若内容右缘 + 8pt 呼吸留白仍在单页 page_w 内，保持单页不触发 NumPagesWide=2 灰色分页虚线；
+    海报模式（is_poster=True，无分页虚线）或确实超出单页宽时附带完整 margin 扩展画布。
+    """
+    if not is_poster and right + _SINGLE_PAGE_X_PAD <= page_w + 0.5:
+        return right + _SINGLE_PAGE_X_PAD
+    return right + margin
 
 
 def _page_top_ids(cdxml: str) -> list[str]:
@@ -481,7 +502,10 @@ class DrawSession:
                          origin_y=origin_y, font_size=self.fs, uniform_rows=not opts.compact_rows)
         # 根据排版内容所需的总宽高，自动扩展 ChemDraw 页面数（NumPagesHigh / NumPagesWide），
         # 避免超出单页高度的化合物掉出纸张边界或无法完整展示
-        wp, hp = self.port.ensure_page_size(plan.content.right + MARGIN, plan.content.bottom + MARGIN)
+        wp, hp = self.port.ensure_page_size(
+            _needed_page_width(plan.content.right, page_w, is_poster=_is_poster_cdxml(before)),
+            plan.content.bottom + MARGIN,
+        )
         doc_page_w, doc_page_h = wp * page_w, hp * page_h
         rep.cols = plan.cols
         n = len(units)
@@ -540,7 +564,10 @@ class DrawSession:
                     sizes, c, page_w=page_w, margin=MARGIN, origin_y=origin_y or MARGIN), page_w, page_h, MARGIN)
                 repack = pack_rects(sizes, cols, page_w=page_w, margin=MARGIN, origin_y=origin_y or MARGIN)
                 # 若重排后的内容超出当前页面，再次自动扩展页面
-                re_wp, re_hp = self.port.ensure_page_size(repack.content.right + MARGIN, repack.content.bottom + MARGIN)
+                re_wp, re_hp = self.port.ensure_page_size(
+                    _needed_page_width(repack.content.right, page_w, is_poster=_is_poster_cdxml(before)),
+                    repack.content.bottom + MARGIN,
+                )
                 doc_page_w, doc_page_h = re_wp * page_w, re_hp * page_h
                 targets = [None] * len(idx)
                 for pl in repack.placed:
@@ -565,6 +592,7 @@ class DrawSession:
             rep.checks = [dict(status="unverified", detail=str(e)) for _ in units]
         if after_xml:
             rep.meta["canvas_fragment_ids"] = [i for i in _page_frag_ids(after_xml) if i not in before_frag_ids]
+        self.port.clear_selection()
         self.port.bring_to_front()
         rep.elapsed = time.monotonic() - t0
         return rep
@@ -619,7 +647,10 @@ class DrawSession:
             if rep_res.replaced:
                 new_bounds = content_bounds(rep_res.cdxml)
                 if new_bounds is not None:
-                    self.port.ensure_page_size(new_bounds.right + MARGIN, new_bounds.bottom + MARGIN)
+                    self.port.ensure_page_size(
+                        _needed_page_width(new_bounds.right, page_w, is_poster=_is_poster_cdxml(before)),
+                        new_bounds.bottom + MARGIN,
+                    )
                 self._emit("fixing")
                 self.port.restore_snapshot(rep_res.cdxml)
                 rep.drawn = len(steps)
@@ -646,12 +677,17 @@ class DrawSession:
                     "bbox": bbox if bbox is not None else rep_res.new_bbox,
                     "final_cdxml": after_xml or rep_res.cdxml,
                 }
+                self.port.clear_selection()
                 self.port.bring_to_front()
                 rep.elapsed = time.monotonic() - t0
                 return rep
             rep.warnings.append("未在当前画布中定位到原反应图块，已作为新图追加绘制。")
 
-        need_w = max(full_rect.right, existing.right if existing else 0.0) + MARGIN
+        need_w = _needed_page_width(
+            max(full_rect.right, existing.right if existing else 0.0),
+            page_w,
+            is_poster=_is_poster_cdxml(before),
+        )
         need_h = max(full_rect.bottom, existing.bottom if existing else 0.0) + MARGIN
         wp, hp = self.port.ensure_page_size(need_w, need_h)
 
@@ -679,7 +715,7 @@ class DrawSession:
                     rep.moves += 1
                     after_bounds = self.port.bounds_of(res.group_index)
                 if after_bounds is not None:
-                    real_w = max(need_w, after_bounds.right + MARGIN)
+                    real_w = max(need_w, _needed_page_width(after_bounds.right, page_w, is_poster=_is_poster_cdxml(before)))
                     real_h = max(need_h, after_bounds.bottom + MARGIN)
                     if real_w > need_w + 0.5 or real_h > need_h + 0.5:
                         self.port.ensure_page_size(real_w, real_h)
@@ -717,6 +753,7 @@ class DrawSession:
                 fallback_rect=after_bounds or full_rect,
             )
         rep.meta = meta
+        self.port.clear_selection()
         self.port.bring_to_front()
         rep.elapsed = time.monotonic() - t0
         return rep
@@ -760,7 +797,11 @@ class DrawSession:
             highlight_color=highlight_color,
         )
         rep.cols = plan.cols
-        need_w = max(plan.content.right, existing.right if existing else 0.0) + MARGIN
+        need_w = _needed_page_width(
+            max(plan.content.right, existing.right if existing else 0.0),
+            page_w,
+            is_poster=_is_poster_cdxml(before),
+        )
         need_h = max(plan.content.bottom, existing.bottom if existing else 0.0) + MARGIN
         self.port.ensure_page_size(need_w, need_h)
 
@@ -786,7 +827,7 @@ class DrawSession:
                     rep.moves += 1
                     after_bounds = self.port.bounds_of(res.group_index)
                 if after_bounds is not None:
-                    real_w = max(need_w, after_bounds.right + MARGIN)
+                    real_w = max(need_w, _needed_page_width(after_bounds.right, page_w, is_poster=_is_poster_cdxml(before)))
                     real_h = max(need_h, after_bounds.bottom + MARGIN)
                     if real_w > need_w + 0.5 or real_h > need_h + 0.5:
                         self.port.ensure_page_size(real_w, real_h)
@@ -819,6 +860,7 @@ class DrawSession:
             rep.checks = [dict(status="unverified", detail=str(e)) for _ in units]
         if after_xml:
             rep.meta["canvas_fragment_ids"] = [i for i in _page_frag_ids(after_xml) if i not in before_frag_ids]
+        self.port.clear_selection()
         self.port.bring_to_front()
         rep.elapsed = time.monotonic() - t0
         return rep
@@ -900,7 +942,10 @@ class DrawSession:
             if rep_res.replaced:
                 new_bounds = content_bounds(rep_res.cdxml)
                 if new_bounds is not None:
-                    self.port.ensure_page_size(new_bounds.right + MARGIN, new_bounds.bottom + MARGIN)
+                    self.port.ensure_page_size(
+                        _needed_page_width(new_bounds.right, page_w, is_poster=_is_poster_cdxml(before)),
+                        new_bounds.bottom + MARGIN,
+                    )
                 self._emit("fixing")
                 self.port.restore_snapshot(rep_res.cdxml)
                 rep.drawn = len(all_nodes)
@@ -933,12 +978,17 @@ class DrawSession:
                     "bbox": bbox if bbox is not None else rep_res.new_bbox,
                     "final_cdxml": after_xml or rep_res.cdxml,
                 }
+                self.port.clear_selection()
                 self.port.bring_to_front()
                 rep.elapsed = time.monotonic() - t0
                 return rep
             rep.warnings.append("未在当前画布中定位到原催化循环图块，已作为新图追加绘制。")
 
-        need_w = max(layout.rect.right, existing.right if existing else 0.0) + MARGIN
+        need_w = _needed_page_width(
+            max(layout.rect.right, existing.right if existing else 0.0),
+            page_w,
+            is_poster=_is_poster_cdxml(before),
+        )
         need_h = max(layout.rect.bottom, existing.bottom if existing else 0.0) + MARGIN
         self.port.ensure_page_size(need_w, need_h)
 
@@ -971,7 +1021,7 @@ class DrawSession:
                         rep.moves += 1
                         after_bounds = self.port.bounds_of(res.group_index)
                 if after_bounds is not None:
-                    real_w = max(need_w, after_bounds.right + MARGIN)
+                    real_w = max(need_w, _needed_page_width(after_bounds.right, page_w, is_poster=_is_poster_cdxml(before)))
                     real_h = max(need_h, after_bounds.bottom + MARGIN)
                     if real_w > need_w + 0.5 or real_h > need_h + 0.5:
                         self.port.ensure_page_size(real_w, real_h)
@@ -1017,6 +1067,7 @@ class DrawSession:
             "warnings": list(layout.warnings),
         })
         rep.meta = meta
+        self.port.clear_selection()
         self.port.bring_to_front()
         rep.elapsed = time.monotonic() - t0
         return rep
@@ -1095,7 +1146,10 @@ class DrawSession:
             if rep_res.replaced:
                 new_bounds = content_bounds(rep_res.cdxml)
                 if new_bounds is not None:
-                    self.port.ensure_page_size(new_bounds.right + MARGIN, new_bounds.bottom + MARGIN)
+                    self.port.ensure_page_size(
+                        _needed_page_width(new_bounds.right, page_w, is_poster=_is_poster_cdxml(before)),
+                        new_bounds.bottom + MARGIN,
+                    )
                 self._emit("fixing")
                 self.port.restore_snapshot(rep_res.cdxml)
                 rep.drawn = len(scheme.stages)
@@ -1126,12 +1180,17 @@ class DrawSession:
                     "bbox": bbox if bbox is not None else rep_res.new_bbox,
                     "final_cdxml": after_xml or rep_res.cdxml,
                 }
+                self.port.clear_selection()
                 self.port.bring_to_front()
                 rep.elapsed = time.monotonic() - t0
                 return rep
             rep.warnings.append("未在当前画布中定位到原机理图块，已作为新图追加绘制。")
 
-        need_w = max(layout.rect.right, existing.right if existing else 0.0) + MARGIN
+        need_w = _needed_page_width(
+            max(layout.rect.right, existing.right if existing else 0.0),
+            page_w,
+            is_poster=_is_poster_cdxml(before),
+        )
         need_h = max(layout.rect.bottom, existing.bottom if existing else 0.0) + MARGIN
         self.port.ensure_page_size(need_w, need_h)
 
@@ -1150,16 +1209,23 @@ class DrawSession:
             actual = self.port.bounds_of(res.group_index)
             if actual is not None:
                 target_cx = layout.rect.cx
-                if actual.width <= page_w - 2.0 * MARGIN and target_cx + actual.width / 2.0 > page_w - MARGIN:
-                    target_cx = page_w / 2.0
+                min_left = MARGIN
+                if actual.width <= page_w - 24.0:
+                    if actual.width <= page_w - 54.0:
+                        min_left = MARGIN
+                        target_left = max(MARGIN, min((page_w - actual.width) / 2.0, page_w - 18.0 - actual.width))
+                    else:
+                        min_left = 18.0 if actual.width <= page_w - 36.0 else max(12.0, (page_w - actual.width) / 2.0)
+                        target_left = max(min_left, min((page_w - actual.width) / 2.0, page_w - min_left - actual.width))
+                    target_cx = target_left + actual.width / 2.0
                 dx = target_cx - actual.cx
                 dy = layout.rect.top - actual.top
                 if abs(dx) > 0.5 or abs(dy) > 0.5:
                     self._move_by(res.group_index, dx, dy)
                     rep.moves += 1
                 after_bounds = self.port.bounds_of(res.group_index)
-                if after_bounds is not None and after_bounds.left < MARGIN - 0.5:
-                    self._move_by(res.group_index, MARGIN - after_bounds.left, 0.0)
+                if after_bounds is not None and after_bounds.left < min_left - 0.5:
+                    self._move_by(res.group_index, min_left - after_bounds.left, 0.0)
                     rep.moves += 1
                     after_bounds = self.port.bounds_of(res.group_index)
                 if not is_replace and after_bounds is not None:
@@ -1171,7 +1237,7 @@ class DrawSession:
                         rep.moves += 1
                         after_bounds = self.port.bounds_of(res.group_index)
                 if after_bounds is not None:
-                    real_w = max(need_w, after_bounds.right + MARGIN)
+                    real_w = max(need_w, _needed_page_width(after_bounds.right, page_w, is_poster=_is_poster_cdxml(before)))
                     real_h = max(need_h, after_bounds.bottom + MARGIN)
                     if real_w > need_w + 0.5 or real_h > need_h + 0.5:
                         self.port.ensure_page_size(real_w, real_h)
@@ -1205,7 +1271,7 @@ class DrawSession:
                         healed_bounds = content_bounds(app_res.cdxml)
                         if healed_bounds is not None:
                             self.port.ensure_page_size(
-                                max(need_w, healed_bounds.right + MARGIN),
+                                max(need_w, _needed_page_width(healed_bounds.right, page_w, is_poster=_is_poster_cdxml(before))),
                                 max(need_h, healed_bounds.bottom + MARGIN),
                             )
                         self.port.restore_snapshot(app_res.cdxml)
@@ -1245,6 +1311,7 @@ class DrawSession:
             "warnings": list(layout.warnings),
         })
         rep.meta = meta
+        self.port.clear_selection()
         self.port.bring_to_front()
         rep.elapsed = time.monotonic() - t0
         return rep
@@ -1294,9 +1361,14 @@ class DrawSession:
         rep.backup = self._backup(before)
         new_bounds = content_bounds(styled.cdxml)
         if new_bounds is not None:
-            self.port.ensure_page_size(new_bounds.right + MARGIN, new_bounds.bottom + MARGIN)
+            pw_cur, _ = parse_page_size(before)
+            self.port.ensure_page_size(
+                _needed_page_width(new_bounds.right, pw_cur, is_poster=_is_poster_cdxml(before)),
+                new_bounds.bottom + MARGIN,
+            )
         self._emit("fixing")
         self.port.restore_snapshot(styled.cdxml)
+        self.port.clear_selection()
         self.port.bring_to_front()
 
         total_items = styled.fragments_styled + styled.texts_styled
@@ -1385,6 +1457,7 @@ class DrawSession:
             rep.backup = self._backup(before)
             self._emit("fixing")
             self.port.restore_snapshot(lint_rep.cdxml)
+            self.port.clear_selection()
             self.port.bring_to_front()
             rep.drawn = lint_rep.fixed
             rep.expected = lint_rep.fixed
@@ -1445,9 +1518,11 @@ class DrawSession:
             rep.backup = self._backup(before)
             new_bounds = content_bounds(prop_rep.cdxml)
             if new_bounds is not None:
-                self.port.ensure_page_size(new_bounds.right + MARGIN, new_bounds.bottom + MARGIN)
+                pw_cur, _ = parse_page_size(before)
+                self.port.ensure_page_size(_needed_page_width(new_bounds.right, pw_cur), new_bounds.bottom + MARGIN)
             self._emit("fixing")
             self.port.restore_snapshot(prop_rep.cdxml)
+            self.port.clear_selection()
             self.port.bring_to_front()
             rep.drawn = prop_rep.annotated + prop_rep.replaced
             rep.expected = rep.drawn
@@ -1583,9 +1658,14 @@ class DrawSession:
         rep.backup = self._backup(before)
         new_bounds = content_bounds(patch_rep.cdxml)
         if new_bounds is not None:
-            self.port.ensure_page_size(new_bounds.right + MARGIN, new_bounds.bottom + MARGIN)
+            pw_cur, _ = parse_page_size(before)
+            self.port.ensure_page_size(
+                _needed_page_width(new_bounds.right, pw_cur, is_poster=_is_poster_cdxml(before)),
+                new_bounds.bottom + MARGIN,
+            )
         self._emit("fixing")
         self.port.restore_snapshot(patch_rep.cdxml)
+        self.port.clear_selection()
         self.port.bring_to_front()
 
         rep.drawn = patch_rep.applied

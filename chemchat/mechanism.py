@@ -30,7 +30,7 @@ from .cdxml import (
 )
 from .chem2d import expand_starved_labeled_bonds, match_mechanism_endpoint
 from .coord_templates import COORD_TAG_NAME
-from .geom.metrics import FACE_FORMULA, measure_run_width
+from .geom.metrics import FACE_FORMULA, measure_run_width, measure_runs, text_bbox_from_baseline
 from .geom.primitives import (
     arc_bbox as _prim_arc_bbox,
     point_to_segment_dist as _prim_point_to_seg_dist,
@@ -53,7 +53,7 @@ from .reactions import (
     _format_chem_label,
     _prepare_arrow_conditions,
 )
-from .richtext import FACE_PLAIN, mech_symbol_runs, rich_runs, runs_to_cdxml
+from .richtext import FACE_PLAIN, mech_symbol_runs, rich_runs, rich_runs_detailed, runs_to_cdxml
 from .selfcheck import _SYMBOLS
 from .styles import AESTHETIC_DEFAULTS, StylePreset, get_style
 from .tidy import text_width
@@ -4731,6 +4731,63 @@ def align_resonance_units(units: list[Unit]) -> list[Unit]:
     return out
 
 
+def _scene_has_text_overlap(doc_scene: _MechDocumentScene, preset: StylePreset) -> bool:
+    """在纯几何 SceneGraph 上零开销检测任意两个文本元素是否存在面积 > 0.0 pt² 的重叠。"""
+    cap_font = preset.caption_font or preset.font_name or "Arial"
+    lbl_font = preset.label_font or preset.font_name or "Arial"
+    boxes: list[tuple[float, float, float, float]] = []
+
+    def _add_item(it) -> None:
+        if isinstance(it, _RichTextSceneItem):
+            txt = (it.text or "").strip()
+            if not txt:
+                return
+            if it.kind == "plain":
+                w = measure_run_width(txt, cap_font, it.fs, face=it.base_face)
+            else:
+                fmode = "formula" if it.kind == "condition" else "explicit"
+                rr = rich_runs_detailed(
+                    txt,
+                    base_face=it.base_face,
+                    formulas=True,
+                    italics=True,
+                    formula_mode=fmode,
+                )
+                w, _ = measure_runs(rr.runs, default_font=cap_font, font_size=it.fs)
+            boxes.append(text_bbox_from_baseline(it.x, it.y, w, it.fs, justification=it.just))
+        elif isinstance(it, _BracketChargeSceneItem):
+            txt = (it.text or "").strip()
+            if not txt:
+                return
+            w = measure_run_width(txt, lbl_font, it.fs, face=it.face)
+            boxes.append(text_bbox_from_baseline(it.x, it.y, w, it.fs, justification="Left"))
+        elif isinstance(it, _MechSymbolSceneItem):
+            runs = mech_symbol_runs(it.symbol_kind, base_face=it.base_face)
+            w, _ = measure_runs(runs, default_font=lbl_font, font_size=it.fs)
+            boxes.append(text_bbox_from_baseline(it.x, it.y, w, it.fs, justification=it.just))
+
+    if doc_scene.title_item is not None:
+        _add_item(doc_scene.title_item)
+    for sid in doc_scene.stage_order:
+        for it in doc_scene.stages[sid].items:
+            _add_item(it)
+    for it in doc_scene.inter_stage_items:
+        _add_item(it)
+
+    n = len(boxes)
+    for i in range(n):
+        l1, t1, r1, b1 = boxes[i]
+        for j in range(i + 1, n):
+            l2, t2, r2, b2 = boxes[j]
+            ow = min(r1, r2) - max(l1, l2)
+            if ow <= 0.0:
+                continue
+            oh = min(b1, b2) - max(t1, t2)
+            if oh > 0.0:
+                return True
+    return False
+
+
 def snap_origin_y_away_from_page_break(
     origin_y: float,
     block_h: float,
@@ -4850,6 +4907,9 @@ def plan_mechanism_layout(
         ar_margin: float,
         res_arrow_len: float = 36.0,
         res_gap_override: float | None = None,
+        fork_dx_min: float = 62.0,
+        fork_half_angle_deg: float = 31.0,
+        max_cond_width: float = 110.0,
     ) -> tuple[_MechDocumentScene, list[str]]:
         stage_scenes: dict[str, _StageScene] = {}
         local_warnings: list[str] = []
@@ -4883,7 +4943,7 @@ def plan_mechanism_layout(
                 normalize_arrow_type(ar.arrow_type),
                 fs,
                 base_ar_len,
-                max_cond_width=110.0,
+                max_cond_width=max_cond_width,
                 arrow_margin=ar_margin,
                 min_arrow_len=min_ar_len,
             )
@@ -5124,9 +5184,9 @@ def plan_mechanism_layout(
                         max(1.0, abs(lane_yc[lane_map[tid]] - py) - tail_sep_half)
                         for tid in next_col_targets
                     )
-                    # 半角 ~31° -> 总张角 ~62°（严格落于 [50°, 80°] 区间中段，同时给斜箭头条件留足水平空间）
-                    dx_min = max_dy / math.tan(math.radians(36.0))
-                    dx_target = max(62.0, max_dy / math.tan(math.radians(31.0)))
+                    # 半角 ~31°（压缩时可放宽至 38°–39°）-> 总张角严格落于 [50°, 80°]
+                    dx_min = max_dy / math.tan(math.radians(min(40.0, fork_half_angle_deg + 5.0)))
+                    dx_target = max(fork_dx_min, max_dy / math.tan(math.radians(fork_half_angle_deg)))
                     cur_dx = inter_gaps[pc] - 2.0 * arrow_pad
                     desired_dx = max(cur_dx, dx_target) if cur_dx < dx_target else max(cur_dx, dx_min)
                     inter_gaps[pc] = desired_dx + 2.0 * arrow_pad
@@ -5314,6 +5374,43 @@ def plan_mechanism_layout(
         ):
             doc_scene, warnings = compact_scene, compact_warns
 
+    # 4–5 列宽分支或线性机理渐进水平压缩（优先收入 <= 504pt 单页，同时保证 0.0 pt² 文本重叠）
+    single_page_max_w = min(504.0, page_w - 36.0) if page_w >= 300.0 else max(200.0, page_w - 36.0)
+    single_page_ideal_w = min(486.0, page_w - 54.0) if page_w >= 300.0 else single_page_max_w
+    if mode in ("linear", "branched") and (
+        doc_scene.overall_rect.width > single_page_max_w + 0.5
+        or (len(work_stages) >= 4 and doc_scene.overall_rect.width > single_page_ideal_w + 0.5)
+    ):
+        min_ar_floor = max(36.0, 2.5 * eff_bl)
+        cur_rows_ref = _scene_row_count(doc_scene)
+        for t_sep, t_apad, t_min_ar, t_amarg, t_fdx, t_fdeg, t_condw in (
+            (6.5, 6.5, max(42.0, min_ar_floor), 12.0, 52.0, 34.0, 96.0),
+            (5.5, 5.5, max(38.0, min_ar_floor), 10.0, 46.0, 36.0, 84.0),
+            (4.5, 5.0, min_ar_floor, 8.0, 40.0, 38.0, 74.0),
+            (4.0, 5.0, min_ar_floor, 6.0, 36.0, 39.0, 66.0),
+        ):
+            cand_scene, cand_warns = _solve_document_scene(
+                sep_pad=t_sep,
+                arrow_pad=t_apad,
+                min_ar_len=t_min_ar,
+                base_ar_len=min(base_ar_len, t_min_ar),
+                ar_margin=t_amarg,
+                res_arrow_len=30.0,
+                res_gap_override=8.0,
+                fork_dx_min=t_fdx,
+                fork_half_angle_deg=t_fdeg,
+                max_cond_width=t_condw,
+            )
+            if mode == "linear" and _scene_row_count(cand_scene) > cur_rows_ref:
+                continue
+            if cand_scene.overall_rect.width >= doc_scene.overall_rect.width - 0.5:
+                continue
+            if _scene_has_text_overlap(cand_scene, preset):
+                continue
+            doc_scene, warnings = cand_scene, cand_warns
+            if doc_scene.overall_rect.width <= single_page_ideal_w + 0.5:
+                break
+
     # 输出边界单次统一坐标预补偿（仅在跨 BondLength 粘贴到异构既有文档时触发）
     if abs(bl_ratio - 1.0) > 1e-3:
         doc_scene.scale_around(MARGIN, origin_y, bl_ratio)
@@ -5324,6 +5421,11 @@ def plan_mechanism_layout(
     if r.width <= page_w - 2.0 * MARGIN + 0.5:
         target_left = max(MARGIN, (page_w - r.width) / 2.0)
         shift_dx = target_left - r.left
+    elif r.width <= page_w - 54.0 + 0.5:
+        target_left = max(MARGIN, min((page_w - r.width) / 2.0, page_w - 18.0 - r.width))
+        shift_dx = target_left - r.left
+    elif r.width <= single_page_max_w + 0.5:
+        shift_dx = MARGIN - r.left
     elif r.left < MARGIN:
         shift_dx = MARGIN - r.left
     elif r.right > page_w - MARGIN and r.left > MARGIN:
@@ -5341,17 +5443,21 @@ def plan_mechanism_layout(
     stage_boxes = doc_scene.stage_boxes()
     atom_coords = doc_scene.atom_coords()
 
-    # 单次序列化为 CDXML，并使用统一 wrap_cdxml_document + 紧凑 WidthPages 计算
+    # 单次序列化为 CDXML，并使用统一 wrap_cdxml_document + 零分页虚线 WidthPages="1"
     block_xml = doc_scene.emit_group_xml(ids, preset)
 
     eff_w = (overall_rect.width / bl_ratio) if bl_ratio > 1.0 else overall_rect.width
     eff_right = min(overall_rect.right, overall_rect.left + eff_w) if bl_ratio > 1.0 else overall_rect.right
-    if eff_w <= page_w - 2.0 * MARGIN + 0.5 and eff_right <= page_w - MARGIN + 0.5:
+    mech_print_margins: str | None = None
+    if eff_w <= single_page_max_w + 0.5 and eff_right <= page_w + 0.5:
         width_pages = 1
+        doc_page_w = page_w
+        if eff_right > 514.0:
+            mech_print_margins = "18 36 18 36"
     else:
-        need_w = max(eff_right + MARGIN, page_w)
-        width_pages = max(1, math.ceil((need_w - 0.5) / max(1.0, page_w)))
-    doc_page_w = width_pages * page_w
+        # 压缩后仍超过 504 pt 的超宽 5+ 列分支机理：保持 WidthPages="1" 与连续海报宽度，彻底杜绝灰色竖直分页虚线穿切内容
+        width_pages = 1
+        doc_page_w = float(max(page_w, math.ceil(eff_right + MARGIN)))
 
     need_h = max(overall_rect.bottom + MARGIN, page_h)
     height_pages = max(1, math.ceil((need_h - 0.5) / max(1.0, page_h)))
@@ -5365,6 +5471,7 @@ def plan_mechanism_layout(
         width_pages=width_pages,
         height_pages=height_pages,
         drawing_space="poster",
+        print_margins=mech_print_margins,
     )
     return MechanismLayoutResult(
         cdxml=full_cdxml,

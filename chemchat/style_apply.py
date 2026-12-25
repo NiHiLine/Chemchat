@@ -1105,7 +1105,7 @@ def _apply_font_to_runs(
 
     for run_list, sz, col in grouped_specs:
         for seg_txt, seg_face, eff_font in _expand_greek_nu_runs(
-            run_list, font_id, greek_font_id, cjk_font_id=cjk_font_id
+            run_list, font_id, greek_font_id, cjk_font_id=cjk_font_id, debold_cjk=False
         ):
             attrs = {"font": str(eff_font), "size": sz, "face": str(seg_face)}
             if col is not None:
@@ -1196,6 +1196,7 @@ def _style_text_element(
                 formulas=format_formulas,
                 italics=format_italics,
                 formula_mode="explicit",
+                debold_cjk=False,
             )
             res_joined = "".join(txt for txt, _ in res.runs)
             if res.has_formula or res.has_italic or res_joined != grp_text:
@@ -1223,6 +1224,7 @@ def _style_text_element(
                     color=grp_col,
                     greek_font_id=greek_font_id,
                     cjk_font_id=cjk_font_id,
+                    debold_cjk=False,
                 )
             for ch in other_children:
                 t.append(ch)

@@ -102,11 +102,14 @@ def build_cdxml_root_attrs(
     *,
     bounding_box: str | None = None,
     creation_program: str = "ChemChat",
+    print_margins: str | None = None,
 ) -> dict[str, str]:
     """Build the full dictionary of ChemDraw 23.1.1-calibrated `<CDXML>` root attributes."""
     attrs: dict[str, str] = {"CreationProgram": creation_program}
     if bounding_box:
         attrs["BoundingBox"] = bounding_box
+    if print_margins:
+        attrs["PrintMargins"] = print_margins
 
     attrs["BondLength"] = _fmt_num(preset.bond_length)
     attrs["BoldWidth"] = _fmt_num(preset.bold_width)
@@ -155,6 +158,7 @@ def wrap_cdxml_document(
     palette_id: str | None = None,
     page_id: int | str = 1,
     creation_program: str = "ChemChat",
+    print_margins: str | None = None,
 ) -> str:
     """Wrap page body XML into a complete, schema-valid CDXML document.
 
@@ -167,7 +171,12 @@ def wrap_cdxml_document(
     bbox_str = f"0 0 {pw_str} {ph_str}"
 
     cjk_needed = has_cjk_content(body_xml) if include_cjk is None else bool(include_cjk)
-    root_attrs = build_cdxml_root_attrs(p, bounding_box=bbox_str, creation_program=creation_program)
+    root_attrs = build_cdxml_root_attrs(
+        p,
+        bounding_box=bbox_str,
+        creation_program=creation_program,
+        print_margins=print_margins,
+    )
     fonttable = build_fonttable_xml(p, include_cjk=cjk_needed, include_greek=include_greek)
     colortable = (build_colortable_xml(p, palette_id=palette_id) + "\n") if include_colortable else ""
 

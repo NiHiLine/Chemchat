@@ -66,6 +66,10 @@ class ChemDrawPort(ABC):
         """获取当前在 ChemDraw 中选中的内容 CDXML；未选中或不支持返回 None。"""
         return None
 
+    def clear_selection(self) -> None:
+        """取消当前文档中的对象选中高亮（避免导出或截图中出现蓝色选框与绿色锚点）。"""
+        return None
+
     def bring_to_front(self) -> None:
         return None
 

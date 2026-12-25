@@ -189,6 +189,7 @@ class Runner:
             port = self._port_factory()
             port.attach()
             port.restore_snapshot(snap)
+            port.clear_selection()
             if snapshot is None or snap == self.last_snapshot:
                 self.last_snapshot = None
             return RunResult(True, "已撤销上一次生成，恢复到修改前状态。")
@@ -218,6 +219,7 @@ class Runner:
             port = self._port_factory()
             port.attach()
             port.restore_snapshot(snapshot)
+            port.clear_selection()
             return RunResult(True, message)
         except Exception as e:                                 # noqa: BLE001
             return RunResult(False, f"重做失败：{e}")
