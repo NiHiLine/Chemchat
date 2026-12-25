@@ -130,6 +130,10 @@ class _SpyPort(ChemDrawPort):
     def ensure_page_size(self, needed_w: float, needed_h: float) -> tuple[int, int]:
         return self._inner.ensure_page_size(needed_w, needed_h)
 
+    def set_poster_mode(self, min_w: float = 0.0, min_h: float = 0.0) -> None:
+        self.calls.append("set_poster_mode")
+        self._inner.set_poster_mode(min_w, min_h)
+
     def restore_snapshot(self, snapshot: str) -> None:
         self.calls.append("restore_snapshot")
         self._inner.restore_snapshot(snapshot)
@@ -331,10 +335,15 @@ class TestArea2ZeroPageBreakSlicing(unittest.TestCase):
         self.assertTrue(ga.audit_pairwise_text_overlaps(res.cdxml, min_area_pt2=0.0).passed)
         _assert_monochrome(self, res.cdxml, "4-col branched SN1/E1")
 
-        # Draw into Pages-mode FakeApp: NumPagesWide MUST remain 1!
+        # Draw into fresh doc: switches into Poster mode (DrawingSpace=1) with generous breathing margin,
+        # eliminating grey dashed page-break lines while keeping NumPagesWide=1 and NumPagesHigh=1!
         DrawSession(port, checker=lambda u, x, n: [dict(status="ok") for _ in u]).draw_mechanism(sc, RenderOptions())
+        self.assertEqual(app.docs[0].DrawingSpace, 1)
         self.assertEqual(app.docs[0].NumPagesWide, 1)
-        self.assertEqual(app.docs[0].DrawingSpace, 0)
+        self.assertEqual(app.docs[0].NumPagesHigh, 1)
+        grp0 = app.docs[0].groups[0]
+        self.assertGreaterEqual(app.docs[0].Width, max(540.0, grp0.Right + 72.0))
+        self.assertGreaterEqual(app.docs[0].Height, max(720.0, grp0.Bottom + 72.0))
         self.assertFalse(app.docs[0].has_selection)
 
         # Also explicitly test 510 pt right edge via DrawSession.draw_reaction on Pages mode
@@ -399,15 +408,16 @@ class TestArea2ZeroPageBreakSlicing(unittest.TestCase):
         self.assertEqual(lint_cdxml(res5.cdxml).error_count, 0)
         _assert_monochrome(self, res5.cdxml, "5-col branched SN1/E1")
 
-        # When inserted via ComPort into fresh DrawingSpace=0 doc, wide poster switches doc.DrawingSpace = 1
+        # When inserted via ComPort into fresh DrawingSpace=0 doc, poster CDXML switches doc.DrawingSpace = 1
         app = FakeApp(page=(540, 720), drawing_space=0, recenter=(270, 360))
         port = _make_port(app)
         DrawSession(port, checker=lambda u, x, n: [dict(status="ok") for _ in u]).draw_mechanism(sc5, RenderOptions())
-        if res5.rect.right > 532.0:
-            self.assertEqual(app.docs[0].DrawingSpace, 1)
-            self.assertGreaterEqual(app.docs[0].Width, math.ceil(res5.rect.right))
-        else:
-            self.assertEqual(app.docs[0].NumPagesWide, 1)
+        self.assertEqual(app.docs[0].DrawingSpace, 1)
+        self.assertEqual(app.docs[0].NumPagesWide, 1)
+        self.assertEqual(app.docs[0].NumPagesHigh, 1)
+        grp5 = app.docs[0].groups[0]
+        self.assertGreaterEqual(app.docs[0].Width, max(540.0, grp5.Right + 72.0))
+        self.assertGreaterEqual(app.docs[0].Height, max(720.0, grp5.Bottom + 72.0))
         self.assertFalse(app.docs[0].has_selection)
 
     def test_draw_mechanism_horizontal_recentering_for_490_to_504pt_without_page_expansion(self) -> None:
@@ -442,6 +452,43 @@ class TestArea2ZeroPageBreakSlicing(unittest.TestCase):
         self.assertGreaterEqual(grp.Left, 17.5)
         self.assertLessEqual(grp.Right, 522.5)
         self.assertFalse(app.docs[0].has_selection)
+
+    def test_com_port_preserves_long_coord_bonds_during_paste_and_restores_doc_bond_length(self) -> None:
+        from chemchat.coord_templates import build_coord_template
+
+        app = FakeApp(page=(540, 720), drawing_space=0)
+        doc = app.docs[0]
+        seen_bl_during_put: list[float] = []
+
+        class _MockSettings:
+            def __init__(self) -> None:
+                self.BondLength = 14.4
+
+        doc.Settings = _MockSettings()
+        orig_put = doc.Objects._put
+
+        def _spy_put(mime, data):
+            seen_bl_during_put.append(float(doc.Settings.BondLength))
+            return orig_put(mime, data)
+
+        doc.Objects._put = _spy_put
+        port = _make_port(app)
+        port.attach()
+        port.ensure_document()
+
+        m_pd = build_coord_template(
+            "square_planar",
+            {"metal": "Pd", "ligands": ["PPh3", "Cl", "PPh3", "Cl"], "isomer": "trans", "dative": "auto"},
+            name="trans-PdCl2(PPh3)2",
+        )
+        pd_xml, _ = build_cdxml([m_pd], style="ACS 1996")
+        port.insert(pd_xml, "text/xml")
+        self.assertEqual(len(seen_bl_during_put), 1)
+        self.assertGreaterEqual(seen_bl_during_put[0], 30.0)
+        self.assertAlmostEqual(doc.Settings.BondLength, 14.4, places=3)
+        self.assertEqual(doc.DrawingSpace, 1)
+        self.assertEqual(doc.NumPagesWide, 1)
+        self.assertEqual(doc.NumPagesHigh, 1)
 
 
 class TestArea3BalancedMultistepReactionLayoutAndAgentNote(unittest.TestCase):

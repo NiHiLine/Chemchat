@@ -83,18 +83,101 @@ class Mol2D:
     extra_labels: list[tuple[float, float, str, int, float]] = field(default_factory=list)
     bracket_charge: str = ""  # 可选配合物外方括号电荷（如 "−", "+", "2+"）
 
+    def _atom_visual_box(
+        self,
+        idx: int,
+        a: Atom2D,
+        nbrs: dict[int, list[int]],
+        *,
+        font_size: float = 10.0,
+        margin_w: float = 1.6,
+    ) -> tuple[float, float, float, float]:
+        """计算单个原子（含显式多字符配体或原生杂原子标签）在真实字体下的视觉外接框 (l, t, r, b)。"""
+        from .geom.metrics import FACE_FORMULA, measure_run_width
+
+        _LEFT_FLIP = {
+            "OH": "HO", "NH2": "H2N", "NH3": "H3N", "PPh3": "Ph3P",
+            "PR3": "R3P", "PMe3": "Me3P", "PEt3": "Et3P", "PCy3": "Cy3P",
+            "CO": "OC", "CN": "NC", "CH3": "H3C", "CF3": "F3C",
+            "NO2": "O2N", "SH": "HS", "OMe": "MeO", "OEt": "EtO", "OAc": "AcO",
+        }
+        half = max(0.45 * font_size, 4.5)
+        lbl = (getattr(a, "label", "") or "").strip()
+        dxs = [self.atoms[nb].x - a.x for nb in nbrs.get(idx, ())]
+        avg_dx = (sum(dxs) / len(dxs)) if dxs else 0.0
+
+        if lbl:
+            disp_lbl = _LEFT_FLIP.get(lbl, lbl) if avg_dx > 1.5 else lbl
+            w_fwd = measure_run_width(lbl, font_name="Arial", font_size=font_size, face=FACE_FORMULA)
+            w_disp = measure_run_width(disp_lbl, font_name="Arial", font_size=font_size, face=FACE_FORMULA)
+            w = max(font_size * 0.65, w_fwd, w_disp)
+            if avg_dx > 1.5:
+                al = a.x + half - w - margin_w
+                ar = a.x + half + margin_w
+            elif avg_dx < -1.5:
+                al = a.x - half - margin_w
+                ar = a.x - half + w + margin_w
+            else:
+                al = a.x - 0.5 * w - margin_w
+                ar = a.x + 0.5 * w + margin_w
+            at = a.y - font_size * 0.58
+            ab = a.y + font_size * 0.58
+            return (al, at, ar, ab)
+
+        has_nbr = bool(nbrs.get(idx))
+        rad = getattr(a, "radical", 0) or 0
+        if a.z == 6 and not a.charge and not rad and has_nbr:
+            return (a.x - 1.5, a.y - 1.5, a.x + 1.5, a.y + 1.5)
+
+        h_cnt = int(getattr(a, "h", 0) or 0)
+        h_str = "" if h_cnt <= 0 else ("H" if h_cnt == 1 else f"H{h_cnt}")
+        nat_fwd = f"{a.symbol}{h_str}"
+        nat_rev = f"{h_str}{a.symbol}" if h_str else a.symbol
+        disp_nat = nat_rev if avg_dx > 1.5 else nat_fwd
+        w = max(
+            font_size * 0.65,
+            measure_run_width(nat_fwd, font_name="Arial", font_size=font_size, face=FACE_FORMULA),
+            measure_run_width(disp_nat, font_name="Arial", font_size=font_size, face=FACE_FORMULA),
+        )
+        if avg_dx > 1.5:
+            al = min(a.x - 0.5 * w, a.x + half - w) - margin_w
+            ar = max(a.x + 0.5 * w, a.x + half) + margin_w
+        elif avg_dx < -1.5:
+            al = min(a.x - 0.5 * w, a.x - half) - margin_w
+            ar = max(a.x + 0.5 * w, a.x - half + w) + margin_w
+        else:
+            al = a.x - 0.5 * w - margin_w
+            ar = a.x + 0.5 * w + margin_w
+        at = a.y - font_size * 0.55
+        ab = a.y + font_size * 0.55
+        return (al, at, ar, ab)
+
     def inner_bbox(self):
-        """不含外方括号的结构包围盒；x 方向按（杂）原子标签估算宽度外扩，y 方向固定外扩 8pt。"""
+        """不含外方括号的结构包围盒；x 方向按真实字体与（杂）原子标签对齐宽度外扩，y 方向固定外扩 8pt。"""
         pad = 8.0
         import math
         valid = [(i, a) for i, a in enumerate(self.atoms) if not (math.isnan(a.x) or math.isnan(a.y))]
         if not valid:
             return (-12.0, -pad, 12.0, pad)
-        bonded = {idx for b in self.bonds for idx in (b.a, b.b)}
-        x0 = min(a.x - label_half_width(a, has_nbr=(i in bonded)) for i, a in valid)
-        y0 = min(a.y for _, a in valid) - pad
-        x1 = max(a.x + label_half_width(a, has_nbr=(i in bonded)) for i, a in valid)
-        y1 = max(a.y for _, a in valid) + pad
+        nbrs: dict[int, list[int]] = {}
+        for b in self.bonds:
+            nbrs.setdefault(b.a, []).append(b.b)
+            nbrs.setdefault(b.b, []).append(b.a)
+        x0 = float("inf")
+        x1 = -float("inf")
+        y0 = float("inf")
+        y1 = -float("inf")
+        for i, a in valid:
+            hw = label_half_width(a, has_nbr=(i in nbrs))
+            al, ar = a.x - hw, a.x + hw
+            if (getattr(a, "label", "") or "").strip():
+                vl, _, vr, _ = self._atom_visual_box(i, a, nbrs, font_size=10.0)
+                al = min(al, vl)
+                ar = max(ar, vr)
+            x0 = min(x0, al)
+            x1 = max(x1, ar)
+            y0 = min(y0, a.y - pad)
+            y1 = max(y1, a.y + pad)
         for lx, ly, ltext, _, lratio in (self.extra_labels or ()):
             lfs = max(6.0, 10.0 * float(lratio))
             hw = max(4.0, len(str(ltext)) * lfs * 0.32 + 1.5)
@@ -110,9 +193,8 @@ class Mol2D:
         font_size: float = 10.0,
         bond_length: float = BOND_LEN,
     ) -> tuple[float, float, float, float]:
-        """计算带电配合物外方括号精确包围盒（考虑多字符配体标签对齐宽度，零裁剪）。"""
+        """计算带电配合物外方括号精确包围盒（使用真实字体宽度与 MarginWidth 外延，保证 >= 10pt 净空、零裁剪）。"""
         import math
-        from .geom.metrics import FACE_FORMULA, measure_run_width
 
         valid = [(i, a) for i, a in enumerate(self.atoms) if not (math.isnan(a.x) or math.isnan(a.y))]
         if not valid:
@@ -121,28 +203,12 @@ class Mol2D:
         for b in self.bonds:
             nbrs.setdefault(b.a, []).append(b.b)
             nbrs.setdefault(b.b, []).append(b.a)
-        half = font_size * 0.36
         vx0 = float("inf")
         vy0 = float("inf")
         vx1 = -float("inf")
         vy1 = -float("inf")
         for i, a in valid:
-            lbl = (getattr(a, "label", "") or "").strip()
-            if lbl:
-                dxs = [self.atoms[nb].x - a.x for nb in nbrs.get(i, ())]
-                avg_dx = (sum(dxs) / len(dxs)) if dxs else 0.0
-                w = max(font_size * 0.65, measure_run_width(lbl, font_name="Arial", font_size=font_size, face=FACE_FORMULA))
-                if avg_dx > 1.5:
-                    al, ar = a.x + half - w, a.x + half
-                elif avg_dx < -1.5:
-                    al, ar = a.x - half, a.x - half + w
-                else:
-                    al, ar = a.x - 0.5 * w, a.x + 0.5 * w
-                at, ab = a.y - font_size * 0.55, a.y + font_size * 0.55
-            else:
-                hw = label_half_width(a, has_nbr=(i in nbrs))
-                al, ar = a.x - hw, a.x + hw
-                at, ab = a.y - font_size * 0.52, a.y + font_size * 0.52
+            al, at, ar, ab = self._atom_visual_box(i, a, nbrs, font_size=font_size)
             vx0 = min(vx0, al)
             vx1 = max(vx1, ar)
             vy0 = min(vy0, at)
@@ -154,8 +220,8 @@ class Mol2D:
             vx1 = max(vx1, lx + hw)
             vy0 = min(vy0, ly - lfs * 0.9)
             vy1 = max(vy1, ly + lfs * 0.35)
-        pad_x = max(7.5, 0.56 * bond_length)
-        pad_y = max(5.5, 0.38 * bond_length)
+        pad_x = max(10.0, 0.70 * bond_length)
+        pad_y = max(7.0, 0.48 * bond_length)
         bx0, by0, bx1, by1 = vx0 - pad_x, vy0 - pad_y, vx1 + pad_x, vy1 + pad_y
         if by1 - by0 < 2.2 * bond_length:
             my = 0.5 * (by0 + by1)

@@ -2249,8 +2249,8 @@ def _build_fragment_scene(
 
     if mol_bchg and not is_ts and not has_bracket_charge:
         bx0, by0, bx1, by1 = work_mol.coord_bracket_box(font_size=fs, bond_length=eff_bl)
-        pad_x = max(7.5, preset.ratio("ts_bracket_pad_x_bl", 0.56) * eff_bl)
-        pad_y = max(5.5, preset.ratio("ts_bracket_pad_y_bl", 0.38) * eff_bl)
+        pad_x = max(10.0, 0.70 * eff_bl)
+        pad_y = max(7.0, 0.48 * eff_bl)
         bx0 = min(bx0 + dx, combined_rect.left - pad_x)
         by0 = min(by0 + dy, combined_rect.top - pad_y)
         bx1 = max(bx1 + dx, combined_rect.right + pad_x)

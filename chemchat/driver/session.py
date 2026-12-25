@@ -496,16 +496,18 @@ class DrawSession:
         page_w, page_h = parse_page_size(before)
         existing = content_bounds(before)
         frags_before = count_fragments(before)
+        before_is_empty = existing is None and frags_before == 0
+        is_poster = _is_poster_cdxml(before) or before_is_empty
         before_frag_ids = set(_page_frag_ids(before))
         origin_y = None if existing is None else existing.bottom + 36.0
         plan = plan_grid([u.mol for u in units], page_w=page_w, page_h=page_h, cols=opts.columns, margin=MARGIN,
                          origin_y=origin_y, font_size=self.fs, uniform_rows=not opts.compact_rows)
-        # 根据排版内容所需的总宽高，自动扩展 ChemDraw 页面数（NumPagesHigh / NumPagesWide），
-        # 避免超出单页高度的化合物掉出纸张边界或无法完整展示
-        wp, hp = self.port.ensure_page_size(
-            _needed_page_width(plan.content.right, page_w, is_poster=_is_poster_cdxml(before)),
-            plan.content.bottom + MARGIN,
-        )
+        need_w = _needed_page_width(plan.content.right, page_w, is_poster=is_poster)
+        need_h = plan.content.bottom + MARGIN
+        if before_is_empty:
+            self.port.set_poster_mode(need_w + 108.0, need_h + 108.0)
+        # 根据排版内容所需的总宽高，自动扩展 ChemDraw 画布（空文档已切入 Poster 模式，消除灰色分页虚线）
+        wp, hp = self.port.ensure_page_size(need_w, need_h)
         doc_page_w, doc_page_h = wp * page_w, hp * page_h
         rep.cols = plan.cols
         n = len(units)
@@ -565,7 +567,7 @@ class DrawSession:
                 repack = pack_rects(sizes, cols, page_w=page_w, margin=MARGIN, origin_y=origin_y or MARGIN)
                 # 若重排后的内容超出当前页面，再次自动扩展页面
                 re_wp, re_hp = self.port.ensure_page_size(
-                    _needed_page_width(repack.content.right, page_w, is_poster=_is_poster_cdxml(before)),
+                    _needed_page_width(repack.content.right, page_w, is_poster=is_poster),
                     repack.content.bottom + MARGIN,
                 )
                 doc_page_w, doc_page_h = re_wp * page_w, re_hp * page_h
@@ -683,12 +685,16 @@ class DrawSession:
                 return rep
             rep.warnings.append("未在当前画布中定位到原反应图块，已作为新图追加绘制。")
 
+        before_is_empty = existing is None and frags_before == 0
+        is_poster = _is_poster_cdxml(before) or before_is_empty
         need_w = _needed_page_width(
             max(full_rect.right, existing.right if existing else 0.0),
             page_w,
-            is_poster=_is_poster_cdxml(before),
+            is_poster=is_poster,
         )
         need_h = max(full_rect.bottom, existing.bottom if existing else 0.0) + MARGIN
+        if before_is_empty:
+            self.port.set_poster_mode(need_w + 108.0, need_h + 108.0)
         wp, hp = self.port.ensure_page_size(need_w, need_h)
 
         # 原子化一次性写入整套反应方程式（full_cdxml），仅使用 CDXML（禁止退化为单分子 molfile/smiles）
@@ -715,7 +721,7 @@ class DrawSession:
                     rep.moves += 1
                     after_bounds = self.port.bounds_of(res.group_index)
                 if after_bounds is not None:
-                    real_w = max(need_w, _needed_page_width(after_bounds.right, page_w, is_poster=_is_poster_cdxml(before)))
+                    real_w = max(need_w, _needed_page_width(after_bounds.right, page_w, is_poster=is_poster))
                     real_h = max(need_h, after_bounds.bottom + MARGIN)
                     if real_w > need_w + 0.5 or real_h > need_h + 0.5:
                         self.port.ensure_page_size(real_w, real_h)
@@ -797,12 +803,16 @@ class DrawSession:
             highlight_color=highlight_color,
         )
         rep.cols = plan.cols
+        before_is_empty = existing is None and frags_before == 0
+        is_poster = _is_poster_cdxml(before) or before_is_empty
         need_w = _needed_page_width(
             max(plan.content.right, existing.right if existing else 0.0),
             page_w,
-            is_poster=_is_poster_cdxml(before),
+            is_poster=is_poster,
         )
         need_h = max(plan.content.bottom, existing.bottom if existing else 0.0) + MARGIN
+        if before_is_empty:
+            self.port.set_poster_mode(need_w + 108.0, need_h + 108.0)
         self.port.ensure_page_size(need_w, need_h)
 
         try:
@@ -827,7 +837,7 @@ class DrawSession:
                     rep.moves += 1
                     after_bounds = self.port.bounds_of(res.group_index)
                 if after_bounds is not None:
-                    real_w = max(need_w, _needed_page_width(after_bounds.right, page_w, is_poster=_is_poster_cdxml(before)))
+                    real_w = max(need_w, _needed_page_width(after_bounds.right, page_w, is_poster=is_poster))
                     real_h = max(need_h, after_bounds.bottom + MARGIN)
                     if real_w > need_w + 0.5 or real_h > need_h + 0.5:
                         self.port.ensure_page_size(real_w, real_h)
@@ -984,12 +994,16 @@ class DrawSession:
                 return rep
             rep.warnings.append("未在当前画布中定位到原催化循环图块，已作为新图追加绘制。")
 
+        before_is_empty = existing is None and frags_before == 0
+        is_poster = _is_poster_cdxml(before) or before_is_empty
         need_w = _needed_page_width(
             max(layout.rect.right, existing.right if existing else 0.0),
             page_w,
-            is_poster=_is_poster_cdxml(before),
+            is_poster=is_poster,
         )
         need_h = max(layout.rect.bottom, existing.bottom if existing else 0.0) + MARGIN
+        if before_is_empty:
+            self.port.set_poster_mode(need_w + 108.0, need_h + 108.0)
         self.port.ensure_page_size(need_w, need_h)
 
         try:
@@ -1021,7 +1035,7 @@ class DrawSession:
                         rep.moves += 1
                         after_bounds = self.port.bounds_of(res.group_index)
                 if after_bounds is not None:
-                    real_w = max(need_w, _needed_page_width(after_bounds.right, page_w, is_poster=_is_poster_cdxml(before)))
+                    real_w = max(need_w, _needed_page_width(after_bounds.right, page_w, is_poster=is_poster))
                     real_h = max(need_h, after_bounds.bottom + MARGIN)
                     if real_w > need_w + 0.5 or real_h > need_h + 0.5:
                         self.port.ensure_page_size(real_w, real_h)
@@ -1186,12 +1200,16 @@ class DrawSession:
                 return rep
             rep.warnings.append("未在当前画布中定位到原机理图块，已作为新图追加绘制。")
 
+        before_is_empty = existing is None and frags_before == 0
+        is_poster = _is_poster_cdxml(before) or before_is_empty
         need_w = _needed_page_width(
             max(layout.rect.right, existing.right if existing else 0.0),
             page_w,
-            is_poster=_is_poster_cdxml(before),
+            is_poster=is_poster,
         )
         need_h = max(layout.rect.bottom, existing.bottom if existing else 0.0) + MARGIN
+        if before_is_empty:
+            self.port.set_poster_mode(need_w + 108.0, need_h + 108.0)
         self.port.ensure_page_size(need_w, need_h)
 
         try:
@@ -1237,7 +1255,7 @@ class DrawSession:
                         rep.moves += 1
                         after_bounds = self.port.bounds_of(res.group_index)
                 if after_bounds is not None:
-                    real_w = max(need_w, _needed_page_width(after_bounds.right, page_w, is_poster=_is_poster_cdxml(before)))
+                    real_w = max(need_w, _needed_page_width(after_bounds.right, page_w, is_poster=is_poster))
                     real_h = max(need_h, after_bounds.bottom + MARGIN)
                     if real_w > need_w + 0.5 or real_h > need_h + 0.5:
                         self.port.ensure_page_size(real_w, real_h)

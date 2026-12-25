@@ -653,7 +653,8 @@ class TestW22Round2LiveChemDrawFixes(unittest.TestCase):
     """Focused regression suite for all 8 Wave 2 Live ChemDraw 23.1.1 Round 1 -> Round 2 fixes."""
 
     def test_fix1_dative_order_octahedral_stereo_nickname_and_porphyrin_valence(self):
-        # 1a. Octahedral Ir(ppy)2Cl2 keeps 2 front WedgeBegin + 2 back WedgedHashBegin + axial dative + Nickname wrapper
+        # 1a-real. Octahedral Ir(ppy)2Cl2 builds REAL 2D 5-membered C,N-chelated ppy rings + 2 cis Cl
+        # (2 dative N->Ir + 2 front WedgeBegin + 2 back WedgedHashBegin, zero "ppy" text stubs, zero Display="Dative")
         m_oct = build_coord_template(
             "octahedral",
             {"metal": "Ir", "ligands": ["ppy", "Cl", "ppy", "Cl", "ppy", "ppy"], "dative": [0, 2, 4, 5]},
@@ -663,13 +664,29 @@ class TestW22Round2LiveChemDrawFixes(unittest.TestCase):
         oct_root = ga.parse_cdxml_root(oct_xml)
         top_frag = next(f for f in oct_root.findall(".//group/fragment"))
         bonds = top_frag.findall("b")
-        self.assertEqual(sum(1 for b in bonds if b.get("Order") == "dative"), 1)
+        self.assertEqual(sum(1 for b in bonds if b.get("Order") == "dative"), 2)
         self.assertEqual(sum(1 for b in bonds if b.get("Display") == "WedgeBegin"), 2)
         self.assertEqual(sum(1 for b in bonds if b.get("Display") == "WedgedHashBegin"), 2)
         self.assertFalse(any(b.get("Display") == "Dative" for b in bonds))
-        ppy_nodes = [n for n in top_frag.findall("n") if "".join(n.itertext()).strip() == "ppy"]
-        self.assertEqual(len(ppy_nodes), 4)
-        for pn in ppy_nodes:
+        self.assertEqual(len(top_frag.findall("n")), 27)  # Ir + 2*(6 py + 6 ph) + 2 Cl
+        self.assertEqual([n for n in top_frag.findall("n") if "".join(n.itertext()).strip() == "ppy"], [])
+
+        # 1a-nick. Unexpanded custom monodentate ligand still receives ChemDraw Nickname wrapper + IgnoreWarnings
+        m_nick = build_coord_template(
+            "octahedral",
+            {"metal": "Ir", "ligands": ["NHC", "Cl", "NHC", "Cl", "NHC", "NHC"], "dative": [0, 2, 4, 5]},
+            name="Ir(NHC)4Cl2",
+        )
+        nick_xml, _ = build_cdxml([m_nick], style="ACS 1996")
+        nick_root = ga.parse_cdxml_root(nick_xml)
+        nick_frag = next(f for f in nick_root.findall(".//group/fragment"))
+        nick_bonds = nick_frag.findall("b")
+        self.assertEqual(sum(1 for b in nick_bonds if b.get("Order") == "dative"), 1)
+        self.assertEqual(sum(1 for b in nick_bonds if b.get("Display") == "WedgeBegin"), 2)
+        self.assertEqual(sum(1 for b in nick_bonds if b.get("Display") == "WedgedHashBegin"), 2)
+        nhc_nodes = [n for n in nick_frag.findall("n") if "".join(n.itertext()).strip() == "NHC"]
+        self.assertEqual(len(nhc_nodes), 4)
+        for pn in nhc_nodes:
             self.assertEqual(pn.get("NodeType"), "Nickname")
             self.assertEqual(pn.get("IgnoreWarnings"), "yes")
             self.assertIsNotNone(pn.find("fragment"))
@@ -1204,6 +1221,235 @@ class TestW22BatchBCoordRoutingGalleryAndChargeLint(unittest.TestCase):
         compact_chars = len(agent.LOCAL_SYSTEM) + len(json.dumps(agent._tools_openai(compact=True), ensure_ascii=False))
         self.assertLess(compact_chars, 15000)
         self.assertLess(compact_chars * 2, full_chars)
+
+
+class TestW22BatchECoordChelateFidelityBondsBrackets(unittest.TestCase):
+    """Batch E regression suite: real bidentate ppy/bpy/en/dppe chelate rings, zero ligand fallback bug,
+    minimum visible metal-ligand bond stems (>= 14 pt), real-font square bracket clearance (>= 8 pt),
+    and Chinese coordination complex / chair caption consistency.
+    """
+
+    @staticmethod
+    def _count_bond_crossings(mol) -> int:
+        def _ccw(a, b, c):
+            return (c[1] - a[1]) * (b[0] - a[0]) > (b[1] - a[1]) * (c[0] - a[0])
+
+        def _cross(p1, p2, p3, p4):
+            return _ccw(p1, p3, p4) != _ccw(p2, p3, p4) and _ccw(p1, p2, p3) != _ccw(p1, p2, p4)
+
+        pts = [(a.x, a.y) for a in mol.atoms]
+        crossings = 0
+        for i in range(len(mol.bonds)):
+            bi = mol.bonds[i]
+            for j in range(i + 1, len(mol.bonds)):
+                bj = mol.bonds[j]
+                if len({bi.a, bi.b, bj.a, bj.b}) < 4:
+                    continue
+                if _cross(pts[bi.a], pts[bi.b], pts[bj.a], pts[bj.b]):
+                    crossings += 1
+        return crossings
+
+    @staticmethod
+    def _min_nonbonded_dist(mol) -> float:
+        bonded = {(min(b.a, b.b), max(b.a, b.b)) for b in mol.bonds}
+        best = float("inf")
+        for i in range(len(mol.atoms)):
+            for j in range(i + 1, len(mol.atoms)):
+                if (i, j) in bonded:
+                    continue
+                d = math.hypot(mol.atoms[i].x - mol.atoms[j].x, mol.atoms[i].y - mol.atoms[j].y)
+                if d < best:
+                    best = d
+        return best
+
+    def test_ir_ppy2_cl2_4item_params_and_chinese_caption_real_chelates_zero_fallback(self):
+        from chemchat.coord_templates import resolve_coord_template_spec
+
+        # Case 1: Explicit 4-item bidentate+monodentate list ["ppy", "ppy", "Cl", "Cl"] (previously fell back to CO/NH3/PPh3!)
+        tpl1, p1, cap1 = resolve_coord_template_spec(
+            "octahedral",
+            {"metal": "Ir", "ligands": ["ppy", "ppy", "Cl", "Cl"]},
+            name="[Ir(ppy)2Cl2]-",
+        )
+        self.assertEqual(tpl1, "octahedral")
+        self.assertEqual(p1["metal"], "Ir")
+        self.assertEqual(p1["ligands"], ["ppy", "ppy", "Cl", "Cl"])
+        self.assertEqual(p1["net_charge"], -1)
+        self.assertEqual(cap1, "[Ir(ppy)2Cl2]\u207b")
+
+        # Case 2: Chinese complex description (both auto-inferred and explicit with empty user ligands=[])
+        zh_name = "顺式-双(2-苯基吡啶)·二氯合铱(III)阴离子"
+        tpl2, p2, cap2 = resolve_coord_template_spec("", {}, name=zh_name)
+        self.assertEqual(tpl2, "octahedral")
+        self.assertEqual(p2["metal"], "Ir")
+        self.assertEqual(p2["ligands"], ["ppy", "ppy", "Cl", "Cl"])
+        self.assertEqual(p2["net_charge"], -1)
+        self.assertEqual(p2.get("isomer"), "cis")
+        self.assertEqual(cap2, zh_name)
+
+        # Case 3: Incomplete/empty user ligands=[] MUST NOT overwrite inferred ligands
+        tpl3, p3, _ = resolve_coord_template_spec(
+            "octahedral",
+            {"metal": "Ir", "ligands": []},
+            name=zh_name,
+        )
+        self.assertEqual(tpl3, "octahedral")
+        self.assertEqual(p3["ligands"], ["ppy", "ppy", "Cl", "Cl"])
+
+        for tag, params, cap in (("4item", p1, cap1), ("chinese", p2, cap2)):
+            with self.subTest(case=tag):
+                mol = build_coord_template("octahedral", params, name=cap)
+                self.assertEqual(mol.bracket_charge, "\u2212")
+                self.assertEqual(len(mol.atoms), 27)  # Ir + 2*(6 py + 6 ph) + 2 Cl
+                self.assertEqual(mol.atoms[0].symbol, "Ir")
+                self.assertEqual(sum(1 for a in mol.atoms if a.z == 7), 2)   # 2 pyridine N
+                self.assertEqual(sum(1 for a in mol.atoms if a.z == 17), 2)  # 2 cis Cl
+                self.assertEqual(sum(1 for a in mol.atoms if a.z == 6), 22)  # 2*(5 py C + 6 ph C)
+
+                # ZERO fallback ligands (CO/NH3/PPh3) or dummy "ppy" text stubs anywhere
+                all_labels = {(a.label or "").strip() for a in mol.atoms if (a.label or "").strip()}
+                self.assertEqual(all_labels, set(), f"Unexpected custom labels on real chelate: {all_labels}")
+
+                # Geometric hygiene: min non-bonded spacing >= 8.0 pt and ZERO bond crossings
+                min_nb = self._min_nonbonded_dist(mol)
+                self.assertGreaterEqual(min_nb, 8.0, f"min non-bonded distance {min_nb:.2f} < 8.0 pt")
+                self.assertEqual(self._count_bond_crossings(mol), 0)
+
+                # Bracket clearance strictly >= 8.0 pt beyond EVERY atom visual box on all 4 sides
+                bx0, by0, bx1, by1 = mol.coord_bracket_box(font_size=10.0, bond_length=14.4)
+                nbrs: dict[int, list[int]] = {}
+                for b in mol.bonds:
+                    nbrs.setdefault(b.a, []).append(b.b)
+                    nbrs.setdefault(b.b, []).append(b.a)
+                for idx, a in enumerate(mol.atoms):
+                    al, at, ar, ab = mol._atom_visual_box(idx, a, nbrs, font_size=10.0)
+                    self.assertGreaterEqual(al - bx0, 8.0 - 1e-6, f"left clip atom {idx} ({a.symbol})")
+                    self.assertGreaterEqual(bx1 - ar, 8.0 - 1e-6, f"right clip atom {idx} ({a.symbol})")
+                    self.assertGreaterEqual(at - by0, 6.5 - 1e-6, f"top clip atom {idx} ({a.symbol})")
+                    self.assertGreaterEqual(by1 - ab, 6.5 - 1e-6, f"bottom clip atom {idx} ({a.symbol})")
+
+                # CDXML lint, monochrome, and 5-journal scaling
+                xml, _ = build_cdxml([mol], style="ACS 1996")
+                root = ga.parse_cdxml_root(xml)
+                texts = {"".join(t.itertext()).strip() for t in root.iter("t")}
+                for bad_lig in ("CO", "NH3", "PPh3", "ppy"):
+                    self.assertNotIn(bad_lig, texts, f"Fallback/stub {bad_lig} leaked into CDXML: {texts}")
+                colored = [
+                    el for el in root.iter()
+                    if el.tag in ("n", "b", "s", "t", "graphic", "arrow") and el.get("color") is not None
+                ]
+                self.assertEqual(colored, [])
+                lint_rep = lint_cdxml(xml)
+                self.assertEqual([i for i in lint_rep.issues if i.severity == "error"], [], lint_rep.issues)
+                for jid in ALL_FIVE_JOURNALS:
+                    styled = apply_style_to_cdxml(xml, jid).cdxml
+                    s_lint = lint_cdxml(styled)
+                    self.assertEqual([i for i in s_lint.issues if i.severity == "error"], [], (jid, s_lint.issues))
+
+    def test_other_bidentate_chelates_bpy_en_dppe_and_square_planar_cis_trans(self):
+        # 1. [Ru(bpy)3]2+ (3x bpy, 0 crossings, min_nb >= 8 pt)
+        m_ru = build_coord_template(
+            "octahedral",
+            {"metal": "Ru", "ligands": ["bpy", "bpy", "bpy"], "net_charge": 2},
+            name="[Ru(bpy)3]2+",
+        )
+        self.assertEqual(sum(1 for a in m_ru.atoms if a.z == 7), 6)
+        self.assertEqual(self._count_bond_crossings(m_ru), 0)
+        self.assertGreaterEqual(self._min_nonbonded_dist(m_ru), 8.0)
+        self.assertEqual(lint_cdxml(build_cdxml([m_ru])[0]).error_count, 0)
+
+        # 2. [Co(en)2Cl2]+ (2x en + 2x Cl)
+        m_co = build_coord_template(
+            "octahedral",
+            {"metal": "Co", "ligands": ["en", "en", "Cl", "Cl"], "net_charge": 1},
+            name="[Co(en)2Cl2]+",
+        )
+        self.assertEqual(sum(1 for a in m_co.atoms if a.z == 7), 4)
+        self.assertEqual(sum(1 for a in m_co.atoms if a.z == 17), 2)
+        self.assertEqual(self._count_bond_crossings(m_co), 0)
+        self.assertGreaterEqual(self._min_nonbonded_dist(m_co), 8.0)
+
+        # 3. Square-planar [Pd(dppe)Cl2] & [Pt(en)Cl2] honor 3-item bidentate+monodentate lists
+        m_dppe = build_coord_template(
+            "square_planar",
+            {"metal": "Pd", "ligands": ["dppe", "Cl", "Cl"]},
+            name="Pd(dppe)Cl2",
+        )
+        self.assertEqual(sum(1 for a in m_dppe.atoms if a.z == 15), 2)
+        self.assertEqual(sum(1 for a in m_dppe.atoms if a.z == 17), 2)
+        self.assertEqual(self._count_bond_crossings(m_dppe), 0)
+
+        m_en_sq = build_coord_template(
+            "square_planar",
+            {"metal": "Pt", "ligands": ["en", "Cl", "Cl"]},
+            name="Pt(en)Cl2",
+        )
+        self.assertEqual(sum(1 for a in m_en_sq.atoms if a.z == 7), 2)
+        self.assertEqual(sum(1 for a in m_en_sq.atoms if a.z == 17), 2)
+        self.assertEqual(self._count_bond_crossings(m_en_sq), 0)
+
+        # 4. Square-planar alternating ["PPh3", "Cl", "PPh3", "Cl"] honors trans (180 deg) vs cis
+        m_tr = build_coord_template(
+            "square_planar",
+            {"metal": "Pd", "ligands": ["PPh3", "Cl", "PPh3", "Cl"], "isomer": "trans", "dative": "auto"},
+            name="trans-PdCl2(PPh3)2",
+        )
+        p_atoms = [a for a in m_tr.atoms[1:] if a.label == "PPh3"]
+        self.assertEqual(len(p_atoms), 2)
+        # Opposite (trans) -> vectors from (0,0) sum to ~0 (180 deg apart)
+        self.assertAlmostEqual(p_atoms[0].x + p_atoms[1].x, 0.0, places=3)
+        self.assertAlmostEqual(p_atoms[0].y + p_atoms[1].y, 0.0, places=3)
+
+        m_ci = build_coord_template(
+            "square_planar",
+            {"metal": "Pd", "ligands": ["PPh3", "Cl", "PPh3", "Cl"], "isomer": "cis", "dative": "auto"},
+            name="cis-PdCl2(PPh3)2",
+        )
+        p_cis = [a for a in m_ci.atoms[1:] if a.label == "PPh3"]
+        self.assertEqual(len(p_cis), 2)
+        self.assertAlmostEqual(p_cis[0].y, p_cis[1].y, places=3)  # both on back (-150, -30) -> adjacent cis
+
+    def test_pdcl2_pph3_2_visible_bond_stem_and_real_font_bracket_clearance(self):
+        from chemchat.coord_templates import _label_half_extent_along, resolve_coord_template_spec
+
+        m_pd = build_coord_template(
+            "square_planar",
+            {"metal": "Pd", "ligands": ["PPh3", "Cl", "Cl", "PPh3"], "dative": "auto", "bracket_charge": "+"},
+            name="trans-PdCl2(PPh3)2",
+        )
+        # 1. Every metal-ligand visible bond stem MUST be >= 14.0 pt (no 20% stubs!)
+        for idx, a in enumerate(m_pd.atoms[1:], start=1):
+            dist = math.hypot(a.x, a.y)
+            ux, uy = a.x / dist, a.y / dist
+            hc = _label_half_extent_along("Pd", ux, uy, 10.0, is_center=True)
+            hl = _label_half_extent_along(a.label or a.symbol, ux, uy, 10.0, is_center=False)
+            visible_stem = dist - hc - hl - 2.0 * 1.6
+            self.assertGreaterEqual(
+                visible_stem,
+                14.0,
+                f"Pd-{a.label or a.symbol} visible stem too short: {visible_stem:.2f} pt (raw={dist:.2f})",
+            )
+
+        # 2. coord_bracket_box clearance >= 8.0 pt beyond real-font Ph3P / PPh3 outer edges
+        bx0, by0, bx1, by1 = m_pd.coord_bracket_box(font_size=10.0, bond_length=14.4)
+        nbrs: dict[int, list[int]] = {}
+        for b in m_pd.bonds:
+            nbrs.setdefault(b.a, []).append(b.b)
+            nbrs.setdefault(b.b, []).append(b.a)
+        for idx, a in enumerate(m_pd.atoms):
+            al, at, ar, ab = m_pd._atom_visual_box(idx, a, nbrs, font_size=10.0)
+            self.assertGreaterEqual(al - bx0, 8.0 - 1e-6, f"left bracket clip on {a.label or a.symbol}")
+            self.assertGreaterEqual(bx1 - ar, 8.0 - 1e-6, f"right bracket clip on {a.label or a.symbol}")
+            self.assertGreaterEqual(at - by0, 6.5 - 1e-6, f"top bracket clip on {a.label or a.symbol}")
+            self.assertGreaterEqual(by1 - ab, 6.5 - 1e-6, f"bottom bracket clip on {a.label or a.symbol}")
+
+        # 3. Chair methylcyclohexane caption & Me consistency
+        tpl_c, p_c, cap_c = resolve_coord_template_spec("", {}, name="甲基环己烷 椅式构象（标 ax/eq）")
+        self.assertEqual(tpl_c, "chair")
+        self.assertEqual(cap_c, "甲基环己烷 椅式构象")
+        m_chair = build_coord_template(tpl_c, p_c, name=cap_c)
+        self.assertIn("Me", {a.label for a in m_chair.atoms})
+        self.assertNotIn("CH3", {a.label for a in m_chair.atoms})
 
 
 if __name__ == "__main__":

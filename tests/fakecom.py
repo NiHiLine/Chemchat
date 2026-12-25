@@ -212,8 +212,6 @@ class FakeDoc:
     @Width.setter
     def Width(self, val):
         self._width = float(val)
-        if self.DrawingSpace == 1:
-            self._num_pages_wide = max(1, int(math.ceil(self._width / float(self.app.page[0]))))
 
     @property
     def Height(self):
@@ -222,8 +220,6 @@ class FakeDoc:
     @Height.setter
     def Height(self, val):
         self._height = float(val)
-        if self.DrawingSpace == 1:
-            self._num_pages_high = max(1, int(math.ceil(self._height / float(self.app.page[1]))))
 
     @property
     def Selection(self):

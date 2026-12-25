@@ -2008,16 +2008,17 @@ def apply_style_to_cdxml(
                             ny0 = cy + (gbb[1] - cy) * c_scale
                             nx1 = cx + (gbb[2] - cx) * c_scale
                             ny1 = cy + (gbb[3] - cy) * c_scale
-                            # 保护缩放后括号内边距，确保零裁剪 (MECH-02)
-                            pad_x = max(7.5, preset.ratio("ts_bracket_pad_x_bl", 0.56) * preset.bond_length)
-                            pad_y = max(5.5, preset.ratio("ts_bracket_pad_y_bl", 0.38) * preset.bond_length)
+                            # 保护缩放后括号内边距，使用真实字体宽度外框确保 >= 10pt 净空、零裁剪 (MECH-02)
+                            pad_x = max(10.0, 0.70 * preset.bond_length)
+                            pad_y = max(7.0, 0.48 * preset.bond_length)
                             vis_span = _frag_visual_x_span(frag, default_fs=preset.label_size)
                             if vis_span is not None:
                                 nx0 = min(nx0, vis_span[0] - pad_x)
                                 nx1 = max(nx1, vis_span[1] + pad_x)
                             if new_bb is not None:
-                                ny0 = min(ny0, new_bb.top - pad_y)
-                                ny1 = max(ny1, new_bb.bottom + pad_y)
+                                v_pad_lbl = max(0.58 * preset.label_size, 5.0)
+                                ny0 = min(ny0, new_bb.top - v_pad_lbl - pad_y)
+                                ny1 = max(ny1, new_bb.bottom + v_pad_lbl + pad_y)
                             sib.set("BoundingBox", f"{_fmt(nx0)} {_fmt(ny0)} {_fmt(nx1)} {_fmt(ny1)}")
                             updated_bracket_bb = (nx0, ny0, nx1, ny1)
                     elif sib.tag == "t" and _has_coord_tag(sib) and not _is_coord_bracket_charge(sib):

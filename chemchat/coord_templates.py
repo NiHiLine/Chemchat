@@ -93,6 +93,154 @@ _BIDENTATE_LIGANDS: frozenset[str] = frozenset({
     "ppy", "dfppy", "bpy", "bipy", "dtbbpy", "phen", "en", "acac", "dppe", "dppf", "dppp", "dppm", "ox", "cod", "binap",
 })
 
+_BIDENTATE_ALIASES: dict[str, str] = {
+    "ppy": "ppy",
+    "2-phenylpyridine": "ppy",
+    "2-phenylpyridinato": "ppy",
+    "phenylpyridine": "ppy",
+    "2-苯基吡啶": "ppy",
+    "苯基吡啶": "ppy",
+    "dfppy": "dfppy",
+    "2-(2,4-difluorophenyl)pyridine": "dfppy",
+    "bpy": "bpy",
+    "bipy": "bpy",
+    "2,2'-bipyridine": "bpy",
+    "2,2'-bpy": "bpy",
+    "bipyridine": "bpy",
+    "2,2'-联吡啶": "bpy",
+    "联吡啶": "bpy",
+    "dtbbpy": "dtbbpy",
+    "phen": "phen",
+    "1,10-phenanthroline": "phen",
+    "phenanthroline": "phen",
+    "邻菲啰啉": "phen",
+    "菲啰啉": "phen",
+    "en": "en",
+    "ethylenediamine": "en",
+    "乙二胺": "en",
+    "acac": "acac",
+    "acetylacetonate": "acac",
+    "acetylacetonato": "acac",
+    "乙酰丙酮": "acac",
+    "dppe": "dppe",
+    "dppp": "dppp",
+    "dppm": "dppm",
+    "dppf": "dppf",
+    "ox": "ox",
+    "oxalate": "ox",
+    "oxalato": "ox",
+    "草酸根": "ox",
+    "cod": "cod",
+    "1,5-cyclooctadiene": "cod",
+    "binap": "binap",
+}
+
+_MONODENTATE_ALIASES: dict[str, str] = {
+    "氯": "Cl",
+    "氯离子": "Cl",
+    "氯配体": "Cl",
+    "溴": "Br",
+    "溴离子": "Br",
+    "碘": "I",
+    "碘离子": "I",
+    "氟": "F",
+    "三苯基膦": "PPh3",
+    "氨": "NH3",
+    "氨配体": "NH3",
+    "羰基": "CO",
+    "一氧化碳": "CO",
+    "氰基": "CN",
+    "氰根": "CN",
+    "水": "H2O",
+    "吡啶": "py",
+}
+
+_CHELATE_RING_BIARYL: frozenset[str] = frozenset({"ppy", "dfppy", "bpy", "dtbbpy", "phen"})
+_CHELATE_RING_ETHYLENE: frozenset[str] = frozenset({"en", "dppe", "dppp", "ox", "acac"})
+
+_ZH_COUNT_MAP: dict[str, int] = {
+    "一": 1, "单": 1, "1": 1,
+    "二": 2, "双": 2, "两": 2, "2": 2,
+    "三": 3, "3": 3,
+    "四": 4, "4": 4,
+    "五": 5, "5": 5,
+    "六": 6, "6": 6,
+}
+
+
+def _canonicalize_ligand(raw: str) -> str:
+    """将英文/中文配体缩写或全称规范化为标准简写（如 2-苯基吡啶 / 2-phenylpyridine -> ppy）。"""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    s_clean = re.sub(r"^(?:κ2|kappa2|η2|eta2|C,N|N,N|P,P|O,O)\s*[-–—]\s*", "", s, flags=re.IGNORECASE).strip()
+    s_no_chg = re.sub(r"(?:2?[−\u2212-]|2?\+)$", "", s_clean) if s_clean.lower() not in ("t-bu", "i-pr", "n-bu", "s-bu", "n-pr") else s_clean
+    for cand in (s_clean, s_no_chg):
+        low = cand.strip().lower()
+        if low in _BIDENTATE_ALIASES:
+            return _BIDENTATE_ALIASES[low]
+        if low in _MONODENTATE_ALIASES:
+            return _MONODENTATE_ALIASES[low]
+    return s_no_chg or s_clean or s
+
+
+def _is_bidentate(lig: str) -> bool:
+    return _canonicalize_ligand(lig).lower() in _BIDENTATE_LIGANDS
+
+
+def _ligand_denticity(lig: str) -> int:
+    return 2 if _is_bidentate(lig) else 1
+
+
+def _normalize_coord_ligands(
+    raw_ligs: Any,
+    target_sites: int,
+) -> tuple[list[str], list[str], bool]:
+    """规范化用户或推断传入的配体列表，返回 (双齿配体列表, 单齿配体列表, 是否存在有效用户配体)。
+
+    - 绝不丢弃合法双齿+单齿紧凑列表（如 ["ppy", "ppy", "Cl", "Cl"] -> 2+2+1+1 = 6 位点）；
+    - 同时兼容旧式按位点展开的双齿列表（如 ["ppy", "Cl", "ppy", "Cl", "ppy", "ppy"] -> 2×ppy + 2×Cl）。
+    """
+    if not isinstance(raw_ligs, (list, tuple)):
+        return [], [], False
+    tokens = [_canonicalize_ligand(str(x)) for x in raw_ligs if str(x or "").strip()]
+    if not tokens:
+        return [], [], False
+
+    # 检测旧式按位点逐格展开的列表（例如 6 格里出现 4 次 "ppy" + 2 次 "Cl"）
+    bid_counts: dict[str, int] = {}
+    bid_order: list[str] = []
+    mono_list: list[str] = []
+    for tok in tokens:
+        if _is_bidentate(tok):
+            key = tok.lower()
+            if key not in bid_counts:
+                bid_order.append(tok)
+                bid_counts[key] = 0
+            bid_counts[key] += 1
+        else:
+            mono_list.append(tok)
+
+    if (
+        bid_counts
+        and len(tokens) == target_sites
+        and all(cnt % 2 == 0 for cnt in bid_counts.values())
+        and sum(bid_counts.values()) + len(mono_list) == target_sites
+    ):
+        bidentates: list[str] = []
+        for tok in bid_order:
+            bidentates.extend([tok] * (bid_counts[tok.lower()] // 2))
+        return bidentates, mono_list, True
+
+    bidentates = []
+    monodentates = []
+    for tok in tokens:
+        if _is_bidentate(tok):
+            bidentates.append(tok)
+        else:
+            monodentates.append(tok)
+    return bidentates, monodentates, True
+
 _UNICODE_FORMULA_TRANS = str.maketrans("₀₁₂₃₄₅₆₇₈₉⁺⁻\u2212", "0123456789+--")
 
 _CHAIR_SUB_PATTERNS: tuple[tuple[str, str], ...] = (
@@ -186,7 +334,12 @@ def _strip_outer_prose_brackets(text: str) -> str:
 
 def _strip_meta_parens(text: str) -> str:
     """剔除诸如（标 ax/eq）、(label ax/eq) 等绘图元指令括号。"""
-    s = re.sub(r"[（(]\s*(?:标(?:注|记)?|带|含|show|with|label)?\s*(?:ax\s*/\s*eq|eq\s*/\s*ax|ax|eq|直立[键/与和]*平伏键?)\s*[）)]", "", text or "", flags=re.IGNORECASE)
+    s = re.sub(
+        r"[（(]\s*(?:标(?:注|记)?|带|含|显示|show|with|label)?\s*(?:ax\s*/\s*eq|eq\s*/\s*ax|ax|eq|直立[键/与和]*平伏键?)\s*(?:标注|标记)?\s*[）)]",
+        "",
+        text or "",
+        flags=re.IGNORECASE,
+    )
     return re.sub(r"\s{2,}", " ", s).strip()
 
 
@@ -377,7 +530,7 @@ def _parse_complex_ligands(text: str, metal: str) -> list[tuple[str, int]]:
             lig = seg[pos + 1 : j - 1].strip()
             m_num = re.match(r"(\d+)", seg[j:])
             cnt = int(m_num.group(1)) if m_num else 1
-            if lig:
+            if lig and not re.fullmatch(r"[IVX]+", lig) and not re.search(r"[\u4e00-\u9fff]", lig):
                 tokens.append((lig, cnt))
             pos = j + (len(m_num.group(1)) if m_num else 0)
             continue
@@ -389,6 +542,56 @@ def _parse_complex_ligands(text: str, metal: str) -> list[tuple[str, int]]:
             pos += len(m_hal.group(0))
             continue
         pos += 1
+    return tokens
+
+
+def _parse_chinese_complex_ligands(text: str) -> list[tuple[str, int]]:
+    """从中文配合物命名中解析 (规范配体名, 个数) 列表（如 '顺式-双(2-苯基吡啶)·二氯合铱(III)阴离子'）。"""
+    s = (text or "").strip()
+    if not s:
+        return []
+    work = s
+    tokens: list[tuple[str, int]] = []
+
+    # 1. 先匹配双齿螯合配体，并抹除匹配片段避免把“苯基吡啶”误拆为单齿“吡啶”
+    bid_patterns: tuple[tuple[str, str], ...] = (
+        (r"([一单二双两三四1-4])?\s*(?:个)?\s*[（(]?\s*(?:2-\(2,4-二氟苯基\)吡啶|dfppy)\s*[）)]?", "dfppy"),
+        (r"([一单二双两三四1-4])?\s*(?:个)?\s*[（(]?\s*(?:2-?苯基吡啶|2-?phenylpyridin\w*|苯基吡啶|ppy)\s*[）)]?", "ppy"),
+        (r"([一单二双两三四1-4])?\s*(?:个)?\s*[（(]?\s*(?:2,2'-?联吡啶|2,2'-?bipyridin\w*|联吡啶|bpy|bipy)\s*[）)]?", "bpy"),
+        (r"([一单二双两三四1-4])?\s*(?:个)?\s*[（(]?\s*(?:邻?菲啰啉|1,10-?phenanthroline|phen)\s*[）)]?", "phen"),
+        (r"([一单二双两三四1-4])?\s*(?:个)?\s*[（(]?\s*(?:乙二胺|ethylenediamine|\ben\b)\s*[）)]?", "en"),
+        (r"([一单二双两三四1-4])?\s*(?:个)?\s*[（(]?\s*(?:乙酰丙酮|acetylacetonat\w*|\bacac\b)\s*[）)]?", "acac"),
+        (r"([一单二双两三四1-4])?\s*(?:个)?\s*[（(]?\s*(?:草酸根?|oxalat\w*|\box\b)\s*[）)]?", "ox"),
+        (r"([一单二双两三1-3])?\s*(?:个)?\s*[（(]?\s*(\bdppe\b)\s*[）)]?", "dppe"),
+        (r"([一单二双两三1-3])?\s*(?:个)?\s*[（(]?\s*(\bdppp\b)\s*[）)]?", "dppp"),
+        (r"([一单二双两三1-3])?\s*(?:个)?\s*[（(]?\s*(\bcod\b)\s*[）)]?", "cod"),
+    )
+    for pat, lig in bid_patterns:
+        for m in re.finditer(pat, work, flags=re.IGNORECASE):
+            cnt_ch = (m.group(1) or "").strip()
+            cnt = _ZH_COUNT_MAP.get(cnt_ch, 1)
+            tokens.append((lig, cnt))
+        work = re.sub(pat, " ", work, flags=re.IGNORECASE)
+
+    # 2. 再匹配常见单齿中文配体
+    mono_patterns: tuple[tuple[str, str], ...] = (
+        (r"([一单二双两三四五六1-6])?\s*(?:个)?\s*[（(]?\s*(?:三苯基膦|PPh3)\s*[）)]?", "PPh3"),
+        (r"([一单二双两三四五六1-6])?\s*(?:个)?\s*氯(?!仿|甲烷|乙烷|苯)", "Cl"),
+        (r"([一单二双两三四五六1-6])?\s*(?:个)?\s*溴(?!甲烷|乙烷|苯)", "Br"),
+        (r"([一单二双两三四五六1-6])?\s*(?:个)?\s*碘(?!甲烷|乙烷|苯)", "I"),
+        (r"([一单二双两三四五六1-6])?\s*(?:个)?\s*氟(?!甲|苯)", "F"),
+        (r"([一单二双两三四五六1-6])?\s*(?:个)?\s*氰(?:基|根)?", "CN"),
+        (r"([一单二双两三四五六1-6])?\s*(?:个)?\s*羰基", "CO"),
+        (r"([一单二双两三四五六1-6])?\s*(?:个)?\s*氨(?!基|酸)", "NH3"),
+        (r"([一单二双两三四五六1-6])?\s*(?:个)?\s*水(?=合)", "H2O"),
+    )
+    for pat, lig in mono_patterns:
+        for m in re.finditer(pat, work, flags=re.IGNORECASE):
+            cnt_ch = (m.group(1) or "").strip()
+            cnt = _ZH_COUNT_MAP.get(cnt_ch, 1)
+            tokens.append((lig, cnt))
+        work = re.sub(pat, " ", work, flags=re.IGNORECASE)
+
     return tokens
 
 
@@ -415,24 +618,29 @@ def _infer_square_planar_params(item_text: str, request: str = "") -> dict[str, 
         return {"metal": "Pd", "ligands": ligs, "dative": "auto", "isomer": "cis" if is_cis else "trans"}
 
     metal = _extract_metal_symbol(item_text, default="Pd")
-    parsed = _parse_complex_ligands(item_text, metal)
-    expanded: list[str] = []
-    for lig, cnt in parsed:
-        mult = 2 if lig.lower() in _BIDENTATE_LIGANDS else 1
-        expanded.extend([lig] * (cnt * mult))
+    zh_parsed = _parse_chinese_complex_ligands(item_text) if re.search(r"[\u4e00-\u9fff]", item_text) else []
+    parsed = zh_parsed if zh_parsed else _parse_complex_ligands(item_text, metal)
 
-    if len(parsed) == 2 and parsed[0][1] == 2 and parsed[1][1] == 2 and len(expanded) == 4:
-        # MA2B2 构型：按中性给体优先排 A，trans=[A, B, B, A]，cis=[A, A, B, B]
-        l0, l1 = parsed[0][0], parsed[1][0]
-        if l1.lower() in _NEUTRAL_DONOR_LIGANDS and l0.lower() not in _NEUTRAL_DONOR_LIGANDS:
-            l0, l1 = l1, l0
-        ligs = [l0, l0, l1, l1] if is_cis else [l0, l1, l1, l0]
-    elif len(expanded) >= 4:
-        ligs = expanded[:4]
-    elif expanded:
-        ligs = (expanded + ["L"] * 4)[:4]
+    canon_parsed = [(_canonicalize_ligand(lig), cnt) for lig, cnt in parsed if _canonicalize_ligand(lig)]
+    has_bid = any(_is_bidentate(lig) for lig, _ in canon_parsed)
+
+    if has_bid:
+        # 保留双齿紧凑形式（如 ["dppe", "Cl", "Cl"] 或 ["en", "Cl", "Cl"]），绝不按 2 倍拆成哑占位
+        ligs = [lig for lig, cnt in canon_parsed for _ in range(cnt)]
     else:
-        ligs = ["PPh3", "Cl", "Cl", "PPh3"]
+        expanded = [lig for lig, cnt in canon_parsed for _ in range(cnt)]
+        if len(canon_parsed) == 2 and canon_parsed[0][1] == 2 and canon_parsed[1][1] == 2 and len(expanded) == 4:
+            # MA2B2 构型：按中性给体优先排 A，trans=[A, B, B, A]，cis=[A, A, B, B]
+            l0, l1 = canon_parsed[0][0], canon_parsed[1][0]
+            if l1.lower() in _NEUTRAL_DONOR_LIGANDS and l0.lower() not in _NEUTRAL_DONOR_LIGANDS:
+                l0, l1 = l1, l0
+            ligs = [l0, l0, l1, l1] if is_cis else [l0, l1, l1, l0]
+        elif len(expanded) >= 4:
+            ligs = expanded[:4]
+        elif expanded:
+            ligs = (expanded + ["L"] * 4)[:4]
+        else:
+            ligs = ["PPh3", "Cl", "Cl", "PPh3"]
 
     params: dict[str, Any] = {"metal": metal, "ligands": ligs, "dative": "auto"}
     if is_cis:
@@ -450,6 +658,8 @@ def _infer_square_planar_params(item_text: str, request: str = "") -> dict[str, 
 def _infer_octahedral_params(item_text: str, request: str = "") -> dict[str, Any]:
     norm = item_text.translate(_UNICODE_FORMULA_TRANS)
     exp_q = parse_explicit_net_charge(item_text)
+    is_cis = bool(re.search(r"(?:^|[\s\-(\[（])(?:cis|顺式)(?:\b|[\-\s）)\]])", item_text, re.IGNORECASE))
+    is_trans = bool(re.search(r"(?:^|[\s\-(\[（])(?:trans|反式)(?:\b|[\-\s）)\]])", item_text, re.IGNORECASE))
 
     # 1. Ir(ppy)2Cl2 / Ir(dfppy)2Cl2 / Ir(ppy)2Br2：Ir(III) + 2 ppy⁻ + 2 X⁻ -> net_charge = -1
     m_ir = re.search(
@@ -463,8 +673,9 @@ def _infer_octahedral_params(item_text: str, request: str = "") -> dict[str, Any
         net_q = exp_q if exp_q is not None else -1
         params: dict[str, Any] = {
             "metal": "Ir",
-            "ligands": [lig, hal, lig, hal, lig, lig],
-            "dative": [0, 2, 4, 5],
+            "ligands": [lig, lig, hal, hal],
+            "dative": "auto",
+            "isomer": "trans" if is_trans else "cis",
             "net_charge": net_q,
         }
         if net_q != 0:
@@ -475,17 +686,17 @@ def _infer_octahedral_params(item_text: str, request: str = "") -> dict[str, Any
     if re.search(r"\bIr\s*\(\s*(dfppy|ppy)\s*\)\s*3\b", norm):
         m3 = re.search(r"\bIr\s*\(\s*(dfppy|ppy)\s*\)\s*3\b", norm)
         lig = m3.group(1) if m3 else "ppy"
-        return {"metal": "Ir", "ligands": [lig] * 6, "dative": [0, 2, 4], "net_charge": exp_q or 0}
+        return {"metal": "Ir", "ligands": [lig, lig, lig], "dative": "auto", "net_charge": exp_q or 0}
 
     # 3. Ru(bpy)3 / Ru(phen)3：Ru(II) + 3 bpy -> net_charge = +2
     m_ru = re.search(r"\bRu\s*\(\s*(bpy|bipy|phen)\s*\)\s*3\b", norm)
     if m_ru:
-        lig = m_ru.group(1)
+        lig = _canonicalize_ligand(m_ru.group(1))
         net_q = exp_q if exp_q is not None else 2
         params = {
             "metal": "Ru",
-            "ligands": [lig] * 6,
-            "dative": [0, 1],
+            "ligands": [lig, lig, lig],
+            "dative": "auto",
             "net_charge": net_q,
         }
         if net_q != 0:
@@ -493,22 +704,38 @@ def _infer_octahedral_params(item_text: str, request: str = "") -> dict[str, Any
         return params
 
     metal = _extract_metal_symbol(item_text, default="Ru")
-    parsed = _parse_complex_ligands(item_text, metal)
-    expanded: list[str] = []
-    for lig, cnt in parsed:
-        mult = 2 if lig.lower() in _BIDENTATE_LIGANDS else 1
-        expanded.extend([lig] * (cnt * mult))
-    if len(expanded) >= 6:
-        ligs = expanded[:6]
-    elif expanded:
-        ligs = (expanded + ["L"] * 6)[:6]
-    else:
+    zh_parsed = _parse_chinese_complex_ligands(item_text) if re.search(r"[\u4e00-\u9fff]", item_text) else []
+    parsed = zh_parsed if zh_parsed else _parse_complex_ligands(item_text, metal)
+    canon_parsed = [(_canonicalize_ligand(lig), cnt) for lig, cnt in parsed if _canonicalize_ligand(lig)]
+
+    ligs = [lig for lig, cnt in canon_parsed for _ in range(cnt)]
+    if not ligs:
         ligs = ["CO", "Cl", "PPh3", "NH3", "NH3", "PPh3"]
 
     params = {"metal": metal, "ligands": ligs, "dative": "auto"}
-    if exp_q is not None and exp_q != 0:
-        params["net_charge"] = exp_q
-        params["bracket_charge"] = format_net_charge(exp_q)
+    if is_cis:
+        params["isomer"] = "cis"
+    elif is_trans:
+        params["isomer"] = "trans"
+
+    # 自动识别中文配离子净电荷（如 '顺式-双(2-苯基吡啶)·二氯合铱(III)阴离子' -> net_charge=-1）
+    eff_q = exp_q
+    if eff_q is None:
+        bid_l = [x.lower() for x in ligs if _is_bidentate(x)]
+        mono_l = [x.lower() for x in ligs if not _is_bidentate(x)]
+        if metal == "Ir" and len(bid_l) == 2 and all(b in ("ppy", "dfppy") for b in bid_l) and len(mono_l) == 2 and all(m in ("cl", "br", "i", "f", "cn") for m in mono_l):
+            eff_q = -1
+        elif metal == "Ru" and len(bid_l) == 3 and all(b in ("bpy", "phen") for b in bid_l) and not mono_l:
+            eff_q = 2
+        elif "阴离子" in item_text:
+            eff_q = -1
+        elif "二价阳离子" in item_text:
+            eff_q = 2
+        elif "阳离子" in item_text:
+            eff_q = 1
+    if eff_q is not None and eff_q != 0:
+        params["net_charge"] = eff_q
+        params["bracket_charge"] = format_net_charge(eff_q)
     _ = request
     return params
 
@@ -557,7 +784,12 @@ def infer_coord_template(
         subs = _extract_chair_substituents(raw_name, raw_label, raw_smi, raw_req)
         return ("chair", {"substituents": subs, "show_ax_eq": True})
 
-    # 3. 平面四方配合物（显式关键词 / 经典配合物 / 请求语境联动）
+    # 中文“合<金属>”配合物特征识别（如 “顺式-双(2-苯基吡啶)·二氯合铱(III)阴离子”、“反式-二氯双(三苯基膦)合钯(II)”）
+    is_zh_complex = bool(re.search(r"合(?:钯|铂|铱|钌|铑|铁|钴|镍|铜|锌|铬|锰|锇|金|银)", item_text))
+    zh_parsed = _parse_chinese_complex_ligands(item_text) if is_zh_complex else []
+    zh_sites = sum(_ligand_denticity(lig) * cnt for lig, cnt in zh_parsed)
+
+    # 3. 平面四方配合物（显式关键词 / 经典配合物 / 中文4配位合金属描述 / 请求语境联动）
     has_sq_item = bool(re.search(r"平面四方|square[\s_-]?planar", low_item))
     is_iconic_sq = bool(
         re.search(
@@ -570,12 +802,13 @@ def infer_coord_template(
     )
     has_sq_req = bool(re.search(r"平面四方|square[\s_-]?planar", low_req))
     has_d8_metal_item = bool(re.search(r"(?<![A-Za-z])(?:Pd|Pt|Ni|Rh|Au)(?![a-z])", norm_item)) and bool(
-        re.search(r"(?:Cl|Br|I|PPh3|NH3|CN|CO|py)", norm_item)
+        re.search(r"(?:Cl|Br|I|PPh3|NH3|CN|CO|py|en|dppe|dppp)", norm_item)
     )
-    if has_sq_item or is_iconic_sq or (has_d8_metal_item and has_sq_req and not re.search(r"八面体|octahedral", low_item)):
+    is_zh_sq = is_zh_complex and zh_sites == 4 and bool(re.search(r"合(?:钯|铂|镍|铑|金)", item_text))
+    if has_sq_item or is_iconic_sq or is_zh_sq or (has_d8_metal_item and has_sq_req and not re.search(r"八面体|octahedral", low_item)):
         return ("square_planar", _infer_square_planar_params(item_text, raw_req))
 
-    # 4. 八面体配合物（显式关键词 / 经典配合物 / 请求语境联动；排除光催化循环节点 dtbbpy）
+    # 4. 八面体配合物（显式关键词 / 经典配合物 / 中文6配位合金属描述 / 请求语境联动；排除光催化循环节点 dtbbpy）
     has_oct_item = bool(re.search(r"八面体|octahedral", low_item))
     is_dimer = bool(re.search(r"(?:μ|mu|µ)\s*-?\s*Cl|\]\s*2(?:\b|$)|\bIr2\b", norm_item, re.IGNORECASE))
     is_iconic_oct = (not is_dimer) and bool(
@@ -591,8 +824,9 @@ def infer_coord_template(
     has_oct_req = bool(re.search(r"八面体|octahedral", low_req))
     has_oct_metal_item = bool(
         re.search(r"(?<![A-Za-z])(?:Ir|Ru|Fe|Co|Os|Cr|Mn|Re|Mo|W|Rh)(?![a-z])", norm_item)
-    ) and bool(re.search(r"(?:ppy|bpy|bipy|phen|Cl|Br|CN|CO|NH3|PPh3|H2O)", norm_item))
-    if has_oct_item or is_iconic_oct or (has_oct_metal_item and has_oct_req and not has_sq_item):
+    ) and bool(re.search(r"(?:ppy|bpy|bipy|phen|en|Cl|Br|CN|CO|NH3|PPh3|H2O)", norm_item))
+    is_zh_oct = (not is_dimer) and is_zh_complex and zh_sites >= 5 and bool(re.search(r"合(?:铱|钌|铁|钴|锇|铬|锰|铑)", item_text))
+    if has_oct_item or is_iconic_oct or is_zh_oct or (has_oct_metal_item and has_oct_req and not has_sq_item):
         return ("octahedral", _infer_octahedral_params(item_text, raw_req))
 
     # 5. 三角双锥（仅显式请求）
@@ -616,6 +850,30 @@ def infer_coord_template(
         return ("tetrahedral", params)
 
     return None
+
+
+def _merge_coord_user_params(base: dict[str, Any], user_p: dict[str, Any]) -> dict[str, Any]:
+    """安全合并用户参数到推断基线：绝不用空列表/空字符串/None 覆盖已推断出的配体或金属。"""
+    merged = dict(base)
+    user_overrode_ligands = False
+    for k, v in user_p.items():
+        if v is None:
+            continue
+        if isinstance(v, str) and not v.strip():
+            continue
+        if k == "ligands":
+            if isinstance(v, (list, tuple)):
+                cleaned = [str(x).strip() for x in v if str(x or "").strip()]
+                if cleaned:
+                    merged["ligands"] = cleaned
+                    user_overrode_ligands = True
+            continue
+        if k == "substituents" and isinstance(v, dict) and not v:
+            continue
+        merged[k] = v
+    if user_overrode_ligands and "dative" not in user_p and isinstance(merged.get("dative"), (list, tuple, set)):
+        merged["dative"] = "auto"
+    return merged
 
 
 def clean_coord_caption(name: str, label: str, template: str, params: dict[str, Any]) -> str:
@@ -674,26 +932,27 @@ def resolve_coord_template_spec(
     smiles: str = "",
     request: str = "",
 ) -> tuple[str, dict[str, Any], str]:
-    """统一解析配位/构象模板（显式优先 + 自动推断补全参数 + 标题规范化）。"""
+    """统一解析配位/构象模板（显式优先 + 自动推断补全参数 + 绝不用空配体覆盖 + 标题规范化）。"""
     explicit = normalize_coord_template(template)
     user_p = dict(params) if isinstance(params, dict) else {}
 
     if explicit:
         inferred = infer_coord_template(name, label, smiles, request=request)
-        merged: dict[str, Any] = {}
+        base: dict[str, Any] = {}
         if inferred is not None and inferred[0] == explicit:
-            merged.update(inferred[1])
-        elif explicit == "chair" and not user_p.get("substituents") and "c1_eq" not in user_p and "c1_ax" not in user_p:
-            merged["substituents"] = _extract_chair_substituents(name, label, smiles, request)
-            merged["show_ax_eq"] = True
-        elif explicit == "square_planar" and not user_p.get("ligands"):
-            merged.update(_infer_square_planar_params(f"{label} {name}", request))
-        elif explicit == "octahedral" and not user_p.get("ligands"):
-            merged.update(_infer_octahedral_params(f"{label} {name}", request))
-        elif explicit == "metalloporphyrin" and not user_p.get("metal"):
-            merged["metal"] = _extract_metal_symbol(f"{label} {name}", default="Fe")
-        merged.update(user_p)
-        # 若显式给了配体但未填 net_charge/bracket_charge，且名称是单核带电配合物（如 Ir(ppy)2Cl2 / Ru(bpy)3），自动补全电荷
+            base.update(inferred[1])
+        elif explicit == "chair":
+            if not user_p.get("substituents") and "c1_eq" not in user_p and "c1_ax" not in user_p:
+                base["substituents"] = _extract_chair_substituents(name, label, smiles, request)
+                base["show_ax_eq"] = True
+        elif explicit == "square_planar":
+            base.update(_infer_square_planar_params(f"{label} {name}", request))
+        elif explicit == "octahedral":
+            base.update(_infer_octahedral_params(f"{label} {name}", request))
+        elif explicit == "metalloporphyrin":
+            base["metal"] = _extract_metal_symbol(f"{label} {name}", default="Fe")
+        merged = _merge_coord_user_params(base, user_p)
+        # 若显式给了配体但未填 net_charge/bracket_charge，且名称是单核带电配合物（如 Ir(ppy)2Cl2 / Ru(bpy)3 / 中文阴离子），自动补全电荷
         if "bracket_charge" not in merged and "net_charge" not in merged:
             hint_text = f"{label} {name}"
             hint_q = parse_explicit_net_charge(hint_text)
@@ -708,6 +967,9 @@ def resolve_coord_template_spec(
                 else:
                     merged["net_charge"] = -1
                     merged["bracket_charge"] = "\u2212"
+            elif explicit == "octahedral" and "阴离子" in hint_text:
+                merged["net_charge"] = -1
+                merged["bracket_charge"] = "\u2212"
         caption = clean_coord_caption(name, label, explicit, merged)
         return explicit, merged, caption
 
@@ -715,8 +977,7 @@ def resolve_coord_template_spec(
     if inferred is None:
         return "", {}, ""
     tpl, inf_p = inferred
-    merged = dict(inf_p)
-    merged.update(user_p)
+    merged = _merge_coord_user_params(inf_p, user_p)
     caption = clean_coord_caption(name, label, tpl, merged)
     return tpl, merged, caption
 
@@ -746,14 +1007,16 @@ def _infer_element(text: str) -> tuple[int, str, bool]:
         canon = _RIGHT_FLIP_LABELS[upper_key]
         z, el, _ = _infer_element(canon)
         return (z, el, True)
+    # 常见有机基团缩写（Ph, Pr, Bu, Bn, Bz, Cy, Me, Et 等主链连接原子为 C，防止 Ph/Pr 误判为 P、Bu/Bn 误判为 B）
+    low = s.lower()
+    if low in ("ph", "pr", "ipr", "i-pr", "npr", "n-pr", "bu", "nbu", "n-bu", "sbu", "s-bu", "tbu", "t-bu", "bn", "bz", "me", "et", "cy", "mes", "ac", "boc", "cbz", "fmoc"):
+        return (6, "C", True)
+    if low in ("py", "bipy", "bpy", "en", "phen"):
+        return (7, "N", True)
+    if low in ("thf", "oac", "ome", "oet", "or", "otf", "ots", "oms"):
+        return (8, "O", True)
     if s[0] in _ELEMENT_Z:
         return (_ELEMENT_Z[s[0]], s[0], len(s) > 1)
-    # 常见有机基团或占位符（Me, Et, Ph, R, L, py, X, Nu, LG）
-    low = s.lower()
-    if low in ("py", "bipy", "en"):
-        return (7, "N", True)
-    if low in ("thf", "oac", "ome", "oet", "or"):
-        return (8, "O", True)
     return (6, "C", True)
 
 
@@ -847,19 +1110,456 @@ def _resolve_display(
     return (default_display, default_display.lower() == "dative")
 
 
+def _label_half_extent_along(
+    lbl: str,
+    ux: float,
+    uy: float,
+    fs: float = 10.0,
+    *,
+    is_center: bool = True,
+) -> float:
+    """计算中心原子或配体给体原子标签在方向 (ux, uy) 上的真实字体半外延（pt）。"""
+    s = (lbl or "").strip()
+    if not s or s == "C":
+        return 0.0
+    hy = 0.45 * fs
+    if is_center:
+        w = max(0.65 * fs, measure_run_width(s, font_name="Arial", font_size=fs, face=FACE_FORMULA))
+        hx = 0.5 * w
+    else:
+        canon = _RIGHT_FLIP_LABELS.get(s, s)
+        if len(canon) == 2 and canon[0].isupper() and canon[1].islower():
+            donor = canon
+        else:
+            donor = canon[0]
+        w_donor = max(0.65 * fs, measure_run_width(donor, font_name="Arial", font_size=fs, face=FACE_FORMULA))
+        hx = 0.5 * w_donor
+    ax, ay = abs(ux), abs(uy)
+    dx_lim = (hx / ax) if ax > 1e-4 else 1e9
+    dy_lim = (hy / ay) if ay > 1e-4 else 1e9
+    return min(dx_lim, dy_lim)
+
+
+def _metal_ligand_bond_radius(
+    center_lbl: str,
+    lig_lbl: str,
+    ux: float,
+    uy: float,
+    bl: float,
+    fs: float = 10.0,
+    margin_w: float = 1.6,
+) -> float:
+    """按真实字体外延计算金属–配体中心距，确保可见键干长度始终 >= max(1.15*BL, 16.5*BL/14.4)（杜绝短桩键）。"""
+    eff_fs = fs * (bl / BOND_LEN)
+    eff_margin = margin_w * (bl / BOND_LEN)
+    half_center = _label_half_extent_along(center_lbl, ux, uy, eff_fs, is_center=True)
+    half_ligand = _label_half_extent_along(lig_lbl, ux, uy, eff_fs, is_center=False)
+    vis_stem = max(1.15 * bl, 16.5 * (bl / BOND_LEN))
+    return half_center + half_ligand + 2.0 * eff_margin + vis_stem
+
+
+def _build_regular_hexagon(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    avoid_pt: tuple[float, float],
+) -> list[tuple[float, float]]:
+    """以有向边 p0->p1 为基准向远离 avoid_pt 一侧构造正六边形 6 顶点 [p0, p1, p2, p3, p4, p5]。"""
+    ex, ey = p1[0] - p0[0], p1[1] - p0[1]
+    side = math.hypot(ex, ey)
+    ang0 = math.atan2(ey, ex)
+    best: tuple[float, list[tuple[float, float]]] | None = None
+    for sign in (1.0, -1.0):
+        pts = [p0, p1]
+        cur = p1
+        a = ang0
+        for _ in range(4):
+            a += sign * (math.pi / 3.0)
+            cur = (cur[0] + side * math.cos(a), cur[1] + side * math.sin(a))
+            pts.append(cur)
+        gx = sum(p[0] for p in pts) / 6.0
+        gy = sum(p[1] for p in pts) / 6.0
+        dist = math.hypot(gx - avoid_pt[0], gy - avoid_pt[1])
+        if best is None or dist > best[0]:
+            best = (dist, pts)
+    assert best is not None
+    return best[1]
+
+
+def _chelate_bridge_points(
+    d1: tuple[float, float],
+    d2: tuple[float, float],
+    center: tuple[float, float],
+    edge_len: float,
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    """计算五元螯合环 M-D1-B1-B2-D2 中向外凸出的桥连双原子坐标 (B1, B2)，使 |D1-B1|=|B1-B2|=|B2-D2|=edge_len。"""
+    dx, dy = d2[0] - d1[0], d2[1] - d1[1]
+    chord = math.hypot(dx, dy)
+    if chord < 1e-6:
+        return (d1[0] - edge_len, d1[1]), (d2[0] - edge_len, d2[1])
+    ux, uy = dx / chord, dy / chord
+    px, py = -uy, ux
+    mx, my = 0.5 * (d1[0] + d2[0]), 0.5 * (d1[1] + d2[1])
+    if px * (mx - center[0]) + py * (my - center[1]) < 0.0:
+        px, py = -px, -py
+    half_diff = (chord - edge_len) * 0.5
+    if abs(half_diff) >= edge_len * 0.96:
+        eff_edge = abs(half_diff) / 0.85
+    else:
+        eff_edge = edge_len
+    h = math.sqrt(max(0.16 * eff_edge * eff_edge, eff_edge * eff_edge - half_diff * half_diff))
+    b1 = (mx - 0.5 * edge_len * ux + h * px, my - 0.5 * edge_len * uy + h * py)
+    b2 = (mx + 0.5 * edge_len * ux + h * px, my + 0.5 * edge_len * uy + h * py)
+    return b1, b2
+
+
+def _add_metal_bond(bonds: list[Bond2D], center_idx: int, donor_idx: int, disp: str) -> None:
+    d_low = (disp or "").strip().lower()
+    if d_low == "dative":
+        bonds.append(Bond2D(a=donor_idx, b=center_idx, order=1, display="Dative"))
+        return
+    st = "wedge" if d_low.startswith("wedge") and "hash" not in d_low else ("hash" if "hash" in d_low else None)
+    bonds.append(Bond2D(a=center_idx, b=donor_idx, order=1, stereo=st, display=disp))
+
+
+def _add_biaryl_chelate(
+    atoms: list[Atom2D],
+    bonds: list[Bond2D],
+    center_idx: int,
+    kind: str,
+    ang1_deg: float,
+    ang2_deg: float,
+    r1: float,
+    r2: float,
+    ring_s: float,
+    disp1: str,
+    disp2: str,
+) -> None:
+    """构造真实 2D 联芳基双齿五元螯合环（ppy/dfppy: 吡啶+苯环 C,N-螯合；bpy/dtbbpy/phen: 双吡啶 N,N-螯合）。"""
+    k_low = kind.lower()
+    cx0, cy0 = atoms[center_idx].x, atoms[center_idx].y
+    d1 = (cx0 + r1 * math.cos(math.radians(ang1_deg)), cy0 + r1 * math.sin(math.radians(ang1_deg)))
+    d2 = (cx0 + r2 * math.cos(math.radians(ang2_deg)), cy0 + r2 * math.sin(math.radians(ang2_deg)))
+    c2a, c2b = _chelate_bridge_points(d1, d2, (cx0, cy0), ring_s)
+
+    ring_a_pts = _build_regular_hexagon(d1, c2a, (cx0, cy0))
+    ring_b_pts = _build_regular_hexagon(c2b, d2, (cx0, cy0))
+
+    is_cn = k_low in ("ppy", "dfppy")
+    is_phen = k_low == "phen"
+
+    # Ring A: pyridine (idx 0=N, 1=C2a, 2=C3a, 3=C4a, 4=C5a, 5=C6a)
+    a_ids: list[int] = []
+    for j, (px, py) in enumerate(ring_a_pts):
+        idx = len(atoms)
+        if j == 0:
+            atoms.append(Atom2D(z=7, symbol="N", x=px, y=py, h=0, ignore_warnings=True))
+        elif j == 1 or (is_phen and j == 2):
+            atoms.append(Atom2D(z=6, symbol="C", x=px, y=py, h=0, ignore_warnings=True))
+        else:
+            atoms.append(Atom2D(z=6, symbol="C", x=px, y=py, h=1, ignore_warnings=True))
+        a_ids.append(idx)
+
+    # Ring B: phenyl (ppy/dfppy) or pyridine (bpy/dtbbpy/phen)
+    # idx 0=C2b, 1=D2(C_metalated or N), 2=C3b, 3=C4b, 4=C5b, 5=C6b
+    b_ids: list[int] = []
+    for j, (px, py) in enumerate(ring_b_pts):
+        idx = len(atoms)
+        if j == 1:
+            if is_cn:
+                atoms.append(Atom2D(z=6, symbol="C", x=px, y=py, h=0, ignore_warnings=True))
+            else:
+                atoms.append(Atom2D(z=7, symbol="N", x=px, y=py, h=0, ignore_warnings=True))
+        elif j == 0 or (is_phen and j == 5):
+            atoms.append(Atom2D(z=6, symbol="C", x=px, y=py, h=0, ignore_warnings=True))
+        else:
+            atoms.append(Atom2D(z=6, symbol="C", x=px, y=py, h=1, ignore_warnings=True))
+        b_ids.append(idx)
+
+    # Metal-ligand bonds closing the 5-membered metallacycle
+    _add_metal_bond(bonds, center_idx, a_ids[0], disp1)
+    _add_metal_bond(bonds, center_idx, b_ids[1], disp2)
+    bonds.append(Bond2D(a=a_ids[1], b=b_ids[0], order=1))
+
+    if is_phen:
+        # 1,10-phenanthroline Kekulé bonds + central C7=C8 vinyl bridge connecting C3a & C6b
+        a_orders = (2, 1, 2, 1, 2, 1)
+        b_orders = (1, 1, 2, 1, 2, 1)
+        # Bridge C7, C8 outward from C3a (a_ids[2]) and C6b (b_ids[5])
+        p_c3a, p_c6b = ring_a_pts[2], ring_b_pts[5]
+        c7_pt, c8_pt = _chelate_bridge_points(p_c3a, p_c6b, (cx0, cy0), ring_s)
+        c7_id = len(atoms)
+        atoms.append(Atom2D(z=6, symbol="C", x=c7_pt[0], y=c7_pt[1], h=1, ignore_warnings=True))
+        c8_id = len(atoms)
+        atoms.append(Atom2D(z=6, symbol="C", x=c8_pt[0], y=c8_pt[1], h=1, ignore_warnings=True))
+        bonds.extend([
+            Bond2D(a_ids[2], c7_id, order=1),
+            Bond2D(c7_id, c8_id, order=2),
+            Bond2D(c8_id, b_ids[5], order=1),
+        ])
+    else:
+        # Ring A pyridine: D1-C2a(1), C2a=C3a(2), C3a-C4a(1), C4a=C5a(2), C5a-C6a(1), C6a=D1(2)
+        a_orders = (1, 2, 1, 2, 1, 2)
+        if is_cn:
+            # Phenyl: C2b=D2(2), D2-C3b(1), C3b=C4b(2), C4b-C5b(1), C5b=C6b(2), C6b-C2b(1)
+            b_orders = (2, 1, 2, 1, 2, 1)
+        else:
+            # Pyridine: C2b-D2(1), D2=C3b(2), C3b-C4b(1), C4b=C5b(2), C5b-C6b(1), C6b=C2b(2)
+            b_orders = (1, 2, 1, 2, 1, 2)
+
+    for j in range(6):
+        bonds.append(Bond2D(a_ids[j], a_ids[(j + 1) % 6], order=a_orders[j]))
+        bonds.append(Bond2D(b_ids[j], b_ids[(j + 1) % 6], order=b_orders[j]))
+
+    if k_low == "dfppy":
+        # 2,4-difluorophenyl: F on C6b (idx 5) and C4b (idx 3), outward from phenyl centroid
+        ph_gx = sum(p[0] for p in ring_b_pts) / 6.0
+        ph_gy = sum(p[1] for p in ring_b_pts) / 6.0
+        for f_j in (3, 5):
+            atoms[b_ids[f_j]].h = 0
+            vx, vy = ring_b_pts[f_j][0] - ph_gx, ring_b_pts[f_j][1] - ph_gy
+            vd = math.hypot(vx, vy) or 1.0
+            fx = ring_b_pts[f_j][0] + (vx / vd) * (0.95 * ring_s)
+            fy = ring_b_pts[f_j][1] + (vy / vd) * (0.95 * ring_s)
+            fid = len(atoms)
+            atoms.append(Atom2D(z=9, symbol="F", x=fx, y=fy, h=0, ignore_warnings=True))
+            bonds.append(Bond2D(b_ids[f_j], fid, order=1))
+
+
+def _add_ethylene_chelate(
+    atoms: list[Atom2D],
+    bonds: list[Bond2D],
+    center_idx: int,
+    kind: str,
+    ang1_deg: float,
+    ang2_deg: float,
+    r1: float,
+    r2: float,
+    edge_len: float,
+    disp1: str,
+    disp2: str,
+) -> None:
+    """构造真实 2D 脂肪族/磷/氧双齿螯合环（en / dppe / dppp / ox / acac）。"""
+    k_low = kind.lower()
+    cx0, cy0 = atoms[center_idx].x, atoms[center_idx].y
+    d1 = (cx0 + r1 * math.cos(math.radians(ang1_deg)), cy0 + r1 * math.sin(math.radians(ang1_deg)))
+    d2 = (cx0 + r2 * math.cos(math.radians(ang2_deg)), cy0 + r2 * math.sin(math.radians(ang2_deg)))
+    b1, b2 = _chelate_bridge_points(d1, d2, (cx0, cy0), edge_len)
+
+    if k_low == "en":
+        n1 = len(atoms)
+        atoms.append(Atom2D(z=7, symbol="N", x=d1[0], y=d1[1], h=2, ignore_warnings=True))
+        n2 = len(atoms)
+        atoms.append(Atom2D(z=7, symbol="N", x=d2[0], y=d2[1], h=2, ignore_warnings=True))
+        c1 = len(atoms)
+        atoms.append(Atom2D(z=6, symbol="C", x=b1[0], y=b1[1], h=2, ignore_warnings=True))
+        c2 = len(atoms)
+        atoms.append(Atom2D(z=6, symbol="C", x=b2[0], y=b2[1], h=2, ignore_warnings=True))
+        _add_metal_bond(bonds, center_idx, n1, disp1)
+        _add_metal_bond(bonds, center_idx, n2, disp2)
+        bonds.extend([Bond2D(n1, c1, 1), Bond2D(c1, c2, 1), Bond2D(c2, n2, 1)])
+        return
+
+    if k_low in ("dppe", "dppp"):
+        p1 = len(atoms)
+        atoms.append(Atom2D(z=15, symbol="P", x=d1[0], y=d1[1], h=0, ignore_warnings=True))
+        p2 = len(atoms)
+        atoms.append(Atom2D(z=15, symbol="P", x=d2[0], y=d2[1], h=0, ignore_warnings=True))
+        _add_metal_bond(bonds, center_idx, p1, disp1)
+        _add_metal_bond(bonds, center_idx, p2, disp2)
+        if k_low == "dppe":
+            c1 = len(atoms)
+            atoms.append(Atom2D(z=6, symbol="C", x=b1[0], y=b1[1], h=2, ignore_warnings=True))
+            c2 = len(atoms)
+            atoms.append(Atom2D(z=6, symbol="C", x=b2[0], y=b2[1], h=2, ignore_warnings=True))
+            bonds.extend([Bond2D(p1, c1, 1), Bond2D(c1, c2, 1), Bond2D(c2, p2, 1)])
+            nbr_b = (b1, b2)
+        else:
+            c1 = len(atoms)
+            atoms.append(Atom2D(z=6, symbol="C", x=b1[0], y=b1[1], h=2, ignore_warnings=True))
+            c3 = len(atoms)
+            atoms.append(Atom2D(z=6, symbol="C", x=b2[0], y=b2[1], h=2, ignore_warnings=True))
+            mx, my = 0.5 * (b1[0] + b2[0]), 0.5 * (b1[1] + b2[1])
+            ox, oy = mx - cx0, my - cy0
+            od = math.hypot(ox, oy) or 1.0
+            c2 = len(atoms)
+            atoms.append(Atom2D(z=6, symbol="C", x=mx + (ox / od) * 0.65 * edge_len, y=my + (oy / od) * 0.65 * edge_len, h=2, ignore_warnings=True))
+            bonds.extend([Bond2D(p1, c1, 1), Bond2D(c1, c2, 1), Bond2D(c2, c3, 1), Bond2D(c3, p2, 1)])
+            nbr_b = (b1, b2)
+        # Attach two crisp outward Ph substituents on each P (exact trivalent phosphine + dative P->M)
+        ph_len = 1.08 * edge_len
+        for p_idx, p_pt, c_pt in ((p1, d1, nbr_b[0]), (p2, d2, nbr_b[1])):
+            v1x, v1y = (cx0 - p_pt[0]), (cy0 - p_pt[1])
+            v1d = math.hypot(v1x, v1y) or 1.0
+            v2x, v2y = (c_pt[0] - p_pt[0]), (c_pt[1] - p_pt[1])
+            v2d = math.hypot(v2x, v2y) or 1.0
+            out_x, out_y = -(v1x / v1d + v2x / v2d), -(v1y / v1d + v2y / v2d)
+            od = math.hypot(out_x, out_y) or 1.0
+            base_ang = math.atan2(out_y / od, out_x / od)
+            for delta_deg in (-36.0, 36.0):
+                ang = base_ang + math.radians(delta_deg)
+                px = p_pt[0] + ph_len * math.cos(ang)
+                py = p_pt[1] + ph_len * math.sin(ang)
+                ph_id = len(atoms)
+                atoms.append(_make_ligand_atom("Ph", px, py, on_left=(math.cos(ang) < -0.2)))
+                bonds.append(Bond2D(p_idx, ph_id, order=1))
+        return
+
+    if k_low == "ox":
+        o1 = len(atoms)
+        atoms.append(Atom2D(z=8, symbol="O", x=d1[0], y=d1[1], h=0, ignore_warnings=True))
+        o2 = len(atoms)
+        atoms.append(Atom2D(z=8, symbol="O", x=d2[0], y=d2[1], h=0, ignore_warnings=True))
+        c1 = len(atoms)
+        atoms.append(Atom2D(z=6, symbol="C", x=b1[0], y=b1[1], h=0, ignore_warnings=True))
+        c2 = len(atoms)
+        atoms.append(Atom2D(z=6, symbol="C", x=b2[0], y=b2[1], h=0, ignore_warnings=True))
+        _add_metal_bond(bonds, center_idx, o1, disp1 if disp1.lower() != "dative" else "")
+        _add_metal_bond(bonds, center_idx, o2, disp2 if disp2.lower() != "dative" else "")
+        bonds.extend([Bond2D(o1, c1, 1), Bond2D(c1, c2, 1), Bond2D(c2, o2, 1)])
+        for c_id, c_pt in ((c1, b1), (c2, b2)):
+            vx, vy = c_pt[0] - cx0, c_pt[1] - cy0
+            vd = math.hypot(vx, vy) or 1.0
+            ox_id = len(atoms)
+            atoms.append(Atom2D(z=8, symbol="O", x=c_pt[0] + (vx / vd) * 0.95 * edge_len, y=c_pt[1] + (vy / vd) * 0.95 * edge_len, h=0, ignore_warnings=True))
+            bonds.append(Bond2D(c_id, ox_id, order=2))
+        return
+
+    # acac: 6-membered M-O1-C(Me)=CH-C(Me)=O2
+    o1 = len(atoms)
+    atoms.append(Atom2D(z=8, symbol="O", x=d1[0], y=d1[1], h=0, ignore_warnings=True))
+    o2 = len(atoms)
+    atoms.append(Atom2D(z=8, symbol="O", x=d2[0], y=d2[1], h=0, ignore_warnings=True))
+    c1 = len(atoms)
+    atoms.append(Atom2D(z=6, symbol="C", x=b1[0], y=b1[1], h=0, ignore_warnings=True))
+    c3 = len(atoms)
+    atoms.append(Atom2D(z=6, symbol="C", x=b2[0], y=b2[1], h=0, ignore_warnings=True))
+    mx, my = 0.5 * (b1[0] + b2[0]), 0.5 * (b1[1] + b2[1])
+    ox, oy = mx - cx0, my - cy0
+    od = math.hypot(ox, oy) or 1.0
+    c2 = len(atoms)
+    atoms.append(Atom2D(z=6, symbol="C", x=mx + (ox / od) * 0.65 * edge_len, y=my + (oy / od) * 0.65 * edge_len, h=1, ignore_warnings=True))
+    _add_metal_bond(bonds, center_idx, o1, disp1 if disp1.lower() != "dative" else "")
+    _add_metal_bond(bonds, center_idx, o2, disp2)
+    bonds.extend([Bond2D(o1, c1, 1), Bond2D(c1, c2, 2), Bond2D(c2, c3, 1), Bond2D(c3, o2, 2)])
+    for c_id, c_pt in ((c1, b1), (c3, b2)):
+        vx, vy = c_pt[0] - cx0, c_pt[1] - cy0
+        vd = math.hypot(vx, vy) or 1.0
+        me_id = len(atoms)
+        atoms.append(_make_ligand_atom("Me", c_pt[0] + (vx / vd) * 0.98 * edge_len, c_pt[1] + (vy / vd) * 0.98 * edge_len, on_left=(vx < 0)))
+        bonds.append(Bond2D(c_id, me_id, order=1))
+
+
+def _add_chelate_ligand(
+    atoms: list[Atom2D],
+    bonds: list[Bond2D],
+    center_idx: int,
+    metal: str,
+    lig: str,
+    ang1_deg: float,
+    ang2_deg: float,
+    bl: float,
+    *,
+    r1_override: float | None = None,
+    r2_override: float | None = None,
+    ring_s: float | None = None,
+    disp1: str = "Dative",
+    disp2: str = "WedgedHashBegin",
+) -> None:
+    """分派双齿螯合配体至联芳基 / 脂肪族 / 通用回退构造器。"""
+    canon = _canonicalize_ligand(lig)
+    low = canon.lower()
+    u1x, u1y = math.cos(math.radians(ang1_deg)), math.sin(math.radians(ang1_deg))
+    u2x, u2y = math.cos(math.radians(ang2_deg)), math.sin(math.radians(ang2_deg))
+
+    if low in _CHELATE_RING_BIARYL:
+        is_cn = low in ("ppy", "dfppy")
+        r1 = r1_override if r1_override is not None else max(1.80 * bl, _metal_ligand_bond_radius(metal, "N", u1x, u1y, bl) * 0.92)
+        r2 = r2_override if r2_override is not None else (
+            max(1.68 * bl, _metal_ligand_bond_radius(metal, "C", u2x, u2y, bl))
+            if is_cn
+            else max(1.80 * bl, _metal_ligand_bond_radius(metal, "N", u2x, u2y, bl) * 0.92)
+        )
+        eff_s = ring_s if ring_s is not None else bl
+        eff_d2 = disp2 if is_cn else "Dative"
+        _add_biaryl_chelate(atoms, bonds, center_idx, low, ang1_deg, ang2_deg, r1, r2, eff_s, "Dative", eff_d2)
+        return
+
+    if low in _CHELATE_RING_ETHYLENE:
+        donor_sym = "N" if low == "en" else ("P" if low in ("dppe", "dppp") else "O")
+        r1 = r1_override if r1_override is not None else _metal_ligand_bond_radius(metal, donor_sym, u1x, u1y, bl)
+        r2 = r2_override if r2_override is not None else _metal_ligand_bond_radius(metal, donor_sym, u2x, u2y, bl)
+        eff_s = ring_s if ring_s is not None else (1.0 * bl)
+        eff_d1 = "Dative" if low in ("en", "dppe", "dppp") else disp1
+        eff_d2 = "Dative" if low in ("en", "dppe", "dppp", "acac") else disp2
+        _add_ethylene_chelate(atoms, bonds, center_idx, low, ang1_deg, ang2_deg, r1, r2, eff_s, eff_d1, eff_d2)
+        return
+
+    # 其余未内置展开环的双齿配体（如 cod / binap / dppf）：双位点真实键长渲染，绝不丢弃配体名
+    for ang_deg, disp in ((ang1_deg, disp1), (ang2_deg, disp2)):
+        rad = math.radians(ang_deg)
+        ux, uy = math.cos(rad), math.sin(rad)
+        r_len = _metal_ligand_bond_radius(metal, canon, ux, uy, bl)
+        lid = len(atoms)
+        atoms.append(_make_ligand_atom(canon, r_len * ux, r_len * uy, on_left=(ux < -0.15)))
+        _add_metal_bond(bonds, center_idx, lid, disp)
+
+
+def _arrange_sq_planar_monodentates(ligs: list[str], isomer: str) -> list[str]:
+    """按平面四方槽位顺序 [(-150°,后左), (-30°,后右), (+150°,前左), (+30°,前右)] 排布 4 个单齿配体，严格遵守 cis/trans。"""
+    padded = (list(ligs) + ["L"] * 4)[:4]
+    iso = (isomer or "").strip().lower()
+    lows = [x.lower() for x in padded]
+    counts: dict[str, int] = {}
+    for x in lows:
+        counts[x] = counts.get(x, 0) + 1
+    if len(counts) == 2 and sorted(counts.values()) == [2, 2]:
+        uniq: list[str] = []
+        for x in padded:
+            if not any(u.lower() == x.lower() for u in uniq):
+                uniq.append(x)
+        a_lig, b_lig = uniq[0], uniq[1]
+        if b_lig.lower() in _NEUTRAL_DONOR_LIGANDS and a_lig.lower() not in _NEUTRAL_DONOR_LIGANDS:
+            a_lig, b_lig = b_lig, a_lig
+        if iso == "cis":
+            return [a_lig, a_lig, b_lig, b_lig]
+        if iso == "trans":
+            return [a_lig, b_lig, b_lig, a_lig]
+        # 未指定 isomer 时，若输入是交替循环写法 [A, B, A, B]（标准化学中代表 trans），转为本槽位对位 [A, B, B, A]
+        if lows[0] == lows[2] and lows[1] == lows[3] and lows[0] != lows[1]:
+            return [padded[0], padded[1], padded[1], padded[0]]
+    return padded
+
+
 def _build_square_planar(params: dict[str, Any], bl: float) -> Mol2D:
     metal = str(params.get("metal") or params.get("center") or "Pd").strip() or "Pd"
-    raw_ligs = params.get("ligands")
-    if isinstance(raw_ligs, (list, tuple)) and len(raw_ligs) >= 4:
-        ligs = [str(x) for x in raw_ligs[:4]]
-    else:
-        ligs = ["PPh3", "Cl", "Cl", "PPh3"]
     charge = int(params.get("center_charge", 0) or 0)
-    r = 1.55 * bl
+    isomer = str(params.get("isomer") or "").strip().lower()
+    bidentates, monodentates, has_user = _normalize_coord_ligands(params.get("ligands"), target_sites=4)
 
     atoms = [_make_center_atom(metal, 0.0, 0.0, charge=charge)]
     bonds: list[Bond2D] = []
-    # (angle_deg, default_display, on_left)
+
+    if has_user and bidentates:
+        if len(bidentates) >= 2:
+            _add_chelate_ligand(atoms, bonds, 0, metal, bidentates[0], -144.0, 144.0, bl, disp1="Dative", disp2="WedgeBegin")
+            _add_chelate_ligand(atoms, bonds, 0, metal, bidentates[1], -36.0, 36.0, bl, disp1="Dative", disp2="WedgeBegin")
+            return Mol2D(atoms=atoms, bonds=bonds, coord_tag="square_planar")
+
+        # 1 个双齿螯合配体（左侧）+ 2 个顺式单齿配体（右侧）
+        _add_chelate_ligand(atoms, bonds, 0, metal, bidentates[0], -144.0, 144.0, bl, disp1="Dative", disp2="WedgeBegin")
+        monos = (monodentates + ["L", "L"])[:2]
+        right_slots = [(-35.0, "WedgedHashBegin"), (35.0, "WedgeBegin")]
+        for m_idx, (ang_deg, def_disp) in enumerate(right_slots):
+            rad = math.radians(ang_deg)
+            ux, uy = math.cos(rad), math.sin(rad)
+            r_len = _metal_ligand_bond_radius(metal, monos[m_idx], ux, uy, bl)
+            aid = len(atoms)
+            atoms.append(_make_ligand_atom(monos[m_idx], r_len * ux, r_len * uy, on_left=False))
+            disp, donor_to_center = _resolve_display(m_idx + 2, monos[m_idx], def_disp, params)
+            _add_metal_bond(bonds, 0, aid, "Dative" if donor_to_center else disp)
+        return Mol2D(atoms=atoms, bonds=bonds, coord_tag="square_planar")
+
+    ligs = _arrange_sq_planar_monodentates(monodentates, isomer) if has_user else ["PPh3", "Cl", "Cl", "PPh3"]
     slots = [
         (-150.0, "WedgedHashBegin", True),
         (-30.0, "WedgedHashBegin", False),
@@ -868,7 +1568,9 @@ def _build_square_planar(params: dict[str, Any], bl: float) -> Mol2D:
     ]
     for idx, (ang_deg, def_disp, on_left) in enumerate(slots):
         rad = math.radians(ang_deg)
-        lx, ly = r * math.cos(rad), r * math.sin(rad)
+        ux, uy = math.cos(rad), math.sin(rad)
+        r_len = _metal_ligand_bond_radius(metal, ligs[idx], ux, uy, bl)
+        lx, ly = r_len * ux, r_len * uy
         atoms.append(_make_ligand_atom(ligs[idx], lx, ly, on_left=on_left))
         disp, donor_to_center = _resolve_display(idx, ligs[idx], def_disp, params)
         st = "wedge" if disp.lower().startswith("wedge") and "hash" not in disp.lower() else (
@@ -884,28 +1586,115 @@ def _build_square_planar(params: dict[str, Any], bl: float) -> Mol2D:
 
 def _build_octahedral(params: dict[str, Any], bl: float) -> Mol2D:
     metal = str(params.get("metal") or params.get("center") or "Ru").strip() or "Ru"
-    raw_ligs = params.get("ligands")
-    if isinstance(raw_ligs, (list, tuple)) and len(raw_ligs) >= 6:
-        ligs = [str(x) for x in raw_ligs[:6]]
-    else:
-        ligs = ["CO", "Cl", "PPh3", "NH3", "NH3", "PPh3"]
     charge = int(params.get("center_charge", 0) or 0)
-    r_ax = 1.50 * bl
-    r_eq = 1.65 * bl
+    isomer = str(params.get("isomer") or "").strip().lower()
+    bidentates, monodentates, has_user = _normalize_coord_ligands(params.get("ligands"), target_sites=6)
 
     atoms = [_make_center_atom(metal, 0.0, 0.0, charge=charge)]
     bonds: list[Bond2D] = []
+
+    # ---- 双齿螯合八面体真实 2D 环几何（[Ir(ppy)2Cl2]-, [Ru(bpy)3]2+, [Co(en)2Cl2]+ 等）----
+    if has_user and bidentates:
+        if len(bidentates) >= 3:
+            # 三双齿配合物（如 [Ru(bpy)3]2+, fac-Ir(ppy)3, [Co(en)3]3+）：120° 三叶对称布局，零交叉
+            sectors = [
+                (-124.0, -56.0, "WedgedHashBegin"),
+                (-4.0, 64.0, "WedgeBegin"),
+                (116.0, 184.0, "WedgeBegin"),
+            ]
+            for b_lig, (a1, a2, d2) in zip(bidentates[:3], sectors):
+                _add_chelate_ligand(
+                    atoms, bonds, 0, metal, b_lig, a1, a2, bl,
+                    r1_override=1.75 * bl, r2_override=1.75 * bl, ring_s=0.90 * bl,
+                    disp1="Dative", disp2=d2,
+                )
+            return Mol2D(atoms=atoms, bonds=bonds, coord_tag="octahedral")
+
+        if len(bidentates) == 2:
+            monos = (monodentates + ["L", "L"])[:2]
+            if isomer == "trans":
+                # trans-M(L^L)2X2：2 轴向单齿（上下 ±90°）+ 左右双齿螯合环
+                for ang_deg, m_lig in ((-90.0, monos[0]), (90.0, monos[1])):
+                    rad = math.radians(ang_deg)
+                    ux, uy = math.cos(rad), math.sin(rad)
+                    r_m = _metal_ligand_bond_radius(metal, m_lig, ux, uy, bl)
+                    aid = len(atoms)
+                    atoms.append(_make_ligand_atom(m_lig, r_m * ux, r_m * uy, on_left=False))
+                    _add_metal_bond(bonds, 0, aid, "")
+                _add_chelate_ligand(atoms, bonds, 0, metal, bidentates[0], -145.0, 145.0, bl, disp1="Dative", disp2="WedgeBegin")
+                _add_chelate_ligand(atoms, bonds, 0, metal, bidentates[1], -35.0, 35.0, bl, disp1="Dative", disp2="WedgeBegin")
+                return Mol2D(atoms=atoms, bonds=bonds, coord_tag="octahedral")
+
+            # cis-M(L^L)2X2（经典 [Ir(ppy)2Cl2]- 构型：trans-N,N / cis-C,C / cis-Cl,Cl）：
+            # 左侧上下镜像两枚真实五元金属螯合环 + 右侧两枚 cis-Cl（后虚楔 -32° + 前实楔 +32°）
+            is_biaryl_pair = all(_canonicalize_ligand(b).lower() in _CHELATE_RING_BIARYL for b in bidentates)
+            r1_ov = 1.85 * bl if is_biaryl_pair else None
+            r2_ov = 1.70 * bl if is_biaryl_pair else None
+            rs_ov = 1.00 * bl if is_biaryl_pair else None
+            _add_chelate_ligand(
+                atoms, bonds, 0, metal, bidentates[0], -78.0, -146.0, bl,
+                r1_override=r1_ov, r2_override=r2_ov, ring_s=rs_ov,
+                disp1="Dative", disp2="WedgedHashBegin",
+            )
+            _add_chelate_ligand(
+                atoms, bonds, 0, metal, bidentates[1], 78.0, 146.0, bl,
+                r1_override=r1_ov, r2_override=r2_ov, ring_s=rs_ov,
+                disp1="Dative", disp2="WedgeBegin",
+            )
+            right_slots = [(-32.0, "WedgedHashBegin"), (32.0, "WedgeBegin")]
+            for m_idx, (ang_deg, def_disp) in enumerate(right_slots):
+                rad = math.radians(ang_deg)
+                ux, uy = math.cos(rad), math.sin(rad)
+                r_m = _metal_ligand_bond_radius(metal, monos[m_idx], ux, uy, bl)
+                aid = len(atoms)
+                atoms.append(_make_ligand_atom(monos[m_idx], r_m * ux, r_m * uy, on_left=False))
+                disp, donor_to_center = _resolve_display(m_idx + 4, monos[m_idx], def_disp, params)
+                # 保留右侧两个 cis 配体清晰的楔/虚楔立体透视
+                if donor_to_center and monos[m_idx].lower() not in _NEUTRAL_DONOR_LIGANDS:
+                    donor_to_center = False
+                _add_metal_bond(bonds, 0, aid, "Dative" if (donor_to_center and monos[m_idx].lower() in _NEUTRAL_DONOR_LIGANDS) else def_disp)
+            return Mol2D(atoms=atoms, bonds=bonds, coord_tag="octahedral")
+
+        # 1 个双齿螯合配体（左侧）+ 4 个单齿配体（上下轴向 + 右侧前后两赤道位）
+        monos = (monodentates + ["L"] * 4)[:4]
+        _add_chelate_ligand(atoms, bonds, 0, metal, bidentates[0], -146.0, 146.0, bl, disp1="Dative", disp2="WedgeBegin")
+        rem_slots = [
+            (-90.0, "", False),
+            (90.0, "", False),
+            (-32.0, "WedgedHashBegin", False),
+            (32.0, "WedgeBegin", False),
+        ]
+        for m_idx, (ang_deg, def_disp, on_left) in enumerate(rem_slots):
+            rad = math.radians(ang_deg)
+            ux, uy = math.cos(rad), math.sin(rad)
+            r_m = _metal_ligand_bond_radius(metal, monos[m_idx], ux, uy, bl)
+            aid = len(atoms)
+            atoms.append(_make_ligand_atom(monos[m_idx], r_m * ux, r_m * uy, on_left=on_left))
+            disp, donor_to_center = _resolve_display(m_idx, monos[m_idx], def_disp, params)
+            if m_idx >= 2 and donor_to_center:
+                disp, donor_to_center = def_disp, False
+            _add_metal_bond(bonds, 0, aid, "Dative" if donor_to_center else disp)
+        return Mol2D(atoms=atoms, bonds=bonds, coord_tag="octahedral")
+
+    # ---- 纯单齿六配位八面体（无用户配体时回退经典演示配体；有用户配体时绝不丢弃）----
+    if has_user:
+        ligs = (monodentates + ["L"] * 6)[:6]
+    else:
+        ligs = ["CO", "Cl", "PPh3", "NH3", "NH3", "PPh3"]
+
     slots = [
-        (-90.0, r_ax, "", False),
-        (90.0, r_ax, "", False),
-        (-150.0, r_eq, "WedgedHashBegin", True),
-        (-30.0, r_eq, "WedgedHashBegin", False),
-        (150.0, r_eq, "WedgeBegin", True),
-        (30.0, r_eq, "WedgeBegin", False),
+        (-90.0, "", False),
+        (90.0, "", False),
+        (-150.0, "WedgedHashBegin", True),
+        (-30.0, "WedgedHashBegin", False),
+        (150.0, "WedgeBegin", True),
+        (30.0, "WedgeBegin", False),
     ]
-    for idx, (ang_deg, rad_len, def_disp, on_left) in enumerate(slots):
+    for idx, (ang_deg, def_disp, on_left) in enumerate(slots):
         rad = math.radians(ang_deg)
-        lx, ly = rad_len * math.cos(rad), rad_len * math.sin(rad)
+        ux, uy = math.cos(rad), math.sin(rad)
+        rad_len = _metal_ligand_bond_radius(metal, ligs[idx], ux, uy, bl)
+        lx, ly = rad_len * ux, rad_len * uy
         atoms.append(_make_ligand_atom(ligs[idx], lx, ly, on_left=on_left))
         disp, donor_to_center = _resolve_display(idx, ligs[idx], def_disp, params)
         # 八面体赤道面 4 条立体键（idx 2,3 后虚楔 WedgedHashBegin；idx 4,5 前实楔 WedgeBegin）
@@ -929,13 +1718,14 @@ def _build_octahedral(params: dict[str, Any], bl: float) -> Mol2D:
 def _build_tetrahedral(params: dict[str, Any], bl: float) -> Mol2D:
     center = str(params.get("center") or params.get("metal") or "C").strip() or "C"
     raw_ligs = params.get("ligands")
-    if isinstance(raw_ligs, (list, tuple)) and len(raw_ligs) >= 4:
-        ligs = [str(x) for x in raw_ligs[:4]]
+    if isinstance(raw_ligs, (list, tuple)) and any(str(x or "").strip() for x in raw_ligs):
+        cleaned = [str(x).strip() for x in raw_ligs if str(x or "").strip()]
+        ligs = (cleaned + ["H"] * 4)[:4]
     else:
         ligs = ["Me", "H", "Cl", "Br"]
     charge = int(params.get("center_charge", 0) or 0)
     bare_c = bool(params.get("bare_carbon", center == "C"))
-    r = 1.45 * bl
+    center_lbl = "" if (bare_c and center == "C") else center
 
     atoms = [_make_center_atom(center, 0.0, 0.0, charge=charge, bare_carbon=bare_c)]
     bonds: list[Bond2D] = []
@@ -948,7 +1738,9 @@ def _build_tetrahedral(params: dict[str, Any], bl: float) -> Mol2D:
     ]
     for idx, (ang_deg, def_disp, on_left) in enumerate(slots):
         rad = math.radians(ang_deg)
-        lx, ly = r * math.cos(rad), r * math.sin(rad)
+        ux, uy = math.cos(rad), math.sin(rad)
+        r_len = _metal_ligand_bond_radius(center_lbl, ligs[idx], ux, uy, bl)
+        lx, ly = r_len * ux, r_len * uy
         atoms.append(_make_ligand_atom(ligs[idx], lx, ly, on_left=on_left))
         disp, donor_to_center = _resolve_display(idx, ligs[idx], def_disp, params)
         st = "wedge" if disp.lower().startswith("wedge") and "hash" not in disp.lower() else (
@@ -966,43 +1758,48 @@ def _build_trigonal_bipyramid(params: dict[str, Any], bl: float, *, raw_alias: s
     is_sn2 = (raw_alias.strip().lower() == "sn2_tbp") or (str(params.get("axial", "")).strip().lower() == "horizontal")
     center = str(params.get("center") or params.get("metal") or ("C" if is_sn2 else "P")).strip()
     raw_ligs = params.get("ligands")
-    if isinstance(raw_ligs, (list, tuple)) and len(raw_ligs) >= 5:
-        ligs = [str(x) for x in raw_ligs[:5]]
+    if isinstance(raw_ligs, (list, tuple)) and any(str(x or "").strip() for x in raw_ligs):
+        cleaned = [str(x).strip() for x in raw_ligs if str(x or "").strip()]
+        ligs = (cleaned + (["H"] if is_sn2 else ["Cl"]) * 5)[:5]
     elif is_sn2:
         ligs = ["HO", "Br", "H", "H", "H"]
     else:
         ligs = ["Cl", "Cl", "Cl", "Cl", "Cl"]
     charge = int(params.get("center_charge", 0) or 0)
     bare_c = bool(params.get("bare_carbon", center == "C"))
+    center_lbl = "" if (bare_c and center == "C") else center
     axial_disp = str(params.get("axial_display", "Dash" if is_sn2 else "") or "").strip()
 
     atoms = [_make_center_atom(center, 0.0, 0.0, charge=charge, bare_carbon=bare_c)]
     bonds: list[Bond2D] = []
 
     if is_sn2:
-        r_ax = max(1.60 * bl, 23.0)
         r_eq = 1.15 * bl if all(len(x) <= 1 for x in ligs[2:5]) else 1.40 * bl
         slots = [
-            (180.0, r_ax, axial_disp, True, "forming" if axial_disp.lower() == "dash" else ""),
-            (0.0, r_ax, axial_disp, False, "breaking" if axial_disp.lower() == "dash" else ""),
+            (180.0, None, axial_disp, True, "forming" if axial_disp.lower() == "dash" else ""),
+            (0.0, None, axial_disp, False, "breaking" if axial_disp.lower() == "dash" else ""),
             (-90.0, r_eq, "", False, ""),
             (130.0, r_eq, "WedgeBegin", True, ""),
             (50.0, r_eq, "WedgedHashBegin", False, ""),
         ]
     else:
-        r_ax = 1.50 * bl
-        r_eq = 1.50 * bl
         slots = [
-            (-90.0, r_ax, axial_disp, False, ""),
-            (90.0, r_ax, axial_disp, False, ""),
-            (180.0, r_eq, "", True, ""),
-            (30.0, r_eq, "WedgeBegin", False, ""),
-            (-30.0, r_eq, "WedgedHashBegin", False, ""),
+            (-90.0, None, axial_disp, False, ""),
+            (90.0, None, axial_disp, False, ""),
+            (180.0, None, "", True, ""),
+            (30.0, None, "WedgeBegin", False, ""),
+            (-30.0, None, "WedgedHashBegin", False, ""),
         ]
 
-    for idx, (ang_deg, rad_len, def_disp, on_left, pkind) in enumerate(slots):
+    for idx, (ang_deg, rad_override, def_disp, on_left, pkind) in enumerate(slots):
         rad = math.radians(ang_deg)
-        lx, ly = rad_len * math.cos(rad), rad_len * math.sin(rad)
+        ux, uy = math.cos(rad), math.sin(rad)
+        rad_len = (
+            rad_override
+            if rad_override is not None
+            else max(1.60 * bl, _metal_ligand_bond_radius(center_lbl, ligs[idx], ux, uy, bl))
+        )
+        lx, ly = rad_len * ux, rad_len * uy
         atoms.append(_make_ligand_atom(ligs[idx], lx, ly, on_left=on_left))
         disp, donor_to_center = _resolve_display(idx, ligs[idx], def_disp, params)
         st = "wedge" if disp.lower().startswith("wedge") and "hash" not in disp.lower() else (
@@ -1271,6 +2068,55 @@ def _build_metalloporphyrin(params: dict[str, Any], bl: float) -> Mol2D:
     return Mol2D(atoms=atoms, bonds=bonds, coord_tag="metalloporphyrin")
 
 
+def _validate_coord_ligands(canon: str, params: dict[str, Any], mol: Mol2D) -> None:
+    """渲染前配体一致性校验器：确保用户/化学式指定的配体绝未被静默替换为默认 CO/NH3/PPh3/Cl。"""
+    if canon not in ("square_planar", "octahedral", "tetrahedral", "trigonal_bipyramid"):
+        return
+    raw_ligs = params.get("ligands")
+    target_sites = {"square_planar": 4, "octahedral": 6, "tetrahedral": 4, "trigonal_bipyramid": 5}[canon]
+    bidentates, monodentates, has_user = _normalize_coord_ligands(raw_ligs, target_sites=target_sites)
+    if not has_user:
+        return
+
+    req_all = [x.lower() for x in (bidentates + monodentates)]
+    non_center = mol.atoms[1:]
+    rendered_labels = {(a.label or "").strip().lower() for a in non_center if (a.label or "").strip()}
+    for fallback_tok in ("co", "nh3", "pph3"):
+        if fallback_tok in rendered_labels and fallback_tok not in req_all:
+            raise ValueError(
+                f"配位模板 '{canon}' 渲染前配体校验失败：未请求的默认配体 '{fallback_tok}' 意外替换了目标配体 {raw_ligs!r}"
+            )
+
+    # 校验单齿卤素/常见元素配体计数
+    for elem_sym in ("Cl", "Br", "I", "F"):
+        req_cnt = sum(1 for m in monodentates if m == elem_sym)
+        if req_cnt > 0:
+            got_cnt = sum(1 for a in non_center if a.symbol == elem_sym and not a.label)
+            if got_cnt < req_cnt:
+                raise ValueError(
+                    f"配位模板 '{canon}' 渲染前配体校验失败：需要 {req_cnt} 个 '{elem_sym}'，实际仅渲染 {got_cnt} 个"
+                )
+
+    # 校验双齿螯合环的关键配位原子数
+    req_n = (
+        sum(1 for b in bidentates if b.lower() in ("ppy", "dfppy"))
+        + sum(2 for b in bidentates if b.lower() in ("bpy", "dtbbpy", "phen", "en"))
+    )
+    if req_n > 0:
+        got_n = sum(1 for a in non_center if a.z == 7)
+        if got_n < req_n:
+            raise ValueError(
+                f"配位模板 '{canon}' 渲染前配体校验失败：双齿含氮螯合配体 {bidentates!r} 至少需要 {req_n} 个 N，实际仅 {got_n} 个"
+            )
+    req_p = sum(2 for b in bidentates if b.lower() in ("dppe", "dppp"))
+    if req_p > 0:
+        got_p = sum(1 for a in non_center if a.z == 15)
+        if got_p < req_p:
+            raise ValueError(
+                f"配位模板 '{canon}' 渲染前配体校验失败：双齿膦螯合配体 {bidentates!r} 至少需要 {req_p} 个 P，实际仅 {got_p} 个"
+            )
+
+
 def build_coord_template(
     template: str,
     params: dict[str, Any] | None = None,
@@ -1279,13 +2125,25 @@ def build_coord_template(
     name: str = "",
     sub: str = "",
 ) -> Mol2D:
-    """按模板名构建确定性立体配位/构象 Mol2D（自动附带 `coord_tag`）。"""
+    """按模板名构建确定性立体配位/构象 Mol2D（自动附带 `coord_tag` 并执行渲染前配体一致性校验）。"""
     canon = normalize_coord_template(template)
     if not canon:
         raise ValueError(
             f"未知配位/构象模板 '{template}'，支持: {', '.join(VALID_COORD_TEMPLATES)}"
         )
     p = dict(params) if isinstance(params, dict) else {}
+    # 若调用方未提供有效 ligands 列表但传入了明确配合物名/式，则按名称补全金属与配体（不擅自注入电荷以免干扰 GR8-03 校验）
+    if canon in ("square_planar", "octahedral") and name:
+        _, _, has_ligs = _normalize_coord_ligands(p.get("ligands"), 4 if canon == "square_planar" else 6)
+        if not has_ligs:
+            inf_p = (
+                _infer_square_planar_params(name)
+                if canon == "square_planar"
+                else _infer_octahedral_params(name)
+            )
+            for k in ("metal", "ligands", "dative", "isomer"):
+                if k in inf_p and not p.get(k):
+                    p[k] = inf_p[k]
     bl = float(bond_length) if bond_length and bond_length > 0 else BOND_LEN
     if canon == "square_planar":
         mol = _build_square_planar(p, bl)
@@ -1301,6 +2159,7 @@ def build_coord_template(
         mol = _build_metalloporphyrin(p, bl)
     else:  # pragma: no cover
         raise ValueError(f"unsupported template: {canon}")
+    _validate_coord_ligands(canon, p, mol)
     raw_bchg = str(p.get("bracket_charge") or "").strip()
     if not raw_bchg and p.get("net_charge") not in (None, 0, ""):
         try:

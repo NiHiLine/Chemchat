@@ -58,6 +58,10 @@ class ChemDrawPort(ABC):
         """根据内容所需的宽高，确保 ChemDraw 文档页面数足够（扩大 NumPagesWide / NumPagesHigh）。返回 (wp, hp)。"""
         return (1, 1)
 
+    def set_poster_mode(self, min_w: float = 0.0, min_h: float = 0.0) -> None:
+        """将空文档切换为连续海报画布模式（DrawingSpace=1）并预留呼吸边距，消除灰色分页虚线。"""
+        return None
+
     def restore_snapshot(self, snapshot: str) -> None:
         """恢复到指定 CDXML 快照（撤销生成）。"""
         return None
