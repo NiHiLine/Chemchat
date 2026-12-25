@@ -40,11 +40,10 @@ def _needed_page_width(
     *,
     is_poster: bool = False,
 ) -> float:
-    """ChemDraw 分页模式下 doc.Width 已是可打印区域宽度（不含左右打印边距）。
-    分页模式（is_poster=False）下若内容右缘 + 8pt 呼吸留白仍在单页 page_w 内，保持单页不触发 NumPagesWide=2 灰色分页虚线；
-    海报模式（is_poster=True，无分页虚线）或确实超出单页宽时附带完整 margin 扩展画布。
+    """ChemDraw 分页/海报模式下若内容右缘 + 8pt 呼吸留白仍在单页 page_w 内，保持单页不触发 NumPagesWide=2；
+    仅当确实超出单页宽时附带完整 margin 扩展画布。
     """
-    if not is_poster and right + _SINGLE_PAGE_X_PAD <= page_w + 0.5:
+    if right + _SINGLE_PAGE_X_PAD <= page_w + 0.5:
         return right + _SINGLE_PAGE_X_PAD
     return right + margin
 
@@ -505,7 +504,7 @@ class DrawSession:
         need_w = _needed_page_width(plan.content.right, page_w, is_poster=is_poster)
         need_h = plan.content.bottom + MARGIN
         if before_is_empty:
-            self.port.set_poster_mode(need_w + 108.0, need_h + 108.0)
+            self.port.set_poster_mode(plan.content.right + 12.0, plan.content.bottom + 12.0)
         # 根据排版内容所需的总宽高，自动扩展 ChemDraw 画布（空文档已切入 Poster 模式，消除灰色分页虚线）
         wp, hp = self.port.ensure_page_size(need_w, need_h)
         doc_page_w, doc_page_h = wp * page_w, hp * page_h
@@ -687,14 +686,12 @@ class DrawSession:
 
         before_is_empty = existing is None and frags_before == 0
         is_poster = _is_poster_cdxml(before) or before_is_empty
-        need_w = _needed_page_width(
-            max(full_rect.right, existing.right if existing else 0.0),
-            page_w,
-            is_poster=is_poster,
-        )
-        need_h = max(full_rect.bottom, existing.bottom if existing else 0.0) + MARGIN
+        max_r = max(full_rect.right, existing.right if existing else 0.0)
+        max_b = max(full_rect.bottom, existing.bottom if existing else 0.0)
+        need_w = _needed_page_width(max_r, page_w, is_poster=is_poster)
+        need_h = max_b + MARGIN
         if before_is_empty:
-            self.port.set_poster_mode(need_w + 108.0, need_h + 108.0)
+            self.port.set_poster_mode(max_r + 12.0, max_b + 12.0)
         wp, hp = self.port.ensure_page_size(need_w, need_h)
 
         # 原子化一次性写入整套反应方程式（full_cdxml），仅使用 CDXML（禁止退化为单分子 molfile/smiles）
@@ -805,14 +802,12 @@ class DrawSession:
         rep.cols = plan.cols
         before_is_empty = existing is None and frags_before == 0
         is_poster = _is_poster_cdxml(before) or before_is_empty
-        need_w = _needed_page_width(
-            max(plan.content.right, existing.right if existing else 0.0),
-            page_w,
-            is_poster=is_poster,
-        )
-        need_h = max(plan.content.bottom, existing.bottom if existing else 0.0) + MARGIN
+        max_r = max(plan.content.right, existing.right if existing else 0.0)
+        max_b = max(plan.content.bottom, existing.bottom if existing else 0.0)
+        need_w = _needed_page_width(max_r, page_w, is_poster=is_poster)
+        need_h = max_b + MARGIN
         if before_is_empty:
-            self.port.set_poster_mode(need_w + 108.0, need_h + 108.0)
+            self.port.set_poster_mode(max_r + 12.0, max_b + 12.0)
         self.port.ensure_page_size(need_w, need_h)
 
         try:
@@ -996,14 +991,12 @@ class DrawSession:
 
         before_is_empty = existing is None and frags_before == 0
         is_poster = _is_poster_cdxml(before) or before_is_empty
-        need_w = _needed_page_width(
-            max(layout.rect.right, existing.right if existing else 0.0),
-            page_w,
-            is_poster=is_poster,
-        )
-        need_h = max(layout.rect.bottom, existing.bottom if existing else 0.0) + MARGIN
+        max_r = max(layout.rect.right, existing.right if existing else 0.0)
+        max_b = max(layout.rect.bottom, existing.bottom if existing else 0.0)
+        need_w = _needed_page_width(max_r, page_w, is_poster=is_poster)
+        need_h = max_b + MARGIN
         if before_is_empty:
-            self.port.set_poster_mode(need_w + 108.0, need_h + 108.0)
+            self.port.set_poster_mode(max_r + 12.0, max_b + 12.0)
         self.port.ensure_page_size(need_w, need_h)
 
         try:
@@ -1202,14 +1195,12 @@ class DrawSession:
 
         before_is_empty = existing is None and frags_before == 0
         is_poster = _is_poster_cdxml(before) or before_is_empty
-        need_w = _needed_page_width(
-            max(layout.rect.right, existing.right if existing else 0.0),
-            page_w,
-            is_poster=is_poster,
-        )
-        need_h = max(layout.rect.bottom, existing.bottom if existing else 0.0) + MARGIN
+        max_r = max(layout.rect.right, existing.right if existing else 0.0)
+        max_b = max(layout.rect.bottom, existing.bottom if existing else 0.0)
+        need_w = _needed_page_width(max_r, page_w, is_poster=is_poster)
+        need_h = max_b + MARGIN
         if before_is_empty:
-            self.port.set_poster_mode(need_w + 108.0, need_h + 108.0)
+            self.port.set_poster_mode(max_r + 12.0, max_b + 12.0)
         self.port.ensure_page_size(need_w, need_h)
 
         try:

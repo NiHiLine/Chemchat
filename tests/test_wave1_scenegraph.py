@@ -370,8 +370,12 @@ class TestWave1ComPortAndScalingBoundary(unittest.TestCase):
         self.assertGreater(r1.atoms_added, 0)
         self.assertAlmostEqual(doc.Settings.BondLength, 17.0, places=3)
         self.assertAlmostEqual(doc.Settings.LineWidth, 0.75, places=3)
+        # BondLength=17.0 先于 data_put 写入；H3C—Br 伸长键在 put 期间临时保真匹配并立即恢复 17.0
+        self.assertIn(("set", ("BondLength", 17.0)), events)
         put_events = [ev for ev in events if ev[0] == "put"]
-        self.assertEqual(put_events, [("put", 17.0)])
+        self.assertEqual(len(put_events), 1)
+        self.assertGreater(put_events[0][1], 17.0)
+        self.assertEqual(events[-1], ("set", ("BondLength", 17.0)))
 
         # Non-empty canvas: inserting ACS 14.4 payload MUST NOT overwrite existing doc.Settings (17.0)
         acs_sc = MechanismScheme(
@@ -382,7 +386,8 @@ class TestWave1ComPortAndScalingBoundary(unittest.TestCase):
         self.assertGreater(r2.atoms_added, 0)
         self.assertAlmostEqual(doc.Settings.BondLength, 17.0, places=3)
         put_events = [ev for ev in events if ev[0] == "put"]
-        self.assertEqual(put_events[-1], ("put", 17.0))
+        self.assertEqual(len(put_events), 2)
+        self.assertGreater(put_events[-1][1], 17.0)
 
     def test_no_double_scaling_on_replace_and_append_across_doc_bond_length(self):
         # Baseline ACS 14.4 document containing one tagged mechanism block

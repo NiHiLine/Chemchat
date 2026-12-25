@@ -335,16 +335,28 @@ class TestArea2ZeroPageBreakSlicing(unittest.TestCase):
         self.assertTrue(ga.audit_pairwise_text_overlaps(res.cdxml, min_area_pt2=0.0).passed)
         _assert_monochrome(self, res.cdxml, "4-col branched SN1/E1")
 
-        # Draw into fresh doc: switches into Poster mode (DrawingSpace=1) with generous breathing margin,
-        # eliminating grey dashed page-break lines while keeping NumPagesWide=1 and NumPagesHigh=1!
+        # Draw into fresh doc: switches into Poster mode (DrawingSpace=1) while conserving
+        # single-page Width/Height whenever content fits within single-page bounds (WidthPages=1, HeightPages=1)!
         DrawSession(port, checker=lambda u, x, n: [dict(status="ok") for _ in u]).draw_mechanism(sc, RenderOptions())
         self.assertEqual(app.docs[0].DrawingSpace, 1)
         self.assertEqual(app.docs[0].NumPagesWide, 1)
         self.assertEqual(app.docs[0].NumPagesHigh, 1)
         grp0 = app.docs[0].groups[0]
-        self.assertGreaterEqual(app.docs[0].Width, max(540.0, grp0.Right + 72.0))
-        self.assertGreaterEqual(app.docs[0].Height, max(720.0, grp0.Bottom + 72.0))
+        self.assertEqual(app.docs[0].Width, 540.0)
+        self.assertEqual(app.docs[0].Height, 720.0)
+        self.assertGreaterEqual(app.docs[0].Width, max(540.0, grp0.Right))
+        self.assertGreaterEqual(app.docs[0].Height, max(720.0, grp0.Bottom))
         self.assertFalse(app.docs[0].has_selection)
+
+        # A4 (523.2 x 769.8 pt) single-page poster conservation: <= 504 pt content keeps exact 523.2 x 769.8!
+        app_a4 = FakeApp(page=(523.2, 769.8), drawing_space=0, recenter=(261.6, 384.9))
+        p_a4 = _make_port(app_a4)
+        DrawSession(p_a4, checker=lambda u, x, n: [dict(status="ok") for _ in u]).draw_mechanism(sc, RenderOptions())
+        self.assertEqual(app_a4.docs[0].DrawingSpace, 1)
+        self.assertEqual(app_a4.docs[0].NumPagesWide, 1)
+        self.assertEqual(app_a4.docs[0].NumPagesHigh, 1)
+        self.assertAlmostEqual(app_a4.docs[0].Width, 523.2, places=2)
+        self.assertAlmostEqual(app_a4.docs[0].Height, 769.8, places=2)
 
         # Also explicitly test 510 pt right edge via DrawSession.draw_reaction on Pages mode
         wide_xml = (

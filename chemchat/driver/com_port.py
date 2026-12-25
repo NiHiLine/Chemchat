@@ -171,20 +171,23 @@ _DOC_SETTINGS_FLOAT_ATTRS = (
 _DOC_SETTINGS_FONT_ATTRS = ("LabelFont", "CaptionFont")
 
 
-def _coord_paste_ref_bond_length(clean_cdxml: str) -> float | None:
-    """估算含 ChemChat_Coord 配位模板的 CDXML 粘贴基准键长（规避 ChemDraw 23.1.1 自动将长金属-配体键缩回 14.4pt 短桩）。"""
-    if not clean_cdxml or "ChemChat_Coord" not in clean_cdxml:
+def _coord_paste_ref_bond_length(clean_cdxml: str, doc_bl: float = 14.4) -> float | None:
+    """估算含拉长键（如 ChemChat_Coord 配位模板或 Br—Br 均裂双原子）CDXML 的粘贴基准键长，规避 ChemDraw 23.1.1 缩回 14.4pt。"""
+    if not clean_cdxml:
         return None
     try:
         import math
         import statistics
-        root = ET.fromstring(clean_cdxml)
+        root = ET.fromstring(strip_xml_header(clean_cdxml))
     except Exception:                                                # noqa: BLE001
         return None
+    is_coord = "ChemChat_Coord" in clean_cdxml
     cov_lens: list[float] = []
     all_lens: list[float] = []
+    has_labeled_bond = False
     for frag in root.iter("fragment"):
         pos: dict[str, tuple[float, float]] = {}
+        labeled_nids: set[str] = set()
         for n in frag.findall("n"):
             nid = n.get("id")
             parts = (n.get("p") or "").split()
@@ -193,33 +196,52 @@ def _coord_paste_ref_bond_length(clean_cdxml: str) -> float | None:
                     pos[nid] = (float(parts[0]), float(parts[1]))
                 except ValueError:
                     pass
+                if n.get("Element") or n.get("NumHydrogens") or n.find("t") is not None:
+                    labeled_nids.add(nid)
         for b in frag.findall("b"):
-            pa = pos.get(b.get("B") or "")
-            pb = pos.get(b.get("E") or "")
+            if (b.get("Display") or "").strip().lower() == "dash":
+                continue
+            bid_a = b.get("B") or ""
+            bid_b = b.get("E") or ""
+            pa = pos.get(bid_a)
+            pb = pos.get(bid_b)
             if pa and pb:
                 d = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
                 if d > 0.1:
                     all_lens.append(d)
                     if (b.get("Order") or "1").strip().lower() != "dative":
                         cov_lens.append(d)
+                    if bid_a in labeled_nids or bid_b in labeled_nids:
+                        has_labeled_bond = True
+    if not is_coord and not has_labeled_bond:
+        return None
     lens = cov_lens or all_lens
-    return float(statistics.median(lens)) if lens else None
+    if not lens:
+        return None
+    base = float(doc_bl) if doc_bl and doc_bl > 0.5 else 14.4
+    med = float(statistics.median(lens))
+    if med <= 1.15 * base:
+        return None
+    return min(48.0, max(base, med))
 
 
 def _put_cdxml_preserving_coord_bonds(doc, mime: str, payload: str, clean_cdxml: str = "") -> None:
-    """写入 CDXML；若为长金属-配体键的配位模板，粘贴瞬间临时匹配 doc.Settings.BondLength 并立即恢复，防止 ChemDraw 缩回 14.4pt。"""
+    """写入 CDXML；若含拉长键（配位模板长金属-配体键或 Br—Br 等扩展双原子键），粘贴瞬间临时匹配 doc.Settings.BondLength 并立即恢复。"""
     settings = getattr(doc, "Settings", None)
     orig_bl: float | None = None
-    if settings is not None and clean_cdxml and "ChemChat_Coord" in clean_cdxml:
-        ref_bl = _coord_paste_ref_bond_length(clean_cdxml)
-        if ref_bl is not None and ref_bl > 1.0:
-            try:
-                cur_bl = float(getattr(settings, "BondLength", 0.0) or 0.0)
-                if cur_bl > 0.5 and ref_bl > cur_bl * 1.25:
+    if settings is not None and clean_cdxml:
+        try:
+            cur_bl = float(getattr(settings, "BondLength", 0.0) or 0.0)
+        except Exception:                                            # noqa: BLE001
+            cur_bl = 0.0
+        if cur_bl > 0.5:
+            ref_bl = _coord_paste_ref_bond_length(clean_cdxml, cur_bl)
+            if ref_bl is not None and ref_bl > cur_bl * 1.15:
+                try:
                     settings.BondLength = ref_bl
                     orig_bl = cur_bl
-            except Exception:                                        # noqa: BLE001
-                orig_bl = None
+                except Exception:                                    # noqa: BLE001
+                    orig_bl = None
     try:
         data_put(doc.Objects, mime, payload)
     finally:
@@ -283,28 +305,21 @@ def _sync_doc_settings_from_cdxml(doc, clean_cdxml: str) -> None:
             cur_hp = max(1, int(getattr(doc, "NumPagesHigh", 1) or 1))
             cur_doc_w = float(getattr(doc, "Width", 540.0) or 540.0)
             cur_doc_h = float(getattr(doc, "Height", 720.0) or 720.0)
-            cur_page_w = cur_doc_w / cur_wp if (cur_ds == 0 and cur_wp > 0) else cur_doc_w
-            cur_page_h = cur_doc_h / cur_hp if (cur_ds == 0 and cur_hp > 0) else cur_doc_h
+            cur_w = cur_doc_w / cur_wp if cur_wp > 0 else cur_doc_w
+            cur_h = cur_doc_h / cur_hp if cur_hp > 0 else cur_doc_h
             bounds = content_bounds(clean_cdxml)
             content_right = bounds.right if bounds is not None else 0.0
             content_bottom = bounds.bottom if bounds is not None else 0.0
-            need_w = float(math.ceil(content_right + 144.0)) if content_right > 0.0 else cur_page_w
-            need_h = float(math.ceil(content_bottom + 144.0)) if content_bottom > 0.0 else cur_page_h
-            pbb = (page_el.get("BoundingBox") or "").split() if page_el is not None else []
-            if len(pbb) >= 4:
-                try:
-                    need_w = max(need_w, float(math.ceil(float(pbb[2]))))
-                    need_h = max(need_h, float(math.ceil(float(pbb[3]))))
-                except ValueError:
-                    pass
+            target_w = cur_w if content_right <= cur_w - 8.0 else float(math.ceil(content_right + 72.0))
+            target_h = cur_h if content_bottom <= cur_h - 8.0 else float(math.ceil(content_bottom + 72.0))
             if hasattr(doc, "DrawingSpace"):
                 doc.DrawingSpace = 1
             if hasattr(doc, "Width"):
-                base_w = cur_doc_w if cur_ds == 1 else cur_page_w
-                doc.Width = max(base_w, need_w)
+                base_w = cur_doc_w if cur_ds == 1 else cur_w
+                doc.Width = max(base_w, target_w)
             if hasattr(doc, "Height"):
-                base_h = cur_doc_h if cur_ds == 1 else cur_page_h
-                doc.Height = max(base_h, need_h)
+                base_h = cur_doc_h if cur_ds == 1 else cur_h
+                doc.Height = max(base_h, target_h)
         except Exception:                                            # noqa: BLE001
             pass
 
@@ -504,7 +519,7 @@ class ComPort(ChemDrawPort):
         self._run(f)
 
     def set_poster_mode(self, min_w: float = 0.0, min_h: float = 0.0) -> None:
-        """将当前文档切换为连续海报画布模式（DrawingSpace=1）并预留呼吸边距，消除灰色分页虚线。"""
+        """将当前文档切换为连续海报画布模式（DrawingSpace=1）；单页内放得下时严守单页宽高（保持 WidthPages=1）。"""
         def f():
             doc = self._find_doc()
             try:
@@ -512,16 +527,20 @@ class ComPort(ChemDrawPort):
                 cur_ds = int(getattr(doc, "DrawingSpace", 0) or 0)
                 cur_wp = max(1, int(getattr(doc, "NumPagesWide", 1) or 1))
                 cur_hp = max(1, int(getattr(doc, "NumPagesHigh", 1) or 1))
-                cur_w = float(getattr(doc, "Width", 540.0) or 540.0)
-                cur_h = float(getattr(doc, "Height", 720.0) or 720.0)
-                base_w = cur_w / cur_wp if (cur_ds == 0 and cur_wp > 0) else cur_w
-                base_h = cur_h / cur_hp if (cur_ds == 0 and cur_hp > 0) else cur_h
+                cur_doc_w = float(getattr(doc, "Width", 540.0) or 540.0)
+                cur_doc_h = float(getattr(doc, "Height", 720.0) or 720.0)
+                cur_w = cur_doc_w / cur_wp if cur_wp > 0 else cur_doc_w
+                cur_h = cur_doc_h / cur_hp if cur_hp > 0 else cur_doc_h
+                base_w = cur_doc_w if cur_ds == 1 else cur_w
+                base_h = cur_doc_h if cur_ds == 1 else cur_h
                 if hasattr(doc, "DrawingSpace"):
                     doc.DrawingSpace = 1
-                if hasattr(doc, "Width") and min_w > 0.0:
-                    doc.Width = max(base_w, float(math.ceil(min_w)))
-                if hasattr(doc, "Height") and min_h > 0.0:
-                    doc.Height = max(base_h, float(math.ceil(min_h)))
+                if hasattr(doc, "Width"):
+                    target_w = cur_w if min_w <= cur_w + 4.0 else float(math.ceil(min_w))
+                    doc.Width = max(base_w, target_w)
+                if hasattr(doc, "Height"):
+                    target_h = cur_h if min_h <= cur_h + 4.0 else float(math.ceil(min_h))
+                    doc.Height = max(base_h, target_h)
             except Exception as e:                                   # noqa: BLE001
                 _LOG.debug("set_poster_mode 跳过: %s", e)
         self._run(f)
@@ -539,8 +558,8 @@ class ComPort(ChemDrawPort):
         if drawing_space == 1:
             base_w = doc_w / cur_wp if cur_wp > 0 else 540.0
             base_h = doc_h / cur_hp if cur_hp > 0 else 720.0
-            poster_w = float(math.ceil(needed_w + 72.0))
-            poster_h = float(math.ceil(needed_h + 72.0))
+            poster_w = doc_w if needed_w <= doc_w + 0.5 else float(math.ceil(needed_w + 72.0))
+            poster_h = doc_h if needed_h <= doc_h + 0.5 else float(math.ceil(needed_h + 72.0))
             if poster_w > doc_w:
                 doc.Width = poster_w
             if poster_h > doc_h:

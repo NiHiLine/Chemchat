@@ -780,7 +780,7 @@ def _wrap_compound_name(name: str, fs: float, struct_w: float, *, max_w_override
     if not name:
         return []
     full_w = text_width(name, fs)
-    limit_w = max_w_override if max_w_override is not None else max(84.0, struct_w + 14.0)
+    limit_w = max_w_override if max_w_override is not None else max(72.0, struct_w + 8.0)
     if full_w <= limit_w:
         return [name]
 
@@ -1212,10 +1212,13 @@ def plan_reaction_layout(
                     break
             if fitted_1row is None:
                 # 二级单行适配：箭头条件整洁 2 行折排，使 4 个紧凑苯环衍生物稳妥落于单行 <= 504 pt
+                tier3_gap = max(6.0, 0.45 * preset.bond_length)
                 for cond_w_try, base_try, min_try, mar_try, gap_try in (
                     (48.0, 46.0, 40.0, 10.0, 8.0),
                     (42.0, 44.0, 38.0, 8.0, 7.5),
                     (38.0, 42.0, 36.0, 8.0, 6.5),
+                    (38.0, 40.0, 34.0, 10.0, tier3_gap),
+                    (36.0, 32.0, 30.0, 6.0, 6.0),
                 ):
                     tight_specs = [
                         _prepare_arrow_conditions(

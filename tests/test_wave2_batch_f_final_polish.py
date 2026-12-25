@@ -31,7 +31,7 @@ from chemchat.cycle import (
     CycleSubLoopSpec,
     plan_catalytic_cycle,
 )
-from chemchat.driver.com_port import ComPort
+from chemchat.driver.com_port import ComPort, _coord_paste_ref_bond_length
 from chemchat.driver.worker import ComWorker
 from chemchat.ir import (
     CycleNodeIR,
@@ -437,6 +437,72 @@ class TestArea1SN2Walden3DAndBr2Homolysis(unittest.TestCase):
         self.assertEqual(lint_cdxml(res.cdxml).issues, [])
         _assert_monochrome(self, res.cdxml, "Br2/hv")
 
+    def test_com_port_preserves_diatomic_br2_bond_scale_on_paste_and_ignores_dash_partial_bonds(self) -> None:
+        rad_u = _u("[Br:1]", "Br radical")
+        rad_u.mol.atoms[0].radical = 1
+        sc = MechanismScheme(
+            stages=[
+                MechStageSpec(
+                    "br2",
+                    "species",
+                    [_u("[Br:1][Br:2]", "Br2")],
+                    label="均裂起始",
+                    curved_arrows=[
+                        MechCurvedArrowSpec(
+                            MechCurvedArrowEndpoint(kind="bond", bond_maps=(1, 2)),
+                            MechCurvedArrowEndpoint(kind="atom", atom_map=1),
+                            electrons=1,
+                            side="up",
+                        ),
+                        MechCurvedArrowSpec(
+                            MechCurvedArrowEndpoint(kind="bond", bond_maps=(1, 2)),
+                            MechCurvedArrowEndpoint(kind="atom", atom_map=2),
+                            electrons=1,
+                            side="down",
+                        ),
+                    ],
+                ),
+                MechStageSpec("rad", "species", [rad_u], label="溴自由基"),
+            ],
+            arrows=[MechArrowSpec("br2", "rad", reagents_above=["hν"])],
+            layout="linear",
+        )
+        res = plan_mechanism_layout(sc, page_w=540.0, style="ACS 1996")
+        ref_bl = _coord_paste_ref_bond_length(res.cdxml, 14.4)
+        self.assertIsNotNone(ref_bl)
+        self.assertAlmostEqual(ref_bl, 27.4, delta=0.2)
+
+        # SN2 with elongated Dash partial bonds must NOT trigger scaling override (median covalent = 14.4)
+        sn2_res = plan_mechanism_layout(self._sn2_scheme(expand_walden_3d=True), page_w=540.0, style="ACS 1996")
+        self.assertIsNone(_coord_paste_ref_bond_length(sn2_res.cdxml, 14.4))
+
+        # Live ComPort spy: temporarily sets Settings.BondLength ~= 27.4 during data_put, then restores 14.4
+        app = FakeApp(page=(523.2, 769.8), drawing_space=0)
+        doc = app.docs[0]
+
+        class _MockSettings:
+            def __init__(self) -> None:
+                self.BondLength = 14.4
+
+        doc.Settings = _MockSettings()
+        seen_bl: list[float] = []
+        orig_put = doc.Objects._put
+
+        def _spy_put(mime, data):
+            seen_bl.append(float(doc.Settings.BondLength))
+            return orig_put(mime, data)
+
+        doc.Objects._put = _spy_put
+        port = ComPort(worker=ComWorker(timeout=3, grace=0.2), app_factory=lambda: app, settle=0.0)
+        port.attach()
+        port.ensure_document()
+        port.insert(res.cdxml, "text/xml")
+        self.assertEqual(len(seen_bl), 1)
+        self.assertAlmostEqual(seen_bl[0], 27.4, delta=0.2)
+        self.assertAlmostEqual(doc.Settings.BondLength, 14.4, places=3)
+        self.assertEqual(doc.DrawingSpace, 1)
+        self.assertAlmostEqual(doc.Width, 523.2, places=2)
+
 
 class TestArea2DualCycleSymmetrySETAndLeavingBranch(unittest.TestCase):
     def test_bidirectional_redundant_outer_label_dedupe(self) -> None:
@@ -766,6 +832,92 @@ class TestArea3ChineseReactionConsistencyAndSingleRowFit(unittest.TestCase):
             self.assertTrue(ga.audit_scheme_hygiene(xml).passed)
             self.assertEqual(lint_cdxml(xml).issues, [])
             _assert_monochrome(self, xml, "Chinese 3-step reaction")
+
+    def test_chinese_aspirin_amide_cat_h2so4_quant_single_row_letter_and_a4(self) -> None:
+        rxn_plan = {
+            "reaction_steps": [
+                {
+                    "reactants": [{"name": "Salicylic acid", "smiles": "O=C(O)c1ccccc1O"}],
+                    "products": [{"name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O"}],
+                    "reagents_above": ["Ac2O", "cat. H2SO4"],
+                    "conditions_below": ["60 °C, 1 h"],
+                    "yield": "92%",
+                },
+                {
+                    "reactants": [{"name": "Aspirin", "smiles": "CC(=O)Oc1ccccc1C(=O)O"}],
+                    "products": [
+                        {
+                            "name": "2-Acetoxybenzoyl chloride",
+                            "label": "2-乙酰氧基苯甲酰氯",
+                            "smiles": "CC(=O)Oc1ccccc1C(=O)Cl",
+                        }
+                    ],
+                    "reagents_above": ["SOCl2"],
+                    "conditions_below": ["DCM, reflux"],
+                    "yield": "quant.",
+                    "arrow_type": "single",
+                },
+                {
+                    "reactants": [
+                        {
+                            "name": "2-Acetoxybenzoyl chloride",
+                            "label": "2-乙酰氧基苯甲酰氯",
+                            "smiles": "CC(=O)Oc1ccccc1C(=O)Cl",
+                        }
+                    ],
+                    "products": [
+                        {
+                            "name": "N-Methyl-2-acetoxybenzamide",
+                            "label": "N-甲基-2-乙酰氧基苯甲酰胺",
+                            "smiles": "CC(=O)Oc1ccccc1C(=O)NC",
+                        }
+                    ],
+                    "reagents_above": ["MeNH2"],
+                    "conditions_below": ["DCM, 0 °C"],
+                    "yield": "85%",
+                },
+            ]
+        }
+        opts = agent.options_from_plan(
+            rxn_plan,
+            RenderOptions(use_pubchem=False, style="ACS 1996"),
+            request="画水杨酸经阿司匹林、2-乙酰氧基苯甲酰氯合成 N-甲基-2-乙酰氧基苯甲酰胺的三步反应",
+        )
+        steps = [
+            ReactionStepSpec(
+                reactants=prepare_units(
+                    [Compound(query=s["name"], display=s.get("label", ""), smiles=s["smiles"]) for s in st["reactants"]],
+                    opts,
+                )[0],
+                products=prepare_units(
+                    [Compound(query=s["name"], display=s.get("label", ""), smiles=s["smiles"]) for s in st["products"]],
+                    opts,
+                )[0],
+                reagents_above=list(st["reagents_above"]),
+                conditions_below=list(st["conditions_below"]),
+                yield_text=st.get("yield", ""),
+                arrow_type=st.get("arrow_type", "single"),
+            )
+            for st in rxn_plan["reaction_steps"]
+        ]
+        scheme = ReactionPathwayScheme(steps=steps)
+        for pw, ph in ((540.0, 720.0), (523.2, 769.8)):
+            with self.subTest(page_w=pw):
+                _, xml, rect = plan_reaction_layout(scheme, page_w=pw, page_h=ph, style="ACS 1996")
+                root = ET.fromstring(xml)
+                frags = list(root.iter("fragment"))
+                self.assertEqual(len(frags), 4)
+                cys = [
+                    (float(f.get("BoundingBox").split()[1]) + float(f.get("BoundingBox").split()[3])) / 2.0
+                    for f in frags
+                ]
+                self.assertLessEqual(max(cys) - min(cys), 0.5, f"Expected single row, got cys={cys}")
+                pb = ga.audit_page_and_bounds(xml, max_width_pt=504.0, min_left_pt=36.0)
+                self.assertTrue(pb.passed, pb)
+                self.assertEqual(pb.width_pages, 1)
+                self.assertTrue(ga.audit_pairwise_text_overlaps(xml, min_area_pt2=0.0).passed)
+                self.assertEqual(lint_cdxml(xml).issues, [])
+                _assert_monochrome(self, xml, f"CN Aspirin Amide pw={pw}")
 
     def test_agent_system_and_tool_budgets_strictly_within_limits(self) -> None:
         self.assertEqual(len(agent.TOOLS), 13)
