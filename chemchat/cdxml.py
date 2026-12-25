@@ -14,7 +14,7 @@ from xml.sax.saxutils import escape
 
 from .geom.metrics import FACE_FORMULA, measure_run_width
 from .labels import H_FIRST_WHEN_ISOLATED, compute_labels, explicit_single_carbon_labels, isolated_atom_formula, needs_label
-from .layout import Layout, arrange
+from .layout import Layout, arrange, real_rich_line_width, wrap_mol_caption
 from .model import BOND_LEN, Atom2D, Bond2D, Mol2D, bond_display_attr, bond_xml_order_display  # noqa: F401
 from .richtext import Run, rich_runs, runs_to_cdxml
 from .styles import DEFAULT_STYLE, StylePreset, get_style
@@ -371,13 +371,48 @@ def write_cdxml(layout: Layout, native_labels: bool = True, style: str | StylePr
     preset = style if isinstance(style, StylePreset) else get_style(style)
     fs = layout.font_size
     cap_fid = caption_font_id_for_preset(preset)
+    cap_font_name = preset.caption_font or preset.label_font or "Arial"
     ids = itertools.count(100)
+
+    # 预计算所有单元格的折行图注与真实字体左缘，若最左居中图注或结构 < 36.0 pt 则整体右移防裁切
+    cell_name_lines: list[list[str]] = []
+    min_real_x = float("inf")
+    for c in layout.cells:
+        m = c.mol
+        struct_w = max(0.0, c.box[2] - c.box[0])
+        nlines = (
+            wrap_mol_caption(m.name, fs, struct_w, base_face=1, font_name=cap_font_name)
+            if (m.name and m.name.strip())
+            else []
+        )
+        cell_name_lines.append(nlines)
+        min_real_x = min(min_real_x, c.box[0])
+        if getattr(m, "bracket_charge", ""):
+            bx0, _, _, _ = m.coord_bracket_box(font_size=fs, bond_length=preset.bond_length)
+            min_real_x = min(min_real_x, bx0 + c.dx)
+        for ln in nlines:
+            lw = real_rich_line_width(ln, fs, base_face=1, font_name=cap_font_name)
+            min_real_x = min(min_real_x, c.cx - lw / 2.0)
+        sub_s = (m.sub or "").strip()
+        if sub_s and sub_s not in ("·", ".", "-", "_"):
+            sw_s = real_rich_line_width(sub_s, fs - 1, base_face=0, font_name=cap_font_name)
+            min_real_x = min(min_real_x, c.cx - sw_s / 2.0)
+        if m.formula:
+            fw_s = real_rich_line_width(m.formula, fs - 1, base_face=FACE_FORMULA, font_name=cap_font_name, formulas=False, italics=False)
+            min_real_x = min(min_real_x, c.cx - fw_s / 2.0)
+    if layout.title:
+        tw_t = real_rich_line_width(layout.title, fs + 4, base_face=1, font_name=cap_font_name)
+        min_real_x = min(min_real_x, layout.title_cx - tw_t / 2.0)
+
+    shift_x = (36.0 - min_real_x) if (min_real_x < 36.0 - 1e-6 and layout.width >= 300.0) else 0.0
+    step_y = fs + 3.0
+
     body = []
     if layout.title:
         body.append(
             _rich_text_el(
                 next(ids),
-                layout.title_cx,
+                layout.title_cx + shift_x,
                 layout.title_y,
                 layout.title,
                 fs + 4,
@@ -388,13 +423,15 @@ def write_cdxml(layout: Layout, native_labels: bool = True, style: str | StylePr
                 font_id=cap_fid,
             )
         )
-    for c in layout.cells:
+    for c, nlines in zip(layout.cells, cell_name_lines):
         m = c.mol
+        cdx = c.dx + shift_x
+        ccx = c.cx + shift_x
         grp = [f'<group id="{next(ids)}">']
         ctag = (getattr(m, "coord_tag", "") or "").strip()
         if ctag:
             grp.append(_coord_objecttag_xml(next(ids), ctag))
-        grp.append(_fragment(m, c.dx, c.dy, ids, fs, native_labels))
+        grp.append(_fragment(m, cdx, c.dy, ids, fs, native_labels))
         for lx, ly, ltext, lface, lratio in getattr(m, "extra_labels", []) or []:
             extra_tag = _coord_objecttag_xml(next(ids), ctag) if ctag else ""
             lbl_fs = max(6.0, fs * lratio)
@@ -406,16 +443,16 @@ def write_cdxml(layout: Layout, native_labels: bool = True, style: str | StylePr
                 cjk_font_id=CJK_FONT_ID,
             )
             grp.append(
-                f'<t id="{next(ids)}" p="{_fmt(c.dx + lx)} {_fmt(c.dy + ly)}" Justification="Center" '
+                f'<t id="{next(ids)}" p="{_fmt(cdx + lx)} {_fmt(c.dy + ly)}" Justification="Center" '
                 f'WordWrapWidth="{_wrap_width(ltext, lbl_fs)}" InterpretChemically="no">'
                 f'{inner_lbl}{extra_tag}</t>'
             )
         bchg = (getattr(m, "bracket_charge", "") or "").strip().replace("-", "\u2212")
         if bchg:
             bx0, by0, bx1, by1 = m.coord_bracket_box(font_size=fs, bond_length=preset.bond_length)
-            bx0 += c.dx
+            bx0 += cdx
             by0 += c.dy
-            bx1 += c.dx
+            bx1 += cdx
             by1 += c.dy
             brk_tag = _coord_objecttag_xml(next(ids), ctag or "coord_bracket")
             grp.append(
@@ -440,13 +477,13 @@ def write_cdxml(layout: Layout, native_labels: bool = True, style: str | StylePr
                 f'WordWrapWidth="{_wrap_width(bchg, bc_fs)}" InterpretChemically="no">'
                 f'{bc_inner}{bc_tag}</t>'
             )
-        if m.name and m.name.strip():
+        for li, nline in enumerate(nlines):
             grp.append(
                 _rich_text_el(
                     next(ids),
-                    c.cx,
-                    c.name_y,
-                    m.name,
+                    ccx,
+                    c.name_y + li * step_y,
+                    nline,
                     fs,
                     base_face=1,
                     formulas=True,
@@ -456,11 +493,12 @@ def write_cdxml(layout: Layout, native_labels: bool = True, style: str | StylePr
                 )
             )
         if m.sub and m.sub.strip() not in ("·", ".", "-", "_"):
+            sub_y_eff = max(c.sub_y, c.name_y + len(nlines) * step_y)
             grp.append(
                 _rich_text_el(
                     next(ids),
-                    c.cx,
-                    c.sub_y,
+                    ccx,
+                    sub_y_eff,
                     m.sub.strip(),
                     fs - 1,
                     base_face=0,
@@ -471,7 +509,9 @@ def write_cdxml(layout: Layout, native_labels: bool = True, style: str | StylePr
                 )
             )
         if m.formula:
-            grp.append(_text_el(next(ids), c.cx, c.formula_y, m.formula, fs - 1, face=96, font_id=cap_fid))
+            has_sub_eff = bool(m.sub and m.sub.strip() not in ("·", ".", "-", "_"))
+            form_y_eff = max(c.formula_y, c.name_y + (len(nlines) + (1 if has_sub_eff else 0)) * step_y)
+            grp.append(_text_el(next(ids), ccx, form_y_eff, m.formula, fs - 1, face=96, font_id=cap_fid))
         grp.append("</group>")
         body.append("".join(grp))
     body_str = "\n".join(body)

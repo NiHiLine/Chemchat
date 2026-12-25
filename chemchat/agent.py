@@ -476,7 +476,7 @@ SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用�
    - 多物种拆为独立 species 条目（SN2 主产物在前、离去基在后）；过渡态断成键放入同一 species 条目用点号拼接并标 SMILES 原子映射号配合 partial_bonds（禁止猜原子序号）；带净电荷的过渡态填 bracket_charge（与 δ± 不混排；kind="ts" 勿在 annotations 重复填 "ts"）。
    - 过渡态 stage（kind="ts"）方括号内严禁绘制 curved_arrows，严禁出现虚假自由基或亲核试剂丢 H（必须保留完整 H 如 [OH-:1].[CH3:2][Br:3] 并填守恒 bracket_charge="-"/"+"）；各步骤须满足质量与电荷守恒（离去基与脱质子须写 '- Br-'/'- H+' 或补全 [Br-]/[OH3+]）。
    - 弯箭头放在基态反应物/中间体 stage.curved_arrows，必须从富电子处（负电荷/孤对/π或σ键中点）指向缺电子/成键处，严禁推入负电荷原子致超价；3 原子共轭负离子共振须协同画 2 条弯箭头并指定 species_index=0；光解均裂标 reagents_above:["hν"]；无弯箭头需求勿硬塞。
-   - 除非用户明确要求，省略「反应物」「过渡态」「产物」等泛化阶段 label（仅在确需标注时与用户语种严格统一，严禁中英混排）；条件写在 反应物 → 过渡态 箭头上，过渡态 → 产物 默认留空；title 除非明确要求否则留空。
+   - 除非用户明确要求，省略「反应物」「过渡态」「产物」等泛化阶段 label（仅在确需标注时与用户语种严格统一，严禁中英混排或英文 "S_N2 transition state"）；SN2 过渡态必须用 partial_bonds 画水平虚线部分键（HO···C···Br），严禁 5 实键碳；条件写在 反应物 → 过渡态 箭头上，过渡态 → 产物 默认留空；title 除非明确要求否则留空。
 18. 需要时先 lookup_compound / check_smiles 确认，然后调用一次终端工具提交，不要做别的。回复用纯文本。"""
 
 LOCAL_SYSTEM = """你是 ChemChat，直接把用户需求转换成 ChemDraw 工具调用，一次做对：
@@ -1500,6 +1500,28 @@ def _find_cycle_structure_errors(args: dict) -> list[str]:
                         ncnt = loop_node_cnts[cidx]
                         if nv < 0 or (ncnt > 0 and nv >= ncnt):
                             errs.append(f"bridges[{bi}].{nf} 索引 {nv} 越界 [0, {max(0, ncnt - 1)}]")
+                # 双循环桥接语义防呆：SET 严禁连到还原消除/氧化加成；自由基转移严禁连到 Ni(I)
+                if fc is not None and tc is not None and fc != tc:
+                    br_txt = f"{br.get('kind', '')} {br.get('coupling_mode', '')} {br.get('label', '')} {' '.join(br.get('reagents') or [])}"
+                    is_rad_br = ("\u2022" in br_txt) or bool(re.search(r"自由基|radical", br_txt, re.IGNORECASE))
+                    is_set_br = (not is_rad_br) and bool(re.search(r"\b(?:set|electron_transfer)\b|单电子|电子转移", br_txt, re.IGNORECASE))
+                    t_cyc = raw_cycles[tc] if isinstance(raw_cycles[tc], dict) else {}
+                    t_edges = t_cyc.get("edges") if isinstance(t_cyc.get("edges"), list) else []
+                    t_nodes = t_cyc.get("nodes") if isinstance(t_cyc.get("nodes"), list) else []
+                    te_v = br.get("to_edge")
+                    if isinstance(te_v, str) and te_v.strip().isdigit():
+                        te_v = int(te_v.strip())
+                    if is_set_br and isinstance(te_v, int) and 0 <= te_v < len(t_edges) and isinstance(t_edges[te_v], dict):
+                        te_lbl = str(t_edges[te_v].get("label") or t_edges[te_v].get("step_name") or "").strip()
+                        if re.search(r"还原消除|氧化加成|reductive\s+elimination|oxidative\s+addition", te_lbl, re.IGNORECASE):
+                            errs.append(f"bridges[{bi}] 为 SET 单电子转移桥接，不应连接到非氧化还原步骤 ({te_lbl!r})，请改连 SET 还原/催化剂再生弧段")
+                    tn_v = br.get("to_node")
+                    if isinstance(tn_v, str) and tn_v.strip().isdigit():
+                        tn_v = int(tn_v.strip())
+                    if is_rad_br and isinstance(tn_v, int) and 0 <= tn_v < len(t_nodes) and isinstance(t_nodes[tn_v], dict):
+                        tn_txt = f"{t_nodes[tn_v].get('name', '')} {t_nodes[tn_v].get('label', '')}"
+                        if re.search(r"\bNi\s*\(\s*I\s*\)|\bNi\s*\(\s*1\s*\)", tn_txt):
+                            errs.append(f"bridges[{bi}] 为自由基转移桥接，不应连接到 Ni(I) ({tn_txt.strip()!r})，请改连自由基捕获弧段")
         return errs
 
     # 单循环结构预校验
@@ -1838,6 +1860,58 @@ def _find_mechanism_integrity_errors(args: dict) -> list[str]:
         return {"heavy": heavy, "h": h_total, "charge": chg_sum, "has_radical": has_rad}
 
     stats_by_id = {st.id: _stage_stats(st) for st in mir.stages}
+
+    # 0. SN2 碳过渡态反回退硬校验：禁止在 kind="ts" 中使用无虚线部分键的碳 trigonal_bipyramid 或 5 实键五价碳
+    raw_stages_by_id = {
+        str(s.get("id") or ""): s for s in raw_stages if isinstance(s, dict)
+    }
+    for st in mir.stages:
+        if st.kind != "ts":
+            continue
+        raw_st = raw_stages_by_id.get(st.id, {})
+        raw_st_tpl = str(raw_st.get("coord_template") or "").strip().lower()
+        tpl_checks: list[tuple[str, dict]] = []
+        if raw_st_tpl:
+            tpl_checks.append((raw_st_tpl, dict(st.template_params or {})))
+        raw_sps = raw_st.get("species") if isinstance(raw_st.get("species"), list) else []
+        for sp_idx, sp in enumerate(st.species):
+            raw_sp_tpl = (
+                str(raw_sps[sp_idx].get("coord_template") or "").strip().lower()
+                if sp_idx < len(raw_sps) and isinstance(raw_sps[sp_idx], dict)
+                else (sp.coord_template or "").strip().lower()
+            )
+            if raw_sp_tpl:
+                tpl_checks.append((raw_sp_tpl, dict(sp.template_params or {})))
+        for rtpl, rtp in tpl_checks:
+            if rtpl in ("trigonal_bipyramid", "trigonal_bipyramidal", "tbp"):
+                c_sym = str(rtp.get("center") or rtp.get("metal") or "").strip()
+                ax_disp = str(rtp.get("axial_display") or "").strip().lower()
+                if c_sym == "C" and ax_disp != "dash" and not st.partial_bonds:
+                    errs.append(
+                        f"过渡态 stage {st.id!r} 对碳中心使用了无虚线部分键的 coord_template='trigonal_bipyramid'；"
+                        "SN2 过渡态必须使用点号拼接 SMILES 配合 partial_bonds（forming/breaking）绘制水平虚线部分键 HO···C···Br"
+                    )
+        if not st.partial_bonds:
+            for sp in st.species:
+                smi = (sp.smiles or "").strip()
+                if sp.placeholder or not smi:
+                    continue
+                raw_m = Chem.MolFromSmiles(smi, sanitize=False)
+                if raw_m is None:
+                    continue
+                try:
+                    raw_m.UpdatePropertyCache(strict=False)
+                except Exception:
+                    pass
+                if any(
+                    a.GetAtomicNum() == 6 and (a.GetDegree() >= 5 or a.GetDegree() + a.GetTotalNumHs() >= 5)
+                    for a in raw_m.GetAtoms()
+                ):
+                    errs.append(
+                        f"过渡态 stage {st.id!r} 包含 5 配位实键碳 ({smi}) 且缺少 partial_bonds；"
+                        "SN2 过渡态严禁画 5 条实键五价碳，请用点号拼接物种并声明 partial_bonds（forming/breaking）"
+                    )
+                    break
 
     # 1. 闭壳层 SN2 过渡态 SMILES 化学完整性护栏（亲核试剂 O 丢 H / 中性孤立卤素引发虚假自由基）
     for st in mir.stages:

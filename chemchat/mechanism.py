@@ -984,8 +984,25 @@ def _collect_atom_overlays(
                         per_atom.pop(idx, None)
 
     has_nbrs = [False] * len(mol.atoms)
+    has_cov_nbrs = [False] * len(mol.atoms)
     for b in mol.bonds:
         has_nbrs[b.a] = has_nbrs[b.b] = True
+        if not b.partial:
+            has_cov_nbrs[b.a] = has_cov_nbrs[b.b] = True
+
+    # 非过渡态孤立正式离子（如 HO-、Br-，|q|>=1 且无共价键）严禁附加冗余 δ-/δ+ 局部偶极标注
+    if not is_ts:
+        for idx, a in enumerate(mol.atoms):
+            if abs(a.charge) >= 1 and not has_cov_nbrs[idx] and idx in per_atom:
+                filtered_d = [
+                    (sym, pos) for sym, pos in per_atom[idx] if sym not in ("delta_minus", "delta_plus")
+                ]
+                if filtered_d:
+                    per_atom[idx] = filtered_d
+                else:
+                    per_atom.pop(idx, None)
+        if len(mol.atoms) == 1 and abs(mol.atoms[0].charge) >= 1 and not has_cov_nbrs[0]:
+            unmapped = [an for an in unmapped if an.symbol not in ("delta_minus", "delta_plus")]
 
     eff_cs = normalize_charge_style(charge_style) or "superscript"
     for idx, a in enumerate(mol.atoms):
@@ -2076,7 +2093,7 @@ def _build_fragment_scene(
                 rad_fs = round(fs + 4.0, 1) if is_wide_iso_rad else round(fs + 1.5, 1)
                 dot_half = (2.4 if is_iso_rad else 1.7) * scale
                 if is_iso_rad:
-                    cx_dot = lbl_box.right + 4.2 * scale
+                    cx_dot = lbl_box.right + 2.4 * scale
                     cy_dot = lbl_box.top + 0.4 * scale
                     for _ in range(12):
                         dbox = Rect(cx_dot - dot_half, cy_dot - dot_half, cx_dot + dot_half, cy_dot + dot_half)
@@ -2097,14 +2114,14 @@ def _build_fragment_scene(
                         cx_dot += dux * 1.2 * scale
                         cy_dot += duy * 1.2 * scale
                 # 单一真源自由基电子点（GF-04）：a.radical > 0 仅发射原生 Electron 符号，严禁重复发射独立 <t>•</t>
-                # 孤立自由基（Br•、Cl•、CH3•）使用 10.0*scale 清晰独立实心点（即使双栏缩印亦醒目）
+                # 孤立自由基（Br•、Cl•、CH3•）使用 9.5*scale 清晰紧凑实心点（紧贴字母右肩且零重叠）
                 if a.radical > 0:
                     frag_graphics.append(
                         _SymbolGraphicScene(
                             cx=cx_dot,
                             cy=cy_dot,
                             symbol_type="Electron",
-                            radius=(10.0 if not has_nbrs[idx] else 7.0) * scale,
+                            radius=(9.5 if not has_nbrs[idx] else 7.0) * scale,
                             attr="Radical",
                             target_atom_idx=idx,
                             tag_value="radical_rep",
@@ -2687,7 +2704,7 @@ def _pick_curved_arrow_arc(
     elif chord_raw < 0.80 * eff_bl:
         k_cands = [0.36, 0.41, 0.48] if electrons == 2 else [0.34, 0.40, 0.48]
     else:
-        k_cands = [0.24, 0.29, 0.34, 0.42, 0.52]
+        k_cands = [0.24, 0.29, 0.34, 0.40, 0.46, 0.52]
 
     pad_tail_lbl = (preset.ratio("curved_arrow_tail_pad_bl", 0.14) if preset is not None else 0.14) * eff_bl
     pad_head_lbl = (preset.ratio("curved_arrow_head_pad_bl", 0.17) if preset is not None else 0.17) * eff_bl
@@ -2769,7 +2786,36 @@ def _pick_curved_arrow_arc(
             return (ep.pt[0] + dep_dir[0] * d_exit, ep.pt[1] + dep_dir[1] * d_exit)
         bare = bare_tail if is_tail else bare_head
         bare = min(bare, chord_raw * 0.25)
-        return (ep.pt[0] + dep_dir[0] * bare, ep.pt[1] + dep_dir[1] * bare)
+        cand_pt = (ep.pt[0] + dep_dir[0] * bare, ep.pt[1] + dep_dir[1] * bare)
+        # 裸目标原子（如 3D 伞形 H3C—Br 中心碳）落点避让入射侧相连共价键（确保落点本身距所有 C–H 键 >= 2.1 pt）
+        if not is_tail and ep.kind == "atom" and ep.incident_atoms:
+            inc_segs = [
+                (bp1, bp2)
+                for bp1, bp2, b_o1, b_o2 in bond_segs
+                if (b_o1 in ep.incident_atoms or b_o2 in ep.incident_atoms)
+            ]
+            if inc_segs:
+                min_d0 = min(_point_to_seg_dist(cand_pt, s1, s2) for s1, s2 in inc_segs)
+                if min_d0 < 2.15:
+                    base_ang = math.atan2(dep_dir[1], dep_dir[0])
+                    best_head = (min_d0, cand_pt)
+                    for r_try in (bare, min(3.4, chord_raw * 0.25)):
+                        for deg_shift in (10.0, -10.0, 20.0, -20.0, 30.0, -30.0, 40.0, -40.0, 50.0, -50.0):
+                            a_try = base_ang + math.radians(deg_shift)
+                            dx_t, dy_t = math.cos(a_try), math.sin(a_try)
+                            # 保持在法线同一半球，不翻转到异侧
+                            if dx_t * normal[0] + dy_t * normal[1] < 0.25:
+                                continue
+                            pt_try = (ep.pt[0] + dx_t * r_try, ep.pt[1] + dy_t * r_try)
+                            md_try = min(_point_to_seg_dist(pt_try, s1, s2) for s1, s2 in inc_segs)
+                            if md_try > best_head[0] + 0.05:
+                                best_head = (md_try, pt_try)
+                            if best_head[0] >= 2.35:
+                                break
+                        if best_head[0] >= 2.35:
+                            break
+                    cand_pt = best_head[1]
+        return cand_pt
 
     best: _ArcCandidate | None = None
     for normal in (n_left, n_right):
@@ -2834,8 +2880,9 @@ def _pick_curved_arrow_arc(
                         else:
                             hard_pen += 520.0 + (ov_clr - d_ov) * 50.0
 
-            # 3. 检测穿共价键（排除端点自身相连键）
+            # 3. 检测穿共价键（覆盖全部共价键，含目标原子相连键如 3D 伞形 C–H 键的内部段 0.12<t<0.88 交叉与紧邻避让）
             poly = [pt_t] + samples + [pt_h]
+            inc_clr = max(2.05, 0.14 * eff_bl)
             for bp1, bp2, b_o1, b_o2 in bond_segs:
                 is_src_bond = (src.kind == "bond" and {b_o1, b_o2} == src.incident_atoms)
                 is_dst_bond = (dst.kind == "bond" and {b_o1, b_o2} == dst.incident_atoms)
@@ -2847,11 +2894,25 @@ def _pick_curved_arrow_arc(
                         if _seg_intersect(poly[si], poly[si + 1], bp1, bp2):
                             hard_pen += 280.0
                             break
-                check_pts = samples[3:-3] if is_inc else samples
-                for s_pt in check_pts:
-                    d_b = _point_to_seg_dist(s_pt, bp1, bp2)
-                    if d_b < bond_clr:
-                        soft_pen += (25.0 if is_inc else 75.0) + (bond_clr - d_b) * 15.0
+                    for s_pt in samples:
+                        d_b = _point_to_seg_dist(s_pt, bp1, bp2)
+                        if d_b < bond_clr:
+                            soft_pen += 75.0 + (bond_clr - d_b) * 15.0
+                else:
+                    bp1_in = (bp1[0] + 0.12 * (bp2[0] - bp1[0]), bp1[1] + 0.12 * (bp2[1] - bp1[1]))
+                    bp2_in = (bp1[0] + 0.88 * (bp2[0] - bp1[0]), bp1[1] + 0.88 * (bp2[1] - bp1[1]))
+                    for si in range(len(poly) - 1):
+                        if _seg_intersect(poly[si], poly[si + 1], bp1_in, bp2_in):
+                            hard_pen += 420.0
+                            break
+                    # 对入射键与完整弧采样点均检查 >= max(2.05, 0.14*bl) 安全间距，彻底杜绝箭弧掠过/切断 C–H 键
+                    min_inc_d = min(_point_to_seg_dist(s_pt, bp1, bp2) for s_pt in poly)
+                    if min_inc_d < inc_clr:
+                        hard_pen += 220.0 + (inc_clr - min_inc_d) * 80.0
+                    for s_pt in samples:
+                        d_in = _point_to_seg_dist(s_pt, bp1_in, bp2_in)
+                        if d_in < inc_clr:
+                            hard_pen += 140.0 + (inc_clr - d_in) * 50.0
 
             # 4. 检测与已放置的其他弯箭头重叠
             for prev_arc in existing_arcs:
@@ -3485,6 +3546,155 @@ def _infer_ts_conserved_charges(
     return out
 
 
+def _auto_populate_sn2_ts_deltas(
+    ordered_stages: list[MechStageSpec],
+) -> list[MechStageSpec]:
+    """对共线 SN2 碳过渡态 stage（中心 C 连接 2 条共线 partial 键），若未提供或未能匹配 δ± 标注，
+    自动在方括号内为亲核体（δ−）、中心碳（δ+）与离去基（δ−）补齐精确偶极标注。"""
+    out: list[MechStageSpec] = []
+    for st in ordered_stages:
+        if normalize_mech_stage_kind(st.kind) != "ts":
+            out.append(st)
+            continue
+        new_units = list(st.units)
+        new_annots = list(st.annotations)
+        changed = False
+        for sp_idx, u in enumerate(st.units):
+            if u.is_placeholder or len(u.mol.atoms) < 3:
+                continue
+            atoms = u.mol.atoms
+            pb_adj: dict[int, list[tuple[int, str]]] = {}
+            for b in u.mol.bonds:
+                if b.partial:
+                    pb_adj.setdefault(b.a, []).append((b.b, b.partial))
+                    pb_adj.setdefault(b.b, []).append((b.a, b.partial))
+            target_triple: tuple[int, int, int] | None = None
+            for c_idx, pn in pb_adj.items():
+                if len(pn) != 2 or atoms[c_idx].z != 6:
+                    continue
+                (i1, k1), (i2, k2) = pn[0], pn[1]
+                v1x, v1y = atoms[i1].x - atoms[c_idx].x, atoms[i1].y - atoms[c_idx].y
+                v2x, v2y = atoms[i2].x - atoms[c_idx].x, atoms[i2].y - atoms[c_idx].y
+                d1, d2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+                if d1 < 1e-4 or d2 < 1e-4:
+                    continue
+                cos_ang = (v1x * v2x + v1y * v2y) / (d1 * d2)
+                if cos_ang > -0.75:
+                    continue
+                if k1 == "forming" and k2 == "breaking":
+                    nuc_idx, lg_idx = i1, i2
+                elif k2 == "forming" and k1 == "breaking":
+                    nuc_idx, lg_idx = i2, i1
+                else:
+                    nuc_idx, lg_idx = (i1, i2) if atoms[i1].x <= atoms[i2].x else (i2, i1)
+                target_triple = (nuc_idx, c_idx, lg_idx)
+                break
+            if target_triple is None:
+                continue
+            nuc_idx, c_idx, lg_idx = target_triple
+            amap_set = {a.atom_map for a in atoms if a.atom_map > 0}
+            has_matched_delta = any(
+                an.species_index == sp_idx
+                and an.symbol in ("delta_plus", "delta_minus")
+                and an.atom_map > 0
+                and an.atom_map in amap_set
+                for an in new_annots
+            )
+            if has_matched_delta:
+                continue
+            # 确保 nuc / c / lg 拥有非零唯一 atom_map（非破坏式克隆）
+            used_maps = set(amap_set)
+            next_m = 1
+
+            def _alloc_map() -> int:
+                nonlocal next_m
+                while next_m in used_maps:
+                    next_m += 1
+                used_maps.add(next_m)
+                return next_m
+
+            nuc_m = atoms[nuc_idx].atom_map or _alloc_map()
+            c_m = atoms[c_idx].atom_map or _alloc_map()
+            lg_m = atoms[lg_idx].atom_map or _alloc_map()
+            if len({nuc_m, c_m, lg_m}) < 3:
+                nuc_m, c_m, lg_m = _alloc_map(), _alloc_map(), _alloc_map()
+            if (
+                atoms[nuc_idx].atom_map != nuc_m
+                or atoms[c_idx].atom_map != c_m
+                or atoms[lg_idx].atom_map != lg_m
+            ):
+                cloned_atoms = [
+                    Atom2D(
+                        z=a.z,
+                        symbol=a.symbol,
+                        x=a.x,
+                        y=a.y,
+                        h=a.h,
+                        charge=a.charge,
+                        radical=a.radical,
+                        atom_map=(
+                            nuc_m if ai == nuc_idx else (c_m if ai == c_idx else (lg_m if ai == lg_idx else a.atom_map))
+                        ),
+                        isotope=getattr(a, "isotope", 0),
+                        color=getattr(a, "color", None),
+                        label=getattr(a, "label", ""),
+                        ignore_warnings=getattr(a, "ignore_warnings", False),
+                    )
+                    for ai, a in enumerate(atoms)
+                ]
+                cloned_mol = Mol2D(
+                    cloned_atoms,
+                    list(u.mol.bonds),
+                    name=u.mol.name,
+                    sub=u.mol.sub,
+                    formula=u.mol.formula,
+                    coord_tag=getattr(u.mol, "coord_tag", ""),
+                    extra_labels=list(getattr(u.mol, "extra_labels", []) or []),
+                    bracket_charge=getattr(u.mol, "bracket_charge", ""),
+                )
+                new_units[sp_idx] = Unit(
+                    mol=cloned_mol,
+                    smiles=u.smiles,
+                    source=u.source,
+                    formula=u.formula,
+                    mw=u.mw,
+                    warnings=list(u.warnings),
+                    is_placeholder=u.is_placeholder,
+                    query=u.query,
+                )
+            # 清理当前物种未匹配上的失效 δ± 标注，再挂载标准 SN2 三点 δ− / δ+ / δ−
+            new_annots = [
+                an for an in new_annots
+                if not (an.species_index == sp_idx and an.symbol in ("delta_plus", "delta_minus"))
+            ]
+            new_annots.extend([
+                MechAnnotationSpec("delta_minus", nuc_m, species_index=sp_idx, position="auto"),
+                MechAnnotationSpec("delta_plus", c_m, species_index=sp_idx, position="auto"),
+                MechAnnotationSpec("delta_minus", lg_m, species_index=sp_idx, position="auto"),
+            ])
+            changed = True
+        if changed:
+            out.append(
+                MechStageSpec(
+                    id=st.id,
+                    kind=st.kind,
+                    units=new_units,
+                    label=st.label,
+                    sublabel=st.sublabel,
+                    annotations=new_annots,
+                    curved_arrows=st.curved_arrows,
+                    bracket_charge=st.bracket_charge,
+                    show_formal_charges=st.show_formal_charges,
+                    show_radicals=st.show_radicals,
+                    coord_template=st.coord_template,
+                    template_params=st.template_params,
+                )
+            )
+        else:
+            out.append(st)
+    return out
+
+
 def _detect_closed_shell_ts_ids(
     ordered_stages: list[MechStageSpec],
     arrows: list[MechArrowSpec],
@@ -3631,15 +3841,15 @@ def _build_walden_3d_methyl_unit(
     bonds: list[Bond2D] = [Bond2D(a=0, b=1, order=1)]
     if x_on_right:
         h_specs = [
-            (-108.0, None, ""),
-            (116.0, "wedge", "WedgeBegin"),
-            (164.0, "hash", "WedgedHashBegin"),
+            (-122.0, None, ""),
+            (118.0, "wedge", "WedgeBegin"),
+            (166.0, "hash", "WedgedHashBegin"),
         ]
     else:
         h_specs = [
-            (-72.0, None, ""),
-            (64.0, "wedge", "WedgeBegin"),
-            (16.0, "hash", "WedgedHashBegin"),
+            (-58.0, None, ""),
+            (62.0, "wedge", "WedgeBegin"),
+            (14.0, "hash", "WedgedHashBegin"),
         ]
     for deg, st, disp in h_specs:
         rad = math.radians(deg)
@@ -5067,6 +5277,7 @@ def plan_mechanism_layout(
         expand_walden_3d=eff_expand_walden_3d,
         bond_length=preset.bond_length,
     )
+    ordered_stages = _auto_populate_sn2_ts_deltas(ordered_stages)
     closed_shell_ts_ids = _detect_closed_shell_ts_ids(ordered_stages, scheme.arrows)
 
     drawn_units: list[Unit] = [

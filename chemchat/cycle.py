@@ -32,6 +32,7 @@ from .geom.primitives import (
 from .ir import (
     clean_bare_oxidation_brackets,
     clean_cycle_meta_label,
+    dedupe_cycle_reagents,
     is_redundant_cycle_outer_label,
     normalize_arrow_type,
     normalize_bridge_coupling_mode,
@@ -516,27 +517,28 @@ def _cycle_rich_runs(text: str, *, bold: bool = False) -> list[Run]:
             cursor = seg_end
         raw_runs = _merge_runs(fixed_runs)
 
+    eff_base_face = (base_face & ~FACE_BOLD) if (bold and _CJK_CHAR_RE.search(text)) else base_face
     expanded: list[Run] = []
     for seg_txt, seg_face in raw_runs:
         if not seg_txt:
             continue
-        if seg_face != base_face or "\u03bd" in seg_txt:
+        if seg_face not in (base_face, eff_base_face) or "\u03bd" in seg_txt:
             expanded.append((seg_txt, seg_face))
             continue
         pos = 0
         for m in _SPECIAL_CYCLE_TOKEN_RE.finditer(seg_txt):
             s, e = m.span()
             if s > pos:
-                expanded.append((seg_txt[pos:s], base_face))
+                expanded.append((seg_txt[pos:s], seg_face))
             tok = m.group(0)
-            parsed = _split_cycle_special_token(tok, base_face)
+            parsed = _split_cycle_special_token(tok, seg_face)
             if parsed is not None:
                 expanded.extend(parsed)
             else:
-                expanded.append((tok, base_face))
+                expanded.append((tok, seg_face))
             pos = e
         if pos < len(seg_txt):
-            expanded.append((seg_txt[pos:], base_face))
+            expanded.append((seg_txt[pos:], seg_face))
 
     merged = _merge_runs(expanded)
     if not merged:
@@ -1595,15 +1597,109 @@ class _SolvedLoop:
     branch_arc_pts_list: list[list[tuple[float, float]]] = field(default_factory=list)
 
 
+_RADICAL_BRIDGE_TEXT_RE = re.compile(r"(?:\u2022|自由基|radical)", re.IGNORECASE)
+_NON_REDOX_BRIDGE_EDGE_RE = re.compile(
+    r"(?:还原消除|氧化加成|自由基捕获|甲基捕获|捕获|光激发|激发|"
+    r"reductive\s+elimination|oxidative\s+addition|radical\s+capture|capture|photoexcitation|excitation)",
+    re.IGNORECASE,
+)
+_QUENCH_EDGE_RE = re.compile(r"(?:还原[淬猝]灭|[淬猝]灭|quench|生成.*(?:自由基|\u2022))", re.IGNORECASE)
+_CAPTURE_EDGE_RE = re.compile(r"(?:自由基捕获|甲基捕获|自由基加成|捕获|capture|radical\s+addition)", re.IGNORECASE)
+
+
+def _is_radical_transfer_bridge(br: CycleBridgeSpec) -> bool:
+    """判断桥接是否为自由基转移桥接（如 CH3• / R• / 自由基转移 / SET 生成 CH3•）。"""
+    if br.kind == "shared_node":
+        return False
+    combined = f"{br.label or ''} {' '.join(br.reagents or [])}"
+    return bool(_RADICAL_BRIDGE_TEXT_RE.search(combined))
+
+
 def _is_electron_transfer_bridge(br: CycleBridgeSpec) -> bool:
-    """判断桥接是否为电子转移 / 氧化还原桥接（如 SET / e- / 电子 / electron_transfer）。"""
-    if br.kind == "shared_node" or _visible_units(br.units):
+    """判断桥接是否为纯电子转移 / 氧化还原桥接（如 SET / e- / 单电子转移 / electron_transfer）。"""
+    if br.kind == "shared_node" or _visible_units(br.units) or _is_radical_transfer_bridge(br):
         return False
     cmode = normalize_bridge_coupling_mode(br.coupling_mode, raw_kind=br.kind, label=br.label)
     if cmode == "electron_transfer":
         return True
     combined = f"{br.label or ''} {' '.join(br.reagents or [])}"
     return bool(_ET_BRIDGE_TEXT_RE.search(combined))
+
+
+def _loop_edge_text(loop: CycleSubLoopSpec, e_idx: int) -> str:
+    if not loop.edges or not (0 <= e_idx < len(loop.edges)):
+        return ""
+    ed = loop.edges[e_idx]
+    return f"{ed.label or ''} {' '.join(ed.reagents or [])}"
+
+
+def _loop_node_text(loop: CycleSubLoopSpec, n_idx: int) -> str:
+    if not loop.nodes or not (0 <= n_idx < len(loop.nodes)):
+        return ""
+    nd = loop.nodes[n_idx]
+    return f"{nd.unit.name or ''} {nd.outer_label or ''} {nd.outer_sublabel or ''}"
+
+
+def _find_redox_regen_edge(loop: CycleSubLoopSpec, *, exclude_edges: set[int] | None = None) -> int | None:
+    """在子环中定位真实氧化还原催化剂再生弧段（如 SET 还原 / Ni(I)->Ni(0) / SET 氧化 / Ir(II)->Ir(III)）。"""
+    n = len(loop.nodes)
+    if n <= 0:
+        return None
+    excl = exclude_edges or set()
+    # 1. 优先通过边标签匹配明确的非猝灭氧化还原/再生边
+    for e_idx in range(n):
+        if e_idx in excl:
+            continue
+        txt = _loop_edge_text(loop, e_idx)
+        if _REDOX_EDGE_HINT_RE.search(txt) and not _NON_REDOX_BRIDGE_EDGE_RE.search(txt) and not _QUENCH_EDGE_RE.search(txt):
+            return e_idx
+    # 2. 次优：通过相邻节点氧化态跃迁匹配 Ni(I)->Ni(0) 或 Ir(II)/Ir(IV)->Ir(III)（非 *Ir）
+    for e_idx in range(n):
+        if e_idx in excl:
+            continue
+        t_from = _loop_node_text(loop, e_idx)
+        t_to = _loop_node_text(loop, (e_idx + 1) % n)
+        is_ni_regen = bool(re.search(r"\bNi\s*\(\s*I\s*\)|\bNi\s*\(\s*1\s*\)", t_from)) and bool(
+            re.search(r"\bNi\s*\(\s*0\s*\)", t_to)
+        )
+        is_ir_regen = bool(re.search(r"\bIr\s*\(\s*(?:II|IV)\s*\)|PC\u2022[-−]", t_from)) and bool(
+            re.search(r"\bIr\s*\(\s*III\s*\)|\bPC\b", t_to) and "*" not in t_to
+        )
+        if is_ni_regen or is_ir_regen:
+            return e_idx
+    return None
+
+
+def _find_quenching_edge(loop: CycleSubLoopSpec) -> int | None:
+    """定位光催化环中的还原/氧化猝灭（生成自由基）弧段，如 *Ir(III) -> Ir(II)。"""
+    n = len(loop.nodes)
+    if n <= 0:
+        return None
+    for e_idx in range(n):
+        if _QUENCH_EDGE_RE.search(_loop_edge_text(loop, e_idx)):
+            return e_idx
+    for e_idx in range(n):
+        t_from = _loop_node_text(loop, e_idx)
+        t_to = _loop_node_text(loop, (e_idx + 1) % n)
+        if "*" in t_from and re.search(r"\bIr\s*\(\s*(?:II|IV)\s*\)|PC\u2022", t_to):
+            return e_idx
+    return None
+
+
+def _find_radical_capture_edge(loop: CycleSubLoopSpec) -> int | None:
+    """定位过渡金属环中的自由基捕获弧段（如 自由基捕获 / 甲基捕获 / Ni(II) -> Ni(III)）。"""
+    n = len(loop.nodes)
+    if n <= 0:
+        return None
+    for e_idx in range(n):
+        if _CAPTURE_EDGE_RE.search(_loop_edge_text(loop, e_idx)):
+            return e_idx
+    for e_idx in range(n):
+        t_from = _loop_node_text(loop, e_idx)
+        t_to = _loop_node_text(loop, (e_idx + 1) % n)
+        if re.search(r"\bNi\s*\(\s*II\s*\)", t_from) and re.search(r"\bNi\s*\(\s*III\s*\)", t_to):
+            return e_idx
+    return None
 
 
 def _map_redox_node_to_edge(
@@ -1622,12 +1718,8 @@ def _map_redox_node_to_edge(
     if not edges or len(edges) != n:
         return None if require_explicit_redox_edge else out_e
 
-    def _edge_txt(e_idx: int) -> str:
-        ed = edges[e_idx]
-        return f"{ed.label or ''} {' '.join(ed.reagents or [])}"
-
-    out_is_redox = bool(_REDOX_EDGE_HINT_RE.search(_edge_txt(out_e)))
-    in_is_redox = bool(_REDOX_EDGE_HINT_RE.search(_edge_txt(in_e)))
+    out_is_redox = bool(_REDOX_EDGE_HINT_RE.search(_loop_edge_text(loop, out_e)))
+    in_is_redox = bool(_REDOX_EDGE_HINT_RE.search(_loop_edge_text(loop, in_e)))
     if out_is_redox:
         return out_e
     if in_is_redox:
@@ -1641,16 +1733,72 @@ def _normalize_dual_bridges_for_layout(
     cycles: list[CycleSubLoopSpec],
     bridges: list[CycleBridgeSpec],
 ) -> list[CycleBridgeSpec]:
-    """将仅指定 from_node/to_node 的电子转移（SET）桥接自动映射为对应氧化还原弧段（arc-to-arc 耦合），绝不指向物种节点。"""
-    # 识别同高反向成对节点桥（如 A1->B3 与 B3->A1 的双弯桥），保留其显式节点锚点
+    """统一规范双催化循环桥接：
+    1. 去除桥接 reagents 中与主标签重复的词元（如 label='单电子转移 (SET)' + reagents=['SET']）；
+    2. SET 电子转移桥接自动映射为 arc-to-arc 氧化还原耦合，并将误连到 还原消除/氧化加成/自由基捕获/光激发 的端点自动吸附到真实氧化还原再生弧；
+    3. 自由基转移桥接（CH3• / R• / 自由基）自动将误连节点/弧段吸附到 还原淬灭 -> 自由基捕获 弧段。
+    """
     node_pair_keys = {
         (br.from_cycle, br.from_node, br.to_cycle, br.to_node)
         for br in bridges
         if br.from_edge is None and br.to_edge is None and br.from_node is not None and br.to_node is not None
     }
     multi_bridge = len(bridges) >= 2
+    rad_used_edges: dict[int, set[int]] = {}
     resolved: list[CycleBridgeSpec] = []
+
+    # 第一遍先解析自由基转移桥并记录其占用的淬灭/捕获弧，便于第二遍 SET 桥精准避开淬灭弧落到再生弧
+    prelim: list[tuple[bool, CycleBridgeSpec]] = []
     for br in bridges:
+        clean_reag = dedupe_cycle_reagents(br.label, br.reagents)
+        if _is_radical_transfer_bridge(br):
+            fe, fn = br.from_edge, br.from_node
+            te, tn = br.to_edge, br.to_node
+            if 0 <= br.from_cycle < len(cycles):
+                floop = cycles[br.from_cycle]
+                cur_ftxt = _loop_edge_text(floop, fe) if fe is not None else ""
+                if fe is None or not _QUENCH_EDGE_RE.search(cur_ftxt):
+                    qe = _find_quenching_edge(floop)
+                    if qe is not None:
+                        fe, fn = qe, None
+            if 0 <= br.to_cycle < len(cycles):
+                tloop = cycles[br.to_cycle]
+                cur_ttxt = _loop_edge_text(tloop, te) if te is not None else ""
+                if te is None or not _CAPTURE_EDGE_RE.search(cur_ttxt):
+                    ce = _find_radical_capture_edge(tloop)
+                    if ce is not None:
+                        te, tn = ce, None
+            if fe is not None:
+                rad_used_edges.setdefault(br.from_cycle, set()).add(fe)
+            if te is not None:
+                rad_used_edges.setdefault(br.to_cycle, set()).add(te)
+            prelim.append(
+                (
+                    True,
+                    CycleBridgeSpec(
+                        kind=br.kind,
+                        from_cycle=br.from_cycle,
+                        from_node=fn,
+                        from_edge=fe,
+                        to_cycle=br.to_cycle,
+                        to_node=tn,
+                        to_edge=te,
+                        label=br.label,
+                        reagents=clean_reag,
+                        arrow_type=br.arrow_type,
+                        units=list(br.units),
+                        coupling_mode=br.coupling_mode,
+                    ),
+                )
+            )
+        else:
+            prelim.append((False, br))
+
+    for is_rad, br in prelim:
+        if is_rad:
+            resolved.append(br)
+            continue
+        clean_reag = dedupe_cycle_reagents(br.label, br.reagents)
         is_opposing_pair = (
             br.from_edge is None
             and br.to_edge is None
@@ -1675,7 +1823,6 @@ def _normalize_dual_bridges_for_layout(
                 )
             else:
                 mapped_te = te
-            # 多桥模式下仅当两端均明确对应氧化还原弧段时才切换为 arc-to-arc，避免半边/半节点错位旋转
             if (not multi_bridge) or (mapped_fe is not None and mapped_te is not None):
                 if fe is None and mapped_fe is not None:
                     fe = mapped_fe
@@ -1683,6 +1830,23 @@ def _normalize_dual_bridges_for_layout(
                 if te is None and mapped_te is not None:
                     te = mapped_te
                     tn = None
+            # 语义拓扑自动吸附：SET 桥若指向非氧化还原步（如 还原消除/氧化加成/自由基捕获/光激发），自动吸附到真实氧化还原再生弧
+            if 0 <= br.to_cycle < len(cycles):
+                tloop = cycles[br.to_cycle]
+                if te is not None and _NON_REDOX_BRIDGE_EDGE_RE.search(_loop_edge_text(tloop, te)):
+                    snapped_te = _find_redox_regen_edge(tloop, exclude_edges=rad_used_edges.get(br.to_cycle))
+                    if snapped_te is not None:
+                        te, tn = snapped_te, None
+            if 0 <= br.from_cycle < len(cycles):
+                floop = cycles[br.from_cycle]
+                ftxt = _loop_edge_text(floop, fe) if fe is not None else ""
+                if fe is not None and (
+                    _NON_REDOX_BRIDGE_EDGE_RE.search(ftxt)
+                    or (fe in rad_used_edges.get(br.from_cycle, set()))
+                ):
+                    snapped_fe = _find_redox_regen_edge(floop, exclude_edges=rad_used_edges.get(br.from_cycle))
+                    if snapped_fe is not None:
+                        fe, fn = snapped_fe, None
             resolved.append(
                 CycleBridgeSpec(
                     kind=br.kind,
@@ -1693,14 +1857,29 @@ def _normalize_dual_bridges_for_layout(
                     to_node=tn,
                     to_edge=te,
                     label=br.label,
-                    reagents=list(br.reagents),
+                    reagents=clean_reag,
                     arrow_type=br.arrow_type,
                     units=list(br.units),
                     coupling_mode=br.coupling_mode,
                 )
             )
         else:
-            resolved.append(br)
+            resolved.append(
+                CycleBridgeSpec(
+                    kind=br.kind,
+                    from_cycle=br.from_cycle,
+                    from_node=br.from_node,
+                    from_edge=br.from_edge,
+                    to_cycle=br.to_cycle,
+                    to_node=br.to_node,
+                    to_edge=br.to_edge,
+                    label=br.label,
+                    reagents=clean_reag,
+                    arrow_type=br.arrow_type,
+                    units=list(br.units),
+                    coupling_mode=br.coupling_mode,
+                )
+            )
     return resolved
 
 
@@ -1871,9 +2050,15 @@ def _solve_single_loop(
                 )
             ):
                 elines.extend(_wrap_cycle_text(norm_elbl, cfs, edge_wrap_w))
-        for r in edge.reagents:
+        for r in dedupe_cycle_reagents(edge.label, edge.reagents):
             if r:
-                elines.extend(_wrap_cycle_text(_normalize_cycle_text(r), cfs, edge_wrap_w))
+                norm_r = _normalize_cycle_text(r)
+                if skip_lbls and (
+                    _norm_species_key(norm_r) in skip_lbls
+                    or _canonical_coupling_label(norm_r) in skip_lbls
+                ):
+                    continue
+                elines.extend(_wrap_cycle_text(norm_r, cfs, edge_wrap_w))
         edge_lines_list.append(elines)
 
     has_edge_extras = any(e.label or e.reagents or e.entering or e.leaving for e in edges)
@@ -2243,44 +2428,71 @@ def _solve_single_loop(
         *,
         max_gap: float = 10.0,
     ) -> tuple[float, float, Rect] | None:
-        """Leaving 2D 支路结构严格前向搜索：方向锁定在箭尖切线 ±25° 以内，距离 <= max_gap。"""
-        best_cand: tuple[float, float, Rect] | None = None
-        best_sc = float("inf")
-        for deg_off in (0.0, 4.0, -4.0, 8.0, -8.0, 12.0, -12.0, 16.0, -16.0, 20.0, -20.0, 24.0, -24.0):
-            dx_c, dy_c = _rotate_dir(fwd_x, fwd_y, deg_off)
-            dlen = math.hypot(dx_c, dy_c) or 1.0
-            dx_c, dy_c = dx_c / dlen, dy_c / dlen
-            half_ext = _ray_box_half_dist(bw, bh, dx_c, dy_c)
-            for gap_k in (2.2, 3.0, 3.8, 4.6, 5.4, 6.2, 7.0, 7.8, 8.6, 9.4, 9.9):
-                if gap_k > max_gap:
-                    continue
-                cx_c = base_x + dx_c * (half_ext + gap_k)
-                cy_c = base_y + dy_c * (half_ext + gap_k)
-                b_c = Rect(cx_c - bw / 2.0, cy_c - bh / 2.0, cx_c + bw / 2.0, cy_c + bh / 2.0)
-                if not _branch_box_valid(b_c, arc_pts, is_text=False, arc_pad_override=2.8):
-                    continue
-                end_gap = _point_to_rect_dist(base_x, base_y, b_c)
-                if end_gap > max_gap - 0.02:
-                    continue
-                vx_b, vy_b = b_c.cx - base_x, b_c.cy - base_y
-                vlen_b = math.hypot(vx_b, vy_b) or 1.0
-                cos_a = max(-1.0, min(1.0, (vx_b * fwd_x + vy_b * fwd_y) / vlen_b))
-                ang_dev = math.degrees(math.acos(cos_a))
-                if ang_dev > 24.8:
-                    continue
-                oc_zone_pen = 60.0 if any(_rects_overlap(b_c, oz, pad=2.0) for oz in off_cycle_axis_zones) else 0.0
-                corr_tie = 0.0
-                if compact_dual and forbidden_x_dir != 0.0:
-                    inward_p1 = (b_c.right if forbidden_x_dir > 0 else -b_c.left) - radius
-                    if inward_p1 > 0.0:
-                        corr_tie = (1.80 if squeeze_branches else 0.45) * inward_p1
-                width_tie = (0.35 if squeeze_branches else 0.06) * max(0.0, max(abs(b_c.left), abs(b_c.right)) - (radius + 60.0)) if compact_dual else 0.0
-                sc = end_gap + 0.16 * ang_dev + corr_tie + width_tie + oc_zone_pen
-                if sc < best_sc:
-                    best_sc = sc
-                    best_cand = (cx_c, cy_c, b_c)
-                break
-        return best_cand
+        """Leaving 2D 支路结构严格前向搜索：优先锁定前向切线 ±18° 且距箭尖 <= 8.0 pt（防垂直下坠），拥挤时再放宽至 ±24° / <= max_gap。"""
+        def _search_cone(
+            deg_list: tuple[float, ...],
+            gap_list: tuple[float, ...],
+            max_ang: float,
+            gap_cap: float,
+            ang_weight: float,
+            width_weight: float,
+        ) -> tuple[float, float, Rect] | None:
+            best_c: tuple[float, float, Rect] | None = None
+            best_s = float("inf")
+            for deg_off in deg_list:
+                dx_c, dy_c = _rotate_dir(fwd_x, fwd_y, deg_off)
+                dlen = math.hypot(dx_c, dy_c) or 1.0
+                dx_c, dy_c = dx_c / dlen, dy_c / dlen
+                half_ext = _ray_box_half_dist(bw, bh, dx_c, dy_c)
+                for gap_k in gap_list:
+                    if gap_k > gap_cap:
+                        continue
+                    cx_c = base_x + dx_c * (half_ext + gap_k)
+                    cy_c = base_y + dy_c * (half_ext + gap_k)
+                    b_c = Rect(cx_c - bw / 2.0, cy_c - bh / 2.0, cx_c + bw / 2.0, cy_c + bh / 2.0)
+                    if not _branch_box_valid(b_c, arc_pts, is_text=False, arc_pad_override=2.8):
+                        continue
+                    end_gap = _point_to_rect_dist(base_x, base_y, b_c)
+                    if end_gap > gap_cap - 0.02:
+                        continue
+                    vx_b, vy_b = b_c.cx - base_x, b_c.cy - base_y
+                    vlen_b = math.hypot(vx_b, vy_b) or 1.0
+                    cos_a = max(-1.0, min(1.0, (vx_b * fwd_x + vy_b * fwd_y) / vlen_b))
+                    ang_dev = math.degrees(math.acos(cos_a))
+                    if ang_dev > max_ang:
+                        continue
+                    oc_zone_pen = 60.0 if any(_rects_overlap(b_c, oz, pad=2.0) for oz in off_cycle_axis_zones) else 0.0
+                    corr_tie = 0.0
+                    if compact_dual and forbidden_x_dir != 0.0:
+                        inward_p1 = (b_c.right if forbidden_x_dir > 0 else -b_c.left) - radius
+                        if inward_p1 > 0.0:
+                            corr_tie = (1.80 if squeeze_branches else 0.45) * inward_p1
+                    width_tie = width_weight * max(0.0, max(abs(b_c.left), abs(b_c.right)) - (radius + 60.0)) if compact_dual else 0.0
+                    sc = end_gap + ang_weight * ang_dev + corr_tie + width_tie + oc_zone_pen
+                    if sc < best_s:
+                        best_s = sc
+                        best_c = (cx_c, cy_c, b_c)
+                    break
+            return best_c
+
+        tight_hit = _search_cone(
+            (0.0, 3.0, -3.0, 6.0, -6.0, 9.0, -9.0, 12.0, -12.0, 15.0, -15.0, 17.5, -17.5),
+            (2.2, 3.0, 3.8, 4.6, 5.4, 6.2, 7.0, 7.8),
+            max_ang=18.0,
+            gap_cap=min(8.0, max_gap),
+            ang_weight=0.38,
+            width_weight=0.08,
+        )
+        if tight_hit is not None:
+            return tight_hit
+        return _search_cone(
+            (0.0, 4.0, -4.0, 8.0, -8.0, 12.0, -12.0, 16.0, -16.0, 20.0, -20.0, 24.0, -24.0),
+            (2.2, 3.0, 3.8, 4.6, 5.4, 6.2, 7.0, 7.8, 8.6, 9.4, 9.9),
+            max_ang=24.8,
+            gap_cap=max_gap,
+            ang_weight=0.16,
+            width_weight=(0.35 if squeeze_branches else 0.06),
+        )
 
     def _place_branch_species(
         br: CycleBranchSpec,
@@ -4007,7 +4219,7 @@ def _plan_dual_bridges(
             else max(78.0, channel_right - channel_left - 8.0)
         )
         lbl_lines = _wrap_cycle_text(_clean_cycle_meta_label(eff_label), cfs, bridge_wrap_max) if eff_label else []
-        reag_lines = [_normalize_cycle_text(r) for r in br.reagents if r]
+        reag_lines = [_normalize_cycle_text(r) for r in dedupe_cycle_reagents(eff_label, br.reagents) if r]
         is_antiparallel = (not has_center_box) and (cmode == "group_exchange") and bool(reag_lines)
         sp_w = sp_h = 0.0
         if eff_units:
@@ -5180,7 +5392,8 @@ def plan_catalytic_cycle(
             for br in work_bridges:
                 eff_units, has_center_box, eff_label, cmode = _bridge_effective_spec(br, loop_node_keys)
                 txt_w = text_width(eff_label, cfs_try) if eff_label else 0.0
-                reag_w = max((text_width(_normalize_cycle_text(r), cfs_try) for r in br.reagents if r), default=0.0)
+                dedup_br_reags = dedupe_cycle_reagents(eff_label, br.reagents)
+                reag_w = max((text_width(_normalize_cycle_text(r), cfs_try) for r in dedup_br_reags if r), default=0.0)
                 max_txt = max(txt_w, reag_w)
                 sp_w = 0.0
                 if eff_units:

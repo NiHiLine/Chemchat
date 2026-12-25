@@ -748,14 +748,15 @@ class TestMechanismPrimitivesAndLayouts(unittest.TestCase):
         )
         ox, oy = [float(v) for v in cm_g.get("BoundingBox").split()[:2]]
 
-        delta_t = next(
+        # Batch H: 孤立正式离子（HO-）严禁附加冗余 δ− 偏电荷标注，仅保留清晰的 CircleMinus 形式电荷
+        delta_ts = [
             t for t in root.iter("t")
             if any(
-                ot.get("Name") == MECH_TAG_NAME and ot.get("Value") == "delta:delta_minus"
+                ot.get("Name") == MECH_TAG_NAME and (ot.get("Value") or "").startswith("delta:")
                 for ot in t.findall("objecttag")
             )
-        )
-        tx, ty = [float(v) for v in delta_t.get("p").split()[:2]]
+        ]
+        self.assertEqual(delta_ts, [])
 
         labels = compute_labels(u_oh.mol, 10.0)
         lbl_box = _atom_label_box(ax, ay, u_oh.mol.atoms[0], False, labels.get(0), 10.0, native_labels=True)
@@ -772,13 +773,6 @@ class TestMechanismPrimitivesAndLayouts(unittest.TestCase):
         self.assertGreaterEqual(ox - oh_actual.right, 3.0, (ox, oh_actual))
         self.assertGreaterEqual(oh_actual.top - oy, 3.0, (oy, oh_actual))
         self.assertFalse(_boxes_overlap(Rect(ox - 2.7, oy - 2.7, ox + 2.7, oy + 2.7), oh_actual, pad=2.5))
-        self.assertFalse(
-            _boxes_overlap(
-                Rect(ox - 4.2, oy - 4.2, ox + 4.2, oy + 4.2),
-                _symbol_box(tx, ty, "delta_minus", 9.0, just="Center"),
-                pad=1.5,
-            )
-        )
         assert_valid_layout_cdxml(self, res.cdxml, style="ACS 1996", expected_tags=(MECH_TAG_NAME,))
 
     def test_isolated_carbon_radical_explicit_label_tight_electron_and_selfcheck(self):
@@ -1461,7 +1455,8 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
             for ot in t.findall("objecttag")
             if ot.get("Name") == MECH_TAG_NAME and (ot.get("Value") or "").startswith("delta:")
         ]
-        self.assertEqual(len(delta_tags), 6)
+        # s1 孤立正式离子 OH- 剥离冗余 δ−（保留 CH3Br 上 2 个 δ+/δ−）+ ts1 内 3 个 δ−/δ+/δ− = 5
+        self.assertEqual(len(delta_tags), 5)
 
         snap = mem.get_active_snapshot("mechanism")
         self.assertIsNotNone(snap)
@@ -1640,7 +1635,8 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
             for ot in t.findall("objecttag")
             if ot.get("Name") == MECH_TAG_NAME and (ot.get("Value") or "").startswith("delta:")
         ]
-        self.assertEqual(len(delta_tags), 3)
+        # s1 孤立正式离子 OH- 剥离冗余 δ−（保留 CH3Br 上 2 个 δ+/δ−）+ ts1 自动补齐 SN2 三点 δ−/δ+/δ− = 5
+        self.assertEqual(len(delta_tags), 5)
         assert_valid_layout_cdxml(self, exported, style="ACS 1996", expected_tags=(MECH_TAG_NAME,))
 
         # 2. 防误拆守卫：无机盐 [Na+].[OH-] 与有机盐离子对 CC(=O)[O-].[Na+] 不得被拆出 "+" 号

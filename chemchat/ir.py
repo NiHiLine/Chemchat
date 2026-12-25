@@ -1540,6 +1540,46 @@ def _parse_branch_list(raw: Any, default_direction: str) -> list[CycleBranchIR]:
     return [CycleBranchIR.from_dict(item, default_direction=default_direction) for item in raw]
 
 
+_SET_DUP_REAGENT_TOKENS = frozenset({
+    "set",
+    "单电子转移",
+    "单电子氧化",
+    "单电子还原",
+    "electron transfer",
+    "single electron transfer",
+})
+
+
+def dedupe_cycle_reagents(label: str, reagents: list[str] | tuple[str, ...]) -> list[str]:
+    """去除边/桥接 reagents 中与主标签重复的词元（如 label='单电子转移 (SET)' 或 'SET 还原' 时剥离冗余 'SET'）及重复项。"""
+    lbl_low = re.sub(r"\s+", " ", (label or "").strip().lower())
+    lbl_has_set = bool(
+        lbl_low
+        and (
+            re.search(r"(?<![a-z0-9])set(?![a-z0-9])", lbl_low)
+            or "单电子" in lbl_low
+            or "electron transfer" in lbl_low
+        )
+    )
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in (reagents or ()):
+        r = str(raw or "").strip()
+        if not r:
+            continue
+        r_low = re.sub(r"\s+", " ", r.lower())
+        if r_low in seen:
+            continue
+        if lbl_low:
+            if r_low == lbl_low:
+                continue
+            if lbl_has_set and (r_low in _SET_DUP_REAGENT_TOKENS or (r_low in lbl_low and "set" in r_low)):
+                continue
+        seen.add(r_low)
+        out.append(r)
+    return out
+
+
 @dataclass
 class CycleEdgeIR:
     """催化循环相邻节点之间的机理步骤与支路。"""
@@ -1556,7 +1596,9 @@ class CycleEdgeIR:
         self.label = self.label.strip()
         if not isinstance(self.reagents, list):
             raise IRValidationError(f"edge reagents 必须为列表，收到 {type(self.reagents).__name__}")
-        self.reagents = [str(r).strip() for r in self.reagents if r is not None and str(r).strip()]
+        self.reagents = dedupe_cycle_reagents(
+            self.label, [str(r).strip() for r in self.reagents if r is not None and str(r).strip()]
+        )
         self.arrow_type = normalize_arrow_type(self.arrow_type)
         for br in self.entering:
             br.direction = "in"
@@ -2020,7 +2062,9 @@ class CycleBridgeIR:
 
         if not isinstance(self.reagents, list):
             raise IRValidationError(f"bridge reagents 必须为列表，收到 {type(self.reagents).__name__}")
-        self.reagents = [str(r).strip() for r in self.reagents if r is not None and str(r).strip()]
+        self.reagents = dedupe_cycle_reagents(
+            self.label, [str(r).strip() for r in self.reagents if r is not None and str(r).strip()]
+        )
 
         if not isinstance(self.species, list):
             raise IRValidationError(f"bridge species 必须为列表，收到 {type(self.species).__name__}")

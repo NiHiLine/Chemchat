@@ -3550,46 +3550,93 @@ def _check_charge_stereo(
     for grp in root.iter("group"):
         if grp not in targets:
             continue
-        is_res = any(
-            g.get("GraphicType") == "Bracket" and _has_mech_tag(g, ("resonance_bracket",))
-            for g in grp.findall("graphic")
-        )
-        if not is_res:
-            has_brk = any(g.get("GraphicType") == "Bracket" for g in grp.findall("graphic"))
-            has_res_ar = any(
-                a.get("ArrowheadHead") == "Full" and a.get("ArrowheadTail") == "Full"
-                for a in grp.findall("arrow")
-            )
-            is_res = has_brk and has_res_ar
-        if not is_res:
+        all_brks = [g for g in grp.findall("graphic") if g.get("GraphicType") == "Bracket"]
+        if not all_brks:
             continue
-        has_partial = any(_delta_kind(t) is not None for t in grp.iter("t"))
-        has_formal = (
-            any((n.get("Charge") or "0").strip() not in ("", "0") for n in grp.iter("n"))
-            or any(
-                g.get("GraphicType") == "Symbol"
-                and g.get("SymbolType") in ("Plus", "Minus", "CirclePlus", "CircleMinus")
-                for g in grp.iter("graphic")
-            )
-            or any(_has_mech_tag(t, ("bracket_charge",)) for t in grp.iter("t"))
+        res_brks = [g for g in all_brks if _has_mech_tag(g, ("resonance_bracket",))]
+        res_arrows = [
+            a for a in grp.findall("arrow")
+            if a.get("ArrowheadHead") == "Full" and a.get("ArrowheadTail") == "Full"
+        ]
+        if not res_brks and res_arrows:
+            for brk in all_brks:
+                bbb = element_bbox(brk)
+                if bbb is None:
+                    continue
+                if any(
+                    (abb := element_bbox(ar)) is not None
+                    and abb.cx >= bbb.left - 2.0
+                    and abb.cx <= bbb.right + 2.0
+                    and abb.cy >= bbb.top - 2.0
+                    and abb.cy <= bbb.bottom + 2.0
+                    for ar in res_arrows
+                ):
+                    res_brks.append(brk)
+            if not res_brks and len(all_brks) == 1:
+                res_brks = list(all_brks)
+        if not res_brks:
+            continue
+
+        has_rxn_arrow = any(
+            a.get("ArrowheadHead") == "Full" and not a.get("ArrowheadTail")
+            for a in grp.findall("arrow")
         )
-        if has_partial and has_formal:
-            gbb = element_bbox(grp)
-            issues.append(
-                LintIssue(
-                    rule="charge_stereo",
-                    rule_id="GR5-03",
-                    code="mixed_formal_and_partial_charge",
-                    severity="warning",
-                    message=(
-                        f"共振组 #{grp.get('id') or '?'} 内同时混用了形式电荷与偏电荷 δ±"
-                        "（IUPAC GR-5.6 建议统一使用形式电荷或离域括号电荷）"
-                    ),
-                    element_ids=[grp.get("id")] if grp.get("id") else [],
-                    pos=(round(gbb.cx, 2), round(gbb.cy, 2)) if gbb else None,
-                    fixable=False,
-                )
+        single_stage_res = (len(all_brks) == 1 and not has_rxn_arrow)
+
+        def _in_brk(el: ET.Element, bbb, pad_r: float = 4.0, pad_t: float = 4.0) -> bool:
+            ebb = element_bbox(el)
+            if ebb is None:
+                return False
+            return (
+                ebb.cx >= bbb.left - 4.0
+                and ebb.cx <= bbb.right + pad_r
+                and ebb.cy >= bbb.top - pad_t
+                and ebb.cy <= bbb.bottom + 4.0
             )
+
+        for rbrk in res_brks:
+            rbb = element_bbox(rbrk)
+            if single_stage_res or rbb is None:
+                has_partial = any(_delta_kind(t) is not None for t in grp.iter("t"))
+                has_formal = (
+                    any((n.get("Charge") or "0").strip() not in ("", "0") for n in grp.iter("n"))
+                    or any(
+                        g.get("GraphicType") == "Symbol"
+                        and g.get("SymbolType") in ("Plus", "Minus", "CirclePlus", "CircleMinus")
+                        for g in grp.iter("graphic")
+                    )
+                    or any(_has_mech_tag(t, ("bracket_charge",)) for t in grp.iter("t"))
+                )
+            else:
+                has_partial = any(_delta_kind(t) is not None and _in_brk(t, rbb) for t in grp.iter("t"))
+                has_formal = (
+                    any((n.get("Charge") or "0").strip() not in ("", "0") and _in_brk(n, rbb) for n in grp.iter("n"))
+                    or any(
+                        g.get("GraphicType") == "Symbol"
+                        and g.get("SymbolType") in ("Plus", "Minus", "CirclePlus", "CircleMinus")
+                        and _in_brk(g, rbb)
+                        for g in grp.iter("graphic")
+                    )
+                    or any(_has_mech_tag(t, ("bracket_charge",)) and _in_brk(t, rbb, pad_r=20.0, pad_t=12.0) for t in grp.iter("t"))
+                )
+            if has_partial and has_formal:
+                gbb = rbb if (not single_stage_res and rbb is not None) else element_bbox(grp)
+                issues.append(
+                    LintIssue(
+                        rule="charge_stereo",
+                        rule_id="GR5-03",
+                        code="mixed_formal_and_partial_charge",
+                        severity="warning",
+                        message=(
+                            f"共振组 #{grp.get('id') or '?'} 内同时混用了形式电荷与偏电荷 δ±"
+                            "（IUPAC GR-5.6 建议统一使用形式电荷或离域括号电荷）"
+                        ),
+                        element_ids=[grp.get("id")] if grp.get("id") else [],
+                        pos=(round(gbb.cx, 2), round(gbb.cy, 2)) if gbb else None,
+                        fixable=False,
+                    )
+                )
+                break
 
     # GR11-01: struct_annotation_distance（单分子结构下方主编号/标注距结构底缘 ∈ [0.35·BL, 2.2·BL]）
     for grp in root.iter("group"):

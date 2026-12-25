@@ -84,6 +84,29 @@ _NEUTRAL_DONOR_LIGANDS = {
     "bpy", "bipy", "phen", "dtbbpy", "en",
 }
 
+# 阴离子 X-型配体集合：与金属成共价单键/立体楔虚楔键（Order="1"），严禁输出 Order="dative"
+_ANIONIC_X_LIGANDS: frozenset[str] = frozenset({
+    "cl", "br", "i", "f", "h",
+    "oh", "ho", "ome", "meo", "oet", "eto", "or", "ro",
+    "oac", "aco", "otf", "tfo", "ots", "tso", "oms", "mso",
+    "cn", "nc", "me", "et", "ph", "bn", "ch3", "h3c", "cf3", "f3c",
+    "n3", "ncs", "scn", "sh", "hs", "sr", "rs",
+    "no2", "o2n", "ono2", "r", "ar", "x",
+})
+
+
+def _is_anionic_x_ligand(ligand_text: str) -> bool:
+    """判断配体是否为阴离子 X-型配体（如 Cl/Br/I/F/H/OH/CN/Me/Ph 等），此类配体永不使用 Dative 配位键。"""
+    raw = (ligand_text or "").strip()
+    if not raw:
+        return False
+    canon = _canonicalize_ligand(raw)
+    for cand in (raw, canon, _RIGHT_FLIP_LABELS.get(raw, raw), _RIGHT_FLIP_LABELS.get(canon, canon)):
+        s = re.sub(r"[\s+−\u2212-]+$", "", (cand or "").strip()).lower()
+        if s in _ANIONIC_X_LIGANDS:
+            return True
+    return False
+
 _TRANSITION_METALS: tuple[str, ...] = (
     "Pd", "Pt", "Ir", "Ru", "Rh", "Os", "Fe", "Co", "Ni", "Cu", "Zn",
     "Cr", "Mn", "Mo", "Re", "Ti", "Zr", "Ag", "Au", "Mg", "V", "W",
@@ -1091,13 +1114,24 @@ def _resolve_display(
     default_display: str,
     params: dict[str, Any],
 ) -> tuple[str, bool]:
-    """解析单条配位键显示类型，返回 (display_str, donor_to_center)。"""
+    """解析单条配位键显示类型，返回 (display_str, donor_to_center)。
+
+    铁律：阴离子 X-型配体（Cl/Br/I/F/H/OH/CN/Me/Ph 等）永远使用共价单键/立体楔虚楔键（Order="1"），
+    绝不允许输出 Dative 配位键；仅中性 L-型给体（PPh3/NH3/CO/py/H2O/THF/MeCN 等）可发射 Dative。
+    """
+    is_x = _is_anionic_x_ligand(ligand_text)
+    safe_default = "" if (is_x and default_display.lower() == "dative") else default_display
+
     bond_displays = params.get("bond_displays")
     if isinstance(bond_displays, (list, tuple)) and idx < len(bond_displays):
         raw_d = str(bond_displays[idx] or "").strip()
         if raw_d:
+            if is_x and raw_d.lower() == "dative":
+                return (safe_default, False)
             is_dative = raw_d.lower() == "dative"
             return (raw_d, is_dative)
+    if is_x:
+        return (safe_default, False)
     dative_cfg = params.get("dative")
     if dative_cfg is True:
         return ("Dative", True)
@@ -1754,9 +1788,24 @@ def _build_tetrahedral(params: dict[str, Any], bl: float) -> Mol2D:
     return Mol2D(atoms=atoms, bonds=bonds, coord_tag="tetrahedral")
 
 
+def _sn2_lg_rank(lig: str) -> int:
+    low = re.sub(r"[\s+−\u2212-]+$", "", (lig or "").strip()).lower()
+    ranks = {
+        "i": 90, "br": 80, "otf": 76, "tfo": 76, "ots": 75, "tso": 75, "oms": 74, "mso": 74,
+        "cl": 70, "f": 58, "oac": 52, "aco": 52, "oh": 40, "ho": 40, "ome": 38, "meo": 38,
+        "sh": 35, "hs": 35, "cn": 30, "nc": 30, "nh2": 28, "h2n": 28, "nh3": 26, "h3n": 26,
+    }
+    return ranks.get(low, 20)
+
+
 def _build_trigonal_bipyramid(params: dict[str, Any], bl: float, *, raw_alias: str = "") -> Mol2D:
-    is_sn2 = (raw_alias.strip().lower() == "sn2_tbp") or (str(params.get("axial", "")).strip().lower() == "horizontal")
-    center = str(params.get("center") or params.get("metal") or ("C" if is_sn2 else "P")).strip()
+    raw_low = (raw_alias or "").strip().lower()
+    center = str(params.get("center") or params.get("metal") or ("C" if raw_low == "sn2_tbp" else "P")).strip() or "P"
+    is_sn2 = (
+        raw_low == "sn2_tbp"
+        or str(params.get("axial", "")).strip().lower() == "horizontal"
+        or center == "C"
+    )
     raw_ligs = params.get("ligands")
     if isinstance(raw_ligs, (list, tuple)) and any(str(x or "").strip() for x in raw_ligs):
         cleaned = [str(x).strip() for x in raw_ligs if str(x or "").strip()]
@@ -1765,33 +1814,59 @@ def _build_trigonal_bipyramid(params: dict[str, Any], bl: float, *, raw_alias: s
         ligs = ["HO", "Br", "H", "H", "H"]
     else:
         ligs = ["Cl", "Cl", "Cl", "Cl", "Cl"]
+
+    if is_sn2:
+        # 若调用方以非 [Nu, LG, eq1, eq2, eq3] 顺序传入 3 个 H + 2 个轴向基团，自动归位为水平轴向 [Nu, LG] + 赤道 3×H
+        h_items = [x for x in ligs if x.strip() == "H"]
+        non_h_items = [x for x in ligs if x.strip() != "H"]
+        if len(h_items) == 3 and len(non_h_items) == 2 and (ligs[0].strip() == "H" or ligs[1].strip() == "H"):
+            a0, a1 = non_h_items[0], non_h_items[1]
+            if _sn2_lg_rank(a0) > _sn2_lg_rank(a1):
+                nuc_lig, lg_lig = a1, a0
+            else:
+                nuc_lig, lg_lig = a0, a1
+            ligs = [nuc_lig, lg_lig] + h_items
+
     charge = int(params.get("center_charge", 0) or 0)
     bare_c = bool(params.get("bare_carbon", center == "C"))
     center_lbl = "" if (bare_c and center == "C") else center
-    axial_disp = str(params.get("axial_display", "Dash" if is_sn2 else "") or "").strip()
+    # SN2 碳三角双锥过渡态强制水平共线 180° 虚线部分键（Display="Dash"），绝不允许实键五价碳或竖直旋转
+    axial_disp = "Dash" if is_sn2 else str(params.get("axial_display", "") or "").strip()
 
-    atoms = [_make_center_atom(center, 0.0, 0.0, charge=charge, bare_carbon=bare_c)]
+    center_atom = _make_center_atom(center, 0.0, 0.0, charge=charge, bare_carbon=bare_c)
+    center_atom.ignore_warnings = True
+    if is_sn2:
+        center_atom.atom_map = 2
+    atoms = [center_atom]
     bonds: list[Bond2D] = []
 
     if is_sn2:
-        r_eq = 1.15 * bl if all(len(x) <= 1 for x in ligs[2:5]) else 1.40 * bl
+        pb_len = max(
+            1.60 * bl,
+            23.0 * (bl / BOND_LEN),
+            _metal_ligand_bond_radius(center_lbl, ligs[0], -1.0, 0.0, bl),
+            _metal_ligand_bond_radius(center_lbl, ligs[1], 1.0, 0.0, bl),
+        )
+        r_eq = bl if all(x.strip() == "H" for x in ligs[2:5]) else (
+            1.15 * bl if all(len(x) <= 1 for x in ligs[2:5]) else 1.40 * bl
+        )
         slots = [
-            (180.0, None, axial_disp, True, "forming" if axial_disp.lower() == "dash" else ""),
-            (0.0, None, axial_disp, False, "breaking" if axial_disp.lower() == "dash" else ""),
-            (-90.0, r_eq, "", False, ""),
-            (130.0, r_eq, "WedgeBegin", True, ""),
-            (50.0, r_eq, "WedgedHashBegin", False, ""),
+            (180.0, pb_len, "Dash", True, "forming", 1),
+            (0.0, pb_len, "Dash", False, "breaking", 3),
+            (-90.0, r_eq, "", False, "", 0),
+            (122.0, r_eq, "WedgeBegin", True, "", 0),
+            (58.0, r_eq, "WedgedHashBegin", False, "", 0),
         ]
     else:
         slots = [
-            (-90.0, None, axial_disp, False, ""),
-            (90.0, None, axial_disp, False, ""),
-            (180.0, None, "", True, ""),
-            (30.0, None, "WedgeBegin", False, ""),
-            (-30.0, None, "WedgedHashBegin", False, ""),
+            (-90.0, None, axial_disp, False, "", 0),
+            (90.0, None, axial_disp, False, "", 0),
+            (180.0, None, "", True, "", 0),
+            (30.0, None, "WedgeBegin", False, "", 0),
+            (-30.0, None, "WedgedHashBegin", False, "", 0),
         ]
 
-    for idx, (ang_deg, rad_override, def_disp, on_left, pkind) in enumerate(slots):
+    for idx, (ang_deg, rad_override, def_disp, on_left, pkind, amap_num) in enumerate(slots):
         rad = math.radians(ang_deg)
         ux, uy = math.cos(rad), math.sin(rad)
         rad_len = (
@@ -1800,7 +1875,26 @@ def _build_trigonal_bipyramid(params: dict[str, Any], bl: float, *, raw_alias: s
             else max(1.60 * bl, _metal_ligand_bond_radius(center_lbl, ligs[idx], ux, uy, bl))
         )
         lx, ly = rad_len * ux, rad_len * uy
-        atoms.append(_make_ligand_atom(ligs[idx], lx, ly, on_left=on_left))
+        if is_sn2 and idx in (0, 1) and ligs[idx].strip().lower().rstrip("-−\u2212") in ("oh", "ho"):
+            lig_atom = Atom2D(
+                z=8,
+                symbol="O",
+                x=lx,
+                y=ly,
+                h=1,
+                charge=0,
+                atom_map=amap_num,
+                ignore_warnings=True,
+                label="",
+            )
+        else:
+            lig_atom = _make_ligand_atom(ligs[idx], lx, ly, on_left=on_left)
+            if amap_num > 0:
+                lig_atom.atom_map = amap_num
+        atoms.append(lig_atom)
+        if is_sn2 and idx in (0, 1):
+            bonds.append(Bond2D(a=0, b=idx + 1, order=1, partial=pkind, display="Dash"))
+            continue
         disp, donor_to_center = _resolve_display(idx, ligs[idx], def_disp, params)
         st = "wedge" if disp.lower().startswith("wedge") and "hash" not in disp.lower() else (
             "hash" if "hash" in disp.lower() else None

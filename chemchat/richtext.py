@@ -202,12 +202,20 @@ _FORMULA_STEREO_LOCANT_PREFIX_RE = re.compile(
 )
 
 
+_OPEN_PAREN_BEFORE_CJK_RE = re.compile(r"(?<=[^\s(\[])\((?=[\u4e00-\u9fff])")
+_OPEN_PAREN_BEFORE_PROSE_RE = re.compile(r"(?<=[A-Za-z0-9\]\u207b\u207a\u2212-])\((?=[A-Za-z]{2,}\s+[A-Za-z])")
+_MIXED_CJK_SUBTOKEN_RE = re.compile(
+    r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]+-?|[^\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]+"
+)
+
+
 def normalize_parentheses(text: str) -> str:
-    """将全角圆括号 （ / ） 规范化为紧凑半角 ( / )，清理括号内多余空格并在紧邻中文后补单个空格。"""
+    """将全角圆括号 （ / ） 规范化为紧凑半角 ( / )，清理括号内多余空格，并在紧邻 CJK/说明括号前补单个空格（不破坏化学式内括号）。"""
     if not text:
         return text
     has_fw = bool(_FULLWIDTH_PAREN_RE.search(text))
-    if not has_fw and "( " not in text and " )" not in text:
+    needs_cjk_paren_sep = bool(_OPEN_PAREN_BEFORE_CJK_RE.search(text) or _OPEN_PAREN_BEFORE_PROSE_RE.search(text))
+    if not has_fw and not needs_cjk_paren_sep and "( " not in text and " )" not in text:
         return text
     out = text.replace("\uff08", "(").replace("\uff09", ")")
     out = _PAREN_INNER_LEAD_SPACE_RE.sub("(", out)
@@ -215,7 +223,9 @@ def normalize_parentheses(text: str) -> str:
     if has_fw:
         out = _CJK_BEFORE_OPEN_PAREN_RE.sub(r"\1 (", out)
         out = _CJK_NUM_BEFORE_OPEN_PAREN_RE.sub(r"\1 (", out)
-        out = re.sub(r" {2,}\(", " (", out)
+    out = _OPEN_PAREN_BEFORE_CJK_RE.sub(" (", out)
+    out = _OPEN_PAREN_BEFORE_PROSE_RE.sub(" (", out)
+    out = re.sub(r" {2,}\(", " (", out)
     return out
 
 
@@ -408,6 +418,28 @@ def split_formula_token(
         return None
     if norm_tok.count("(") != norm_tok.count(")") or norm_tok.count("[") != norm_tok.count("]"):
         return None
+    if "\u2022" in norm_tok and norm_tok.count("\u2022") == 1:
+        rad_before, rad_after = norm_tok.split("\u2022", 1)
+        if not rad_before and rad_after:
+            if any(ch.isdigit() for ch in rad_after) and _FORMULA_BODY_RE.match(rad_after):
+                body_r = (
+                    [(rad_after, base_face | FACE_FORMULA)]
+                    if formula_mode == "formula"
+                    else formula_body_to_runs(rad_after, base_face=base_face)
+                )
+                return [("\u2022", base_face | FACE_BOLD)] + body_r
+        elif rad_before and any(ch.isalpha() for ch in rad_before) and _FORMULA_BODY_RE.match(rad_before):
+            has_rad_chg = bool(rad_after and re.fullmatch(r"\d*[+-]", rad_after))
+            if any(ch.isdigit() for ch in rad_before) and (not rad_after or has_rad_chg):
+                body_r = (
+                    [(rad_before, base_face | FACE_FORMULA)]
+                    if formula_mode == "formula"
+                    else formula_body_to_runs(rad_before, base_face=base_face)
+                )
+                out_r = body_r + [("\u2022", base_face | FACE_BOLD)]
+                if has_rad_chg:
+                    out_r.append((rad_after.replace("-", "\u2212"), base_face | FACE_SUPERSCRIPT))
+                return out_r
     if not any(ch.isdigit() for ch in norm_tok) and not (norm_tok.endswith("+") or norm_tok.endswith("-")):
         return None
     if re.fullmatch(r"\d+(?:\.\d+)?", norm_tok):
@@ -529,32 +561,61 @@ def _tokenize_formula_tagged(
     pos = 0
     has_formula = False
 
-    def _process_subspan(sub_text: str, offset: int) -> None:
+    def _emit_atomic_token(tok: str, tok_s: int, tok_e: int) -> None:
         nonlocal has_formula
+        if _CJK_RUN_RE.search(tok) and re.search(r"[A-Za-z0-9]", tok):
+            for cm in _MIXED_CJK_SUBTOKEN_RE.finditer(tok):
+                part = cm.group(0)
+                ps, pe = tok_s + cm.start(), tok_s + cm.end()
+                if _CJK_RUN_RE.search(part):
+                    segments.append((part, base_face, False))
+                    continue
+                # 若非 CJK 子段紧邻后续中文且以连字符结尾（如 N-甲基、O-甲基、1H-吲哚、2H-吡喃、N,N-二甲基、cis-二氯），
+                # 属于位次/立体化学前缀而非独立化学式/核素/阴离子（含括号的配合物如 [Ir(ppy)2Cl2]- 除外）
+                if pe < tok_e and part.endswith("-") and not any(ch in part for ch in "()[]"):
+                    segments.append((part, base_face, False))
+                    continue
+                lp, cr, tp, cs, ce = _strip_token_punct(part, ps, pe)
+                parsed_p = None
+                if cr and not _in_protected(cs, ce) and not _in_unit(cs, ce):
+                    parsed_p = split_formula_token(
+                        cr, base_face=base_face, formula_mode=formula_mode, italics=italics
+                    )
+                if parsed_p is not None:
+                    has_formula = True
+                    if lp:
+                        segments.append((lp, base_face, False))
+                    for p_txt, p_face in parsed_p:
+                        segments.append((p_txt, p_face, True))
+                    if tp:
+                        segments.append((tp, base_face, False))
+                else:
+                    segments.append((part, base_face, False))
+            return
+        lead_punct, core, trail_punct, core_s, core_e = _strip_token_punct(tok, tok_s, tok_e)
+        parsed = None
+        if core and not _in_protected(core_s, core_e) and not _in_unit(core_s, core_e):
+            parsed = split_formula_token(
+                core, base_face=base_face, formula_mode=formula_mode, italics=italics
+            )
+        if parsed is not None:
+            has_formula = True
+            if lead_punct:
+                segments.append((lead_punct, base_face, False))
+            for p_txt, p_face in parsed:
+                segments.append((p_txt, p_face, True))
+            if trail_punct:
+                segments.append((trail_punct, base_face, False))
+        else:
+            segments.append((tok, base_face, False))
+
+    def _process_subspan(sub_text: str, offset: int) -> None:
         sub_pos = 0
         for sm in sub_token_re.finditer(sub_text):
             ss, se = sm.span()
             if ss > sub_pos:
                 segments.append((sub_text[sub_pos:ss], base_face, False))
-            tok = sm.group(0)
-            lead_punct, core, trail_punct, core_s, core_e = _strip_token_punct(
-                tok, offset + ss, offset + se
-            )
-            parsed = None
-            if core and not _in_protected(core_s, core_e) and not _in_unit(core_s, core_e):
-                parsed = split_formula_token(
-                    core, base_face=base_face, formula_mode=formula_mode, italics=italics
-                )
-            if parsed is not None:
-                has_formula = True
-                if lead_punct:
-                    segments.append((lead_punct, base_face, False))
-                for p_txt, p_face in parsed:
-                    segments.append((p_txt, p_face, True))
-                if trail_punct:
-                    segments.append((trail_punct, base_face, False))
-            else:
-                segments.append((tok, base_face, False))
+            _emit_atomic_token(sm.group(0), offset + ss, offset + se)
             sub_pos = se
         if sub_pos < len(sub_text):
             segments.append((sub_text[sub_pos:], base_face, False))
@@ -581,22 +642,7 @@ def _tokenize_formula_tagged(
             else:
                 _process_subspan(tok, s)
         else:
-            lead_punct, core, trail_punct, core_s, core_e = _strip_token_punct(tok, s, e)
-            parsed = None
-            if core and not _in_protected(core_s, core_e) and not _in_unit(core_s, core_e):
-                parsed = split_formula_token(
-                    core, base_face=base_face, formula_mode=formula_mode, italics=italics
-                )
-            if parsed is not None:
-                has_formula = True
-                if lead_punct:
-                    segments.append((lead_punct, base_face, False))
-                for p_txt, p_face in parsed:
-                    segments.append((p_txt, p_face, True))
-                if trail_punct:
-                    segments.append((trail_punct, base_face, False))
-            else:
-                segments.append((tok, base_face, False))
+            _emit_atomic_token(tok, s, e)
         pos = e
 
     if pos < len(text):

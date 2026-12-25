@@ -388,7 +388,7 @@ class TestArea1SN2Walden3DAndBr2Homolysis(unittest.TestCase):
         self.assertTrue(vis.passed, vis)
         self.assertGreaterEqual(vis.min_visible_pt or 0.0, 14.0)
 
-        # 2. Bold detached native Electron dot (radius == 10.0 pt, cx_dot >= lbl_right + 4.0)
+        # 2. Bold detached native Electron dot (radius == 9.5 pt, cx_dot == lbl_right + 2.4*scale)
         rad = ga.audit_radical_dedup(res.cdxml, radius_pt=15.0)
         self.assertTrue(rad.passed, rad)
         self.assertEqual(rad.standalone_dots, 0)
@@ -397,11 +397,12 @@ class TestArea1SN2Walden3DAndBr2Homolysis(unittest.TestCase):
         root = ET.fromstring(res.cdxml)
         el_g = next(g for g in root.iter("graphic") if g.get("SymbolType") == "Electron")
         bb = [float(v) for v in (el_g.get("BoundingBox") or "0 0 0 0").split()[:4]]
-        self.assertAlmostEqual(abs(bb[0] - bb[2]), 10.0, delta=0.05)
+        self.assertAlmostEqual(abs(bb[0] - bb[2]), 9.5, delta=0.05)
         br_rad_n = next(n for n in root.iter("n") if n.get("Radical") == "Doublet")
         br_nx = float((br_rad_n.get("p") or "0 0").split()[0])
-        # Single isolated Br label right edge is ~br_nx + 7.2 -> cx_dot >= br_nx + 11.0
-        self.assertGreaterEqual(bb[0] - br_nx, 10.0)
+        # Single isolated Br label right edge is ~br_nx + 7.2 -> cx_dot ~ br_nx + 9.6 (tucked cleanly at r shoulder)
+        self.assertGreaterEqual(bb[0] - br_nx, 8.5)
+        self.assertLessEqual(bb[0] - br_nx, 11.0)
 
         # 3. Mirror fishhooks ΔR == 0.0, Δchord == 0.0
         half_ars = [ar for ar in root.iter("arrow") if ar.get("AngularSize") is not None]

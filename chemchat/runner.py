@@ -2576,12 +2576,118 @@ class Runner:
                         except ImportError:
                             pass
 
+                    def _rescue_pentavalent_carbon_ts(raw_smi: str) -> tuple[str, list[tuple[int, int, str]]] | None:
+                        """拦截五配位实键碳 SN2 过渡态（如 [OH:1][CH3:2][Br:3] 或 OC(H)(H)(H)Br），
+                        自动识别亲核体与离去基并转为水平虚线 partial_bonds（forming/breaking）。"""
+                        try:
+                            from rdkit import Chem
+                        except ImportError:
+                            return None
+                        raw_m = Chem.MolFromSmiles(raw_smi, sanitize=False)
+                        if raw_m is None:
+                            return None
+                        try:
+                            raw_m.UpdatePropertyCache(strict=False)
+                        except Exception:
+                            pass
+                        rw_m = Chem.RWMol(raw_m)
+                        target_c = None
+                        for a in rw_m.GetAtoms():
+                            if a.GetAtomicNum() != 6:
+                                continue
+                            deg = a.GetDegree()
+                            tot_coord = deg + a.GetTotalNumHs()
+                            if deg >= 5 or tot_coord >= 5:
+                                target_c = a
+                                break
+                        if target_c is None:
+                            return None
+                        heavy_nbrs = [nb for nb in target_c.GetNeighbors() if nb.GetAtomicNum() > 1]
+                        if len(heavy_nbrs) < 2:
+                            return None
+
+                        def _axial_score(at) -> tuple[int, int]:
+                            z = at.GetAtomicNum()
+                            # 优先将卤素/氧/氮/硫/磷/氰基选为轴向亲核/离去基
+                            is_het = 1 if z in (7, 8, 9, 15, 16, 17, 35, 53) else 0
+                            if not is_het and z == 6:
+                                if any(
+                                    b.GetBondTypeAsDouble() >= 3.0 and b.GetOtherAtom(at).GetAtomicNum() == 7
+                                    for b in at.GetBonds()
+                                ):
+                                    is_het = 1
+                            lg_rank = {53: 90, 35: 80, 17: 70, 9: 60, 8: 40, 16: 35, 7: 30, 6: 25}.get(z, 10)
+                            if z == 8 and any(n2.GetAtomicNum() == 16 for n2 in at.GetNeighbors()):
+                                lg_rank = 75
+                            return (is_het, lg_rank)
+
+                        cands = sorted(heavy_nbrs, key=lambda at: (_axial_score(at)[0], _axial_score(at)[1]), reverse=True)[:2]
+                        a_hi, a_lo = cands[0], cands[1]
+                        if _axial_score(a_hi)[1] > _axial_score(a_lo)[1]:
+                            lg_at, nuc_at = a_hi, a_lo
+                        elif _axial_score(a_lo)[1] > _axial_score(a_hi)[1]:
+                            lg_at, nuc_at = a_lo, a_hi
+                        else:
+                            nuc_at, lg_at = (a_lo, a_hi) if a_lo.GetIdx() < a_hi.GetIdx() else (a_hi, a_lo)
+
+                        used_maps = {a.GetAtomMapNum() for a in rw_m.GetAtoms() if a.GetAtomMapNum() > 0}
+                        next_m = 1
+
+                        def _ensure_map(at) -> int:
+                            nonlocal next_m
+                            cur = at.GetAtomMapNum()
+                            if cur > 0:
+                                return cur
+                            while next_m in used_maps:
+                                next_m += 1
+                            used_maps.add(next_m)
+                            at.SetAtomMapNum(next_m)
+                            return next_m
+
+                        nuc_map = _ensure_map(nuc_at)
+                        c_map = _ensure_map(target_c)
+                        lg_map = _ensure_map(lg_at)
+                        return (
+                            Chem.MolToSmiles(rw_m),
+                            [(nuc_map, c_map, "forming"), (c_map, lg_map, "breaking")],
+                        )
+
+                    sp_smiles_eff = sp.smiles
+                    if st.kind == "ts" and not pbs_for_sp and sp_smiles_eff and not sp.placeholder:
+                        rescued = _rescue_pentavalent_carbon_ts(sp_smiles_eff)
+                        if rescued is not None:
+                            sp_smiles_eff, pbs_for_sp = rescued
+                            use_mech_depict = True
+
                     tpl_name, tpl_params, clean_cap = _sp_coord_template(st, sp)
+                    if st.kind == "ts" and tpl_name == "trigonal_bipyramid":
+                        c_sym = str(tpl_params.get("center") or tpl_params.get("metal") or "C").strip()
+                        if c_sym == "C":
+                            if sp_smiles_eff and not sp.placeholder:
+                                if not pbs_for_sp:
+                                    rescued = _rescue_pentavalent_carbon_ts(sp_smiles_eff)
+                                    if rescued is not None:
+                                        sp_smiles_eff, pbs_for_sp = rescued
+                                if pbs_for_sp:
+                                    use_mech_depict = True
+                                    tpl_name = ""
+                            if tpl_name:
+                                tpl_params = {
+                                    **tpl_params,
+                                    "center": "C",
+                                    "axial": "horizontal",
+                                    "axial_display": "Dash",
+                                }
                     if tpl_name:
                         try:
                             disp_name = clean_cap or sp.label or sp.name or st.label
+                            build_tpl_key = (
+                                "sn2_tbp"
+                                if (st.kind == "ts" and tpl_name == "trigonal_bipyramid" and str(tpl_params.get("center") or "C").strip() == "C")
+                                else tpl_name
+                            )
                             mol_tpl = build_coord_template(
-                                tpl_name,
+                                build_tpl_key,
                                 tpl_params,
                                 bond_length=preset.bond_length,
                                 name=disp_name if disp_name and not is_raw_smiles_label(disp_name) else "",
@@ -2623,7 +2729,7 @@ class Runner:
                                 elapsed=time.monotonic() - t0,
                             )
 
-                    if sp.placeholder and not sp.smiles and not sp.coord_template:
+                    if sp.placeholder and not sp_smiles_eff and not sp.coord_template:
                         lbl = sp.label or sp.name or "Species"
                         u = Unit(Mol2D([], [], name=lbl), "", "placeholder", "", None, [], is_placeholder=True, query=sp.name)
                         st_units.append(u)
@@ -2631,11 +2737,11 @@ class Runner:
                         unit_to_sp[id(u)] = (sp, st.label)
                         continue
 
-                    if use_mech_depict and sp.smiles:
+                    if use_mech_depict and sp_smiles_eff:
                         try:
                             disp_name = sp.label or sp.name
                             dep = depict_mechanism_smiles(
-                                sp.smiles,
+                                sp_smiles_eff,
                                 partial_bonds=pbs_for_sp,
                                 name=disp_name if disp_name and not is_raw_smiles_label(disp_name) else "",
                                 sub=sp.sublabel,
@@ -2643,7 +2749,7 @@ class Runner:
                             )
                             u = Unit(
                                 dep.mol2d,
-                                sp.smiles,
+                                sp_smiles_eff,
                                 "mechanism",
                                 "",
                                 None,

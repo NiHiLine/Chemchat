@@ -687,6 +687,18 @@ def _prepare_arrow_conditions(
     cfs = max(6.0, fs - 1.0)
     above_lines = _wrap_condition_tokens(above_tokens, cfs, max_cond_width)
     below_lines = _wrap_condition_tokens(below_tokens, cfs, max_cond_width)
+    # 2 条短条件 + 收率（如 DCM, reflux + quant. 或 DCM, 0 °C + 85%）优先排成整齐 2 行，避免在紧凑单行下堆叠 3 瘦行
+    if len(below_tokens) == 3 and len(below_lines) == 3:
+        t0, t1, t2 = below_tokens
+        pair_01 = f"{t0}, {t1}"
+        pair_12 = f"{t1}, {t2}"
+        pair_limit = max(max_cond_width, 50.0) if max_cond_width >= 44.0 else max_cond_width
+        if norm_yield and t2.lower() == norm_yield.lower() and text_width(pair_01, cfs) <= pair_limit + 0.5:
+            below_lines = [pair_01, t2]
+        elif text_width(pair_12, cfs) <= pair_limit + 0.5:
+            below_lines = [t0, pair_12]
+        elif text_width(pair_01, cfs) <= pair_limit + 0.5:
+            below_lines = [pair_01, t2]
 
     sa_list = list(structures_above)
     sb_list = list(structures_below)
@@ -1214,6 +1226,11 @@ def plan_reaction_layout(
                 # 二级单行适配：箭头条件整洁 2 行折排，使 4 个紧凑苯环衍生物稳妥落于单行 <= 504 pt
                 tier3_gap = max(6.0, 0.45 * preset.bond_length)
                 for cond_w_try, base_try, min_try, mar_try, gap_try in (
+                    (50.0, 48.0, 40.0, 8.0, 7.0),
+                    (50.0, 46.0, 38.0, 6.0, 6.0),
+                    (50.0, 44.0, 36.0, 4.0, 4.5),
+                    (50.0, 42.0, 34.0, 3.0, 4.0),
+                    (50.0, 40.0, 32.0, 2.0, 3.5),
                     (48.0, 46.0, 40.0, 10.0, 8.0),
                     (42.0, 44.0, 38.0, 8.0, 7.5),
                     (38.0, 42.0, 36.0, 8.0, 6.5),
