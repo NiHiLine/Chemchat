@@ -13,7 +13,7 @@ from ..config import get_active_profile_name, get_profile, list_profiles, load_c
 from ..driver import winutil
 from ..probe import API_BASE_PRESETS, CLOUD_LLM_PRESETS, LOCAL_LLM_PRESETS, get_recommended_models, probe_models
 from ..styles import STYLE_CHOICES
-from .controller import PanelController
+from .controller import PanelController, build_followup_chips
 
 W = 440
 PLACEHOLDER = "描述一个结构…"
@@ -275,6 +275,9 @@ class Panel:
         self.collapsed = False
         self._placeholder_on = False
         self._last_message = ("", "none")
+        self._chips: list[dict] = []
+        self._chip_rows: list[tk.Frame] = []
+        self._chip_buttons: list[tk.Button] = []
 
         # ---- 标题栏 ----
         self.header = tk.Frame(r, bg=BG)
@@ -312,6 +315,7 @@ class Panel:
         self.entry.bind("<Return>", lambda e: self._on_send())
         self.entry.bind("<Up>", self._on_history_up)
         self.entry.bind("<Down>", self._on_history_down)
+        self.entry.bind("<KeyRelease>", self._on_entry_key)
         self.entry.bind("<Button-1>", lambda e: r.focus_force())          # 无边框窗口默认拿不到键盘焦点
         r.bind("<Control-z>", self._on_ctrl_z)
         r.bind("<Control-Z>", self._on_ctrl_z)
@@ -321,14 +325,15 @@ class Panel:
         r.bind("<Control-Shift-Z>", self._on_ctrl_redo)
         r.bind("<Control-h>", self._on_ctrl_history)
         r.bind("<Control-H>", self._on_ctrl_history)
-        r.bind("<Control-l>", lambda e: (self.clear_input(), self.show_message("", "none")))
-        r.bind("<Control-L>", lambda e: (self.clear_input(), self.show_message("", "none")))
+        r.bind("<Control-l>", lambda e: (self.clear_input(), self.show_message("", "none"), self.clear_followup_chips()))
+        r.bind("<Control-L>", lambda e: (self.clear_input(), self.show_message("", "none"), self.clear_followup_chips()))
         self.send_btn = tk.Button(self.body, text="发送 ↗", command=self._on_send, bg=DARK, fg="white",
                                   activebackground="#000000", activeforeground="white", relief="flat",
                                   font=FONT_UI, padx=14, pady=5, cursor="hand2")
         self.send_btn.pack(side="right")
         self.msg = tk.Label(r, text="", bg=BG, fg=LEVEL_COLOR["info"], font=("Microsoft YaHei UI", 9),
                             justify="left", anchor="w", wraplength=W - 32)
+        self._chip_frame = tk.Frame(r, bg=BG)
         self._show_placeholder()
         self._place_window()
         r.after(150, self._round_corners)
@@ -388,7 +393,101 @@ class Panel:
         shown = text if self.expanded else "\n".join(text.splitlines()[:3])
         self.msg.configure(text=shown, fg=LEVEL_COLOR.get(level, LEVEL_COLOR["info"]))
         self.msg.pack(fill="x", padx=14, pady=(0, 10))
+        if self._chip_buttons and not self.collapsed:
+            self._chip_frame.pack_forget()
+            self._chip_frame.pack(fill="x", padx=14, pady=(0, 10))
         self._adjust_height()
+
+    def clear_followup_chips(self) -> None:
+        """收起并销毁轻量后续操作芯片栏。"""
+        for btn in self._chip_buttons:
+            try:
+                btn.destroy()
+            except Exception:                                        # noqa: BLE001
+                pass
+        for row in self._chip_rows:
+            try:
+                row.destroy()
+            except Exception:                                        # noqa: BLE001
+                pass
+        self._chip_buttons.clear()
+        self._chip_rows.clear()
+        self._chips.clear()
+        self._chip_frame.pack_forget()
+        self._adjust_height()
+
+    def show_followup_chips(self, chips: list[dict] | None) -> None:
+        """渲染轻量后续操作芯片（零占位收起/展开）。"""
+        self.clear_followup_chips()
+        if not chips:
+            return
+        self._chips = [dict(c) for c in chips]
+        row = tk.Frame(self._chip_frame, bg=BG)
+        row.pack(fill="x", pady=(0, 4))
+        self._chip_rows.append(row)
+        row_chars = 0
+        for chip in self._chips:
+            label = str(chip.get("label") or "").strip()
+            if not label:
+                continue
+            if row_chars > 0 and row_chars + len(label) + 4 > 34:
+                row = tk.Frame(self._chip_frame, bg=BG)
+                row.pack(fill="x", pady=(0, 4))
+                self._chip_rows.append(row)
+                row_chars = 0
+            kind = chip.get("kind", "")
+            if kind == "lint_fix":
+                btn_bg, btn_fg, active_bg = "#e8f5e9", "#1b5e20", "#d4edda"
+            elif kind == "cancel":
+                btn_bg, btn_fg, active_bg = "#f2f2f3", MUTED, "#e4e4e7"
+            else:
+                btn_bg, btn_fg, active_bg = "#eef2f6", FG, "#dfe5ec"
+            btn = tk.Button(
+                row,
+                text=label,
+                command=lambda c=dict(chip): self._on_chip_click(c),
+                bg=btn_bg,
+                fg=btn_fg,
+                activebackground=active_bg,
+                activeforeground=btn_fg,
+                relief="flat",
+                bd=0,
+                highlightthickness=1,
+                highlightbackground="#d6d6d8",
+                font=("Microsoft YaHei UI", 8),
+                padx=8,
+                pady=3,
+                cursor="hand2",
+            )
+            btn.pack(side="left", padx=(0, 6))
+            self._chip_buttons.append(btn)
+            row_chars += len(label) + 4
+        if self._chip_buttons and not self.collapsed:
+            self._chip_frame.pack(fill="x", padx=14, pady=(0, 10))
+        self._adjust_height()
+
+    def _on_chip_click(self, chip: dict) -> None:
+        self.clear_followup_chips()
+        if not self.controller:
+            return
+        action = chip.get("action")
+        if action == "submit":
+            prompt = str(chip.get("prompt") or "").strip()
+            if prompt:
+                self.controller.submit(prompt)
+        elif action == "cancel_confirm":
+            if hasattr(self.controller, "cancel_confirmation"):
+                self.controller.cancel_confirmation()
+            else:
+                self.controller.pending_confirmation = None
+                self.show_message("已取消操作。", "info")
+
+    def _on_entry_key(self, event=None) -> None:
+        keysym = getattr(event, "keysym", "") if event is not None else ""
+        if keysym in ("Return", "KP_Enter", "Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R", "Tab"):
+            return
+        if self._chip_buttons and self.get_input().strip():
+            self.clear_followup_chips()
 
     def focus_input(self):
         self.root.focus_force()
@@ -436,9 +535,12 @@ class Panel:
         if self.collapsed:
             self.body.pack_forget()
             self.msg.pack_forget()
+            self._chip_frame.pack_forget()
         else:
             self.body.pack(fill="x", padx=14, pady=(8, 12))
             self.show_message(*self._last_message)
+            if self._chip_buttons:
+                self._chip_frame.pack(fill="x", padx=14, pady=(0, 10))
         self._adjust_height()
 
     def toggle_expand(self):

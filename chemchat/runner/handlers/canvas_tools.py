@@ -8,7 +8,7 @@ import time
 from ... import agent
 from ...compounds import Compound
 from ...driver.port import ChemDrawError, NotAvailable
-from ...driver.session import DrawSession, LiveUnavailable
+from ...driver.session import DrawReport, DrawSession, LiveUnavailable
 from ...driver.worker import WedgedError
 from ...filemode import write_scope_file_mode
 from ...io_bridge import format_import_report, load_import_source, parse_structures
@@ -576,7 +576,7 @@ class CanvasToolsHandlerMixin:
     def _draw_scope_file(self, units, opts: RenderOptions, scope_ir: SubstrateScopeIR,
                          out_dir: str, p: dict, warnings: list, t0: float,
                          *, header_reaction=None) -> RunResult:
-        path, xml = write_scope_file_mode(
+        draft = write_scope_file_mode(
             units,
             opts,
             out_dir,
@@ -586,6 +586,7 @@ class CanvasToolsHandlerMixin:
             highlight_substituents=scope_ir.highlight_substituents,
             highlight_color=scope_ir.highlight_color,
         )
+        path, xml = draft
         opened = self._open_file_in_chemdraw(path)
         check_units = list(units)
         if header_reaction is not None:
@@ -604,5 +605,17 @@ class CanvasToolsHandlerMixin:
         if not opened:
             warnings.append(f"请手动用 ChemDraw 打开：{path}")
         summary = f"已生成底物拓展表文件 · {len(units)} 个" + (f" · 自检 {ok}/{checked}" if checked else "")
+        elapsed = time.monotonic() - t0
+        rep = DrawReport(
+            mode="file",
+            drawn=len(units),
+            expected=len(units),
+            kind="scope",
+            document=path,
+            checks=checks,
+            warnings=list(warnings),
+            elapsed=elapsed,
+            meta=draft.to_meta(),
+        )
         return RunResult(True, summary, "file", len(units), len(units), ok, checked,
-                         time.monotonic() - t0, p.get("notes", ""), path, warnings, [])
+                         elapsed, p.get("notes", ""), path, warnings, [], rep)

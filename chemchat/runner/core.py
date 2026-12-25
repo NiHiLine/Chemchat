@@ -526,7 +526,8 @@ class Runner(
             self._close_port(port)
 
     def _draw_file(self, units, opts, out_dir, p, warnings, errors, t0) -> RunResult:
-        path, xml = write_file_mode(units, opts, out_dir)
+        draft = write_file_mode(units, opts, out_dir)
+        path, xml = draft
         opened = self._open_file_in_chemdraw(path)
         checks = default_checker(units, xml, 0)
         ok = sum(1 for c in checks if c.get("status") == "ok")
@@ -534,5 +535,17 @@ class Runner(
         if not opened:
             warnings.append(f"请手动用 ChemDraw 打开：{path}")
         summary = f"已生成文件 · {len(units)} 个" + (f" · 自检 {ok}/{checked}" if checked else "")
-        return RunResult(True, summary, "file", len(units), len(units), ok, checked, time.monotonic() - t0,
-                         p.get("notes", ""), path, warnings, errors)
+        elapsed = time.monotonic() - t0
+        rep = DrawReport(
+            mode="file",
+            drawn=len(units),
+            expected=len(units),
+            kind="structures",
+            document=path,
+            checks=checks,
+            warnings=list(warnings),
+            elapsed=elapsed,
+            meta=draft.to_meta(),
+        )
+        return RunResult(True, summary, "file", len(units), len(units), ok, checked, elapsed,
+                         p.get("notes", ""), path, warnings, errors, rep)

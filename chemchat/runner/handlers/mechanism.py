@@ -5,7 +5,7 @@ import pathlib
 import time
 
 from ...driver.port import ChemDrawError, NotAvailable
-from ...driver.session import DrawSession, LiveUnavailable, default_checker, mechanism_checker
+from ...driver.session import DrawReport, DrawSession, LiveUnavailable, default_checker, mechanism_checker
 from ...driver.worker import WedgedError
 from ...filemode import write_mechanism_file_mode
 from ...ir import MechStageIR, MechanismIR, SpeciesIR
@@ -393,7 +393,8 @@ class MechanismHandlerMixin:
     ) -> tuple[RunResult, dict]:
         from ...mechanism import plan_mechanism_layout
 
-        path, xml = write_mechanism_file_mode(scheme, opts, out_dir)
+        draft = write_mechanism_file_mode(scheme, opts, out_dir)
+        path, xml = draft
         if ir_uid:
             xml = tag_cdxml_entities(xml, ir_uid=ir_uid, kind="mechanism", entity_codes=entity_codes)
             pathlib.Path(path).write_text(xml, encoding="utf-8")
@@ -417,6 +418,20 @@ class MechanismHandlerMixin:
             "canvas_fragment_ids": frag_ids,
             "bbox": bbox,
         }
+        for k, v in draft.to_meta().items():
+            file_meta.setdefault(k, v)
+        elapsed = time.monotonic() - t0
+        rep = DrawReport(
+            mode="file",
+            drawn=len(scheme.stages),
+            expected=len(scheme.stages),
+            kind="mechanism",
+            document=path,
+            checks=checks,
+            warnings=list(warnings),
+            elapsed=elapsed,
+            meta=dict(file_meta),
+        )
         return (
             RunResult(
                 True,
@@ -426,11 +441,12 @@ class MechanismHandlerMixin:
                 len(scheme.stages),
                 ok,
                 checked,
-                time.monotonic() - t0,
+                elapsed,
                 p.get("notes", ""),
                 path,
                 warnings,
                 errors,
+                rep,
             ),
             file_meta,
         )

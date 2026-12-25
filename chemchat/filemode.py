@@ -16,6 +16,54 @@ PAGE = (540.0, 720.0)
 MARGIN = 36.0
 
 
+def build_unrendered_draft_meta(path: str, *, kind: str = "structures", reason: str = "") -> dict:
+    """构建离线 file-mode 草稿的结构化元数据字典。"""
+    meta = {
+        "unrendered_draft": True,
+        "render_mode": "file",
+        "file_path": str(path),
+        "kind": kind,
+        "rendered_by_chemdraw": False,
+    }
+    if reason:
+        meta["reason"] = reason
+    return meta
+
+
+class FileDraftResult(tuple):
+    """离线 file-mode 返回值：完全兼容 `(path, xml)` 2-tuple 解包，并附带 `unrendered_draft` 结构化元数据。"""
+
+    def __new__(
+        cls,
+        pair_or_path,
+        cdxml: str | None = None,
+        *,
+        unrendered_draft: bool = True,
+        kind: str = "structures",
+        reason: str = "",
+    ) -> "FileDraftResult":
+        if cdxml is None and isinstance(pair_or_path, (tuple, list)) and len(pair_or_path) == 2:
+            raw_path, raw_xml = pair_or_path[0], pair_or_path[1]
+        elif cdxml is not None:
+            raw_path, raw_xml = pair_or_path, cdxml
+        else:
+            raise TypeError("FileDraftResult requires (path, cdxml) or a 2-tuple")
+        path_str = str(raw_path)
+        xml_str = str(raw_xml)
+        obj = super().__new__(cls, (path_str, xml_str))
+        obj.path = path_str
+        obj.cdxml = xml_str
+        obj.unrendered_draft = bool(unrendered_draft)
+        obj.kind = kind
+        obj.reason = reason
+        return obj
+
+    def to_meta(self) -> dict:
+        meta = build_unrendered_draft_meta(self.path, kind=self.kind, reason=self.reason)
+        meta["unrendered_draft"] = self.unrendered_draft
+        return meta
+
+
 def build_file_cdxml(units: list[Unit], opts: RenderOptions, font_size: float = 10, page=PAGE) -> str:
     pw, ph = page
     plan = plan_grid([u.mol for u in units], page_w=pw, page_h=ph, cols=opts.columns, margin=MARGIN,
@@ -26,19 +74,19 @@ def build_file_cdxml(units: list[Unit], opts: RenderOptions, font_size: float = 
     return write_cdxml(layout, opts.native_labels, style=getattr(opts, "style", None))
 
 
-def write_file_mode(units: list[Unit], opts: RenderOptions, out_dir: str) -> tuple[str, str]:
-    """返回 (文件路径, CDXML 文本)。"""
+def write_file_mode(units: list[Unit], opts: RenderOptions, out_dir: str) -> FileDraftResult:
+    """返回兼容 `(文件路径, CDXML 文本)` 解包的 `FileDraftResult`。"""
     xml = build_file_cdxml(units, opts)
     d = pathlib.Path(out_dir)
     d.mkdir(parents=True, exist_ok=True)
     path = d / f"ChemChat_{datetime.datetime.now():%Y%m%d_%H%M%S}.cdxml"
     path.write_text(xml, encoding="utf-8")
-    return str(path), xml
+    return FileDraftResult(str(path), xml, unrendered_draft=True, kind="structures")
 
 
 def write_reaction_file_mode(scheme, opts: RenderOptions, out_dir: str,
-                             font_size: float = 10.0, page=PAGE) -> tuple[str, str]:
-    """反应式离线兜底：生成整页反应式 .cdxml 并返回 (文件路径, CDXML 文本)。"""
+                             font_size: float = 10.0, page=PAGE) -> FileDraftResult:
+    """反应式离线兜底：生成整页反应式 .cdxml 并返回兼容 `(文件路径, CDXML 文本)` 解包的 `FileDraftResult`。"""
     from .reactions import plan_reaction_layout
     _, xml, _ = plan_reaction_layout(
         scheme, page_w=page[0], page_h=page[1], origin_y=MARGIN,
@@ -54,7 +102,7 @@ def write_reaction_file_mode(scheme, opts: RenderOptions, out_dir: str,
     d.mkdir(parents=True, exist_ok=True)
     path = d / f"ChemChat_{datetime.datetime.now():%Y%m%d_%H%M%S}.cdxml"
     path.write_text(xml, encoding="utf-8")
-    return str(path), xml
+    return FileDraftResult(str(path), xml, unrendered_draft=True, kind="reaction")
 
 
 def write_scope_file_mode(units: list[Unit], opts: RenderOptions, out_dir: str,
@@ -62,8 +110,8 @@ def write_scope_file_mode(units: list[Unit], opts: RenderOptions, out_dir: str,
                           header_reaction=None,
                           highlight_substituents: bool = False,
                           highlight_color: str = "",
-                          font_size: float = 10.0, page=PAGE) -> tuple[str, str]:
-    """底物拓展表离线兜底：生成整表 .cdxml 并返回 (文件路径, CDXML 文本)。"""
+                          font_size: float = 10.0, page=PAGE) -> FileDraftResult:
+    """底物拓展表离线兜底：生成整表 .cdxml 并返回兼容 `(文件路径, CDXML 文本)` 解包的 `FileDraftResult`。"""
     from .scope import build_scope_cdxml
     xml, _ = build_scope_cdxml(
         units,
@@ -83,12 +131,12 @@ def write_scope_file_mode(units: list[Unit], opts: RenderOptions, out_dir: str,
     d.mkdir(parents=True, exist_ok=True)
     path = d / f"ChemChat_{datetime.datetime.now():%Y%m%d_%H%M%S}.cdxml"
     path.write_text(xml, encoding="utf-8")
-    return str(path), xml
+    return FileDraftResult(str(path), xml, unrendered_draft=True, kind="scope")
 
 
 def write_cycle_file_mode(scheme, opts: RenderOptions, out_dir: str,
-                          font_size: float = 10.0, page=PAGE) -> tuple[str, str]:
-    """催化循环离线兜底：生成整页催化循环 .cdxml 并返回 (文件路径, CDXML 文本)。"""
+                          font_size: float = 10.0, page=PAGE) -> FileDraftResult:
+    """催化循环离线兜底：生成整页催化循环 .cdxml 并返回兼容 `(文件路径, CDXML 文本)` 解包的 `FileDraftResult`。"""
     from .cycle import plan_catalytic_cycle
     layout = plan_catalytic_cycle(
         scheme,
@@ -110,12 +158,12 @@ def write_cycle_file_mode(scheme, opts: RenderOptions, out_dir: str,
     d.mkdir(parents=True, exist_ok=True)
     path = d / f"ChemChat_{datetime.datetime.now():%Y%m%d_%H%M%S}.cdxml"
     path.write_text(xml, encoding="utf-8")
-    return str(path), xml
+    return FileDraftResult(str(path), xml, unrendered_draft=True, kind="cycle")
 
 
 def write_mechanism_file_mode(scheme, opts: RenderOptions, out_dir: str,
-                              font_size: float = 10.0, page=PAGE) -> tuple[str, str]:
-    """机理图离线兜底：生成整页机理 .cdxml 并返回 (文件路径, CDXML 文本)。"""
+                              font_size: float = 10.0, page=PAGE) -> FileDraftResult:
+    """机理图离线兜底：生成整页机理 .cdxml 并返回兼容 `(文件路径, CDXML 文本)` 解包的 `FileDraftResult`。"""
     from .mechanism import plan_mechanism_layout
     layout = plan_mechanism_layout(
         scheme,
@@ -137,7 +185,7 @@ def write_mechanism_file_mode(scheme, opts: RenderOptions, out_dir: str,
     d.mkdir(parents=True, exist_ok=True)
     path = d / f"ChemChat_{datetime.datetime.now():%Y%m%d_%H%M%S}.cdxml"
     path.write_text(xml, encoding="utf-8")
-    return str(path), xml
+    return FileDraftResult(str(path), xml, unrendered_draft=True, kind="mechanism")
 
 
 def open_with_default_app(path: str) -> bool:

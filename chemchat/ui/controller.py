@@ -148,20 +148,23 @@ def format_result(res) -> tuple[str, str]:
     """RunResult → (要显示的消息, 级别)。级别：info / warn / error / none。成功且没有任何警告时不显示消息。"""
     if not res.ok:
         return res.summary, "error"
-    if getattr(getattr(res, "report", None), "kind", None) == "lint":
-        meta = getattr(res.report, "meta", None) or {}
+    rep = getattr(res, "report", None)
+    rep_kind = getattr(rep, "kind", None)
+    rep_meta = getattr(rep, "meta", None) if rep is not None else None
+    meta = rep_meta if isinstance(rep_meta, dict) else {}
+    if rep_kind == "lint":
         has_issues = bool(meta.get("error_count") or meta.get("warning_count") or res.warnings)
         return (res.notes or res.summary), ("warn" if has_issues else "info")
-    if getattr(getattr(res, "report", None), "kind", None) == "properties":
+    if rep_kind == "properties":
         return (res.notes or res.summary), ("warn" if res.warnings else "info")
-    if getattr(getattr(res, "report", None), "kind", None) == "edit":
-        meta = getattr(res.report, "meta", None) or {}
+    if rep_kind == "edit":
         if meta.get("needs_confirmation"):
             return (meta.get("confirmation_prompt") or res.summary), "warn"
         return (res.notes or res.summary), ("warn" if res.warnings else "info")
+    is_unrendered = res.mode == "file" or bool(meta.get("unrendered_draft"))
     lines = []
-    if res.mode == "file":
-        lines.append("实时插入不可用，已生成文件并打开。")
+    if is_unrendered:
+        lines.append("实时插入不可用，已生成离线草稿文件（未经 ChemDraw 实时渲染）并打开。")
     if res.notes:
         lines.append(res.notes)
     ws = list(res.warnings)
@@ -171,7 +174,64 @@ def format_result(res) -> tuple[str, str]:
         lines.append(f"…还有 {len(ws) - len(shown)} 条提示")
     if not lines:
         return "", "none"
-    return "\n".join(lines), ("warn" if (ws or res.mode == "file") else "info")
+    return "\n".join(lines), ("warn" if (ws or is_unrendered) else "info")
+
+
+def build_followup_chips(res) -> list[dict]:
+    """根据执行结果构造轻量一键后续操作芯片（纯 Python 逻辑，脱离 Tk 独立可测）。"""
+    if res is None or getattr(res, "ok", True) is False:
+        return []
+    rep = getattr(res, "report", None)
+    if rep is None:
+        return []
+    kind = getattr(rep, "kind", None)
+    meta = getattr(rep, "meta", None)
+    if not isinstance(meta, dict):
+        return []
+
+    if kind == "lint":
+        fixable_count = int(meta.get("fixable_count", 0) or 0)
+        fixed = int(meta.get("fixed", 0) or 0)
+        if fixable_count > 0 and fixed == 0:
+            return [{
+                "label": f"一键修复 ({fixable_count} 项)",
+                "action": "submit",
+                "prompt": "一键修复当前画布可安全修复的化学检查问题",
+                "kind": "lint_fix",
+            }]
+        return []
+
+    if meta.get("needs_confirmation") and meta.get("candidates"):
+        chips: list[dict] = []
+        for idx, cand in enumerate(list(meta.get("candidates") or [])[:6], 1):
+            raw_desc = ""
+            if isinstance(cand, dict):
+                for key in ("label", "summary", "text", "name", "id"):
+                    val = cand.get(key)
+                    if val is not None and str(val).strip():
+                        raw_desc = str(val).strip()
+                        break
+                if not raw_desc:
+                    raw_desc = f"对象 {idx}"
+            else:
+                raw_desc = str(cand).strip() or f"对象 {idx}"
+            raw_desc = " ".join(raw_desc.split())
+            short_desc = raw_desc if len(raw_desc) <= 22 else raw_desc[:21] + "…"
+            chips.append({
+                "label": f"确认 {idx}. {short_desc}",
+                "action": "submit",
+                "prompt": str(idx),
+                "kind": "disambiguate",
+            })
+        chips.append({
+            "label": "取消",
+            "action": "cancel_confirm",
+            "prompt": "取消",
+            "kind": "cancel",
+        })
+        return chips
+
+    return []
 
 
 class PanelController:
@@ -201,6 +261,23 @@ class PanelController:
         if hasattr(self.view, "set_confidential_badge"):
             self.view.set_confidential_badge(self.confidential_mode, self.active_profile)
 
+    def _notify_followup_chips(self, chips: list[dict]) -> None:
+        fn = getattr(self.view, "show_followup_chips", None)
+        if callable(fn):
+            fn(chips)
+        elif not chips:
+            clr = getattr(self.view, "clear_followup_chips", None)
+            if callable(clr):
+                clr()
+
+    def cancel_confirmation(self) -> None:
+        """取消待消歧确认状态并收起后续操作芯片。"""
+        self.pending_confirmation = None
+        self._notify_followup_chips([])
+        self.view.set_status("")
+        self.view.show_message("已取消操作。", "info")
+        self.view.focus_input()
+
     # ------------------------------------------------------------ 历史记录与辅助
     def history_prev(self) -> str | None:
         """翻看上一条输入记录（方向键上）。"""
@@ -229,6 +306,7 @@ class PanelController:
             self.view.show_message("正在处理请求，请稍等。", "info")
             return False
         self.busy = True
+        self._notify_followup_chips([])
         self.view.set_busy(True)
         self.view.set_status("读取选区")
         runner = self._runner_factory(self.cfg, self._on_event)
@@ -288,6 +366,7 @@ class PanelController:
             self.view.show_message("没有可撤销的生成记录。", "info")
             return False
         self.busy = True
+        self._notify_followup_chips([])
         self.view.set_busy(True)
         self.view.set_status("正在撤销")
         msg_prefix = f"正在撤销最近 {actual_steps} 步操作…" if actual_steps > 1 else "正在恢复到生成前状态…"
@@ -326,6 +405,7 @@ class PanelController:
         target_entry = popped[-1]
         target_runner, redo_snap = target_entry.runner, target_entry.snapshot
         self.busy = True
+        self._notify_followup_chips([])
         self.view.set_busy(True)
         self.view.set_status("正在重做")
         msg_prefix = f"正在重做 {actual_steps} 步操作…" if actual_steps > 1 else "正在重做上一步操作…"
@@ -421,6 +501,7 @@ class PanelController:
 
         self.busy = True
         self._pending_label = work_text[:48]
+        self._notify_followup_chips([])
         self.view.set_busy(True)
         self.view.set_status("Thinking")
         self.view.show_message("", "none")
@@ -652,6 +733,7 @@ class PanelController:
             self.view.set_status("待确认")
             msg, level = format_result(res)
             self.view.show_message(msg, level)
+            self._notify_followup_chips(build_followup_chips(res))
             self.view.focus_input()
             return
         if isinstance(meta, dict) and meta.get("markdown_table"):
@@ -687,6 +769,7 @@ class PanelController:
         self.view.set_status(f"{res.elapsed:.1f} s" if res.ok else "失败")        # 视频里完成后显示总耗时
         msg, level = format_result(res)
         self.view.show_message(msg, level)
+        self._notify_followup_chips(build_followup_chips(res))
         self.view.focus_input()
 
     # ------------------------------------------------------------ 设置与多 Profile

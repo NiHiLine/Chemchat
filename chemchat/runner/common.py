@@ -40,6 +40,13 @@ class RunResult:
     errors: list = field(default_factory=list)
     report: DrawReport | None = None
 
+    @property
+    def unrendered_draft(self) -> bool:
+        rep_meta = getattr(self.report, "meta", None) if self.report is not None else None
+        if isinstance(rep_meta, dict) and "unrendered_draft" in rep_meta:
+            return bool(rep_meta["unrendered_draft"])
+        return self.mode == "file"
+
 
 def default_out_dir() -> str:
     from ..config import default_out_dir as d

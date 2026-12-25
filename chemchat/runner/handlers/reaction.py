@@ -5,7 +5,7 @@ import pathlib
 import time
 
 from ...driver.port import ChemDrawError, NotAvailable
-from ...driver.session import DrawSession, LiveUnavailable
+from ...driver.session import DrawReport, DrawSession, LiveUnavailable
 from ...driver.worker import WedgedError
 from ...filemode import write_reaction_file_mode
 from ...io_bridge import enrich_pathway_with_text
@@ -357,7 +357,8 @@ class ReactionHandlerMixin:
         entity_codes: list[str] | None = None,
         replace_target: dict | None = None,
     ) -> tuple[RunResult, dict]:
-        path, xml = write_reaction_file_mode(scheme, opts, out_dir)
+        draft = write_reaction_file_mode(scheme, opts, out_dir)
+        path, xml = draft
         if ir_uid:
             xml = tag_cdxml_entities(xml, ir_uid=ir_uid, kind="reaction", entity_codes=entity_codes)
             pathlib.Path(path).write_text(xml, encoding="utf-8")
@@ -381,8 +382,22 @@ class ReactionHandlerMixin:
             "canvas_fragment_ids": frag_ids,
             "bbox": bbox,
         }
+        for k, v in draft.to_meta().items():
+            file_meta.setdefault(k, v)
+        elapsed = time.monotonic() - t0
+        rep = DrawReport(
+            mode="file",
+            drawn=total_rxn_items,
+            expected=total_rxn_items,
+            kind="reaction",
+            document=path,
+            checks=checks,
+            warnings=list(warnings),
+            elapsed=elapsed,
+            meta=dict(file_meta),
+        )
         return (
             RunResult(True, summary, "file", total_rxn_items, total_rxn_items, ok, checked,
-                      time.monotonic() - t0, p.get("notes", ""), path, warnings, errors),
+                      elapsed, p.get("notes", ""), path, warnings, errors, rep),
             file_meta,
         )
