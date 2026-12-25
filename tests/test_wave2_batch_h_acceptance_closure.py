@@ -603,13 +603,21 @@ class TestDeliverable3DualIrNiCycle(unittest.TestCase):
         self.assertEqual(sum(1 for tx in all_texts if tx == "SET"), 0, f"Duplicate isolated SET found: {all_texts}")
 
         ch3_ts = [t for t in root.iter("t") if "CH3\u2022" in "".join(t.itertext())]
-        self.assertTrue(ch3_ts, "Expected 'SET 生成 CH3•' text element")
+        self.assertGreaterEqual(len(ch3_ts), 2, "Expected 'CH3•' paired outer branch texts")
         for t in ch3_ts:
             runs = [(s.text or "", int(s.get("face") or "0")) for s in t.findall("s")]
             has_sub = any(("3" in txt and (face & FACE_SUBSCRIPT or face & FACE_FORMULA)) for txt, face in runs)
             has_bold_dot = any(txt == "\u2022" and (face & FACE_BOLD) for txt, face in runs)
             self.assertTrue(has_sub, f"CH3• missing subscript in runs={runs}")
             self.assertTrue(has_bold_dot, f"CH3• missing bold dot in runs={runs}")
+
+        # Central corridor has ONLY 1 clean horizontal SET bridge (0 dead-end mid-air radical arrows)
+        straight_arrows = [ar for ar in root.iter("arrow") if abs(float(ar.get("AngularSize") or "0")) <= 1e-3]
+        self.assertEqual(len(straight_arrows), 1, f"Expected 1 straight SET bridge, got {len(straight_arrows)}")
+        self.assertEqual(len(res.bridge_boxes), 1)
+        r0, r1 = res.cycle_radii
+        self.assertGreaterEqual(r0 / r1, 0.90, f"Dual radii imbalanced: {res.cycle_radii}")
+        self.assertLessEqual(r0 / r1, 1.10, f"Dual radii imbalanced: {res.cycle_radii}")
 
         self.assertTrue(ga.audit_cjk_font_hygiene(res.cdxml).passed)
         self.assertTrue(ga.audit_chemical_notation(res.cdxml).passed)
@@ -620,15 +628,21 @@ class TestDeliverable3DualIrNiCycle(unittest.TestCase):
     def test_semantic_bridge_auto_snap_and_agent_guard(self) -> None:
         sc = self._miswired_ir_ni_scheme()
         snapped = _normalize_dual_bridges_for_layout(sc.cycles, sc.bridges)
-        self.assertEqual(len(snapped), 2)
+        # Non-facing CH3• radical bridge (targeting outer-flank 自由基捕获) is converted into paired outer branches,
+        # leaving ONLY the clean horizontal SET bridge in the central corridor.
+        self.assertEqual(len(snapped), 1)
         # Bridge 0 (SET) snapped from to_edge=2 (还原消除) -> to_edge=3 (SET 还原)
         self.assertEqual((snapped[0].from_cycle, snapped[0].from_edge, snapped[0].to_cycle, snapped[0].to_edge), (0, 2, 1, 3))
         self.assertEqual(snapped[0].reagents, [])
-        # Bridge 1 (CH3•) snapped from (node 1 -> node 3 Ni(I)) -> (edge 1 还原淬灭 -> edge 1 自由基捕获)
-        self.assertEqual((snapped[1].from_cycle, snapped[1].from_edge, snapped[1].to_cycle, snapped[1].to_edge), (0, 1, 1, 1))
-        self.assertIsNone(snapped[1].from_node)
-        self.assertIsNone(snapped[1].to_node)
-        self.assertEqual(snapped[1].reagents, [])
+        # Paired outer branches added: leaving CH3• on 还原淬灭 (0, edge 1) + entering CH3• on 自由基捕获 (1, edge 1)
+        self.assertEqual([b.text for b in sc.cycles[0].edges[1].leaving], ["CH3\u2022"])
+        self.assertEqual([b.text for b in sc.cycles[1].edges[1].entering], ["CH3\u2022"])
+        # Idempotency: re-normalizing when leaving/entering already exist does not duplicate branches
+        sc.cycles[0].edges[1].leaving[0].text = "\u2022CH3"
+        snapped_again = _normalize_dual_bridges_for_layout(sc.cycles, sc.bridges)
+        self.assertEqual(len(snapped_again), 1)
+        self.assertEqual(len(sc.cycles[0].edges[1].leaving), 1)
+        self.assertEqual(len(sc.cycles[1].edges[1].entering), 1)
 
         # Agent pre-commit guard catches both mis-wirings
         bad_dual_args = {

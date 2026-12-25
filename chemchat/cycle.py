@@ -1598,6 +1598,11 @@ class _SolvedLoop:
 
 
 _RADICAL_BRIDGE_TEXT_RE = re.compile(r"(?:\u2022|自由基|radical)", re.IGNORECASE)
+_RADICAL_TOKEN_EXTRACT_RE = re.compile(
+    r"(?<![A-Za-z0-9\u2022])"
+    r"(?:\u2022[A-Za-z0-9_()\[\]+\-]+|[A-Za-z0-9_()\[\]+\-]+\u2022)"
+    r"(?![A-Za-z0-9\u2022])"
+)
 _NON_REDOX_BRIDGE_EDGE_RE = re.compile(
     r"(?:还原消除|氧化加成|自由基捕获|甲基捕获|捕获|光激发|激发|"
     r"reductive\s+elimination|oxidative\s+addition|radical\s+capture|capture|photoexcitation|excitation)",
@@ -1729,6 +1734,42 @@ def _map_redox_node_to_edge(
     return out_e
 
 
+def _extract_radical_branch_label(br: CycleBridgeSpec) -> str:
+    """从自由基转移桥接提取标准自由基物种标签（如 CH3• / •CH3 / R•）。"""
+    for raw in [br.label or "", *(br.reagents or [])]:
+        norm = _normalize_cycle_text(raw)
+        m = _RADICAL_TOKEN_EXTRACT_RE.search(norm)
+        if m:
+            return m.group(0)
+    return "R\u2022"
+
+
+def _edge_has_radical_branch(branches: list[CycleBranchSpec], rad_label: str) -> bool:
+    """检查支路列表中是否已存在匹配的自由基物种（如 CH3• / •CH3 / Me• / R•）。"""
+    rad_norm = _normalize_cycle_text(rad_label).replace(" ", "").lower()
+    rad_core = rad_norm.replace("\u2022", "")
+    for br in branches:
+        raw = " ".join(
+            [br.text or ""]
+            + [f"{u.mol.name or ''} {u.query or ''}" for u in br.units]
+        )
+        norm_disp = _normalize_cycle_text(raw)
+        norm = norm_disp.replace(" ", "").lower()
+        if not norm:
+            continue
+        if "\u2022" in norm:
+            br_core = norm.replace("\u2022", "")
+            if (
+                br_core == rad_core
+                or (br_core in ("r", "me", "ch3") and rad_core in ("r", "me", "ch3"))
+                or bool(_RADICAL_TOKEN_EXTRACT_RE.search(norm_disp))
+            ):
+                return True
+        if "自由基" in norm or "radical" in norm:
+            return True
+    return False
+
+
 def _normalize_dual_bridges_for_layout(
     cycles: list[CycleSubLoopSpec],
     bridges: list[CycleBridgeSpec],
@@ -1736,7 +1777,8 @@ def _normalize_dual_bridges_for_layout(
     """统一规范双催化循环桥接：
     1. 去除桥接 reagents 中与主标签重复的词元（如 label='单电子转移 (SET)' + reagents=['SET']）；
     2. SET 电子转移桥接自动映射为 arc-to-arc 氧化还原耦合，并将误连到 还原消除/氧化加成/自由基捕获/光激发 的端点自动吸附到真实氧化还原再生弧；
-    3. 自由基转移桥接（CH3• / R• / 自由基）自动将误连节点/弧段吸附到 还原淬灭 -> 自由基捕获 弧段。
+    3. 自由基转移桥接（CH3• / R• / 自由基）自动将误连节点/弧段吸附到 还原淬灭 -> 自由基捕获 弧段；
+       若吸附后的捕获弧位于右环外侧（非面向中央通道），则将其转为成对环外支路（淬灭 leaving + 捕获 entering）并移除中央死路直箭头。
     """
     node_pair_keys = {
         (br.from_cycle, br.from_node, br.to_cycle, br.to_node)
@@ -1880,6 +1922,75 @@ def _normalize_dual_bridges_for_layout(
                     coupling_mode=br.coupling_mode,
                 )
             )
+
+    if len(cycles) >= 2 and resolved:
+        non_rad_bridges = [b for b in resolved if not _is_radical_transfer_bridge(b)]
+        ref_bridges = non_rad_bridges if non_rad_bridges else resolved
+        t0_0 = _choose_dual_loop_start_angle(cycles[0], 0, ref_bridges)
+        left_y_sin: float | None = None
+        if ref_bridges:
+            n_l0 = len(cycles[0].nodes)
+            s_dir_0 = 1.0 if normalize_cycle_direction(cycles[0].direction) == "cw" else -1.0
+            step_0 = (2.0 * math.pi / n_l0) if n_l0 > 0 else 0.0
+            l0_sins: list[float] = []
+            for br_i in ref_bridges:
+                if br_i.from_cycle == 0:
+                    if br_i.from_edge is not None:
+                        l0_sins.append(math.sin(t0_0 + s_dir_0 * step_0 * (br_i.from_edge + 0.5)))
+                    elif br_i.from_node is not None:
+                        l0_sins.append(math.sin(t0_0 + s_dir_0 * step_0 * br_i.from_node))
+                if br_i.to_cycle == 0:
+                    if br_i.to_edge is not None:
+                        l0_sins.append(math.sin(t0_0 + s_dir_0 * step_0 * (br_i.to_edge + 0.5)))
+                    elif br_i.to_node is not None:
+                        l0_sins.append(math.sin(t0_0 + s_dir_0 * step_0 * br_i.to_node))
+            if l0_sins:
+                left_y_sin = sum(l0_sins) / len(l0_sins)
+        t0_1 = _choose_dual_loop_start_angle(cycles[1], 1, ref_bridges, target_y_sin=left_y_sin)
+        t0_by_loop = [t0_0, t0_1]
+
+        def _edge_facing_cos(c_idx: int, e_idx: int | None) -> float | None:
+            if e_idx is None or not (0 <= c_idx < 2):
+                return None
+            cyc = cycles[c_idx]
+            n_c = len(cyc.nodes)
+            if n_c <= 0 or not (0 <= e_idx < n_c):
+                return None
+            s_dir_c = 1.0 if normalize_cycle_direction(cyc.direction) == "cw" else -1.0
+            step_c = 2.0 * math.pi / n_c
+            mid_ang = t0_by_loop[c_idx] + s_dir_c * step_c * (e_idx + 0.5)
+            facing_x = 1.0 if c_idx == 0 else -1.0
+            return math.cos(mid_ang) * facing_x
+
+        filtered: list[CycleBridgeSpec] = []
+        for br in resolved:
+            if (
+                _is_radical_transfer_bridge(br)
+                and not _visible_units(br.units)
+                and br.from_edge is not None
+                and br.to_edge is not None
+            ):
+                to_cos = _edge_facing_cos(br.to_cycle, br.to_edge)
+                from_cos = _edge_facing_cos(br.from_cycle, br.from_edge)
+                is_non_facing = (to_cos is not None and to_cos <= 0.20) or (from_cos is not None and from_cos <= -0.20)
+                if is_non_facing:
+                    rad_label = _extract_radical_branch_label(br)
+                    if 0 <= br.from_cycle < len(cycles):
+                        f_edges = cycles[br.from_cycle].edges
+                        if f_edges and 0 <= br.from_edge < len(f_edges):
+                            f_ed = f_edges[br.from_edge]
+                            if not _edge_has_radical_branch(f_ed.leaving, rad_label):
+                                f_ed.leaving = list(f_ed.leaving) + [CycleBranchSpec(direction="out", text=rad_label)]
+                    if 0 <= br.to_cycle < len(cycles):
+                        t_edges = cycles[br.to_cycle].edges
+                        if t_edges and 0 <= br.to_edge < len(t_edges):
+                            t_ed = t_edges[br.to_edge]
+                            if not _edge_has_radical_branch(t_ed.entering, rad_label):
+                                t_ed.entering = list(t_ed.entering) + [CycleBranchSpec(direction="in", text=rad_label)]
+                    continue
+            filtered.append(br)
+        resolved = filtered
+
     return resolved
 
 
@@ -5343,8 +5454,8 @@ def plan_catalytic_cycle(
                     redundant_edge_labels=redundant_labels_by_loop[0],
                 )
             elif n0 >= 3 and n1 >= 3:
-                # 严格双环半径对称均衡（含 tight=True 模式与任意节点数差，保证 0.90 <= R0/R1 <= 1.10）
-                eq_ratio = 0.905 if tight else 0.92
+                # 严格双环半径对称均衡（含 tight=True 模式与任意节点数差，保证 0.90 <= R0/R1 <= 1.08）
+                eq_ratio = 0.93 if not tight else 0.926
                 for _ in range(2):
                     cur_r0, cur_r1 = sls[0].radius, sls[1].radius
                     r_target_min = eq_ratio * max(cur_r0, cur_r1)
