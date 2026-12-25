@@ -131,7 +131,7 @@ class TestAgentReactionStepsSchema(unittest.TestCase):
             self.assertIn(k, step_props)
         self.assertEqual(
             step_props["arrow_type"]["enum"],
-            ["single", "equilibrium", "resonance", "dashed", "retrosynthesis"],
+            ["single", "equilibrium", "resonance", "dashed", "retrosynthesis", "failed"],
         )
         self.assertIn("reaction_steps", agent.SYSTEM)
         json.dumps(agent._tools_openai())
@@ -232,6 +232,10 @@ class TestReactionLayoutAndArrows(unittest.TestCase):
             elif arrow_type == "retrosynthesis":
                 self.assertEqual(arrows[0].get("ArrowheadType"), "Hollow")
                 self.assertEqual(arrows[0].get("ArrowShaftSpacing"), "300")
+            elif arrow_type == "failed":
+                self.assertEqual(arrows[0].get("ArrowheadType"), "Solid")
+                self.assertEqual(arrows[0].get("ArrowheadHead"), "Full")
+                self.assertEqual(arrows[0].get("NoGo"), "Cross")
             else:
                 self.assertEqual(arrows[0].get("ArrowheadType"), "Solid")
                 self.assertEqual(arrows[0].get("ArrowheadHead"), "Full")

@@ -618,11 +618,13 @@ def audit_chemical_notation(cdxml: str) -> ChemicalNotationReport:
 # ------------------------------------------------------------------ 5. Scheme Hygiene
 
 def _is_curved_or_fishhook_arrow(ar: ET.Element) -> bool:
-    if ar.get("AngularSize") is not None:
-        return True
-    for attr in ("ArrowheadHead", "ArrowheadTail"):
-        val = (ar.get(attr) or "").strip()
-        if val.startswith("Half"):
+    """ChemDraw 23.1.1 writes `Center3D` onto straight arrows on save; only treat non-zero `AngularSize` as curved."""
+    raw_ang = ar.get("AngularSize")
+    if raw_ang is not None:
+        try:
+            if abs(float(raw_ang)) > 1e-3:
+                return True
+        except ValueError:
             return True
     return False
 
@@ -732,6 +734,8 @@ def audit_page_and_bounds(
     boxes: list[BBox] = []
 
     for n in root.iter("n"):
+        if _has_ancestor_tag(n, pmap, ("n", "objecttag")):
+            continue
         p = _parse_floats(n.get("p"), 2)
         if p is not None:
             boxes.append(BBox(p[0], p[1], p[0], p[1]))

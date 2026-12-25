@@ -48,10 +48,75 @@ def _parse_molblock_bond_order(order_raw: str | None) -> int:
         return 1
 
 
+def _frag_needs_nickname_expansion(frag: ET.Element) -> bool:
+    """判断 <fragment> 是否包含嵌套缩写片段、Nickname 节点或可识别的多重原子化学缩写标签。"""
+    try:
+        from .properties import _NICKNAME_SMILES, _SINGLE_ATOM_LABELS, _normalize_nickname_label
+    except Exception:
+        return any(
+            (n.find("fragment") is not None) or ((n.get("NodeType") or "").strip() == "Nickname")
+            for n in frag.findall("n")
+        )
+    for n in frag.findall("n"):
+        if n.find("fragment") is not None:
+            return True
+        if (n.get("NodeType") or "").strip() == "Nickname":
+            return True
+        if n.get("Element") is None:
+            norm_txt = _normalize_nickname_label(_node_text(n))
+            if norm_txt and norm_txt in _NICKNAME_SMILES and norm_txt not in _SINGLE_ATOM_LABELS:
+                return True
+    return False
+
+
+def _mol_to_stereo_molblock(mol) -> str:
+    """将 RDKit Mol 导出为保留 2D 手性/楔形键的 V2000 MolBlock。"""
+    from rdkit import Chem
+    from rdkit.Chem import rdDepictor
+
+    out = Chem.Mol(mol)
+    if out.GetNumConformers() == 0:
+        rdDepictor.Compute2DCoords(out)
+    try:
+        Chem.WedgeMolBonds(out, out.GetConformer())
+    except Exception:
+        pass
+    mb = Chem.MolToMolBlock(out)
+    # 校验 MolBlock 读回未丢失立体构型；若紧凑接枝坐标导致歧义，则重新生成 2D 坐标后再写 MolBlock
+    try:
+        exp_smi = Chem.MolToSmiles(Chem.RemoveHs(mol), isomericSmiles=True)
+        rt = Chem.MolFromMolBlock(mb, sanitize=True, removeHs=True)
+        if rt is None or Chem.MolToSmiles(rt, isomericSmiles=True) != exp_smi:
+            tmp = Chem.Mol(mol)
+            rdDepictor.Compute2DCoords(tmp)
+            Chem.WedgeMolBonds(tmp, tmp.GetConformer())
+            mb2 = Chem.MolToMolBlock(tmp)
+            rt2 = Chem.MolFromMolBlock(mb2, sanitize=True, removeHs=True)
+            if rt2 is not None and Chem.MolToSmiles(rt2, isomericSmiles=True) == exp_smi:
+                return mb2
+    except Exception:
+        pass
+    return mb
+
+
+def _is_coord_fragment(frag: ET.Element) -> bool:
+    return any(ot.get("Name") == "ChemChat_Coord" for ot in frag.findall("objecttag"))
+
+
 def cdxml_to_molblocks(xml: str) -> list[str]:
     root = ET.fromstring(xml)
     blocks = []
     for frag in top_fragments(root):
+        is_coord = _is_coord_fragment(frag)
+        if not is_coord and _frag_needs_nickname_expansion(frag):
+            from .properties import fragment_to_mol
+
+            mol, reason = fragment_to_mol(frag, keep_stereo=True)
+            if mol is None:
+                raise ValueError(reason or "含缩写基团（Nickname），无法读回核对")
+            blocks.append(_mol_to_stereo_molblock(mol))
+            continue
+
         rep_radicals: dict[str, int] = {}
         for g in frag.findall("graphic"):
             if (g.get("GraphicType") or "").strip() != "Symbol":
@@ -70,7 +135,7 @@ def cdxml_to_molblocks(xml: str) -> list[str]:
 
         idx, atoms, charges, radicals = {}, [], [], []
         for n in frag.findall("n"):
-            if n.find("fragment") is not None:
+            if not is_coord and n.find("fragment") is not None:
                 raise ValueError("含缩写基团（Nickname），无法读回核对")
             x, y = (float(v) for v in n.get("p").split()[:2])
             z = int(n.get("Element", "6"))
@@ -124,20 +189,47 @@ def cdxml_to_molblocks(xml: str) -> list[str]:
     return blocks
 
 
+def _safe_mol_to_inchi(mol) -> str:
+    from rdkit import Chem, rdBase
+    try:
+        with rdBase.BlockLogs():
+            return Chem.MolToInchi(mol) or ""
+    except Exception:
+        return ""
+
+
 def compare(expected_smiles: str, molblock: str) -> dict:
-    """返回 dict(status=ok|stereo_mismatch|mismatch|error, expected, got, detail)。"""
+    """返回 dict(status=ok|stereo_mismatch|mismatch|error, expected, got, inchi_match, detail)。"""
     from rdkit import Chem
     exp = Chem.MolFromSmiles(expected_smiles)
     got = Chem.MolFromMolBlock(molblock, sanitize=True, removeHs=True)
     if exp is None or got is None:
-        return dict(status="error", detail="读回失败：无法解析 " + ("SMILES" if exp is None else "文件内容"))
+        return dict(
+            status="error",
+            detail="读回失败：无法解析 " + ("SMILES" if exp is None else "文件内容"),
+            inchi_match=False,
+        )
     e, g = Chem.MolToSmiles(exp), Chem.MolToSmiles(got)
+    exp_inchi = _safe_mol_to_inchi(exp)
+    got_inchi = _safe_mol_to_inchi(got)
+    inchi_match = bool(exp_inchi and got_inchi and exp_inchi == got_inchi)
     if e == g:
-        return dict(status="ok", expected=e, got=g, detail="")
+        return dict(status="ok", expected=e, got=g, inchi_match=inchi_match, detail="")
     if Chem.MolToSmiles(exp, isomericSmiles=False) == Chem.MolToSmiles(got, isomericSmiles=False):
-        return dict(status="stereo_mismatch", expected=e, got=g,
-                    detail="平面结构一致，但立体构型不一致（可能画成了对映体/异构体）")
-    return dict(status="mismatch", expected=e, got=g, detail="读回的结构与期望不一致")
+        return dict(
+            status="stereo_mismatch",
+            expected=e,
+            got=g,
+            inchi_match=inchi_match,
+            detail="平面结构一致，但立体构型不一致（可能画成了对映体/异构体）",
+        )
+    return dict(
+        status="mismatch",
+        expected=e,
+        got=g,
+        inchi_match=inchi_match,
+        detail="读回的结构与期望不一致",
+    )
 
 
 _SITE_RE = re.compile(r"^(?:R\d*|R'+|X|Ar|\*)$")

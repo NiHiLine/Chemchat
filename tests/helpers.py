@@ -13,8 +13,9 @@ def chain(n: int, name: str, sub: str = "", formula: str = "", hetero: bool = Tr
         if i:
             bd.append(Bond2D(i - 1, i))
     if hetero:
-        at.append(Atom2D(7, "N", -L * 0.87, -L * 0.5, 2)); bd.append(Bond2D(len(at) - 1, 0))
-        at.append(Atom2D(8, "O", at[n - 1].x + L * 0.87, at[n - 1].y - L * 0.5, 1)); bd.append(Bond2D(n - 1, len(at) - 1))
+        at.append(Atom2D(7, "N", -L * 0.87, L * 0.5, 2)); bd.append(Bond2D(len(at) - 1, 0))
+        o_dy = L * 0.5 if ((n - 1) % 2 == 0) else -L * 0.5
+        at.append(Atom2D(8, "O", at[n - 1].x + L * 0.87, at[n - 1].y + o_dy, 1)); bd.append(Bond2D(n - 1, len(at) - 1))
     m = Mol2D(at, bd, name=name, sub=sub)
     m.formula = formula
     return m

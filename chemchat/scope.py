@@ -1,11 +1,12 @@
 """底物拓展表（Substrate Scope）核心引擎：母核解析、取代基挂载、母核朝向固定、组合展开、编号与整表 CDXML 生成。"""
 from __future__ import annotations
 
+import copy
 import itertools
 import math
 import re
 from dataclasses import dataclass, field
-
+import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape
 
 from rdkit import Chem
@@ -13,15 +14,15 @@ from rdkit.Chem import rdDepictor
 from rdkit.Geometry import Point2D
 
 from .cdxml import CJK_FONT_ID, FONT_ID, GREEK_FONT_ID, _fmt, _fragment, _text_el, _wrap_width
-from .chem2d import _depict, _mean_bond_len, _orient, depict_mol
+from .chem2d import _align_aromatic_six_rings_pointy_top, _depict, _mean_bond_len, _orient, depict_mol
 from .compounds import is_raw_smiles_label
 from .ir import IRValidationError
 from .options import RenderOptions
-from .placement import Plan, plan_grid
+from .placement import Plan, choose_cols, pack_grid, plan_grid
 from .prepare import Unit, _verify_rendered_cip
 from .richtext import runs_to_cdxml
 from .selfcheck import cdxml_to_core
-from .styles import get_style
+from .styles import StylePreset, get_style
 from .xml_emit.doc import caption_font_id_for_preset, wrap_cdxml_document
 
 MARGIN = 36.0
@@ -397,6 +398,10 @@ def parse_core(core_smiles: str = "", selection_cdxml: str = "", replace_group: 
             _orient(mol)
         except Exception:
             pass
+        try:
+            _align_aromatic_six_rings_pointy_top(mol)
+        except Exception:
+            pass
         if not rgp_to_site:
             mol, rgp_to_site, site_order = _apply_replace_group(mol, replace_group)
         bl = _mean_bond_len(mol)
@@ -679,7 +684,10 @@ def build_product(
     if cip_warn:
         warns.append(cip_warn)
 
-    return Unit(
+    sub_atoms = tuple(a.GetIdx() for a in prod_mol.GetAtoms() if not a.HasProp("_core_idx"))
+    first_sub_atoms = tuple(a.GetIdx() for a in prod_mol.GetAtoms() if a.HasProp("_site_rgp"))
+
+    unit = Unit(
         mol=m2d,
         smiles=canon_smiles,
         source="scope",
@@ -687,6 +695,120 @@ def build_product(
         is_placeholder=False,
         query=label,
     )
+    setattr(unit, "_scope_sub_atoms", sub_atoms)
+    setattr(unit, "_scope_first_sub_atoms", first_sub_atoms)
+    return unit
+
+
+_HIGHLIGHT_TARGET_RGB: dict[str, tuple[float, float, float]] = {
+    "blue": (0.0, 0.30, 0.85),
+    "red": (0.85, 0.10, 0.10),
+    "green": (0.0, 0.60, 0.25),
+    "teal": (0.0, 0.55, 0.55),
+    "orange": (0.90, 0.50, 0.0),
+    "purple": (0.65, 0.10, 0.75),
+    "magenta": (0.85, 0.05, 0.85),
+}
+
+
+def _resolve_highlight_color_index(preset: StylePreset, color_name: str = "") -> int:
+    """从当前样式预设的 <colortable> 调色板中选择单一强调色索引（CDXML 索引从 2 起，0=背景，1=前景）。"""
+    palette = preset.get_color_palette()
+    raw = (color_name or "").strip().lower()
+    if raw.isdigit():
+        idx = int(raw)
+        if 2 <= idx < len(palette) + 2:
+            return idx
+    target = _HIGHLIGHT_TARGET_RGB.get(raw, _HIGHLIGHT_TARGET_RGB["blue"])
+    best_k: int | None = None
+    best_dist = float("inf")
+    for k, entry in enumerate(palette):
+        if k < 2:
+            continue
+        r, g, b = float(entry["r"]), float(entry["g"]), float(entry["b"])
+        chroma = max(r, g, b) - min(r, g, b)
+        if chroma < 0.15:
+            continue
+        dist = (r - target[0]) ** 2 + (g - target[1]) ** 2 + (b - target[2]) ** 2
+        if dist < best_dist:
+            best_dist = dist
+            best_k = k
+    if best_k is not None:
+        return best_k + 2
+    return min(8, len(palette) + 1)
+
+
+def _apply_scope_monochrome_highlight(
+    mols: list,
+    units: list[Unit],
+    preset: StylePreset,
+    highlight_color: str = "",
+    max_ratio: float = 0.15,
+) -> None:
+    """对底物拓展表中的可变取代基施加克制单色语义高亮，严格保证高亮元素占比 <= 15%。"""
+    if not mols:
+        return
+    color_idx = _resolve_highlight_color_index(preset, highlight_color)
+
+    # 先清除已有颜色以保证幂等
+    for m in mols:
+        for a in m.atoms:
+            a.color = None
+        for b in m.bonds:
+            b.color = None
+
+    total_elems = sum(len(m.atoms) + len(m.bonds) for m in mols)
+    budget = int(math.floor(max_ratio * total_elems + 1e-9))
+    if budget <= 0:
+        return
+
+    tier1: list[tuple[int, str, int]] = []  # 全取代基原子 + 取代基内键 + 连接键
+    tier2: list[tuple[int, str, int]] = []  # 仅连接键 + 首个取代基原子
+    tier3: list[tuple[int, str, int]] = []  # 仅连接键
+
+    for mi, (m, u) in enumerate(zip(mols, units)):
+        sub_atoms = set(getattr(u, "_scope_sub_atoms", ()) or ())
+        first_atoms = set(getattr(u, "_scope_first_sub_atoms", ()) or ())
+        if not sub_atoms:
+            continue
+        attach_bonds: list[int] = []
+        sub_bonds: list[int] = []
+        for bi, b in enumerate(m.bonds):
+            a_in = b.a in sub_atoms
+            b_in = b.b in sub_atoms
+            if a_in and b_in:
+                sub_bonds.append(bi)
+            elif a_in or b_in:
+                attach_bonds.append(bi)
+                if not first_atoms:
+                    first_atoms.add(b.a if a_in else b.b)
+        for ai in sorted(sub_atoms):
+            if 0 <= ai < len(m.atoms):
+                tier1.append((mi, "a", ai))
+        for bi in attach_bonds:
+            tier1.append((mi, "b", bi))
+            tier2.append((mi, "b", bi))
+            tier3.append((mi, "b", bi))
+        for bi in sub_bonds:
+            tier1.append((mi, "b", bi))
+        for ai in sorted(first_atoms):
+            if 0 <= ai < len(m.atoms):
+                tier2.append((mi, "a", ai))
+
+    if len(tier1) <= budget:
+        chosen = tier1
+    elif len(tier2) <= budget:
+        chosen = tier2
+    elif len(tier3) <= budget:
+        chosen = tier3
+    else:
+        chosen = tier3[:budget]
+
+    for mi, kind, idx in chosen:
+        if kind == "a":
+            mols[mi].atoms[idx].color = color_idx
+        else:
+            mols[mi].bonds[idx].color = color_idx
 
 
 def generate_scope_units(
@@ -703,6 +825,8 @@ def generate_scope_units(
     show_ee: bool = False,
     on_invalid: str = "skip",
     opts: RenderOptions | None = None,
+    highlight_substituents: bool = False,
+    highlight_color: str = "",
 ) -> ScopeBuildResult:
     """从母核与取代基清单生成对齐且带编号的底物拓展表 Unit 列表。"""
     opts = opts or RenderOptions()
@@ -762,6 +886,14 @@ def generate_scope_units(
         units.append(u)
         for w in u.warnings:
             warnings.append(f"“{lbl}”：{w}")
+
+    if highlight_substituents and units:
+        _apply_scope_monochrome_highlight(
+            [u.mol for u in units],
+            units,
+            preset,
+            highlight_color=highlight_color,
+        )
 
     return ScopeBuildResult(
         units=units,
@@ -840,6 +972,110 @@ def _scope_sublabel_el(tid: int, x: float, y: float, text: str, size: float, *, 
     )
 
 
+def _choose_scope_cols(
+    mols: list,
+    *,
+    page_w: float,
+    page_h: float,
+    margin: float,
+    origin_y: float,
+    font_size: float,
+    gap_x: float,
+    gap_y: float,
+) -> int:
+    """底物拓展表列数优选：默认优先 (4, 3) 列（n=6 优先 3 列、n=8 优先 4 列、n<=3 用 n），均超宽时回退 choose_cols。"""
+    n = len(mols)
+    max_fit_w = min(504.0, page_w - 2.0 * margin) if page_w >= 540.0 else (page_w - 2.0 * margin)
+
+    def _pack(c: int) -> Plan:
+        return pack_grid(
+            mols,
+            c,
+            page_w=page_w,
+            page_h=page_h,
+            margin=margin,
+            origin_y=origin_y,
+            font_size=font_size,
+            gap_x=gap_x,
+            gap_y=gap_y,
+            uniform_rows=True,
+            uniform_cols=True,
+        )
+
+    if n <= 3:
+        if _pack(n).content.width <= max_fit_w + 1e-6:
+            return n
+    else:
+        preferred = (3, 4) if n in (6, 9) else (4, 3)
+        for c in preferred:
+            if c <= n and _pack(c).content.width <= max_fit_w + 1e-6:
+                return c
+    return choose_cols(n, _pack, page_w, page_h, margin)
+
+
+_STEP_REF_ATTRS = (
+    "ReactionStepReactants",
+    "ReactionStepProducts",
+    "ReactionStepArrows",
+    "ReactionStepObjectsAboveArrow",
+    "ReactionStepObjectsBelowArrow",
+)
+
+
+def _extract_and_remap_reaction_header(
+    hdr_cdxml: str,
+    ids,
+) -> tuple[list[str], list[str]]:
+    """从 header reaction CDXML 中提取顶层绘制节点与平级 <scheme>，并将所有 ID 重映射到 ids 序列。"""
+    from .style_apply import extract_xml_header
+
+    _, body = extract_xml_header(hdr_cdxml)
+    root = ET.fromstring(body)
+    page = root.find("page")
+    if page is None:
+        return [], []
+
+    draw_els = [copy.deepcopy(c) for c in page if c.tag in ("group", "fragment", "t", "arrow", "graphic", "curve")]
+    scheme_els = [copy.deepcopy(c) for c in page if c.tag == "scheme"]
+
+    id_map: dict[str, str] = {}
+    for el_root in draw_els + scheme_els:
+        for el in el_root.iter():
+            old_id = el.get("id")
+            if old_id:
+                new_id = str(next(ids))
+                id_map[old_id] = new_id
+                el.set("id", new_id)
+
+    for el_root in draw_els:
+        for el in el_root.iter():
+            if el.tag == "b":
+                for ep in ("B", "E"):
+                    v = el.get(ep)
+                    if v in id_map:
+                        el.set(ep, id_map[v])
+            elif el.tag == "graphic":
+                sup = el.get("SupersededBy")
+                if sup in id_map:
+                    el.set("SupersededBy", id_map[sup])
+            elif el.tag == "represent":
+                obj = el.get("object")
+                if obj in id_map:
+                    el.set("object", id_map[obj])
+
+    for sc in scheme_els:
+        for st in sc.findall("step"):
+            for attr in _STEP_REF_ATTRS:
+                raw = (st.get(attr) or "").strip()
+                if raw:
+                    st.set(attr, " ".join(id_map.get(tok, tok) for tok in raw.split()))
+
+    return (
+        [ET.tostring(el, encoding="unicode") for el in draw_els],
+        [ET.tostring(sc, encoding="unicode") for sc in scheme_els],
+    )
+
+
 def build_scope_cdxml(
     units: list[Unit],
     *,
@@ -849,39 +1085,96 @@ def build_scope_cdxml(
     origin_y: float = MARGIN,
     font_size: float = 10.0,
     native_labels: bool = True,
-    style: str | None = None,
+    style: str | StylePreset | None = None,
     title: str = "",
+    header_reaction=None,
+    highlight_substituents: bool = False,
+    highlight_color: str = "",
 ) -> tuple[str, Plan]:
-    """将底物拓展表排版并组装为单一外层 <group> 的整块 CDXML。"""
+    """将底物拓展表排版并组装为单一外层 <group> 的整块 CDXML（可选顶部通用反应式与 <=15% 克制单色高亮）。"""
     if not units:
         raise ValueError("没有可排版的底物单元")
-    preset = get_style(style)
+    preset = style if isinstance(style, StylePreset) else get_style(style)
+    bl = preset.bond_length
     cap_fid = caption_font_id_for_preset(preset)
     title_clean = (title or "").strip()
     if title_clean and is_raw_smiles_label(title_clean):
         title_clean = ""
 
-    grid_origin_y = origin_y + (font_size + 18.0 if title_clean else 0.0)
+    mols = [copy.deepcopy(u.mol) for u in units]
+    if highlight_substituents:
+        _apply_scope_monochrome_highlight(mols, units, preset, highlight_color=highlight_color)
+
+    gap_x = max(1.5 * bl, preset.ratio("scope_gap_x_bl", 2.10) * bl)
+    gap_y = max(1.4 * bl, preset.ratio("scope_gap_y_bl", 1.80) * bl)
+
+    cur_top_y = origin_y + (font_size + 18.0 if title_clean else 0.0)
+    hdr_xml_raw: str | None = None
+    hdr_rect = None
+    if header_reaction is not None:
+        from .reactions import ReactionPathwayScheme, ReactionStepSpec, plan_reaction_layout
+
+        hdr_scheme = (
+            ReactionPathwayScheme(steps=[header_reaction])
+            if isinstance(header_reaction, ReactionStepSpec)
+            else header_reaction
+        )
+        _, hdr_xml_raw, hdr_rect = plan_reaction_layout(
+            hdr_scheme,
+            page_w=page_w,
+            page_h=page_h,
+            origin_y=cur_top_y,
+            style=preset,
+            font_size=font_size,
+            native_labels=native_labels,
+        )
+        grid_origin_y = hdr_rect.bottom + max(18.0, 1.4 * bl)
+    else:
+        grid_origin_y = cur_top_y
+
+    eff_cols = (
+        cols
+        if cols is not None
+        else _choose_scope_cols(
+            mols,
+            page_w=page_w,
+            page_h=page_h,
+            margin=MARGIN,
+            origin_y=grid_origin_y,
+            font_size=font_size,
+            gap_x=gap_x,
+            gap_y=gap_y,
+        )
+    )
     plan = plan_grid(
-        [u.mol for u in units],
+        mols,
         page_w=page_w,
         page_h=page_h,
-        cols=cols,
+        cols=eff_cols,
         margin=MARGIN,
         origin_y=grid_origin_y,
         font_size=font_size,
+        gap_x=gap_x,
+        gap_y=gap_y,
         uniform_rows=True,
         uniform_cols=True,
     )
+    if hdr_rect is not None:
+        plan.content = plan.content.union(hdr_rect)
 
     ids = itertools.count(100)
     outer_parts = [f'<group id="{next(ids)}">']
+    sibling_schemes: list[str] = []
     if title_clean:
         title_cx = plan.content.cx
         title_y = origin_y + font_size + 4.0
         outer_parts.append(
             _text_el(next(ids), title_cx, title_y, title_clean, font_size + 2, face=1, font_id=cap_fid)
         )
+    if hdr_xml_raw is not None:
+        hdr_draws, hdr_schemes = _extract_and_remap_reaction_header(hdr_xml_raw, ids)
+        outer_parts.extend(hdr_draws)
+        sibling_schemes.extend(hdr_schemes)
 
     for pl in plan.placed:
         c = pl.cell
@@ -894,6 +1187,7 @@ def build_scope_cdxml(
         grp.append("</group>")
         outer_parts.append("".join(grp))
     outer_parts.append("</group>")
+    outer_parts.extend(sibling_schemes)
 
     wp = max(1, math.ceil((plan.content.right + MARGIN) / page_w))
     hp = max(1, math.ceil((plan.content.bottom + MARGIN) / page_h))

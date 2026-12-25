@@ -77,14 +77,36 @@ def _verify_rendered_cip(mol2d: Mol2D, expected_smiles: str, name_hint: str, que
     return f"渲染立体构型 ({got_cip or '?'}) 与期望 ({target}) 不一致，请核对"
 
 
-def prepare_units(compounds: list[Compound], opts: RenderOptions | None = None) -> tuple[list[Unit], list[dict]]:
+def prepare_units(
+    compounds: list[Compound],
+    opts: RenderOptions | None = None,
+    *,
+    request: str = "",
+) -> tuple[list[Unit], list[dict]]:
     """返回 (units, errors)。units 保持清单顺序；解析失败的化合物进 errors，不影响其他。"""
     from .chem2d import RefPool, depict          # RDKit 延迟导入，纯逻辑测试不需要它
+    from .coord_templates import build_coord_template, resolve_coord_template_spec
+
     opts = opts or RenderOptions()
     preset = get_style(getattr(opts, "style", None))
     units, errors = [], []
     pool = RefPool()
-    def _needs_pubchem(c: Compound) -> bool:
+
+    resolved_coords: list[tuple[str, dict, str]] = [
+        resolve_coord_template_spec(
+            getattr(c, "coord_template", ""),
+            getattr(c, "template_params", None),
+            name=getattr(c, "query", ""),
+            label=getattr(c, "display", ""),
+            smiles=getattr(c, "smiles", ""),
+            request=request,
+        )
+        for c in compounds
+    ]
+
+    def _needs_pubchem(idx: int, c: Compound) -> bool:
+        if resolved_coords[idx][0]:
+            return False
         if not c.query or (c.placeholder and not c.smiles):
             return False
         local = data.lookup_local_dict(c.query)
@@ -92,9 +114,35 @@ def prepare_units(compounds: list[Compound], opts: RenderOptions | None = None) 
             return False
         return True
 
-    to_prefetch = [c.query for c in compounds if _needs_pubchem(c)]
+    to_prefetch = [c.query for i, c in enumerate(compounds) if _needs_pubchem(i, c)]
     prefetched = pubchem.fetch_many(to_prefetch) if (opts.use_pubchem and to_prefetch) else {}
-    for c in compounds:
+    for idx, c in enumerate(compounds):
+        tpl_name, tpl_params, clean_cap = resolved_coords[idx]
+        if tpl_name:
+            try:
+                disp_name = clean_cap or c.display or c.query or tpl_name
+                m = build_coord_template(
+                    tpl_name,
+                    tpl_params,
+                    bond_length=preset.bond_length,
+                    name=disp_name,
+                    sub=(c.sub or "").strip(),
+                )
+                units.append(
+                    Unit(
+                        m,
+                        "",
+                        "coord_template",
+                        "",
+                        None,
+                        list(c.warnings),
+                        is_placeholder=False,
+                        query=c.query or disp_name,
+                    )
+                )
+            except Exception as e:
+                errors.append(dict(name=c.query or c.display or tpl_name, error=str(e)))
+            continue
         if c.placeholder and not c.smiles:
             label = c.display or c.query or "Placeholder"
             m = Mol2D([], [], name=label)
@@ -102,8 +150,9 @@ def prepare_units(compounds: list[Compound], opts: RenderOptions | None = None) 
                               is_placeholder=True, query=c.query))
             continue
         try:
-            resolve(c, opts.use_pubchem, prefetched)
-            name, sub = name_lines(c, opts.show_english)
+            prefer_zh = bool(getattr(opts, "prefer_chinese", False)) and not opts.show_english
+            resolve(c, opts.use_pubchem, prefetched, prefer_chinese=prefer_zh)
+            name, sub = name_lines(c, opts.show_english, prefer_chinese=prefer_zh)
             dep = depict(c.smiles, name, sub, ref=pool.pick(c.smiles), bond_length=preset.bond_length)
             pool.add(dep)
             m = dep.mol2d

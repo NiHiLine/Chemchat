@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from .layout import Cell
+from .layout import Cell, mol_caption_width
 from .model import Mol2D, Rect
 from .tidy import text_width
 
@@ -58,17 +58,27 @@ def pack_grid(mols: list[Mol2D], cols: int, *, page_w: float, page_h: float, mar
     boxes = [m.bbox() for m in mols]
     sw = [b[2] - b[0] for b in boxes]
     sh = [b[3] - b[1] for b in boxes]
-    tw = [max(text_width(m.name, fs), text_width(m.sub, fs - 1), text_width(m.formula, fs - 1)) for m in mols]
+    cap_info = [mol_caption_width(m, fs, w) for m, w in zip(mols, sw)]
+    tw = [w for _, w in cap_info]
+    max_name_lines = max((len(lines) for lines, _ in cap_info), default=1)
     uw = [max(a, b) for a, b in zip(sw, tw)]
     any_sub = any(m.sub and m.sub.strip() not in ("·", ".", "-", "_") for m in mols)
     any_formula = any(m.formula for m in mols)
     step = fs + 3
-    extra = step * ((1 if any_sub else 0) + (1 if any_formula else 0))
+    extra_name = step * max(0, max_name_lines - 1)
+    extra = extra_name + step * ((1 if any_sub else 0) + (1 if any_formula else 0))
     all_band = max(sh)
 
     col_w, content_w = _col_row_layout(uw, cols, gap_x, uniform_cols=uniform_cols)
     avail_w = page_w - 2 * margin
-    if cols > 1 and content_w < avail_w:
+    single_row_cap = min(504.0, page_w - margin) if page_w >= 300.0 else avail_w
+    if cols > 1 and content_w > avail_w and gap_x > 20.0:
+        min_gap_w = sum(col_w) + 20.0 * (len(col_w) - 1)
+        if min_gap_w <= single_row_cap + 1e-6:
+            target_w = avail_w if min_gap_w <= avail_w + 1e-6 else single_row_cap
+            gap_x = max(20.0, min(gap_x, (target_w - sum(col_w)) / (len(col_w) - 1)))
+            col_w, content_w = _col_row_layout(uw, cols, gap_x, uniform_cols=uniform_cols)
+    elif cols > 1 and content_w < avail_w:
         spare_w = avail_w - content_w
         extra_gap = min(40.0, spare_w / (cols - 1))
         gap_x += extra_gap
@@ -95,8 +105,8 @@ def pack_grid(mols: list[Mol2D], cols: int, *, page_w: float, page_h: float, mar
             cx = left + col_w[c] / 2
             bx0, by0, bx1, by1 = boxes[i]
             name_y = top + band[r] + name_gap + fs
-            sub_y = name_y + step
-            formula_y = name_y + step * (1 + (1 if any_sub else 0))
+            sub_y = name_y + extra_name + step
+            formula_y = name_y + extra_name + step * (1 + (1 if any_sub else 0))
             dx, dy = cx - (bx0 + bx1) / 2, top + band[r] / 2 - (by0 + by1) / 2
             box = (bx0 + dx, by0 + dy, bx1 + dx, by1 + dy)
             last_base = name_y + extra
@@ -104,6 +114,17 @@ def pack_grid(mols: list[Mol2D], cols: int, *, page_w: float, page_h: float, mar
             placed.append(Placed(i, Cell(mols[i], cx, name_y, sub_y, formula_y, dx, dy, box), rect))
             left += col_w[c] + gap_x
         top += row_h[r] + gap_y
+
+    min_real_x = min(min(p.cell.box[0], p.cell.cx - tw[p.index] / 2.0) for p in placed)
+    if min_real_x < margin - 1e-6:
+        sx = margin - min_real_x
+        x0 += sx
+        for p in placed:
+            c_obj = p.cell
+            c_obj.cx += sx
+            c_obj.dx += sx
+            c_obj.box = (c_obj.box[0] + sx, c_obj.box[1], c_obj.box[2] + sx, c_obj.box[3])
+            p.rect = Rect(p.rect.left + sx, p.rect.top, p.rect.right + sx, p.rect.bottom)
     return Plan(placed, cols, rows, Rect(x0, y0, x0 + content_w, y0 + content_h), page_w, page_h)
 
 
@@ -122,7 +143,12 @@ def _score(content: Rect, page_w: float, page_h: float, margin: float, cols: int
 
 
 def choose_cols(n: int, pack, page_w: float, page_h: float, margin: float, max_cols: int = 8) -> int:
-    """pack(cols) -> 有 .content 的对象。装得下页面的优先；装不下时纵向溢出最少的优先；其余按"像真人排"打分。"""
+    """pack(cols) -> 有 .content 的对象。装得下页面的优先；3 个单元可入单行 <= 504pt 时优先 1×3；其余按"像真人排"打分。"""
+    if n == 3 and max_cols >= 3:
+        p3 = pack(3).content
+        single_row_cap = min(504.0, page_w - margin) if page_w >= 300.0 else (page_w - 2 * margin)
+        if p3.width <= single_row_cap + 1e-6 and p3.bottom <= page_h - margin + 1e-6:
+            return 3
     best = None
     for c in range(1, min(n, max_cols) + 1):
         key = _score(pack(c).content, page_w, page_h, margin, c, n)
@@ -176,6 +202,14 @@ def pack_rects(sizes: list[tuple[float, float]], cols: int, *, page_w: float, ma
     cols = max(1, min(cols, n))
     rows = math.ceil(n / cols)
     col_w, content_w = _col_row_layout([w for w, _ in sizes], cols, gap_x)
+    avail_w = page_w - 2 * margin
+    single_row_cap = min(504.0, page_w - margin) if page_w >= 300.0 else avail_w
+    if cols > 1 and content_w > avail_w and gap_x > 20.0:
+        min_gap_w = sum(col_w) + 20.0 * (len(col_w) - 1)
+        if min_gap_w <= single_row_cap + 1e-6:
+            target_w = avail_w if min_gap_w <= avail_w + 1e-6 else single_row_cap
+            gap_x = max(20.0, min(gap_x, (target_w - sum(col_w)) / (len(col_w) - 1)))
+            col_w, content_w = _col_row_layout([w for w, _ in sizes], cols, gap_x)
     row_h = [max(sizes[i][1] for i in range(r * cols, min((r + 1) * cols, n))) for r in range(rows)]
     x0 = max(margin, (page_w - content_w) / 2) if center else margin
     placed, top = [], origin_y

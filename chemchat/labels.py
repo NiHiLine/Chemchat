@@ -6,6 +6,8 @@
 本模块的结果主要用于预览图，以及 native_labels=False 时的手写标签。"""
 from __future__ import annotations
 
+import math
+
 from .model import Atom2D, Mol2D
 from .tidy import char_width
 
@@ -13,8 +15,98 @@ from .tidy import char_width
 H_FIRST_WHEN_ISOLATED = (8, 9, 16, 17, 34, 35, 53)
 
 
+def isolated_atom_formula(z: int, symbol: str, h: int) -> str:
+    """孤立单重原子物种的标准化学式文本（O/S/Se/卤素恒为 H 在前：H3O、H2O、HO、H2S、HCl、HBr、HI、HF；N/C/P 为 H 在后：NH3、NH4、CH4）。"""
+    sym = symbol or "X"
+    if h <= 0:
+        return sym
+    hs = "H" if h == 1 else f"H{h}"
+    if z in H_FIRST_WHEN_ISOLATED:
+        return f"{hs}{sym}"
+    return f"{sym}{hs}"
+
+
 def needs_label(a: Atom2D, has_nbrs: bool) -> bool:
     return not (a.z == 6 and a.charge == 0 and has_nbrs)
+
+
+def explicit_single_carbon_labels(mol: Mol2D, size: float) -> dict[int, tuple[str, str, float]]:
+    """为两类必须显式标注的碳原子生成标签（即使在 native_labels=True 下）：
+      1. 单碳多原子分子（如 H3C—Br、H3C—OH、H3C—Cl）生成方向性标签（H3C 右对齐 / CH3 左对齐）；
+      2. IUPAC GR-2.1.2 共线双同阶键中间碳（如碳二亚胺 N=C=N、丙二烯 C=C=C，夹角 >= 170°）显式标出 C。
+    """
+    atoms = mol.atoms
+    n = len(atoms)
+    if n < 2:
+        return {}
+
+    all_nbrs: list[list[int]] = [[] for _ in range(n)]
+    cov_edges: list[list[tuple[int, float]]] = [[] for _ in range(n)]
+    explicit_h_nbrs = [0] * n
+    for b in mol.bonds:
+        if 0 <= b.a < n and 0 <= b.b < n and b.a != b.b:
+            all_nbrs[b.a].append(b.b)
+            all_nbrs[b.b].append(b.a)
+            if not getattr(b, "partial", None):
+                ord_f = float(b.order or 1)
+                cov_edges[b.a].append((b.b, ord_f))
+                cov_edges[b.b].append((b.a, ord_f))
+            if atoms[b.b].z == 1:
+                explicit_h_nbrs[b.a] += 1
+            if atoms[b.a].z == 1:
+                explicit_h_nbrs[b.b] += 1
+
+    out: dict[int, tuple[str, str, float]] = {}
+    half = size * 0.36
+    carbon_count = sum(1 for a in atoms if a.z == 6)
+
+    # 1. 单碳多原子分子（H3C—Br 等）
+    if carbon_count == 1:
+        for i, a in enumerate(atoms):
+            if a.z != 6 or a.charge != 0 or a.h <= 0:
+                continue
+            nbrs = all_nbrs[i]
+            if not nbrs or explicit_h_nbrs[i] > 0:
+                continue
+            sym = a.symbol or "C"
+            hs = "H" if a.h == 1 else f"H{a.h}"
+            dxs = [atoms[j].x - a.x for j in nbrs]
+            mean_dx = sum(dxs) / len(dxs)
+            if all(dx > 0.5 for dx in dxs) or (min(dxs) >= -0.5 and mean_dx > 0.5):
+                text = f"{hs}{sym}"
+                just = "Right"
+            elif all(dx < -0.5 for dx in dxs) or (max(dxs) <= 0.5 and mean_dx < -0.5):
+                text = f"{sym}{hs}"
+                just = "Left"
+            else:
+                text = f"{sym}{hs}"
+                just = "Center"
+            width = sum(char_width(c, size) for c in text)
+            pdx = -width / 2 if just == "Center" else ((half - width) if just == "Right" else -half)
+            out[i] = (text, just, pdx)
+
+    # 2. IUPAC GR-2.1.2 共线双同阶键中间碳（如 EDC/DCC/DIC 的 N=C=N、丙二烯 C=C=C）
+    for i, a in enumerate(atoms):
+        if i in out or a.z != 6 or a.charge != 0 or getattr(a, "radical", 0) > 0:
+            continue
+        if len(cov_edges[i]) != 2 or len(all_nbrs[i]) != 2:
+            continue
+        (nb1, o1), (nb2, o2) = cov_edges[i]
+        if abs(o1 - o2) > 0.1 or o1 not in (1.0, 2.0):
+            continue
+        v1x, v1y = atoms[nb1].x - a.x, atoms[nb1].y - a.y
+        v2x, v2y = atoms[nb2].x - a.x, atoms[nb2].y - a.y
+        l1 = math.hypot(v1x, v1y)
+        l2 = math.hypot(v2x, v2y)
+        if l1 <= 1e-4 or l2 <= 1e-4:
+            continue
+        cos_a = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2)))
+        if math.degrees(math.acos(cos_a)) >= 170.0:
+            text = _build_text(a, False)
+            width = sum(char_width(c, size) for c in text)
+            out[i] = (text, "Center", -width / 2)
+
+    return out
 
 
 def _build_text(a: Atom2D, h_first: bool) -> str:
@@ -96,8 +188,8 @@ def compute_labels(mol: Mol2D, size: float) -> dict:
     for i, a in enumerate(atoms):
         if not needs_label(a, bool(nb[i])):
             continue
-        if not nb[i]:                                    # 单原子（水、氨、离子）：居中
-            state[i] = (_build_text(a, a.h > 0 and a.z in H_FIRST_WHEN_ISOLATED), "Center")
+        if not nb[i]:                                    # 单原子（水、水合氢离子、氨、卤化氢、离子）：居中
+            state[i] = (isolated_atom_formula(a.z, a.symbol, a.h), "Center")
         else:
             mean_dx = sum(atoms[j].x - a.x for j in nb[i]) / len(nb[i])
             h_first = a.h > 0 and mean_dx > 0.5          # 邻居在右侧 → H 写在前面（H2N / HO / HN）

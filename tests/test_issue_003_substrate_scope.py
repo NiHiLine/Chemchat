@@ -439,7 +439,7 @@ class TestSessionFileModeAndUndo(unittest.TestCase):
             self.assertEqual(len(ctrl.undo_stack), 0)
 
     def test_poster_and_pages_auto_resize(self):
-        # 1. Poster 模式（DrawingSpace=1）：已有内容在 y=650，新底物表纵向超出 720，且横向 5 列超出 540
+        # 1. Poster 模式（DrawingSpace=1）：已有内容在 y=650，新底物表纵向超出 720，且横向 6 列超出 540
         preload_tall = (
             '<CDXML BoundingBox="0 0 540 720"><page id="1" BoundingBox="0 0 540 720" DrawingSpace="poster">'
             '<group id="2"><fragment id="3"><n id="4" p="100 650"/><n id="5" p="114.4 650"/>'
@@ -452,7 +452,7 @@ class TestSessionFileModeAndUndo(unittest.TestCase):
             substituents=["H", "Me", "OMe", "Cl", "CF3", "NO2"],
         )
         session = DrawSession(port_poster)
-        session.draw_scope(res.units, RenderOptions(), cols=5)
+        session.draw_scope(res.units, RenderOptions(), cols=6)
         self.assertGreater(app_poster.docs[0].Height, 720.0)
         self.assertGreater(app_poster.docs[0].Width, 540.0)
         self.assertGreaterEqual(app_poster.docs[0].Height, app_poster.docs[0].groups[-1].Bottom + 35.0)

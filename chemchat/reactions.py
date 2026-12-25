@@ -9,7 +9,7 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _dc_replace
 import itertools
 import math
 import re
@@ -54,6 +54,8 @@ class ReactionScheme:
     arrow_type: str = "single"
     reagents_above: list[str] | None = None
     conditions_below: list[str] | None = None
+    structures_above: list[Unit] = field(default_factory=list)
+    structures_below: list[Unit] = field(default_factory=list)
 
 
 @dataclass
@@ -66,6 +68,8 @@ class ReactionStepSpec:
     conditions_below: list[str] = field(default_factory=list)
     yield_text: str = ""
     arrow_type: str = "single"
+    structures_above: list[Unit] = field(default_factory=list)
+    structures_below: list[Unit] = field(default_factory=list)
 
 
 @dataclass
@@ -138,6 +142,9 @@ class _DeduplicatedStep:
     yield_text: str
     arrow_type: str
     chained: bool
+    structures_above: list[Unit] = field(default_factory=list)
+    structures_below: list[Unit] = field(default_factory=list)
+    matched_prev_indices: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -150,6 +157,14 @@ class _ArrowSpec:
     line_h: float
     top_req: float
     bottom_req: float
+    structures_above: list[Unit] = field(default_factory=list)
+    structures_below: list[Unit] = field(default_factory=list)
+    above_struct_w: float = 0.0
+    above_struct_h: float = 0.0
+    below_struct_w: float = 0.0
+    below_struct_h: float = 0.0
+    above_struct_nlines: int = 0
+    below_struct_nlines: int = 0
 
 
 def _replace_greek_prefixes(text: str, *, include_gamma: bool = True) -> str:
@@ -213,6 +228,7 @@ def _wrap_cdxml(
     page_w: float = 540.0,
     page_h: float = 720.0,
     pad: float = 50.0,
+    print_margins: str | None = None,
 ) -> str:
     pw_val = max(total_w + pad, page_w)
     ph_val = max(total_h + pad, page_h)
@@ -230,6 +246,7 @@ def _wrap_cdxml(
         include_xml_header=True,
         page_id=next(ids),
         creation_program="ChemChat",
+        print_margins=print_margins,
     )
 
 
@@ -280,6 +297,8 @@ def _as_pathway(scheme: ReactionScheme | ReactionPathwayScheme) -> ReactionPathw
         conditions_below=below,
         yield_text=scheme.yield_text,
         arrow_type=scheme.arrow_type,
+        structures_above=list(scheme.structures_above),
+        structures_below=list(scheme.structures_below),
     )
     return ReactionPathwayScheme(
         steps=[step],
@@ -374,6 +393,9 @@ def deduplicate_steps(steps: list[ReactionStepSpec]) -> list[_DeduplicatedStep]:
                     yield_text=step.yield_text,
                     arrow_type=arrow_type,
                     chained=False,
+                    structures_above=list(step.structures_above),
+                    structures_below=list(step.structures_below),
+                    matched_prev_indices=[],
                 )
             )
             continue
@@ -390,6 +412,9 @@ def deduplicate_steps(steps: list[ReactionStepSpec]) -> list[_DeduplicatedStep]:
                     yield_text=step.yield_text,
                     arrow_type=arrow_type,
                     chained=True,
+                    structures_above=list(step.structures_above),
+                    structures_below=list(step.structures_below),
+                    matched_prev_indices=list(range(len(prev_products))),
                 )
             )
             continue
@@ -429,6 +454,9 @@ def deduplicate_steps(steps: list[ReactionStepSpec]) -> list[_DeduplicatedStep]:
                 yield_text=step.yield_text,
                 arrow_type=arrow_type,
                 chained=matched_any,
+                structures_above=list(step.structures_above),
+                structures_below=list(step.structures_below),
+                matched_prev_indices=sorted(used_prev),
             )
         )
     return out
@@ -441,6 +469,12 @@ def reaction_drawn_units(scheme: ReactionScheme | ReactionPathwayScheme) -> list
     units: list[Unit] = []
     for st in dedup:
         for u in st.drawn_reactants:
+            if not u.is_placeholder:
+                units.append(u)
+        for u in st.structures_above:
+            if not u.is_placeholder:
+                units.append(u)
+        for u in st.structures_below:
             if not u.is_placeholder:
                 units.append(u)
         for u in st.products:
@@ -485,6 +519,132 @@ def _wrap_condition_tokens(tokens: list[str], cfs: float, max_w: float) -> list[
     return lines
 
 
+_LEADING_ID_RE = re.compile(r"<\w+\s+[^>]*?\bid=\"([^\"]+)\"")
+
+
+def _leading_xml_id(xml_str: str) -> str:
+    m = _LEADING_ID_RE.search(xml_str or "")
+    return m.group(1) if m else ""
+
+
+def _align_pathway_species(dedup_steps: list[_DeduplicatedStep], bond_length: float) -> None:
+    """对整条反应路线的主物种执行 MCS 骨架朝向锁定（Δθ_MCS <= 2.0°），并确保锚点 6 元芳香环尖顶朝向。"""
+    try:
+        from .chem2d import (
+            align_mol2d_to_reference,
+            ensure_aromatic_six_ring_pointy_top_mol2d,
+            mcs_atom_count,
+        )
+    except Exception:
+        return
+
+    ordered_units: list[Unit] = []
+    seen_ids: set[int] = set()
+    for st in dedup_steps:
+        for u in st.drawn_reactants + st.products:
+            if u.is_placeholder or len(u.mol.atoms) < 5:
+                continue
+            if id(u) not in seen_ids:
+                seen_ids.add(id(u))
+                ordered_units.append(u)
+    if not ordered_units:
+        return
+
+    def _has_ring(u: Unit) -> bool:
+        n = len(u.mol.atoms)
+        m = sum(1 for b in u.mol.bonds if not b.partial)
+        return m >= n and n >= 5
+
+    # 优先选最大含环物种（如最终产物或最大核心骨架）作为锚点，保证长链/复杂官能团保持舒展横向布局且 6 元芳环尖顶朝上
+    ring_units = [u for u in ordered_units if _has_ring(u)]
+    if ring_units:
+        anchor = max(ring_units, key=lambda u: len(u.mol.atoms))
+    else:
+        anchor = max(ordered_units, key=lambda u: len(u.mol.atoms))
+
+    def _copy_unit(orig: Unit, new_mol) -> Unit:
+        return Unit(
+            mol=new_mol,
+            smiles=orig.smiles,
+            source=orig.source,
+            formula=orig.formula,
+            mw=orig.mw,
+            warnings=list(orig.warnings),
+            is_placeholder=orig.is_placeholder,
+            query=orig.query,
+        )
+
+    aligned_map: dict[int, Unit] = {}
+    anchor_aligned = _copy_unit(anchor, ensure_aromatic_six_ring_pointy_top_mol2d(anchor.mol))
+    aligned_map[id(anchor)] = anchor_aligned
+    pool: list[Unit] = [anchor_aligned]
+
+    # 按重原子数从大到小依次向已对齐池锁角，避免高对称小分子（如裸苯环）把大侧链带偏
+    remaining = sorted(
+        [u for u in ordered_units if id(u) != id(anchor)],
+        key=lambda u: len(u.mol.atoms),
+        reverse=True,
+    )
+    for u in remaining:
+        if id(u) in aligned_map:
+            continue
+        best_ref: Unit | None = None
+        best_mcs = 4
+        # 优先选择 MCS 原子数最大的参考；平手时优先较大/先入池的核心参考
+        for ref_u in pool:
+            cnt = mcs_atom_count(u.mol, ref_u.mol)
+            if cnt > best_mcs:
+                best_mcs = cnt
+                best_ref = ref_u
+        if best_ref is not None:
+            new_mol = align_mol2d_to_reference(
+                u.mol,
+                best_ref.mol,
+                smiles=u.smiles,
+                ref_smiles=best_ref.smiles,
+                bond_length=bond_length,
+                min_atoms=5,
+            )
+        else:
+            new_mol = ensure_aromatic_six_ring_pointy_top_mol2d(u.mol)
+        u_aligned = _copy_unit(u, new_mol)
+        aligned_map[id(u)] = u_aligned
+        pool.append(u_aligned)
+
+    for st in dedup_steps:
+        st.drawn_reactants = [aligned_map.get(id(u), u) for u in st.drawn_reactants]
+        st.products = [aligned_map.get(id(u), u) for u in st.products]
+
+
+def _measure_arrow_structures(
+    units: list[Unit],
+    cfs: float,
+    gap: float = 12.0,
+) -> tuple[float, float, int, list[tuple[float, float, float, list[str]]]]:
+    """测量箭头上方/下方 2D 试剂结构排布尺寸，返回 (row_w, max_sh, max_nlines, items)。"""
+    if not units:
+        return 0.0, 0.0, 0, []
+    items: list[tuple[float, float, float, list[str]]] = []
+    for u in units:
+        uname = _format_chem_label(u.name)
+        if u.is_placeholder:
+            disp = f"[{uname or 'Reagent'}]"
+            sw = max(32.0, text_width(disp, cfs) + 6.0)
+            sh = cfs + 6.0
+            items.append((sw, sw, sh, []))
+        else:
+            bx0, by0, bx1, by1 = u.mol.bbox()
+            sw = max(1.0, bx1 - bx0)
+            sh = max(1.0, by1 - by0)
+            nlines = _wrap_compound_name(uname, cfs, sw) if uname else []
+            nw = max((text_width(ln, cfs) for ln in nlines), default=0.0)
+            items.append((max(sw, nw), sw, sh, nlines))
+    row_w = sum(it[0] for it in items) + gap * max(0, len(items) - 1)
+    max_sh = max((it[2] for it in items), default=0.0)
+    max_nlines = max((len(it[3]) for it in items), default=0)
+    return row_w, max_sh, max_nlines, items
+
+
 def _prepare_arrow_conditions(
     reagents_above: list[str],
     conditions_below: list[str],
@@ -496,6 +656,8 @@ def _prepare_arrow_conditions(
     *,
     arrow_margin: float = 24.0,
     min_arrow_len: float = 56.0,
+    structures_above: list[Unit] | tuple[Unit, ...] = (),
+    structures_below: list[Unit] | tuple[Unit, ...] = (),
 ) -> _ArrowSpec:
     above_tokens: list[str] = []
     for item in reagents_above:
@@ -517,24 +679,73 @@ def _prepare_arrow_conditions(
     if any(re.search(r"\d+\s*°C", t) for t in above_tokens):
         above_tokens = [t for t in above_tokens if not re.fullmatch(r"(?i)(?:delta|[Δ△])", t.strip())]
 
-    # 单一物理条件（无试剂、无单独收率时）：条件移至箭头上方，下方留空
-    if not above_tokens and len(below_tokens) == 1 and not norm_yield:
+    # 单一物理条件（无试剂、无 2D 试剂结构、无单独收率时）：条件移至箭头上方，下方留空
+    if not above_tokens and not structures_above and len(below_tokens) == 1 and not norm_yield:
         above_tokens = below_tokens
         below_tokens = []
 
     cfs = max(6.0, fs - 1.0)
     above_lines = _wrap_condition_tokens(above_tokens, cfs, max_cond_width)
     below_lines = _wrap_condition_tokens(below_tokens, cfs, max_cond_width)
+    # 2 条短条件 + 收率（如 DCM, reflux + quant. 或 DCM, 0 °C + 85%）优先排成整齐 2 行，避免在紧凑单行下堆叠 3 瘦行
+    if len(below_tokens) == 3 and len(below_lines) == 3:
+        t0, t1, t2 = below_tokens
+        pair_01 = f"{t0}, {t1}"
+        pair_12 = f"{t1}, {t2}"
+        pair_limit = max(max_cond_width, 50.0) if max_cond_width >= 44.0 else max_cond_width
+        if norm_yield and t2.lower() == norm_yield.lower() and text_width(pair_01, cfs) <= pair_limit + 0.5:
+            below_lines = [pair_01, t2]
+        elif text_width(pair_12, cfs) <= pair_limit + 0.5:
+            below_lines = [t0, pair_12]
+        elif text_width(pair_01, cfs) <= pair_limit + 0.5:
+            below_lines = [pair_01, t2]
+
+    sa_list = list(structures_above)
+    sb_list = list(structures_below)
+    ab_sw, ab_sh, ab_nl, _ = _measure_arrow_structures(sa_list, cfs)
+    bl_sw, bl_sh, bl_nl, _ = _measure_arrow_structures(sb_list, cfs)
 
     max_line_w = max(
         [text_width(ln, cfs) for ln in above_lines + below_lines],
         default=0.0,
     )
-    eff_arrow_len = max(base_arrow_len, max_line_w + arrow_margin, min_arrow_len)
-    shaft_pad = 4.5 if arrow_type in ("equilibrium", "retrosynthesis") else 2.5
+    eff_arrow_len = max(
+        base_arrow_len,
+        max_line_w + arrow_margin,
+        (ab_sw + arrow_margin) if sa_list else 0.0,
+        (bl_sw + arrow_margin) if sb_list else 0.0,
+        min_arrow_len,
+    )
+    if arrow_type == "failed":
+        shaft_pad = 6.0
+    elif arrow_type in ("equilibrium", "retrosynthesis"):
+        shaft_pad = 4.5
+    else:
+        shaft_pad = 2.5
     line_h = cfs + 3.0
-    top_req = (len(above_lines) * line_h + shaft_pad + 8.0) if above_lines else (shaft_pad + 6.0)
-    bottom_req = (len(below_lines) * line_h + shaft_pad + 10.0) if below_lines else (shaft_pad + 6.0)
+
+    ab_cap_h = (ab_nl * (cfs + 2.0) + 4.0) if ab_nl > 0 else 0.0
+    bl_cap_h = (bl_nl * (cfs + 2.0) + 4.0) if bl_nl > 0 else 0.0
+
+    if above_lines and sa_list:
+        top_text_h = shaft_pad + 5.5 + (len(above_lines) - 1) * line_h + cfs * 0.9
+        top_req = top_text_h + 6.0 + ab_sh + ab_cap_h + 4.0
+    elif sa_list:
+        top_req = shaft_pad + 6.0 + ab_sh + ab_cap_h + 4.0
+    elif above_lines:
+        top_req = len(above_lines) * line_h + shaft_pad + 8.0
+    else:
+        top_req = shaft_pad + 6.0
+
+    if below_lines and sb_list:
+        bot_text_h = shaft_pad + 11.5 + (len(below_lines) - 1) * line_h + 3.5
+        bottom_req = bot_text_h + 6.0 + bl_sh + bl_cap_h + 4.0
+    elif sb_list:
+        bottom_req = shaft_pad + 6.0 + bl_sh + bl_cap_h + 4.0
+    elif below_lines:
+        bottom_req = len(below_lines) * line_h + shaft_pad + 10.0
+    else:
+        bottom_req = shaft_pad + 6.0
 
     return _ArrowSpec(
         above_lines=above_lines,
@@ -545,6 +756,14 @@ def _prepare_arrow_conditions(
         line_h=line_h,
         top_req=top_req,
         bottom_req=bottom_req,
+        structures_above=sa_list,
+        structures_below=sb_list,
+        above_struct_w=ab_sw,
+        above_struct_h=ab_sh,
+        below_struct_w=bl_sw,
+        below_struct_h=bl_sh,
+        above_struct_nlines=ab_nl,
+        below_struct_nlines=bl_nl,
     )
 
 
@@ -561,49 +780,99 @@ def _build_arrow_xml(
     return build_reaction_arrow_xml(arrow_x0, arrow_x1, arrow_y, arrow_type, ids, preset=preset)
 
 
-def _wrap_compound_name(name: str, fs: float, struct_w: float) -> list[str]:
-    """将超长化合物名称智能折为最多 2 行，缩短单行占据宽度并防止单步超宽错位。"""
+_RXN_CJK_RE = re.compile(r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]")
+_CJK_CHEM_BOUNDARIES: tuple[str, ...] = (
+    "苯甲", "苯乙", "乙酰", "酰氯", "酰胺", "甲酸", "乙酸", "丙酸", "丁酸",
+    "磺酰", "羧酸", "羟基", "氨基", "吡啶", "吲哚", "环己", "甲基", "乙基",
+)
+
+
+def _wrap_compound_name(name: str, fs: float, struct_w: float, *, max_w_override: float | None = None) -> list[str]:
+    """将超长化合物名称（支持英文与中文化学名）智能折为最多 2 行，缩短单行占据宽度并杜绝单字孤行。"""
     if not name:
         return []
     full_w = text_width(name, fs)
-    if full_w <= max(112.0, struct_w + 18.0):
+    limit_w = max_w_override if max_w_override is not None else max(72.0, struct_w + 8.0)
+    if full_w <= limit_w:
         return [name]
 
-    candidates: list[tuple[float, str, str]] = []
+    # (priority_pen, max_line_w, left, right)
+    candidates: list[tuple[float, float, str, str]] = []
+    has_cjk = bool(_RXN_CJK_RE.search(name))
+
     for idx, ch in enumerate(name):
         if ch == " ":
             left = name[:idx].rstrip()
             right = name[idx + 1 :].lstrip()
-            if len(left) >= 4 and len(right) >= 4:
-                candidates.append((max(text_width(left, fs), text_width(right, fs)), left, right))
+            if len(left) >= 3 and len(right) >= 3:
+                mw = max(text_width(left, fs), text_width(right, fs))
+                candidates.append((0.0, mw, left, right))
         elif ch == "-":
             left = name[: idx + 1]
             right = name[idx + 1 :]
             if (
                 len(left) >= 6
-                and len(right) >= 6
-                and re.search(r"[A-Za-z]{3,}\)?-$", left)
+                and len(right) >= 5
+                and (re.search(r"[A-Za-z]{3,}\)?-$", left) or (has_cjk and bool(_RXN_CJK_RE.search(left[-2:-1]))))
             ):
-                candidates.append((max(text_width(left, fs), text_width(right, fs)), left, right))
+                mw = max(text_width(left, fs), text_width(right, fs))
+                candidates.append((2.0, mw, left, right))
+
+    if has_cjk:
+        seen_splits: set[int] = set()
+        for stem in _CJK_CHEM_BOUNDARIES:
+            start_pos = 0
+            while True:
+                pos = name.find(stem, start_pos)
+                if pos == -1:
+                    break
+                start_pos = pos + 1
+                if pos < 2 or pos > len(name) - 2 or pos in seen_splits:
+                    continue
+                left = name[:pos].rstrip()
+                right = name[pos:].lstrip()
+                if len(left) < 2 or len(right) < 2 or left.endswith("-"):
+                    continue
+                seen_splits.add(pos)
+                mw = max(text_width(left, fs), text_width(right, fs))
+                # 优先在完整官能团/母核边界处断行（如 2-乙酰氧基 | 苯甲酰氯、N-甲基-2-乙酰氧基 | 苯甲酰胺）
+                pen = -24.0 if mw <= limit_w else -6.0
+                candidates.append((pen, mw, left, right))
+
+        # 通用 CJK 安全中点折行（避免拆断连续 ASCII/数字词元，严禁行尾残留 '-' 或产生 1 字孤行）
+        for pos in range(2, len(name) - 1):
+            if pos in seen_splits:
+                continue
+            prev_ch, cur_ch = name[pos - 1], name[pos]
+            if prev_ch in "-(" or cur_ch in "-)":
+                continue
+            if prev_ch.isascii() and prev_ch.isalnum() and cur_ch.isascii() and cur_ch.isalnum():
+                continue
+            left = name[:pos].rstrip()
+            right = name[pos:].lstrip()
+            if len(left) < 2 or len(right) < 2 or left.endswith("-"):
+                continue
+            mw = max(text_width(left, fs), text_width(right, fs))
+            candidates.append((4.0, mw, left, right))
 
     if not candidates:
         return [name]
-    best_w, best_left, best_right = min(candidates, key=lambda c: c[0])
-    if best_w <= full_w - 12.0:
+    _, best_w, best_left, best_right = min(candidates, key=lambda c: (c[1] + c[0], abs(len(c[2]) - len(c[3]))))
+    if best_w <= full_w - 8.0:
         return [best_left, best_right]
     return [name]
 
 
-def _unit_name_lines(u: Unit, fs: float) -> list[str]:
+def _unit_name_lines(u: Unit, fs: float, *, max_w_override: float | None = None) -> list[str]:
     uname = _format_chem_label(u.name)
     if not uname or u.is_placeholder:
         return []
     bx0, _, bx1, _ = u.mol.bbox()
     struct_w = max(1.0, bx1 - bx0)
-    return _wrap_compound_name(uname, fs, struct_w)
+    return _wrap_compound_name(uname, fs, struct_w, max_w_override=max_w_override)
 
 
-def _unit_box(u: Unit, fs: float) -> tuple[float, float]:
+def _unit_box(u: Unit, fs: float, *, max_w_override: float | None = None) -> tuple[float, float]:
     """返回 (comp_w, struct_h)。占位符仅以文本宽度估算，长化合物名按折行后最大行宽计算。"""
     uname = _format_chem_label(u.name)
     if u.is_placeholder:
@@ -612,7 +881,7 @@ def _unit_box(u: Unit, fs: float) -> tuple[float, float]:
     bx0, by0, bx1, by1 = u.mol.bbox()
     w = max(1.0, bx1 - bx0)
     h = max(1.0, by1 - by0)
-    lines = _wrap_compound_name(uname, fs, w) if uname else []
+    lines = _wrap_compound_name(uname, fs, w, max_w_override=max_w_override) if uname else []
     nw = max((text_width(ln, fs) for ln in lines), default=0.0)
     return max(w, nw), h
 
@@ -627,7 +896,7 @@ def _unit_struct_w(u: Unit, fs: float) -> float:
 
 def _row_start_plus_metrics(u0: Unit, fs: float, gap: float) -> tuple[float, float, float]:
     """计算折行行首 '+' 的推进宽度、中心偏移与 '+' 字符宽度，使 '+' 紧贴分子结构左缘。"""
-    plus_w = max(7.0, text_width("+", fs + 2))
+    plus_w = max(7.0, text_width("+", fs))
     lead_gap = max(6.0, min(gap, 8.0))
     u0_comp_w, _ = _unit_box(u0, fs)
     u0_struct_w = _unit_struct_w(u0, fs)
@@ -664,21 +933,23 @@ def _layout_side(
     leading_plus: bool = False,
     row_start_plus: bool = False,
     min_comp_w: float | None = None,
-) -> tuple[float, list[ReactionStep], list[str]]:
-    """排布反应物或产物一侧的所有分子、名称与加号，返回 (结束横坐标, 步骤列表, XML 片段列表)。"""
+) -> tuple[float, list[ReactionStep], list[str], list[str]]:
+    """排布反应物或产物一侧的所有分子、名称与加号，返回 (结束横坐标, 步骤列表, XML 片段列表, 物种主对象 ID 列表)。"""
     cur_x = start_x
     side_steps: list[ReactionStep] = []
     side_parts: list[str] = []
+    emitted_ids: list[str] = []
+    plus_y = yc + preset.ratio("plus_baseline_factor_fs", 0.36) * fs
 
     if leading_plus and units:
         if row_start_plus:
             lead_advance, plus_offset_x, _ = _row_start_plus_metrics(units[0], fs, gap)
             plus_cx = cur_x + plus_offset_x
-            side_parts.append(_text_el(next(ids), plus_cx, yc + 3.0, "+", fs + 2, face=1))
+            side_parts.append(_text_el(next(ids), plus_cx, plus_y, "+", fs, face=0))
             cur_x += lead_advance
         else:
             plus_cx = cur_x + plus_gap / 2.0
-            side_parts.append(_text_el(next(ids), plus_cx, yc + 3.0, "+", fs + 2, face=1))
+            side_parts.append(_text_el(next(ids), plus_cx, plus_y, "+", fs, face=0))
             cur_x += plus_gap + gap
 
     placements: list[tuple[float, float, float, float, float]] = []
@@ -700,8 +971,10 @@ def _layout_side(
 
         if u.is_placeholder:
             disp = f"[{uname or 'Placeholder'}]"
-            ph_el = _text_el(next(ids), u_cx, yc + 3.0, disp, fs, face=1)
+            ph_tid = next(ids)
+            ph_el = _text_el(ph_tid, u_cx, plus_y, disp, fs, face=1)
             side_parts.append(ph_el)
+            emitted_ids.append(str(ph_tid))
             step_rect = Rect(cur_x, yc - h / 2.0, cur_x + comp_w, yc + h / 2.0 + 4.0)
             step_xml = _wrap_cdxml(
                 f'<group id="{next(ids)}">{ph_el}</group>',
@@ -718,18 +991,22 @@ def _layout_side(
 
             step_parts = [f'<group id="{next(ids)}">']
             frag_el = _fragment(u.mol, dx, dy, ids, fs, native_labels)
+            fid = _leading_xml_id(frag_el)
+            if fid:
+                emitted_ids.append(fid)
             step_parts.append(frag_el)
             side_parts.append(frag_el)
 
             name_lines = _wrap_compound_name(uname, fs, struct_w) if uname else []
+            cap_base_face = 0 if (len(uname) > 16 or bool(_RXN_CJK_RE.search(uname))) else 1
             for li, line_txt in enumerate(name_lines):
                 t_el = _rich_text_el(
                     next(ids),
                     u_cx,
-                    name_y + li * (fs + 2.5),
+                    name_y + li * (fs + 3.2),
                     line_txt,
                     fs,
-                    base_face=1,
+                    base_face=cap_base_face,
                     formulas=True,
                     italics=True,
                     formula_mode="explicit",
@@ -738,7 +1015,7 @@ def _layout_side(
                 side_parts.append(t_el)
 
             step_parts.append("</group>")
-            last_name_y = name_y + max(0, len(name_lines) - 1) * (fs + 2.5)
+            last_name_y = name_y + max(0, len(name_lines) - 1) * (fs + 3.2)
             step_rect = Rect(cur_x, yc - h / 2.0, cur_x + comp_w, last_name_y + 4.0)
             step_xml = _wrap_cdxml(
                 "".join(step_parts), preset, step_rect.width + 20, step_rect.height + 20, ids
@@ -751,10 +1028,10 @@ def _layout_side(
             left_struct_right = u_cx + struct_w / 2.0
             right_struct_left = next_u_cx - next_struct_w / 2.0
             plus_cx = (left_struct_right + right_struct_left) / 2.0
-            plus_el = _text_el(next(ids), plus_cx, yc + 3.0, "+", fs + 2, face=1)
+            plus_el = _text_el(next(ids), plus_cx, plus_y, "+", fs, face=0)
             side_parts.append(plus_el)
             cur_x += plus_gap + gap
-    return cur_x, side_steps, side_parts
+    return cur_x, side_steps, side_parts, emitted_ids
 
 
 @dataclass
@@ -764,6 +1041,9 @@ class _VisualRow:
     plus_gap: float
     arrow_pad: float = 8.0
     prod_min_comp_w: float | None = None
+    start_x_offset: float = 0.0
+    react_min_comp_w: float | None = None
+    step_prod_min_comp_w: dict[int, float] = field(default_factory=dict)
 
 
 def _step_segment_width(
@@ -776,6 +1056,7 @@ def _step_segment_width(
     is_row_start: bool,
     arrow_pad: float = 8.0,
     part_mode: str = "full",
+    react_min_comp_w: float | None = None,
     prod_min_comp_w: float | None = None,
 ) -> float:
     w = 0.0
@@ -787,7 +1068,12 @@ def _step_segment_width(
                 w += lead_advance
             else:
                 w += plus_gap + gap
-        w += _measure_side(st.drawn_reactants, fs, gap, plus_gap)
+        react_w = _measure_side(st.drawn_reactants, fs, gap, plus_gap)
+        if react_min_comp_w is not None and len(st.drawn_reactants) == 1:
+            orig_rw, _ = _unit_box(st.drawn_reactants[0], fs)
+            if react_min_comp_w > orig_rw:
+                react_w += react_min_comp_w - orig_rw
+        w += react_w
     if part_mode in ("full", "arrow_products"):
         l_pad = 0.0 if (is_row_start and not has_left_reactants) else arrow_pad
         w += l_pad + arrow_spec.eff_arrow_len + gap + arrow_pad
@@ -806,8 +1092,12 @@ def _visual_row_width(
     arrow_specs: list[_ArrowSpec],
     fs: float,
 ) -> float:
-    total = 0.0
+    total = vrow.start_x_offset
     for pos, (s_idx, mode) in enumerate(vrow.items):
+        prod_mw = vrow.step_prod_min_comp_w.get(
+            s_idx,
+            vrow.prod_min_comp_w if len(vrow.items) == 1 else None,
+        )
         total += _step_segment_width(
             dedup_steps[s_idx],
             arrow_specs[s_idx],
@@ -817,7 +1107,8 @@ def _visual_row_width(
             is_row_start=(pos == 0),
             arrow_pad=vrow.arrow_pad,
             part_mode=mode,
-            prod_min_comp_w=(vrow.prod_min_comp_w if len(vrow.items) == 1 else None),
+            react_min_comp_w=(vrow.react_min_comp_w if pos == 0 else None),
+            prod_min_comp_w=prod_mw,
         )
     return max(0.0, total - vrow.gap)
 
@@ -829,7 +1120,7 @@ def plan_reaction_layout(
     page_h: float = 720.0,
     origin_y: float = 36.0,
     style: str | StylePreset | None = None,
-    font_size: float = 10.0,
+    font_size: float | None = None,
     native_labels: bool = True,
     compact_rows: bool = True,
 ) -> tuple[list[ReactionStep], str, Rect]:
@@ -852,11 +1143,12 @@ def plan_reaction_layout(
             raise ValueError("第 1 步反应至少需要包含一个反应物")
 
     preset = style if isinstance(style, StylePreset) else get_style(style)
-    fs = font_size
+    fs = float(font_size) if font_size is not None else float(preset.label_size)
     cfs = max(6.0, fs - 1.0)
     ids = itertools.count(300)
 
     dedup_steps = deduplicate_steps(pathway.steps)
+    _align_pathway_species(dedup_steps, preset.bond_length)
     arrow_specs = [
         _prepare_arrow_conditions(
             st.reagents_above,
@@ -865,95 +1157,256 @@ def plan_reaction_layout(
             st.arrow_type,
             fs,
             pathway.arrow_len,
+            structures_above=st.structures_above,
+            structures_below=st.structures_below,
         )
         for st in dedup_steps
     ]
 
     # 按可用画布宽度自动折行（与页面边距 _PAGE_MARGIN 对齐）
     usable_w = max(220.0, page_w - 2.0 * _PAGE_MARGIN) if page_w >= 300.0 else max(200.0, page_w - 48.0)
-    rows: list[list[int]] = []
-    cur_row: list[int] = []
-    cur_row_w = 0.0
+    max_single_row_w = min(504.0, page_w - 36.0) if page_w >= 300.0 else max(200.0, page_w - 48.0)
 
-    for idx, (st, aspec) in enumerate(zip(dedup_steps, arrow_specs)):
-        is_row_start = len(cur_row) == 0
-        seg_w = _step_segment_width(
-            st, aspec, fs, pathway.gap, pathway.plus_gap, is_row_start=is_row_start
-        )
-        if cur_row and (not st.chained or (cur_row_w + seg_w - pathway.gap) > usable_w):
-            rows.append(cur_row)
-            cur_row = [idx]
-            cur_row_w = _step_segment_width(
-                st, aspec, fs, pathway.gap, pathway.plus_gap, is_row_start=True
-            )
-        else:
-            cur_row.append(idx)
-            cur_row_w += seg_w
-    if cur_row:
-        rows.append(cur_row)
+    is_chained_3step_4mol = (
+        len(dedup_steps) == 3
+        and len(dedup_steps[0].drawn_reactants) == 1
+        and len(dedup_steps[0].products) == 1
+        and dedup_steps[1].chained
+        and not dedup_steps[1].drawn_reactants
+        and len(dedup_steps[1].products) == 1
+        and dedup_steps[2].chained
+        and not dedup_steps[2].drawn_reactants
+        and len(dedup_steps[2].products) == 1
+    )
 
-    # 宽单步防超宽三级压缩（Tier 1 收窄间距 → Tier 2 收紧条件折行与箭头 → Tier 3 断行）
     visual_rows: list[_VisualRow] = []
-    for r_indices in rows:
-        vrow = _VisualRow(
-            items=[(s_idx, "full") for s_idx in r_indices],
+    if is_chained_3step_4mol:
+        # 3 步（4 分子）连续反应：优先单行均衡排版（含温和压缩），超宽时回退严格 2×2 列对齐网格
+        nom_1row = _VisualRow(
+            items=[(0, "full"), (1, "full"), (2, "full")],
             gap=pathway.gap,
             plus_gap=pathway.plus_gap,
             arrow_pad=8.0,
         )
-        if len(vrow.items) == 1 and _visual_row_width(vrow, dedup_steps, arrow_specs, fs) > usable_w:
-            # Tier 1: 收窄水平间距（保持箭头左右 >= 8pt）
-            vrow.gap = min(pathway.gap, 8.0)
-            vrow.plus_gap = min(pathway.plus_gap, 10.0)
-            vrow.arrow_pad = max(0.0, 8.0 - vrow.gap) + 2.0
-
-            if _visual_row_width(vrow, dedup_steps, arrow_specs, fs) > usable_w:
-                # Tier 2: 收紧条件换行宽度与箭头长度
-                s_idx = vrow.items[0][0]
-                st = dedup_steps[s_idx]
-                for cond_w, base_len, min_len, a_margin in (
-                    (76.0, min(pathway.arrow_len, 52.0), 48.0, 16.0),
-                    (60.0, min(pathway.arrow_len, 48.0), 44.0, 14.0),
+        if _visual_row_width(nom_1row, dedup_steps, arrow_specs, fs) <= usable_w + 0.5:
+            visual_rows = [nom_1row]
+        else:
+            min_ar = max(3.2 * preset.bond_length, 36.0)
+            comp_gap = max(8.0, 0.65 * preset.bond_length)
+            comp_specs = [
+                _prepare_arrow_conditions(
+                    st.reagents_above,
+                    st.conditions_below,
+                    st.yield_text,
+                    st.arrow_type,
+                    fs,
+                    min(pathway.arrow_len, max(54.0, min_ar)),
+                    max_cond_width=76.0,
+                    arrow_margin=14.0,
+                    min_arrow_len=min_ar,
+                    structures_above=st.structures_above,
+                    structures_below=st.structures_below,
+                )
+                for st in dedup_steps
+            ]
+            fitted_1row: _VisualRow | None = None
+            fitted_specs: list[_ArrowSpec] | None = None
+            for cand_pad in (4.0, 2.0, 0.0):
+                cand_row = _VisualRow(
+                    items=[(0, "full"), (1, "full"), (2, "full")],
+                    gap=comp_gap,
+                    plus_gap=min(pathway.plus_gap, 10.0),
+                    arrow_pad=cand_pad,
+                )
+                if _visual_row_width(cand_row, dedup_steps, comp_specs, fs) <= max_single_row_w + 0.5:
+                    fitted_1row = cand_row
+                    fitted_specs = comp_specs
+                    break
+            if fitted_1row is None:
+                # 二级单行适配：箭头条件整洁 2 行折排，使 4 个紧凑苯环衍生物稳妥落于单行 <= 504 pt
+                tier3_gap = max(6.0, 0.45 * preset.bond_length)
+                for cond_w_try, base_try, min_try, mar_try, gap_try in (
+                    (50.0, 48.0, 40.0, 8.0, 7.0),
+                    (50.0, 46.0, 38.0, 6.0, 6.0),
+                    (50.0, 44.0, 36.0, 4.0, 4.5),
+                    (50.0, 42.0, 34.0, 3.0, 4.0),
+                    (50.0, 40.0, 32.0, 2.0, 3.5),
+                    (48.0, 46.0, 40.0, 10.0, 8.0),
+                    (42.0, 44.0, 38.0, 8.0, 7.5),
+                    (38.0, 42.0, 36.0, 8.0, 6.5),
+                    (38.0, 40.0, 34.0, 10.0, tier3_gap),
+                    (36.0, 32.0, 30.0, 6.0, 6.0),
                 ):
-                    arrow_specs[s_idx] = _prepare_arrow_conditions(
-                        st.reagents_above,
-                        st.conditions_below,
-                        st.yield_text,
-                        st.arrow_type,
-                        fs,
-                        base_len,
-                        max_cond_width=cond_w,
-                        arrow_margin=a_margin,
-                        min_arrow_len=min_len,
+                    tight_specs = [
+                        _prepare_arrow_conditions(
+                            st.reagents_above,
+                            st.conditions_below,
+                            st.yield_text,
+                            st.arrow_type,
+                            fs,
+                            min(pathway.arrow_len, base_try),
+                            max_cond_width=cond_w_try,
+                            arrow_margin=mar_try,
+                            min_arrow_len=min_try,
+                            structures_above=st.structures_above,
+                            structures_below=st.structures_below,
+                        )
+                        for st in dedup_steps
+                    ]
+                    cand_row = _VisualRow(
+                        items=[(0, "full"), (1, "full"), (2, "full")],
+                        gap=gap_try,
+                        plus_gap=min(pathway.plus_gap, 10.0),
+                        arrow_pad=0.0,
                     )
-                    if _visual_row_width(vrow, dedup_steps, arrow_specs, fs) <= usable_w:
+                    if _visual_row_width(cand_row, dedup_steps, tight_specs, fs) <= max_single_row_w + 0.5:
+                        fitted_1row = cand_row
+                        fitted_specs = tight_specs
                         break
+            if fitted_1row is not None and fitted_specs is not None:
+                arrow_specs = fitted_specs
+                visual_rows = [fitted_1row]
+            else:
+                # 严格 2×2 列对齐网格：Row 1 = A -> B，Row 2 = -> C -> D（A/C 垂直对齐，B/D 垂直对齐，箭头 1/3 对齐）
+                u_a = dedup_steps[0].drawn_reactants[0]
+                u_b = dedup_steps[0].products[0]
+                u_c = dedup_steps[1].products[0]
+                u_d = dedup_steps[2].products[0]
+                col1_w = max(_unit_box(u_a, fs)[0], _unit_box(u_c, fs)[0])
+                col2_w = max(_unit_box(u_b, fs)[0], _unit_box(u_d, fs)[0])
 
-            if (
-                _visual_row_width(vrow, dedup_steps, arrow_specs, fs) > usable_w
-                and dedup_steps[vrow.items[0][0]].drawn_reactants
-            ):
-                # Tier 3: 极端宽单步在「反应物 | 箭头」处拆分为两行
-                s_idx = vrow.items[0][0]
-                visual_rows.append(
-                    _VisualRow(
-                        items=[(s_idx, "reactants_only")],
-                        gap=vrow.gap,
-                        plus_gap=vrow.plus_gap,
-                        arrow_pad=vrow.arrow_pad,
+                def _build_2x2(specs: list[_ArrowSpec], g: float, ap: float) -> tuple[list[_ArrowSpec], list[_VisualRow], float]:
+                    lead_len = specs[1].eff_arrow_len
+                    mid_len = max(specs[0].eff_arrow_len, specs[2].eff_arrow_len)
+                    uni_specs = [
+                        _dc_replace(specs[0], eff_arrow_len=mid_len),
+                        specs[1],
+                        _dc_replace(specs[2], eff_arrow_len=mid_len),
+                    ]
+                    r1 = _VisualRow(
+                        items=[(0, "full")],
+                        gap=g,
+                        plus_gap=pathway.plus_gap,
+                        arrow_pad=ap,
+                        start_x_offset=lead_len + g + ap,
+                        react_min_comp_w=col1_w,
+                        step_prod_min_comp_w={0: col2_w},
                     )
-                )
-                visual_rows.append(
-                    _VisualRow(
-                        items=[(s_idx, "arrow_products")],
-                        gap=vrow.gap,
-                        plus_gap=vrow.plus_gap,
-                        arrow_pad=vrow.arrow_pad,
+                    r2 = _VisualRow(
+                        items=[(1, "full"), (2, "full")],
+                        gap=g,
+                        plus_gap=pathway.plus_gap,
+                        arrow_pad=ap,
+                        start_x_offset=0.0,
+                        step_prod_min_comp_w={1: col1_w, 2: col2_w},
                     )
-                )
-                continue
+                    w_tot = max(
+                        _visual_row_width(r1, dedup_steps, uni_specs, fs),
+                        _visual_row_width(r2, dedup_steps, uni_specs, fs),
+                    )
+                    return uni_specs, [r1, r2], w_tot
 
-        visual_rows.append(vrow)
+                best_specs, best_rows, best_w = _build_2x2(arrow_specs, pathway.gap, 8.0)
+                if best_w > usable_w + 0.5:
+                    for cand_specs, cg, cap in (
+                        (arrow_specs, max(8.0, 0.75 * preset.bond_length), 4.0),
+                        (arrow_specs, comp_gap, 2.0),
+                        (comp_specs, comp_gap, 2.0),
+                        (comp_specs, comp_gap, 0.0),
+                    ):
+                        u_sp, u_rows, u_w = _build_2x2(cand_specs, cg, cap)
+                        if u_w < best_w:
+                            best_specs, best_rows, best_w = u_sp, u_rows, u_w
+                        if best_w <= usable_w + 0.5:
+                            break
+                arrow_specs = best_specs
+                visual_rows = best_rows
+
+    if not visual_rows:
+        rows: list[list[int]] = []
+        cur_row: list[int] = []
+        cur_row_w = 0.0
+
+        for idx, (st, aspec) in enumerate(zip(dedup_steps, arrow_specs)):
+            is_row_start = len(cur_row) == 0
+            seg_w = _step_segment_width(
+                st, aspec, fs, pathway.gap, pathway.plus_gap, is_row_start=is_row_start
+            )
+            if cur_row and (not st.chained or (cur_row_w + seg_w - pathway.gap) > usable_w):
+                rows.append(cur_row)
+                cur_row = [idx]
+                cur_row_w = _step_segment_width(
+                    st, aspec, fs, pathway.gap, pathway.plus_gap, is_row_start=True
+                )
+            else:
+                cur_row.append(idx)
+                cur_row_w += seg_w
+        if cur_row:
+            rows.append(cur_row)
+
+        # 宽单步防超宽三级压缩（Tier 1 收窄间距 → Tier 2 收紧条件折行与箭头 → Tier 3 断行）
+        for r_indices in rows:
+            vrow = _VisualRow(
+                items=[(s_idx, "full") for s_idx in r_indices],
+                gap=pathway.gap,
+                plus_gap=pathway.plus_gap,
+                arrow_pad=8.0,
+            )
+            if len(vrow.items) == 1 and _visual_row_width(vrow, dedup_steps, arrow_specs, fs) > usable_w:
+                # Tier 1: 收窄水平间距（保持箭头左右 >= 8pt）
+                vrow.gap = min(pathway.gap, 8.0)
+                vrow.plus_gap = min(pathway.plus_gap, 10.0)
+                vrow.arrow_pad = max(0.0, 8.0 - vrow.gap) + 2.0
+
+                if _visual_row_width(vrow, dedup_steps, arrow_specs, fs) > usable_w:
+                    # Tier 2: 收紧条件换行宽度与箭头长度
+                    s_idx = vrow.items[0][0]
+                    st = dedup_steps[s_idx]
+                    for cond_w, base_len, min_len, a_margin in (
+                        (76.0, min(pathway.arrow_len, 52.0), 48.0, 16.0),
+                        (60.0, min(pathway.arrow_len, 48.0), 44.0, 14.0),
+                    ):
+                        arrow_specs[s_idx] = _prepare_arrow_conditions(
+                            st.reagents_above,
+                            st.conditions_below,
+                            st.yield_text,
+                            st.arrow_type,
+                            fs,
+                            base_len,
+                            max_cond_width=cond_w,
+                            arrow_margin=a_margin,
+                            min_arrow_len=min_len,
+                            structures_above=st.structures_above,
+                            structures_below=st.structures_below,
+                        )
+                        if _visual_row_width(vrow, dedup_steps, arrow_specs, fs) <= usable_w:
+                            break
+
+                if (
+                    _visual_row_width(vrow, dedup_steps, arrow_specs, fs) > usable_w
+                    and dedup_steps[vrow.items[0][0]].drawn_reactants
+                ):
+                    # Tier 3: 极端宽单步在「反应物 | 箭头」处拆分为两行
+                    s_idx = vrow.items[0][0]
+                    visual_rows.append(
+                        _VisualRow(
+                            items=[(s_idx, "reactants_only")],
+                            gap=vrow.gap,
+                            plus_gap=vrow.plus_gap,
+                            arrow_pad=vrow.arrow_pad,
+                        )
+                    )
+                    visual_rows.append(
+                        _VisualRow(
+                            items=[(s_idx, "arrow_products")],
+                            gap=vrow.gap,
+                            plus_gap=vrow.plus_gap,
+                            arrow_pad=vrow.arrow_pad,
+                        )
+                    )
+                    continue
+
+            visual_rows.append(vrow)
 
     # 连续纯箭头串联行（如多步无左侧反应物行）统一箭头长度与产物列中心对齐
     arrow_col_rows = [
@@ -979,16 +1432,7 @@ def plan_reaction_layout(
             for i in arrow_col_rows:
                 s_idx = visual_rows[i].items[0][0]
                 old_spec = arrow_specs[s_idx]
-                arrow_specs[s_idx] = _ArrowSpec(
-                    above_lines=old_spec.above_lines,
-                    below_lines=old_spec.below_lines,
-                    eff_arrow_len=unified_len,
-                    arrow_type=old_spec.arrow_type,
-                    shaft_pad=old_spec.shaft_pad,
-                    line_h=old_spec.line_h,
-                    top_req=old_spec.top_req,
-                    bottom_req=old_spec.bottom_req,
-                )
+                arrow_specs[s_idx] = _dc_replace(old_spec, eff_arrow_len=unified_len)
                 visual_rows[i].prod_min_comp_w = unified_prod_w
 
     # 计算每行尺寸与纵轴 span
@@ -1022,12 +1466,12 @@ def plan_reaction_layout(
         if compact_rows:
             row_top_spans.append(max(max_sh / 2.0 + 5.0, r_top))
             row_bot_spans.append(
-                max(max_sh / 2.0 + name_gap + fs + (max_nlines - 1) * (fs + 2.5) + 4.0, r_bot)
+                max(max_sh / 2.0 + name_gap + fs + (max_nlines - 1) * (fs + 3.2) + 4.0, r_bot)
             )
         else:
             row_top_spans.append(max(max_sh / 2.0 + 8.0, r_top))
             row_bot_spans.append(
-                max(max_sh / 2.0 + 18.0 + fs + (max_nlines - 1) * (fs + 2.5), r_bot)
+                max(max_sh / 2.0 + 18.0 + fs + (max_nlines - 1) * (fs + 3.2), r_bot)
             )
 
     single_row = len(visual_rows) == 1
@@ -1048,7 +1492,7 @@ def plan_reaction_layout(
         uniform_bot = max(row_bot_spans)
         uniform_pitch = uniform_top + uniform_bot + row_gap
         uniform_bottom = origin_y + uniform_top + (len(visual_rows) - 1) * uniform_pitch + uniform_bot
-        if (max(row_hs) - min(row_hs) <= 12.0) and (uniform_bottom <= page_h - _PAGE_MARGIN):
+        if (max(row_hs) - min(row_hs) <= 24.0) and (uniform_bottom <= page_h - _PAGE_MARGIN):
             ycs = [origin_y + uniform_top + r_idx * uniform_pitch for r_idx in range(len(visual_rows))]
         else:
             def _adaptive_ycs(gap_y: float) -> list[float]:
@@ -1067,25 +1511,82 @@ def plan_reaction_layout(
 
     steps_out: list[ReactionStep] = []
     full_body_parts = [f'<group id="{next(ids)}">']
+    step_scheme_meta: list[dict[str, list[str]]] = [
+        {"reactants": [], "products": [], "arrows": [], "above": [], "below": []}
+        for _ in dedup_steps
+    ]
     max_right = block_origin_x
     max_bottom = origin_y + 40.0
+
+    def _emit_arrow_structures(
+        units: list[Unit],
+        arrow_cx: float,
+        struct_cy: float,
+        first_name_y: float | None,
+        out_step_parts: list[str],
+        out_body_parts: list[str],
+        out_obj_ids: list[str],
+    ) -> None:
+        if not units:
+            return
+        row_w, _, _, items = _measure_arrow_structures(units, cfs)
+        s_gap = 12.0
+        sx = arrow_cx - row_w / 2.0
+        for u, (item_w, _, _, nlines) in zip(units, items):
+            u_cx = sx + item_w / 2.0
+            if u.is_placeholder:
+                disp = f"[{_format_chem_label(u.name) or 'Reagent'}]"
+                ptid = next(ids)
+                pel = _text_el(ptid, u_cx, struct_cy + cfs * 0.36, disp, cfs, face=1)
+                out_step_parts.append(pel)
+                out_body_parts.append(pel)
+                out_obj_ids.append(str(ptid))
+            else:
+                bx0, by0, bx1, by1 = u.mol.bbox()
+                dx = u_cx - (bx0 + bx1) / 2.0
+                dy = struct_cy - (by0 + by1) / 2.0
+                fel = _fragment(u.mol, dx, dy, ids, fs, native_labels)
+                fid = _leading_xml_id(fel)
+                if fid:
+                    out_obj_ids.append(fid)
+                out_step_parts.append(fel)
+                out_body_parts.append(fel)
+                if first_name_y is not None:
+                    for li, line_txt in enumerate(nlines):
+                        ntid = next(ids)
+                        nel = _rich_text_el(
+                            ntid,
+                            u_cx,
+                            first_name_y + li * (cfs + 2.0),
+                            line_txt,
+                            cfs,
+                            base_face=0,
+                            formulas=True,
+                            italics=True,
+                            formula_mode="explicit",
+                        )
+                        out_step_parts.append(nel)
+                        out_body_parts.append(nel)
+                        out_obj_ids.append(str(ntid))
+            sx += item_w + s_gap
 
     for r_idx, vrow in enumerate(visual_rows):
         yc = ycs[r_idx]
         max_sh = row_max_sh[r_idx]
         max_nlines = row_max_nlines[r_idx]
         name_y = yc + max_sh / 2.0 + name_gap + fs
-        name_tail_y = name_y + (max_nlines - 1) * (fs + 2.5)
-        cur_x = block_origin_x
+        name_tail_y = name_y + (max_nlines - 1) * (fs + 3.2)
+        cur_x = block_origin_x + vrow.start_x_offset
 
         for pos, (s_idx, mode) in enumerate(vrow.items):
             st = dedup_steps[s_idx]
             aspec = arrow_specs[s_idx]
+            smeta = step_scheme_meta[s_idx]
 
             # 1. 排布本步反应物（折行到行首且有共反应物时紧贴左边距排布 '+'）
             has_left_reactants = mode in ("full", "reactants_only") and bool(st.drawn_reactants)
             if has_left_reactants:
-                cur_x, r_steps, r_parts = _layout_side(
+                cur_x, r_steps, r_parts, r_ids = _layout_side(
                     st.drawn_reactants,
                     "反应物",
                     cur_x,
@@ -1099,9 +1600,11 @@ def plan_reaction_layout(
                     native_labels,
                     leading_plus=st.chained,
                     row_start_plus=(pos == 0 and st.chained),
+                    min_comp_w=(vrow.react_min_comp_w if pos == 0 else None),
                 )
                 steps_out.extend(r_steps)
                 full_body_parts.extend(r_parts)
+                smeta["reactants"].extend(r_ids)
 
             if mode == "reactants_only":
                 max_right = max(max_right, cur_x - vrow.gap)
@@ -1116,16 +1619,45 @@ def plan_reaction_layout(
             arrow_y = yc
 
             arrow_step_parts = [f'<group id="{next(ids)}">']
-            for a_xml in _build_arrow_xml(arrow_x0, arrow_x1, arrow_y, aspec.arrow_type, ids):
+            for a_xml in _build_arrow_xml(arrow_x0, arrow_x1, arrow_y, aspec.arrow_type, ids, preset=preset):
+                aid = _leading_xml_id(a_xml)
+                if aid:
+                    smeta["arrows"].append(aid)
                 arrow_step_parts.append(a_xml)
                 full_body_parts.append(a_xml)
+
+            # 箭头上方 2D 试剂结构（置于上方文本行之上，保证零重叠与清晰净空）
+            if aspec.structures_above:
+                if aspec.above_lines:
+                    top_text_y = arrow_y - (aspec.shaft_pad + 5.5) - (len(aspec.above_lines) - 1) * aspec.line_h
+                    ab_block_bot = top_text_y - cfs * 0.9 - 6.0
+                else:
+                    ab_block_bot = arrow_y - (aspec.shaft_pad + 6.0)
+                if aspec.above_struct_nlines > 0:
+                    ab_first_ny = ab_block_bot - 2.0 - (aspec.above_struct_nlines - 1) * (cfs + 2.0)
+                    ab_struct_bot = ab_first_ny - cfs - 4.0
+                else:
+                    ab_first_ny = None
+                    ab_struct_bot = ab_block_bot
+                ab_struct_cy = ab_struct_bot - aspec.above_struct_h / 2.0
+                _emit_arrow_structures(
+                    aspec.structures_above,
+                    arrow_cx,
+                    ab_struct_cy,
+                    ab_first_ny,
+                    arrow_step_parts,
+                    full_body_parts,
+                    smeta["above"],
+                )
 
             if aspec.above_lines:
                 base_above_y = arrow_y - (aspec.shaft_pad + 5.5)
                 n_ab = len(aspec.above_lines)
                 for li, line_txt in enumerate(aspec.above_lines):
                     ly = base_above_y - (n_ab - 1 - li) * aspec.line_h
-                    r_el = _condition_text_el(next(ids), arrow_cx, ly, line_txt, cfs)
+                    rtid = next(ids)
+                    r_el = _condition_text_el(rtid, arrow_cx, ly, line_txt, cfs)
+                    smeta["above"].append(str(rtid))
                     arrow_step_parts.append(r_el)
                     full_body_parts.append(r_el)
 
@@ -1133,9 +1665,34 @@ def plan_reaction_layout(
                 base_below_y = arrow_y + (aspec.shaft_pad + 11.5)
                 for li, line_txt in enumerate(aspec.below_lines):
                     ly = base_below_y + li * aspec.line_h
-                    c_el = _condition_text_el(next(ids), arrow_cx, ly, line_txt, cfs)
+                    ctid = next(ids)
+                    c_el = _condition_text_el(ctid, arrow_cx, ly, line_txt, cfs)
+                    smeta["below"].append(str(ctid))
                     arrow_step_parts.append(c_el)
                     full_body_parts.append(c_el)
+
+            # 箭头下方 2D 试剂结构（置于下方文本行之下，保证零重叠与清晰净空）
+            if aspec.structures_below:
+                if aspec.below_lines:
+                    bot_text_y = arrow_y + (aspec.shaft_pad + 11.5) + (len(aspec.below_lines) - 1) * aspec.line_h
+                    bl_struct_top = bot_text_y + 3.5 + 6.0
+                else:
+                    bl_struct_top = arrow_y + (aspec.shaft_pad + 6.0)
+                bl_struct_cy = bl_struct_top + aspec.below_struct_h / 2.0
+                bl_first_ny = (
+                    (bl_struct_top + aspec.below_struct_h + 4.0 + cfs)
+                    if aspec.below_struct_nlines > 0
+                    else None
+                )
+                _emit_arrow_structures(
+                    aspec.structures_below,
+                    arrow_cx,
+                    bl_struct_cy,
+                    bl_first_ny,
+                    arrow_step_parts,
+                    full_body_parts,
+                    smeta["below"],
+                )
 
             arrow_step_parts.append("</group>")
             arrow_top = arrow_y - aspec.top_req
@@ -1149,7 +1706,11 @@ def plan_reaction_layout(
             cur_x = arrow_x1 + vrow.gap + vrow.arrow_pad
 
             # 3. 排布本步产物
-            cur_x, p_steps, p_parts = _layout_side(
+            prod_mw = vrow.step_prod_min_comp_w.get(
+                s_idx,
+                vrow.prod_min_comp_w if len(vrow.items) == 1 else None,
+            )
+            cur_x, p_steps, p_parts, p_ids = _layout_side(
                 st.products,
                 "产物",
                 cur_x,
@@ -1161,10 +1722,11 @@ def plan_reaction_layout(
                 preset,
                 ids,
                 native_labels,
-                min_comp_w=(vrow.prod_min_comp_w if len(vrow.items) == 1 else None),
+                min_comp_w=prod_mw,
             )
             steps_out.extend(p_steps)
             full_body_parts.extend(p_parts)
+            smeta["products"].extend(p_ids)
 
             max_right = max(max_right, cur_x - vrow.gap)
             if compact_rows:
@@ -1173,18 +1735,59 @@ def plan_reaction_layout(
                 max_bottom = max(max_bottom, name_tail_y + 20.0, arrow_bottom + 8.0)
 
     full_body_parts.append("</group>")
+
+    # 发射原生 CDXML <scheme><step .../></scheme>（作为 <page> 直接子节点与 <group> 平级，零自引用、零祖先组引用）
+    scheme_steps_xml: list[str] = []
+    for s_idx, st in enumerate(dedup_steps):
+        smeta = step_scheme_meta[s_idx]
+        r_ids = list(smeta["reactants"])
+        if st.chained and s_idx > 0:
+            prev_p = step_scheme_meta[s_idx - 1]["products"]
+            inherited = [prev_p[k] for k in st.matched_prev_indices if 0 <= k < len(prev_p)]
+            if not inherited and prev_p:
+                inherited = [prev_p[0]]
+            r_ids = inherited + [rid for rid in r_ids if rid not in inherited]
+        p_ids = list(smeta["products"])
+        p_set = set(p_ids)
+        r_ids = [rid for rid in r_ids if rid not in p_set]
+        a_ids = list(smeta["arrows"])
+        ab_ids = list(smeta["above"])
+        bl_ids = list(smeta["below"])
+        if not a_ids:
+            continue
+        s_attrs = [f'id="{next(ids)}"']
+        if r_ids:
+            s_attrs.append(f'ReactionStepReactants="{" ".join(r_ids)}"')
+        if p_ids:
+            s_attrs.append(f'ReactionStepProducts="{" ".join(p_ids)}"')
+        s_attrs.append(f'ReactionStepArrows="{" ".join(a_ids)}"')
+        if ab_ids:
+            s_attrs.append(f'ReactionStepObjectsAboveArrow="{" ".join(ab_ids)}"')
+        if bl_ids:
+            s_attrs.append(f'ReactionStepObjectsBelowArrow="{" ".join(bl_ids)}"')
+        scheme_steps_xml.append(f"<step {' '.join(s_attrs)}/>")
+    if scheme_steps_xml:
+        full_body_parts.append(f'<scheme id="{next(ids)}">{"".join(scheme_steps_xml)}</scheme>')
     total_w = max(120.0, max_right - block_origin_x)
     total_h = max(max_bottom - origin_y, 60.0)
     full_rect = Rect(block_origin_x, origin_y, block_origin_x + total_w, origin_y + total_h)
+    single_page_cap = min(504.0, page_w - 36.0) if page_w >= 300.0 else max(200.0, page_w - 48.0)
+    if full_rect.width <= single_page_cap + 0.5 and full_rect.right <= page_w + 0.5:
+        wrap_w = min(page_w, full_rect.right + 8.0)
+        rxn_print_margins = "18 36 18 36" if full_rect.right > 514.0 else None
+    else:
+        wrap_w = full_rect.right + _PAGE_MARGIN
+        rxn_print_margins = None
     full_cdxml = _wrap_cdxml(
         "".join(full_body_parts),
         preset,
-        full_rect.right + _PAGE_MARGIN,
+        wrap_w,
         full_rect.bottom + _PAGE_MARGIN,
         ids,
         page_w=page_w,
         page_h=page_h,
         pad=0.0,
+        print_margins=rxn_print_margins,
     )
     return steps_out, full_cdxml, full_rect
 

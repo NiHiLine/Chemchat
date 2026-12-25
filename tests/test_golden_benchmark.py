@@ -6,8 +6,8 @@ paths, zero ChemDraw COM calls, zero network access, zero real-dir writes).
 Structure:
   - Part 0: Auditor independence + conftest guard verification (`RealDirLeakGuard`, `OfflineSocketGuard`)
   - Part 1: Anti-False-Green Meta-Tests ("Seen Red" proof on exact Failed Cases 1-5 defects)
-  - Part 2: Live Generator Golden Benchmark (`GF-01` ~ `GF-08`, Wave 1 hard invariants)
-  - Part 3: Wave 2 Readiness Diagnostics (records live Wave 2 geometric metrics without brittle expectedFailure)
+  - Part 2: Live Generator Golden Benchmark (`GF-01` ~ `GF-08`, Wave 1 + Wave 2 hard invariants)
+  - Part 3: Wave 2 Red-to-Green Hard Assertions (all 5 Wave 2 geometric criteria enforced)
 """
 from __future__ import annotations
 
@@ -641,14 +641,82 @@ class TestGoldenBenchmarkFixtures(unittest.TestCase):
     def test_gf01_multistep_wrapped_reaction(self) -> None:
         cdxml = _make_gf01_cdxml()
         self.assertTrue(ga.audit_root_style_attrs(cdxml, "acs").passed)
-        ov = ga.audit_pairwise_text_overlaps(cdxml)
+        ov = ga.audit_pairwise_text_overlaps(cdxml, min_area_pt2=0.0)
         self.assertTrue(ov.passed, ov.overlaps)
         pb = ga.audit_page_and_bounds(cdxml, max_width_pt=504.0, min_left_pt=36.0)
         self.assertTrue(pb.passed, pb)
         self.assertEqual(pb.width_pages, 1)
-        self.assertTrue(ga.audit_scheme_hygiene(cdxml).passed)
+        sch = ga.audit_scheme_hygiene(cdxml)
+        self.assertTrue(sch.passed, sch.violations)
+        self.assertGreaterEqual(sch.scheme_count, 1)
+        self.assertEqual(sch.step_count, 3)
         self.assertTrue(ga.audit_chemical_notation(cdxml).passed)
         self.assertEqual(lint_cdxml(cdxml).issues, [])
+
+        # All consecutive shared-core fragment pairs keep orientation delta <= 2.0°
+        root = ga.parse_cdxml_root(cdxml)
+        frags = list(root.iter("fragment"))
+        self.assertEqual(len(frags), 4)
+        for idx in range(len(frags) - 1):
+            mcs = ga.audit_mcs_orientation_delta(frags[idx], frags[idx + 1], max_delta_deg=2.0)
+            self.assertTrue(mcs.passed, f"GF-01 pair {idx}->{idx + 1} drifted: {mcs}")
+
+        # Every 6-membered aromatic ring has vertical edges at 90° ± 1°
+        rings_checked = 0
+        for frag in frags:
+            pos: dict[str, tuple[float, float]] = {}
+            for n in frag.findall("n"):
+                nid = n.get("id")
+                p = n.get("p")
+                if nid and p:
+                    parts = p.split()
+                    pos[nid] = (float(parts[0]), float(parts[1]))
+            adj: dict[str, dict[str, str]] = {nid: {} for nid in pos}
+            for b in frag.findall("b"):
+                u, v = b.get("B") or "", b.get("E") or ""
+                if u in adj and v in adj and u != v:
+                    order = (b.get("Order") or "1").strip()
+                    adj[u][v] = order
+                    adj[v][u] = order
+
+            cycles6: set[tuple[str, ...]] = set()
+
+            def _dfs_6(start: str, cur: str, path: list[str]) -> None:
+                if len(path) == 6:
+                    if start in adj[cur]:
+                        cycles6.add(tuple(sorted(path)))
+                    return
+                for nb in adj[cur]:
+                    if nb not in path and nb >= start:
+                        _dfs_6(start, nb, path + [nb])
+
+            for start_id in sorted(pos):
+                _dfs_6(start_id, start_id, [start_id])
+
+            for cyc in sorted(cycles6):
+                cset = set(cyc)
+                orders = [
+                    adj[u][v]
+                    for u in cyc
+                    for v in adj[u]
+                    if v in cset and u < v
+                ]
+                if not (orders.count("2") >= 2 or orders.count("1.5") == 6):
+                    continue
+                rings_checked += 1
+                vert_edges: list[float] = []
+                for u in cyc:
+                    for v in adj[u]:
+                        if v in cset and u < v:
+                            dx = pos[v][0] - pos[u][0]
+                            dy = pos[v][1] - pos[u][1]
+                            ang = abs(math.degrees(math.atan2(dy, dx))) % 180.0
+                            if abs(ang - 90.0) <= 15.0:
+                                vert_edges.append(ang)
+                self.assertEqual(len(vert_edges), 2, f"Expected 2 vertical ring edges in {frag.get('id')}: {vert_edges}")
+                for ang in vert_edges:
+                    self.assertAlmostEqual(ang, 90.0, delta=1.0, msg=f"Ring edge {ang}° != 90° ± 1°")
+        self.assertEqual(rings_checked, 4)
 
     def test_gf02_substrate_scope_grid(self) -> None:
         cdxml, plan = _make_gf02_cdxml()
@@ -689,11 +757,45 @@ class TestGoldenBenchmarkFixtures(unittest.TestCase):
         self.assertTrue(chem.passed, chem.violations)
         sch = ga.audit_scheme_hygiene(cdxml)
         self.assertTrue(sch.passed, sch.violations)
-        ov = ga.audit_pairwise_text_overlaps(cdxml)
+        ov = ga.audit_pairwise_text_overlaps(cdxml, min_area_pt2=0.0)
         self.assertTrue(ov.passed, ov.overlaps)
         pb = ga.audit_page_and_bounds(cdxml, max_width_pt=504.0, min_left_pt=36.0)
         self.assertTrue(pb.passed, pb)
         self.assertEqual(lint_cdxml(cdxml).issues, [])
+
+        # Acyclic quaternary carbon min bond angle >= 85.0° (>= 2 checked)
+        qc = ga.audit_quaternary_carbon_min_angle(cdxml, min_angle_deg=85.0)
+        self.assertTrue(qc.passed, qc)
+        self.assertGreaterEqual(qc.quaternary_carbons_checked, 2)
+
+        # Branched fork geometry: 2 outgoing fork arrows
+        root = ga.parse_cdxml_root(cdxml)
+        straight_arrows = [
+            ar for ar in root.iter("arrow")
+            if ar.get("AngularSize") is None and ar.get("Tail3D") and ar.get("Head3D")
+        ]
+        self.assertEqual(len(straight_arrows), 3)
+        fork_arrows = sorted(
+            straight_arrows,
+            key=lambda ar: float((ar.get("Tail3D") or "0 0").split()[0]),
+        )[1:]
+        vecs: list[tuple[float, float]] = []
+        lengths: list[float] = []
+        tail_ys: list[float] = []
+        for ar in fork_arrows:
+            tx, ty = (float(v) for v in (ar.get("Tail3D") or "").split()[:2])
+            hx, hy = (float(v) for v in (ar.get("Head3D") or "").split()[:2])
+            dx, dy = hx - tx, hy - ty
+            length = math.hypot(dx, dy)
+            vecs.append((dx / length, dy / length))
+            lengths.append(length)
+            tail_ys.append(ty)
+        dot = max(-1.0, min(1.0, vecs[0][0] * vecs[1][0] + vecs[0][1] * vecs[1][1]))
+        included_deg = math.degrees(math.acos(dot))
+        self.assertGreaterEqual(included_deg, 50.0)
+        self.assertLessEqual(included_deg, 80.0)
+        self.assertLessEqual(abs(lengths[0] - lengths[1]), 1.0)
+        self.assertGreaterEqual(abs(tail_ys[0] - tail_ys[1]), 2.0)
 
     def test_gf04_radical_homolysis_and_enolate_resonance(self) -> None:
         for label, cdxml in (
@@ -708,11 +810,57 @@ class TestGoldenBenchmarkFixtures(unittest.TestCase):
                 self.assertTrue(chem.passed, chem.violations)
                 sch = ga.audit_scheme_hygiene(cdxml)
                 self.assertTrue(sch.passed, sch.violations)
-                ov = ga.audit_pairwise_text_overlaps(cdxml)
+                ov = ga.audit_pairwise_text_overlaps(cdxml, min_area_pt2=0.0)
                 self.assertTrue(ov.passed, ov.overlaps)
                 pb = ga.audit_page_and_bounds(cdxml, max_width_pt=504.0, min_left_pt=36.0)
                 self.assertTrue(pb.passed, pb)
                 self.assertEqual(lint_cdxml(cdxml).issues, [])
+
+                if label == "homolysis":
+                    rad = ga.audit_radical_dedup(cdxml, radius_pt=15.0)
+                    self.assertTrue(rad.passed, rad)
+                    self.assertEqual(rad.standalone_dots, 0)
+                    self.assertGreaterEqual(rad.native_radicals, 1)
+                    self.assertGreaterEqual(rad.electron_graphics, 1)
+
+                    vis = ga.audit_visible_bond_lengths(cdxml, min_visible_pt=10.0)
+                    self.assertTrue(vis.passed, vis)
+
+                    # Mirror-symmetric homolysis fishhooks
+                    root = ga.parse_cdxml_root(cdxml)
+                    half_arrows = [
+                        ar for ar in root.iter("arrow")
+                        if ar.get("AngularSize") is not None
+                        and (ar.get("ArrowheadHead") or "") in ("HalfLeft", "HalfRight")
+                    ]
+                    self.assertEqual(len(half_arrows), 2)
+                    bond = next(b for b in root.iter("b"))
+                    node_pos = {
+                        n.get("id"): tuple(float(v) for v in (n.get("p") or "").split()[:2])
+                        for n in root.iter("n")
+                    }
+                    pa = node_pos[bond.get("B") or ""]
+                    pb_pt = node_pos[bond.get("E") or ""]
+                    bdx, bdy = pb_pt[0] - pa[0], pb_pt[1] - pa[1]
+                    blen = math.hypot(bdx, bdy)
+
+                    radii: list[float] = []
+                    chords: list[float] = []
+                    for ar in half_arrows:
+                        head_size = float(ar.get("HeadSize") or "0")
+                        self.assertGreaterEqual(head_size, 550.0)
+                        self.assertLessEqual(head_size, 750.0)
+                        tx, ty = (float(v) for v in (ar.get("Tail3D") or "").split()[:2])
+                        hx, hy = (float(v) for v in (ar.get("Head3D") or "").split()[:2])
+                        cx, cy = (float(v) for v in (ar.get("Center3D") or "").split()[:2])
+                        mx, my = (float(v) for v in (ar.get("MajorAxisEnd3D") or "").split()[:2])
+                        radii.append(math.hypot(mx - cx, my - cy))
+                        chords.append(math.hypot(hx - tx, hy - ty))
+                        perp_dist = abs((tx - pa[0]) * bdy - (ty - pa[1]) * bdx) / blen
+                        self.assertGreaterEqual(perp_dist, 0.6)
+                        self.assertLessEqual(perp_dist, 1.5)
+                    self.assertLessEqual(abs(radii[0] - radii[1]), 0.15)
+                    self.assertLessEqual(abs(chords[0] - chords[1]), 0.25)
 
     def test_gf05_sn2_stereochemical_transition_state(self) -> None:
         cdxml = _make_gf05_cdxml()
@@ -724,12 +872,68 @@ class TestGoldenBenchmarkFixtures(unittest.TestCase):
         self.assertTrue(chem.passed, chem.violations)
         sch = ga.audit_scheme_hygiene(cdxml)
         self.assertTrue(sch.passed, sch.violations)
-        ov = ga.audit_pairwise_text_overlaps(cdxml)
+        ov = ga.audit_pairwise_text_overlaps(cdxml, min_area_pt2=0.0)
         self.assertTrue(ov.passed, ov.overlaps)
         pb = ga.audit_page_and_bounds(cdxml, max_width_pt=504.0, min_left_pt=36.0)
         self.assertTrue(pb.passed, pb)
         self.assertEqual(pb.width_pages, 1)
+        vis = ga.audit_visible_bond_lengths(cdxml, min_visible_pt=10.0)
+        self.assertTrue(vis.passed, vis)
+        bsym = ga.audit_bracket_arrow_symmetry(cdxml, max_ratio=1.35)
+        self.assertTrue(bsym.passed, bsym)
         self.assertEqual(lint_cdxml(cdxml).issues, [])
+
+        # Native <b Display="Dash"> partial bonds (at least 2, collinear 175°–185°), zero Warning attrs on TS nodes
+        root = ga.parse_cdxml_root(cdxml)
+        ts_frags = [
+            f for f in root.iter("fragment")
+            if sum(1 for b in f.findall("b") if (b.get("Display") or "") == "Dash") >= 2
+        ]
+        self.assertEqual(len(ts_frags), 1)
+        ts_frag = ts_frags[0]
+        for n in ts_frag.findall("n"):
+            self.assertIsNone(n.get("Warning"), f"Invalid Warning attr on TS node {n.get('id')}: {n.attrib}")
+
+        ts_pos = {
+            n.get("id"): tuple(float(v) for v in (n.get("p") or "").split()[:2])
+            for n in ts_frag.findall("n")
+        }
+        dash_bonds = [b for b in ts_frag.findall("b") if (b.get("Display") or "") == "Dash"]
+        self.assertGreaterEqual(len(dash_bonds), 2)
+        degree_dash: dict[str, int] = {}
+        for b in dash_bonds:
+            for nid in (b.get("B") or "", b.get("E") or ""):
+                degree_dash[nid] = degree_dash.get(nid, 0) + 1
+        center_ids = [nid for nid, cnt in degree_dash.items() if cnt == 2]
+        self.assertEqual(len(center_ids), 1)
+        center_id = center_ids[0]
+        outer_ids = [nid for nid in degree_dash if nid != center_id]
+        self.assertEqual(len(outer_ids), 2)
+        pc = ts_pos[center_id]
+        p1, p2 = ts_pos[outer_ids[0]], ts_pos[outer_ids[1]]
+        v1 = (p1[0] - pc[0], p1[1] - pc[1])
+        v2 = (p2[0] - pc[0], p2[1] - pc[1])
+        dot = max(-1.0, min(1.0, (v1[0] * v2[0] + v1[1] * v2[1]) / (math.hypot(*v1) * math.hypot(*v2))))
+        col_deg = math.degrees(math.acos(dot))
+        self.assertGreaterEqual(col_deg, 175.0)
+        self.assertLessEqual(col_deg, 185.0)
+
+        # δ+ horizontal distance to central TS C node <= 1.0 pt
+        delta_plus_xs = [
+            float((t.get("p") or "0 0").split()[0])
+            for t in root.iter("t")
+            if "".join(t.itertext()).strip() in ("δ+", "δ⁺")
+        ]
+        self.assertGreaterEqual(len(delta_plus_xs), 1)
+        for dx_pos in delta_plus_xs:
+            self.assertLessEqual(abs(dx_pos - pc[0]), 1.0)
+
+        # Unified bare superscript charge style (0 CirclePlus/CircleMinus graphics in default mode)
+        circle_charges = [
+            g for g in root.iter("graphic")
+            if (g.get("SymbolType") or "") in ("CirclePlus", "CircleMinus")
+        ]
+        self.assertEqual(circle_charges, [])
 
         # Compact single-step mechanism fits single-column width (<= 340 pt)
         compact_sc = MechanismScheme(
@@ -749,13 +953,14 @@ class TestGoldenBenchmarkFixtures(unittest.TestCase):
         self.assertTrue(ga.audit_root_style_attrs(cdxml, "acs").passed)
         pb = ga.audit_page_and_bounds(cdxml, max_width_pt=340.0, min_left_pt=36.0)
         self.assertTrue(pb.passed, pb)
+        self.assertLessEqual(pb.content_width, 340.0)
         self.assertEqual(pb.width_pages, 1)
         cjk = ga.audit_cjk_font_hygiene(cdxml)
         self.assertTrue(cjk.has_cjk)
         self.assertTrue(cjk.passed, cjk.violations)
         self.assertTrue(ga.audit_chemical_notation(cdxml).passed)
         self.assertTrue(ga.audit_scheme_hygiene(cdxml).passed)
-        ov = ga.audit_pairwise_text_overlaps(cdxml)
+        ov = ga.audit_pairwise_text_overlaps(cdxml, min_area_pt2=0.0)
         self.assertTrue(ov.passed, ov.overlaps)
         self.assertEqual(lint_cdxml(cdxml).issues, [])
 
@@ -765,13 +970,33 @@ class TestGoldenBenchmarkFixtures(unittest.TestCase):
             if s.get("size"):
                 self.assertGreaterEqual(float(s.get("size") or "0"), 8.0)
 
+        # Clockwise main arcs (AngularSize < 0)
+        curved: list[tuple[float, float]] = []
+        for ar in root.iter("arrow"):
+            ang_raw = ar.get("AngularSize")
+            if ang_raw is None:
+                continue
+            cx, cy = (float(v) for v in (ar.get("Center3D") or "0 0").split()[:2])
+            mx, my = (float(v) for v in (ar.get("MajorAxisEnd3D") or "0 0").split()[:2])
+            curved.append((math.hypot(mx - cx, my - cy), float(ang_raw)))
+        self.assertGreaterEqual(len(curved), 3)
+        max_r = max(r for r, _ in curved)
+        main_arcs = [ang for r, ang in curved if r >= 0.8 * max_r]
+        self.assertEqual(len(main_arcs), 3)
+        for ang in main_arcs:
+            self.assertLess(ang, 0.0, f"Expected clockwise main arc AngularSize < 0, got {ang}")
+
     def test_gf07_ir_ni_dual_catalytic_cycle(self) -> None:
         cdxml = _make_gf07_cdxml()
         self.assertTrue(ga.audit_root_style_attrs(cdxml, "acs").passed)
-        ov = ga.audit_pairwise_text_overlaps(cdxml)
+        tilt = ga.audit_straight_arrow_tilt(cdxml, max_tilt_deg=0.5)
+        self.assertTrue(tilt.passed, tilt)
+        self.assertGreaterEqual(len(tilt.arrows), 1)
+        ov = ga.audit_pairwise_text_overlaps(cdxml, min_area_pt2=0.0)
         self.assertTrue(ov.passed, ov.overlaps)
         pb = ga.audit_page_and_bounds(cdxml, max_width_pt=504.0, min_left_pt=36.0)
         self.assertTrue(pb.passed, pb)
+        self.assertLessEqual(pb.content_width, 504.0)
         self.assertEqual(pb.width_pages, 1)
         cjk = ga.audit_cjk_font_hygiene(cdxml)
         self.assertTrue(cjk.has_cjk)
@@ -780,6 +1005,14 @@ class TestGoldenBenchmarkFixtures(unittest.TestCase):
         self.assertTrue(chem.passed, chem.violations)
         self.assertTrue(ga.audit_scheme_hygiene(cdxml).passed)
         self.assertEqual(lint_cdxml(cdxml).issues, [])
+
+        root = ga.parse_cdxml_root(cdxml)
+        for s in root.iter("s"):
+            if s.get("size"):
+                self.assertGreaterEqual(float(s.get("size") or "0"), 8.0)
+        rendered_text = "\n".join("".join(t.itertext()) for t in root.iter("t"))
+        self.assertIn("碘苯", rendered_text)
+        self.assertNotIn("Iodobenzene", rendered_text)
 
     def test_gf08_five_journal_matrix_selection_isolation_and_write_cdxml_fidelity(self) -> None:
         journals = ("acs", "rsc", "wiley", "nature", "adv_synth_catal")
@@ -832,48 +1065,56 @@ class TestGoldenBenchmarkFixtures(unittest.TestCase):
         self.assertTrue(ga.audit_root_style_attrs(built, "wiley").passed)
 
 
-# ================================================================== Part 3: Wave 2 Readiness Diagnostics
+# ================================================================== Part 3: Wave 2 Red-to-Green Hard Assertions
 
 class TestWave2ReadinessDiagnostics(unittest.TestCase):
-    """Non-brittle diagnostic suite exercising Wave 2 geometric criteria on live generators.
+    """Hard Gate 6 assertions enforcing all 5 Wave 2 geometric & chemical criteria."""
 
-    Verifies every Wave 2 auditor executes cleanly and produces structured numeric
-    reports without `@expectedFailure` brittleness.
-    """
-
-    def test_wave2_geometric_readiness_snapshot(self) -> None:
+    def test_wave2_all_five_red_lights_turned_green(self) -> None:
         with test_conftest.RealDirLeakGuard(), test_conftest.OfflineSocketGuard():
-            # 1. GF-01 Salicylic acid -> Aspirin MCS orientation delta
+            # 1. GF-01 Salicylic acid -> Aspirin -> Acyl chloride -> Amide MCS orientation delta <= 2.0°
             gf01 = _make_gf01_cdxml()
             frags01 = list(ga.parse_cdxml_root(gf01).iter("fragment"))
-            mcs01 = ga.audit_mcs_orientation_delta(frags01[0], frags01[1], max_delta_deg=2.0)
-            self.assertGreaterEqual(mcs01.mcs_atoms, 6)
-            self.assertTrue(math.isfinite(mcs01.delta_deg))
+            self.assertEqual(len(frags01), 4)
+            for idx in range(len(frags01) - 1):
+                mcs01 = ga.audit_mcs_orientation_delta(frags01[idx], frags01[idx + 1], max_delta_deg=2.0)
+                self.assertGreaterEqual(mcs01.mcs_atoms, 6)
+                self.assertTrue(mcs01.passed, f"GF-01 pair {idx}->{idx + 1} failed: {mcs01}")
 
-            # 2. GF-03 tert-Butyl bromide acyclic degree-4 carbon angle
+            # 2. GF-03 tert-Butyl bromide / carbocation acyclic degree-4 carbon angle >= 85.0°
             gf03 = _make_gf03_cdxml()
             qc03 = ga.audit_quaternary_carbon_min_angle(gf03, min_angle_deg=85.0)
-            self.assertGreaterEqual(qc03.quaternary_carbons_checked, 1)
+            self.assertGreaterEqual(qc03.quaternary_carbons_checked, 2)
             self.assertIsNotNone(qc03.min_observed_angle_deg)
+            self.assertTrue(qc03.passed, qc03)
 
-            # 3. GF-04 Br2 visible bond length & single-source radical dedup
+            # 3. GF-04 Br2 visible bond length >= 10.0 pt & single-source radical dedup
             gf04 = _make_gf04_homolysis_cdxml()
             vis04 = ga.audit_visible_bond_lengths(gf04, min_visible_pt=10.0)
             rad04 = ga.audit_radical_dedup(gf04, radius_pt=15.0)
             self.assertGreaterEqual(vis04.labeled_bonds_checked, 1)
+            self.assertTrue(vis04.passed, vis04)
+            self.assertEqual(rad04.standalone_dots, 0)
             self.assertGreaterEqual(rad04.native_radicals, 1)
+            self.assertGreaterEqual(rad04.electron_graphics, 1)
+            self.assertTrue(rad04.passed, rad04)
 
-            # 4. GF-05 H3C-OH / H3C-Br visible bond & bracket-to-arrow symmetry
+            # 4. GF-05 H3C-OH / H3C-Br visible bond >= 10.0 pt & bracket-to-arrow symmetry <= 1.35
             gf05 = _make_gf05_cdxml()
             vis05 = ga.audit_visible_bond_lengths(gf05, min_visible_pt=10.0)
             bsym05 = ga.audit_bracket_arrow_symmetry(gf05, max_ratio=1.35)
-            self.assertGreaterEqual(vis05.labeled_bonds_checked, 1)
+            self.assertGreaterEqual(vis05.labeled_bonds_checked, 2)
+            self.assertTrue(vis05.passed, vis05)
             self.assertGreaterEqual(len(bsym05.brackets), 1)
+            self.assertTrue(bsym05.passed, bsym05)
 
-            # 5. GF-07 Dual-cycle SET bridge arrow straightness
+            # 5. GF-07 Dual-cycle SET bridge arrow straightness <= 0.5° & zero text overlap
             gf07 = _make_gf07_cdxml()
             tilt07 = ga.audit_straight_arrow_tilt(gf07, max_tilt_deg=0.5)
+            ov07 = ga.audit_pairwise_text_overlaps(gf07, min_area_pt2=0.0)
             self.assertGreaterEqual(len(tilt07.arrows), 1)
+            self.assertTrue(tilt07.passed, tilt07)
+            self.assertTrue(ov07.passed, ov07.overlaps)
 
 
 if __name__ == "__main__":

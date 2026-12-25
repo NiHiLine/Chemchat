@@ -241,9 +241,10 @@ class TestPublicationLayoutRefinements(unittest.TestCase):
             for j in range(i + 1, len(steps)):
                 self.assertEqual(steps[i].target_rect.overlap_area(steps[j].target_rect), 0.0)
 
-        # (S)- 化合物名称含 face="3" (Bold + Italic)
-        s_runs = [s for s in root.findall(".//t/s") if s.text == "S" and s.get("face") == "3"]
+        # (S)- 化合物名称保持构型斜体（长名 regular+italic face="2"，短名 bold+italic face="3"）
+        s_runs = [s for s in root.findall(".//t/s") if s.text == "S" and s.get("face") in ("2", "3")]
         self.assertGreaterEqual(len(s_runs), 4)
+        self.assertTrue(any(s.get("face") == "3" for s in s_runs))
 
     def test_fluoxetine_stacked_arrows_product_columns_and_plus_centering(self):
         pw, _ = _fluoxetine_pathway()
@@ -311,8 +312,9 @@ class TestPublicationLayoutRefinements(unittest.TestCase):
         self.assertLessEqual(rect.right, 504.0)
         arrow_ys = {round(float(a.get("Head3D").split()[1]), 1) for a in root.findall(".//arrow")}
         self.assertEqual(len(arrow_ys), 2)
-        n_italic_bold = [s for s in root.findall(".//t/s") if s.text == "N" and s.get("face") == "3"]
-        self.assertGreaterEqual(len(n_italic_bold), 3)
+        n_italic = [s for s in root.findall(".//t/s") if s.text == "N" and s.get("face") in ("2", "3")]
+        self.assertGreaterEqual(len(n_italic), 3)
+        self.assertTrue(any(s.get("face") == "3" for s in n_italic))
         for i in range(len(steps)):
             for j in range(i + 1, len(steps)):
                 self.assertEqual(steps[i].target_rect.overlap_area(steps[j].target_rect), 0.0)
@@ -507,7 +509,7 @@ class TestCrossModuleCompatibilityMatrix(unittest.TestCase):
             self.assertTrue(c.last_result.ok)
             self.assertEqual(len(c.undo_stack), 1)
             drawn_xml = app.docs[0]._export()
-            self.assertIn("face=\"3\"", drawn_xml)
+            self.assertIn("face=\"2\"", drawn_xml)
 
             # 2. 应用 RSC 样式
             c.submit("应用 RSC 样式")

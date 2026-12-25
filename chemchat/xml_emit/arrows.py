@@ -95,7 +95,7 @@ def build_straight_arrow_xml(
             ),
         ]
 
-    pad_y = 5.0 if atype == "retrosynthesis" else 4.0
+    pad_y = 6.0 if atype in ("failed", "no_go", "no_reaction", "cross") else (5.0 if atype == "retrosynthesis" else 4.0)
     bb = (
         min(x0, x1),
         min(y0, y1) - pad_y,

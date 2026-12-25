@@ -58,12 +58,20 @@ class ChemDrawPort(ABC):
         """根据内容所需的宽高，确保 ChemDraw 文档页面数足够（扩大 NumPagesWide / NumPagesHigh）。返回 (wp, hp)。"""
         return (1, 1)
 
+    def set_poster_mode(self, min_w: float = 0.0, min_h: float = 0.0) -> None:
+        """将空文档切换为连续海报画布模式（DrawingSpace=1）并预留呼吸边距，消除灰色分页虚线。"""
+        return None
+
     def restore_snapshot(self, snapshot: str) -> None:
         """恢复到指定 CDXML 快照（撤销生成）。"""
         return None
 
     def get_selection_cdxml(self) -> str | None:
         """获取当前在 ChemDraw 中选中的内容 CDXML；未选中或不支持返回 None。"""
+        return None
+
+    def clear_selection(self) -> None:
+        """取消当前文档中的对象选中高亮（避免导出或截图中出现蓝色选框与绿色锚点）。"""
         return None
 
     def bring_to_front(self) -> None:

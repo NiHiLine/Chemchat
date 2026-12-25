@@ -370,8 +370,12 @@ class TestWave1ComPortAndScalingBoundary(unittest.TestCase):
         self.assertGreater(r1.atoms_added, 0)
         self.assertAlmostEqual(doc.Settings.BondLength, 17.0, places=3)
         self.assertAlmostEqual(doc.Settings.LineWidth, 0.75, places=3)
+        # BondLength=17.0 先于 data_put 写入；H3C—Br 伸长键在 put 期间临时保真匹配并立即恢复 17.0
+        self.assertIn(("set", ("BondLength", 17.0)), events)
         put_events = [ev for ev in events if ev[0] == "put"]
-        self.assertEqual(put_events, [("put", 17.0)])
+        self.assertEqual(len(put_events), 1)
+        self.assertGreater(put_events[0][1], 17.0)
+        self.assertEqual(events[-1], ("set", ("BondLength", 17.0)))
 
         # Non-empty canvas: inserting ACS 14.4 payload MUST NOT overwrite existing doc.Settings (17.0)
         acs_sc = MechanismScheme(
@@ -382,7 +386,8 @@ class TestWave1ComPortAndScalingBoundary(unittest.TestCase):
         self.assertGreater(r2.atoms_added, 0)
         self.assertAlmostEqual(doc.Settings.BondLength, 17.0, places=3)
         put_events = [ev for ev in events if ev[0] == "put"]
-        self.assertEqual(put_events[-1], ("put", 17.0))
+        self.assertEqual(len(put_events), 2)
+        self.assertGreater(put_events[-1][1], 17.0)
 
     def test_no_double_scaling_on_replace_and_append_across_doc_bond_length(self):
         # Baseline ACS 14.4 document containing one tagged mechanism block
@@ -430,16 +435,28 @@ class TestWave1ComPortAndScalingBoundary(unittest.TestCase):
         rep_root = ET.fromstring(extract_xml_header(rep.cdxml)[1])
         cov_lens = _cov_bond_lengths(rep_root)
         self.assertTrue(cov_lens)
-        for bl in cov_lens:
-            self.assertAlmostEqual(bl, 14.4, delta=0.25, msg=f"Double-scaling detected in replace: {cov_lens}")
+        # W2.1 显式标号键长保护：H3C—Br 在 ACS 14.4 下自动扩展以保证可见键长 >= 10 pt；
+        # 替换为 ACS 画布后应严格等于 ACS 14.4 原生键长（无 14.4/17.0 双重缩放失真）
+        ref_ch3br = depict_mechanism_smiles("[CH3:2][Br:3]", bond_length=14.4).mol2d
+        ref_a, ref_b = ref_ch3br.atoms[0], ref_ch3br.atoms[1]
+        expected_acs_ch3br_bl = math.hypot(ref_b.x - ref_a.x, ref_b.y - ref_a.y)
+        # cov_lens[0] 为扩展保护的 H3C-Br 键，其余为 SN2 三角双锥 TS 的 3 条赤道 C-H 键（精确 14.4 pt）
+        self.assertAlmostEqual(
+            cov_lens[0], expected_acs_ch3br_bl, delta=0.25, msg=f"Double-scaling detected in replace: {cov_lens}"
+        )
+        for bl in cov_lens[1:]:
+            self.assertAlmostEqual(
+                bl, 14.4, delta=0.25, msg=f"Double-scaling detected on TS C-H in replace: {cov_lens}"
+            )
+        rep_nodes = {n.get("id"): [float(v) for v in n.get("p").split()[:2]] for n in rep_root.iter("n") if n.get("id") and n.get("p")}
         dashes = [
-            abs(float(g.get("BoundingBox").split()[2]) - float(g.get("BoundingBox").split()[0]))
-            for g in rep_root.iter("graphic")
-            if g.get("GraphicType") == "Line" and g.get("LineType") == "Dashed"
+            math.hypot(rep_nodes[b.get("E")][0] - rep_nodes[b.get("B")][0], rep_nodes[b.get("E")][1] - rep_nodes[b.get("B")][1])
+            for b in rep_root.iter("b")
+            if b.get("Display") == "Dash" and b.get("B") in rep_nodes and b.get("E") in rep_nodes
         ]
         self.assertEqual(len(dashes), 2)
         for dl in dashes:
-            self.assertGreaterEqual(dl, 9.5, f"Partial bond dash over-shrunk: {dashes}")
+            self.assertGreaterEqual(dl, 20.0, f"Partial bond dash over-shrunk: {dashes}")
 
         # RSC (12.2) mechanism laid out for ACS (14.4) target canvas -> append
         rsc_sc = MechanismScheme(

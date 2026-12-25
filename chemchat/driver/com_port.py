@@ -171,45 +171,155 @@ _DOC_SETTINGS_FLOAT_ATTRS = (
 _DOC_SETTINGS_FONT_ATTRS = ("LabelFont", "CaptionFont")
 
 
-def _sync_doc_settings_from_cdxml(doc, clean_cdxml: str) -> None:
-    """将 CDXML 根样式属性与字体名同步写入 ChemDraw doc.Settings，避免贴入不同 BondLength 时被等比缩放。"""
+def _coord_paste_ref_bond_length(clean_cdxml: str, doc_bl: float = 14.4) -> float | None:
+    """估算含拉长键（如 ChemChat_Coord 配位模板或 Br—Br 均裂双原子）CDXML 的粘贴基准键长，规避 ChemDraw 23.1.1 缩回 14.4pt。"""
+    if not clean_cdxml:
+        return None
+    try:
+        import math
+        import statistics
+        root = ET.fromstring(strip_xml_header(clean_cdxml))
+    except Exception:                                                # noqa: BLE001
+        return None
+    is_coord = "ChemChat_Coord" in clean_cdxml
+    cov_lens: list[float] = []
+    all_lens: list[float] = []
+    has_labeled_bond = False
+    for frag in root.iter("fragment"):
+        pos: dict[str, tuple[float, float]] = {}
+        labeled_nids: set[str] = set()
+        for n in frag.findall("n"):
+            nid = n.get("id")
+            parts = (n.get("p") or "").split()
+            if nid and len(parts) >= 2:
+                try:
+                    pos[nid] = (float(parts[0]), float(parts[1]))
+                except ValueError:
+                    pass
+                if n.get("Element") or n.get("NumHydrogens") or n.find("t") is not None:
+                    labeled_nids.add(nid)
+        for b in frag.findall("b"):
+            if (b.get("Display") or "").strip().lower() == "dash":
+                continue
+            bid_a = b.get("B") or ""
+            bid_b = b.get("E") or ""
+            pa = pos.get(bid_a)
+            pb = pos.get(bid_b)
+            if pa and pb:
+                d = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
+                if d > 0.1:
+                    all_lens.append(d)
+                    if (b.get("Order") or "1").strip().lower() != "dative":
+                        cov_lens.append(d)
+                    if bid_a in labeled_nids or bid_b in labeled_nids:
+                        has_labeled_bond = True
+    if not is_coord and not has_labeled_bond:
+        return None
+    lens = cov_lens or all_lens
+    if not lens:
+        return None
+    base = float(doc_bl) if doc_bl and doc_bl > 0.5 else 14.4
+    med = float(statistics.median(lens))
+    if med <= 1.15 * base:
+        return None
+    return min(48.0, max(base, med))
+
+
+def _put_cdxml_preserving_coord_bonds(doc, mime: str, payload: str, clean_cdxml: str = "") -> None:
+    """写入 CDXML；若含拉长键（配位模板长金属-配体键或 Br—Br 等扩展双原子键），粘贴瞬间临时匹配 doc.Settings.BondLength 并立即恢复。"""
     settings = getattr(doc, "Settings", None)
-    if settings is None or not clean_cdxml:
+    orig_bl: float | None = None
+    if settings is not None and clean_cdxml:
+        try:
+            cur_bl = float(getattr(settings, "BondLength", 0.0) or 0.0)
+        except Exception:                                            # noqa: BLE001
+            cur_bl = 0.0
+        if cur_bl > 0.5:
+            ref_bl = _coord_paste_ref_bond_length(clean_cdxml, cur_bl)
+            if ref_bl is not None and ref_bl > cur_bl * 1.15:
+                try:
+                    settings.BondLength = ref_bl
+                    orig_bl = cur_bl
+                except Exception:                                    # noqa: BLE001
+                    orig_bl = None
+    try:
+        data_put(doc.Objects, mime, payload)
+    finally:
+        if orig_bl is not None and settings is not None:
+            try:
+                settings.BondLength = orig_bl
+            except Exception:                                        # noqa: BLE001
+                pass
+
+
+def _sync_doc_settings_from_cdxml(doc, clean_cdxml: str) -> None:
+    """将 CDXML 根样式属性与字体名同步写入 ChemDraw doc.Settings，并在宽幅 poster 模式下切入连续海报画布。"""
+    if not clean_cdxml:
         return
     try:
         root = ET.fromstring(strip_xml_header(clean_cdxml))
     except Exception:                                                # noqa: BLE001
         return
 
-    for attr in _DOC_SETTINGS_FLOAT_ATTRS:
-        raw = root.get(attr)
-        if raw is None or not raw.strip():
-            continue
-        try:
-            setattr(settings, attr, float(raw.strip()))
-        except Exception:                                            # noqa: BLE001
-            pass
+    settings = getattr(doc, "Settings", None)
+    if settings is not None:
+        for attr in _DOC_SETTINGS_FLOAT_ATTRS:
+            raw = root.get(attr)
+            if raw is None or not raw.strip():
+                continue
+            try:
+                setattr(settings, attr, float(raw.strip()))
+            except Exception:                                        # noqa: BLE001
+                pass
 
-    font_map: dict[str, str] = {}
-    ft = root.find("fonttable")
-    if ft is not None:
-        for f_el in ft.findall("font"):
-            fid = (f_el.get("id") or "").strip()
-            fname = (f_el.get("name") or "").strip()
-            if fid and fname:
-                font_map[fid] = fname
+        font_map: dict[str, str] = {}
+        ft = root.find("fonttable")
+        if ft is not None:
+            for f_el in ft.findall("font"):
+                fid = (f_el.get("id") or "").strip()
+                fname = (f_el.get("name") or "").strip()
+                if fid and fname:
+                    font_map[fid] = fname
 
-    for attr in _DOC_SETTINGS_FONT_ATTRS:
-        raw = (root.get(attr) or "").strip()
-        if not raw:
-            continue
-        fname = font_map.get(raw)
-        if not fname and not raw.isdigit():
-            fname = raw
-        if not fname:
-            continue
+        for attr in _DOC_SETTINGS_FONT_ATTRS:
+            raw = (root.get(attr) or "").strip()
+            if not raw:
+                continue
+            fname = font_map.get(raw)
+            if not fname and not raw.isdigit():
+                fname = raw
+            if not fname:
+                continue
+            try:
+                setattr(settings, attr, fname)
+            except Exception:                                        # noqa: BLE001
+                pass
+
+    page_el = root.find("page")
+    ds = ((page_el.get("DrawingSpace") if page_el is not None else "") or "").strip().lower()
+    if ds == "poster":
         try:
-            setattr(settings, attr, fname)
+            import math
+            cur_ds = int(getattr(doc, "DrawingSpace", 0) or 0)
+            cur_wp = max(1, int(getattr(doc, "NumPagesWide", 1) or 1))
+            cur_hp = max(1, int(getattr(doc, "NumPagesHigh", 1) or 1))
+            cur_doc_w = float(getattr(doc, "Width", 540.0) or 540.0)
+            cur_doc_h = float(getattr(doc, "Height", 720.0) or 720.0)
+            cur_w = cur_doc_w / cur_wp if cur_wp > 0 else cur_doc_w
+            cur_h = cur_doc_h / cur_hp if cur_hp > 0 else cur_doc_h
+            bounds = content_bounds(clean_cdxml)
+            content_right = bounds.right if bounds is not None else 0.0
+            content_bottom = bounds.bottom if bounds is not None else 0.0
+            target_w = cur_w if content_right <= cur_w - 8.0 else float(math.ceil(content_right + 72.0))
+            target_h = cur_h if content_bottom <= cur_h - 8.0 else float(math.ceil(content_bottom + 72.0))
+            if hasattr(doc, "DrawingSpace"):
+                doc.DrawingSpace = 1
+            if hasattr(doc, "Width"):
+                base_w = cur_doc_w if cur_ds == 1 else cur_w
+                doc.Width = max(base_w, target_w)
+            if hasattr(doc, "Height"):
+                base_h = cur_doc_h if cur_ds == 1 else cur_h
+                doc.Height = max(base_h, target_h)
         except Exception:                                            # noqa: BLE001
             pass
 
@@ -324,17 +434,21 @@ class ComPort(ChemDrawPort):
                 doc.Objects.Unselect()
             except Exception:                                        # noqa: BLE001
                 pass
+            clean = ""
             if (
-                a0 == 0
-                and (g0 is None or g0 == 0)
-                and mime in ("text/xml", "chemical/x-cdxml")
+                mime in ("text/xml", "chemical/x-cdxml")
                 and isinstance(payload, str)
                 and "<CDXML" in payload
             ):
                 clean = strip_xml_header(payload)
-                if clean and "<CDXML" in clean:
+                if (
+                    a0 == 0
+                    and (g0 is None or g0 == 0)
+                    and clean
+                    and "<CDXML" in clean
+                ):
                     _sync_doc_settings_from_cdxml(doc, clean)
-            data_put(doc.Objects, mime, payload)
+            _put_cdxml_preserving_coord_bonds(doc, mime, payload, clean)
             a1, g1 = a0, g0
             for _ in range(self._retries + 1):                       # 读到旧计数时多读几次，才下"静默失败"的结论
                 a1, g1 = self._counts(doc)
@@ -362,6 +476,10 @@ class ComPort(ChemDrawPort):
                         best_idx = g0 + 1
                         break
                 target_group = best_idx
+            try:
+                doc.Objects.Unselect()
+            except Exception:                                        # noqa: BLE001
+                pass
             return InsertResult(a1 - a0, added, target_group)
         return self._run(f)
 
@@ -385,12 +503,46 @@ class ComPort(ChemDrawPort):
         移动外层组 (g0 + 1) 时，ChemDraw 会同时移动其包含的所有子对象（包括原子、键和文字）。
         切勿额外移动内层组，否则内层组会产生二次位移导致结构与文字错位分离。
         """
-        self._run(lambda: self._find_doc().Groups.Item(group_index).Objects.Move(dx, dy))
+        def f():
+            doc = self._find_doc()
+            doc.Groups.Item(group_index).Objects.Move(dx, dy)
+            try:
+                doc.Objects.Unselect()
+            except Exception:                                        # noqa: BLE001
+                pass
+        self._run(f)
 
     def open_file(self, path: str) -> None:
         def f():
             self._need_app().Documents.Open(path)
             self._doc_name = None                                    # 新打开的文档成为当前文档，下次重新解析
+        self._run(f)
+
+    def set_poster_mode(self, min_w: float = 0.0, min_h: float = 0.0) -> None:
+        """将当前文档切换为连续海报画布模式（DrawingSpace=1）；单页内放得下时严守单页宽高（保持 WidthPages=1）。"""
+        def f():
+            doc = self._find_doc()
+            try:
+                import math
+                cur_ds = int(getattr(doc, "DrawingSpace", 0) or 0)
+                cur_wp = max(1, int(getattr(doc, "NumPagesWide", 1) or 1))
+                cur_hp = max(1, int(getattr(doc, "NumPagesHigh", 1) or 1))
+                cur_doc_w = float(getattr(doc, "Width", 540.0) or 540.0)
+                cur_doc_h = float(getattr(doc, "Height", 720.0) or 720.0)
+                cur_w = cur_doc_w / cur_wp if cur_wp > 0 else cur_doc_w
+                cur_h = cur_doc_h / cur_hp if cur_hp > 0 else cur_doc_h
+                base_w = cur_doc_w if cur_ds == 1 else cur_w
+                base_h = cur_doc_h if cur_ds == 1 else cur_h
+                if hasattr(doc, "DrawingSpace"):
+                    doc.DrawingSpace = 1
+                if hasattr(doc, "Width"):
+                    target_w = cur_w if min_w <= cur_w + 4.0 else float(math.ceil(min_w))
+                    doc.Width = max(base_w, target_w)
+                if hasattr(doc, "Height"):
+                    target_h = cur_h if min_h <= cur_h + 4.0 else float(math.ceil(min_h))
+                    doc.Height = max(base_h, target_h)
+            except Exception as e:                                   # noqa: BLE001
+                _LOG.debug("set_poster_mode 跳过: %s", e)
         self._run(f)
 
     @staticmethod
@@ -406,10 +558,12 @@ class ComPort(ChemDrawPort):
         if drawing_space == 1:
             base_w = doc_w / cur_wp if cur_wp > 0 else 540.0
             base_h = doc_h / cur_hp if cur_hp > 0 else 720.0
-            if needed_w > doc_w:
-                doc.Width = float(math.ceil(needed_w))
-            if needed_h > doc_h:
-                doc.Height = float(math.ceil(needed_h))
+            poster_w = doc_w if needed_w <= doc_w + 0.5 else float(math.ceil(needed_w + 72.0))
+            poster_h = doc_h if needed_h <= doc_h + 0.5 else float(math.ceil(needed_h + 72.0))
+            if poster_w > doc_w:
+                doc.Width = poster_w
+            if poster_h > doc_h:
+                doc.Height = poster_h
             final_w = float(getattr(doc, "Width", doc_w) or doc_w)
             final_h = float(getattr(doc, "Height", doc_h) or doc_h)
             return (
@@ -434,46 +588,24 @@ class ComPort(ChemDrawPort):
         def f():
             doc = self._find_doc()
             try:
-                import math
-                drawing_space = int(getattr(doc, "DrawingSpace", 0) or 0)
-                cur_wp = max(1, int(getattr(doc, "NumPagesWide", 1) or 1))
-                cur_hp = max(1, int(getattr(doc, "NumPagesHigh", 1) or 1))
-                doc_w = float(getattr(doc, "Width", 540.0) or 540.0)
-                doc_h = float(getattr(doc, "Height", 720.0) or 720.0)
-
-                if drawing_space == 1:
-                    # Poster 模式：NumPagesWide/High 写操作会被忽略，需直接扩展 doc.Width / doc.Height
-                    base_w = doc_w / cur_wp if cur_wp > 0 else 540.0
-                    base_h = doc_h / cur_hp if cur_hp > 0 else 720.0
-                    if needed_w > doc_w:
-                        doc.Width = float(math.ceil(needed_w))
-                    if needed_h > doc_h:
-                        doc.Height = float(math.ceil(needed_h))
-                    final_w = float(getattr(doc, "Width", doc_w) or doc_w)
-                    final_h = float(getattr(doc, "Height", doc_h) or doc_h)
-                    return (
-                        max(1, int(math.ceil(final_w / base_w))) if base_w > 0 else cur_wp,
-                        max(1, int(math.ceil(final_h / base_h))) if base_h > 0 else cur_hp,
-                    )
-
-                single_w = doc_w / cur_wp if cur_wp > 0 else 540.0
-                single_h = doc_h / cur_hp if cur_hp > 0 else 720.0
-
-                req_wp = max(1, int(math.ceil(needed_w / single_w)))
-                req_hp = max(1, int(math.ceil(needed_h / single_h)))
-
-                target_wp = max(cur_wp, req_wp)
-                target_hp = max(cur_hp, req_hp)
-
-                if target_wp > cur_wp:
-                    doc.NumPagesWide = target_wp
-                if target_hp > cur_hp:
-                    doc.NumPagesHigh = target_hp
-                return (int(doc.NumPagesWide), int(doc.NumPagesHigh))
+                return self._ensure_doc_page_size(doc, needed_w, needed_h)
             except Exception as e:                                        # noqa: BLE001
                 _LOG.warning("ensure_page_size 调整失败，回退 (1, 1): %s", e)
                 return (1, 1)
         return self._run(f)
+
+    def clear_selection(self) -> None:
+        """安全取消当前 ChemDraw 文档中的所有对象选中状态（吞掉空文档等无害 COM 异常）。"""
+        def f():
+            try:
+                doc = self._find_doc()
+                doc.Objects.Unselect()
+            except Exception as e:                                       # noqa: BLE001
+                _LOG.debug("clear_selection 跳过: %s", e)
+        try:
+            self._run(f)
+        except ChemDrawError:
+            pass
 
     def bring_to_front(self) -> None:
         winutil.bring_to_front()
@@ -497,10 +629,19 @@ class ComPort(ChemDrawPort):
                 expected = content_bounds(clean)
                 if expected is not None:
                     try:
-                        self._ensure_doc_page_size(doc, expected.right + 36.0, expected.bottom + 36.0)
+                        cur_ds = int(getattr(doc, "DrawingSpace", 0) or 0)
+                        cur_wp = max(1, int(getattr(doc, "NumPagesWide", 1) or 1))
+                        cur_doc_w = float(getattr(doc, "Width", 540.0) or 540.0)
+                        single_w = cur_doc_w / cur_wp if (cur_ds == 0 and cur_wp > 0) else cur_doc_w
+                        need_w = (
+                            expected.right + 8.0
+                            if (cur_ds == 0 and expected.right + 8.0 <= single_w + 0.5)
+                            else expected.right + 36.0
+                        )
+                        self._ensure_doc_page_size(doc, need_w, expected.bottom + 36.0)
                     except Exception as e:                                     # noqa: BLE001
                         _LOG.debug("restore_snapshot 扩页跳过: %s", e)
-                data_put(doc.Objects, "text/xml", clean)
+                _put_cdxml_preserving_coord_bonds(doc, "text/xml", clean, clean)
                 if expected is not None:
                     try:
                         actual = content_bounds(_text(data_get(doc.Objects, "text/xml")))
@@ -518,6 +659,10 @@ class ComPort(ChemDrawPort):
                                         doc.Objects.Move((expected.cx - actual2.cx) * sx, (expected.cy - actual2.cy) * sy)
                     except Exception as e:                                 # noqa: BLE001
                         _LOG.debug("restore_snapshot 位置补偿跳过: %s", e)
+            try:
+                doc.Objects.Unselect()
+            except Exception:                                            # noqa: BLE001
+                pass
         self._run(f)
 
     def get_selection_cdxml(self) -> str | None:

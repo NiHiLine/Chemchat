@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 import re
 from typing import Any
 
+from .coord_templates import VALID_COORD_TEMPLATES, normalize_coord_template
+
 
 class IRValidationError(ValueError):
     """IR 结构或字段校验失败。"""
@@ -20,6 +22,7 @@ ARROW_TYPES: tuple[str, ...] = (
     "resonance",
     "dashed",
     "retrosynthesis",
+    "failed",
 )
 
 _ARROW_ALIASES: dict[str, str] = {
@@ -39,8 +42,13 @@ _ARROW_ALIASES: dict[str, str] = {
     "↔": "resonance",
     "dashed": "dashed",
     "dotted": "dashed",
-    "no_go": "dashed",
     "-->": "dashed",
+    "failed": "failed",
+    "no_go": "failed",
+    "no-go": "failed",
+    "no_reaction": "failed",
+    "no reaction": "failed",
+    "cross": "failed",
     "retrosynthesis": "retrosynthesis",
     "retro": "retrosynthesis",
     "=>": "retrosynthesis",
@@ -106,15 +114,29 @@ def split_condition_items(val: str | list | tuple | None) -> list[str]:
 
 @dataclass
 class SpeciesIR:
-    """反应式中的单个化学实体（底物/中间体/产物/占位符）。"""
+    """反应式中的单个化学实体（底物/中间体/产物/占位符/配位模板）。"""
 
     name: str = ""
     smiles: str = ""
     label: str = ""
     sublabel: str = ""
     placeholder: bool = False
+    coord_template: str = ""
+    template_params: dict[str, Any] = field(default_factory=dict)
 
     def validate(self) -> None:
+        raw_tpl = str(self.coord_template or "").strip()
+        if raw_tpl:
+            norm_tpl = normalize_coord_template(raw_tpl)
+            if not norm_tpl:
+                raise IRValidationError(
+                    f"不支持的配位/构象模板 {raw_tpl!r}，可选值：{', '.join(VALID_COORD_TEMPLATES)}"
+                )
+            self.coord_template = norm_tpl
+            if not isinstance(self.template_params, dict):
+                raise IRValidationError("template_params 必须为字典")
+            return
+        self.coord_template = ""
         has_id = bool(self.name.strip() or self.smiles.strip())
         if self.placeholder:
             if not (has_id or self.label.strip()):
@@ -129,12 +151,21 @@ class SpeciesIR:
             return cls(name=d.strip())
         if not isinstance(d, dict):
             raise IRValidationError(f"化学实体必须为字典或字符串，收到 {type(d).__name__}")
+        raw_tp = d.get("template_params")
+        if raw_tp is None:
+            tp: dict[str, Any] = {}
+        elif isinstance(raw_tp, dict):
+            tp = dict(raw_tp)
+        else:
+            raise IRValidationError(f"template_params 必须为字典，收到 {type(raw_tp).__name__}")
         return cls(
             name=str(d.get("name") or "").strip(),
             smiles=str(d.get("smiles") or "").strip(),
             label=str(d.get("label") or "").strip(),
             sublabel=str(d.get("sublabel") or "").strip(),
             placeholder=bool(d.get("placeholder", False)),
+            coord_template=str(d.get("coord_template") or "").strip(),
+            template_params=tp,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -149,6 +180,10 @@ class SpeciesIR:
             out["sublabel"] = self.sublabel
         if self.placeholder:
             out["placeholder"] = True
+        if self.coord_template:
+            out["coord_template"] = self.coord_template
+        if self.template_params:
+            out["template_params"] = dict(self.template_params)
         return out
 
 
@@ -162,6 +197,8 @@ class ReactionStepIR:
     conditions_below: list[str] = field(default_factory=list)
     yield_text: str = ""
     arrow_type: str = "single"
+    structures_above: list[SpeciesIR] = field(default_factory=list)
+    structures_below: list[SpeciesIR] = field(default_factory=list)
 
     @property
     def yield_pct(self) -> str:
@@ -178,6 +215,10 @@ class ReactionStepIR:
             sp.validate()
         for sp in self.products:
             sp.validate()
+        for sp in self.structures_above:
+            sp.validate()
+        for sp in self.structures_below:
+            sp.validate()
 
     @classmethod
     def from_dict(cls, d: dict) -> "ReactionStepIR":
@@ -185,8 +226,12 @@ class ReactionStepIR:
             raise IRValidationError(f"反应步骤必须为字典，收到 {type(d).__name__}")
         raw_reactants = d.get("reactants") or []
         raw_products = d.get("products") or []
+        raw_struct_above = d.get("structures_above") or []
+        raw_struct_below = d.get("structures_below") or []
         if not isinstance(raw_reactants, list) or not isinstance(raw_products, list):
             raise IRValidationError("reactants 与 products 必须为列表")
+        if not isinstance(raw_struct_above, list) or not isinstance(raw_struct_below, list):
+            raise IRValidationError("structures_above 与 structures_below 必须为列表")
         raw_above = d.get("reagents_above") if "reagents_above" in d else d.get("reagents")
         raw_below = d.get("conditions_below") if "conditions_below" in d else d.get("conditions")
         raw_yield = d.get("yield")
@@ -201,10 +246,12 @@ class ReactionStepIR:
             conditions_below=split_condition_items(raw_below),
             yield_text=normalize_yield(raw_yield),
             arrow_type=normalize_arrow_type(d.get("arrow_type")),
+            structures_above=[SpeciesIR.from_dict(x) for x in raw_struct_above],
+            structures_below=[SpeciesIR.from_dict(x) for x in raw_struct_below],
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "reactants": [r.to_dict() for r in self.reactants],
             "products": [p.to_dict() for p in self.products],
             "reagents_above": list(self.reagents_above),
@@ -212,6 +259,11 @@ class ReactionStepIR:
             "yield": self.yield_text,
             "arrow_type": self.arrow_type,
         }
+        if self.structures_above:
+            out["structures_above"] = [s.to_dict() for s in self.structures_above]
+        if self.structures_below:
+            out["structures_below"] = [s.to_dict() for s in self.structures_below]
+        return out
 
 
 @dataclass
@@ -359,6 +411,9 @@ class SubstrateScopeIR:
     on_invalid: str = "skip"
     title: str = ""
     style: str = ""
+    header_reaction: ReactionStepIR | None = None
+    highlight_substituents: bool = False
+    highlight_color: str = ""
 
     def validate(self) -> None:
         if not isinstance(self.core_smiles, str):
@@ -431,6 +486,16 @@ class SubstrateScopeIR:
 
         self.title = str(self.title or "").strip()
         self.style = str(self.style or "").strip()
+        self.highlight_substituents = bool(self.highlight_substituents)
+        self.highlight_color = str(self.highlight_color or "").strip()
+        if self.header_reaction is not None:
+            if isinstance(self.header_reaction, dict):
+                self.header_reaction = ReactionStepIR.from_dict(self.header_reaction)
+            elif not isinstance(self.header_reaction, ReactionStepIR):
+                raise IRValidationError(
+                    f"header_reaction 必须为 ReactionStepIR 或字典，收到 {type(self.header_reaction).__name__}"
+                )
+            self.header_reaction.validate(step_index=0, allow_implicit_reactant=False)
 
     @classmethod
     def from_dict(cls, d: dict) -> "SubstrateScopeIR":
@@ -445,6 +510,14 @@ class SubstrateScopeIR:
         yp = d.get("yield_placeholder")
         raw_yields = d.get("yields")
         raw_show_sub = d.get("show_substituent")
+        raw_hdr = d.get("header_reaction")
+        hdr_ir: ReactionStepIR | None = None
+        if isinstance(raw_hdr, ReactionStepIR):
+            hdr_ir = raw_hdr
+        elif isinstance(raw_hdr, dict):
+            hdr_ir = ReactionStepIR.from_dict(raw_hdr)
+        elif raw_hdr is not None:
+            raise IRValidationError(f"header_reaction 必须为字典，收到 {type(raw_hdr).__name__}")
         ir = cls(
             core_smiles=str(d.get("core_smiles") or ""),
             use_selection=bool(d.get("use_selection", True)),
@@ -460,12 +533,15 @@ class SubstrateScopeIR:
             on_invalid=str(d.get("on_invalid") or "skip"),
             title=str(d.get("title") or ""),
             style=str(d.get("style") or ""),
+            header_reaction=hdr_ir,
+            highlight_substituents=bool(d.get("highlight_substituents", False)),
+            highlight_color=str(d.get("highlight_color") or ""),
         )
         ir.validate()
         return ir
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "core_smiles": self.core_smiles,
             "use_selection": self.use_selection,
             "substituents": self.substituents,
@@ -481,6 +557,13 @@ class SubstrateScopeIR:
             "title": self.title,
             "style": self.style,
         }
+        if self.header_reaction is not None:
+            out["header_reaction"] = self.header_reaction.to_dict()
+        if self.highlight_substituents:
+            out["highlight_substituents"] = True
+        if self.highlight_color:
+            out["highlight_color"] = self.highlight_color
+        return out
 
 
 def scope_from_plan(plan: dict) -> SubstrateScopeIR | None:
@@ -494,7 +577,17 @@ def scope_from_plan(plan: dict) -> SubstrateScopeIR | None:
     return None
 
 
-LINT_RULES: tuple[str, ...] = ("valence", "topology", "label", "overlap")
+CLASSIC_LINT_RULES: tuple[str, ...] = ("valence", "topology", "label", "overlap")
+PUB_LINT_RULES: tuple[str, ...] = (
+    "style_pub",
+    "bond_geom",
+    "label_iupac",
+    "valence_iupac",
+    "charge_stereo",
+    "mech_cycle",
+)
+DEFAULT_LINT_RULES: tuple[str, ...] = CLASSIC_LINT_RULES + PUB_LINT_RULES
+LINT_RULES: tuple[str, ...] = DEFAULT_LINT_RULES + ("step_balance", "all")
 
 
 @dataclass
@@ -503,8 +596,10 @@ class LinterIR:
 
     scope: str = "auto"
     fix: bool = False
-    rules: list[str] = field(default_factory=lambda: list(LINT_RULES))
+    rules: list[str] = field(default_factory=lambda: list(DEFAULT_LINT_RULES))
     close_tol: float = 3.5
+    style: str = ""
+    check_balance: bool = False
 
     def validate(self) -> None:
         if not isinstance(self.scope, str):
@@ -515,6 +610,8 @@ class LinterIR:
         self.scope = sc
 
         self.fix = bool(self.fix)
+        self.check_balance = bool(self.check_balance)
+        self.style = str(self.style or "").strip()
 
         if not isinstance(self.rules, (list, tuple)):
             raise IRValidationError(f"rules 必须为列表，收到 {type(self.rules).__name__}")
@@ -524,6 +621,8 @@ class LinterIR:
             if not isinstance(r, str) or not r.strip():
                 raise IRValidationError(f"规则名必须为非空字符串，收到 {r!r}")
             rl = r.strip().lower()
+            if rl == "balance":
+                rl = "step_balance"
             if rl not in LINT_RULES:
                 raise IRValidationError(f"不支持的检查规则 {r!r}，可选值：{', '.join(LINT_RULES)}")
             if rl not in seen:
@@ -552,7 +651,7 @@ class LinterIR:
 
         raw_rules = d.get("rules")
         if raw_rules is None:
-            rules = list(LINT_RULES)
+            rules = list(DEFAULT_LINT_RULES)
         elif isinstance(raw_rules, (list, tuple)):
             rules = list(raw_rules)
         else:
@@ -569,17 +668,24 @@ class LinterIR:
             fix=bool(d.get("fix", False)),
             rules=rules,
             close_tol=close_tol,
+            style=str(d.get("style") or "").strip(),
+            check_balance=bool(d.get("check_balance", False)),
         )
         ir.validate()
         return ir
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "scope": self.scope,
             "fix": self.fix,
             "rules": list(self.rules),
             "close_tol": self.close_tol,
         }
+        if self.style:
+            out["style"] = self.style
+        if self.check_balance:
+            out["check_balance"] = True
+        return out
 
 
 def lint_from_plan(plan: dict) -> LinterIR | None:
@@ -1151,8 +1257,87 @@ _CYCLE_BRIDGE_COUPLING_MAP: dict[str, str] = {
     "common-intermediate": "group_exchange",
 }
 
-_ET_LABEL_HINT_RE = re.compile(r"(?:\b(?:SET|EnT|HAT)\b|电子转移|单电子|e-)", re.IGNORECASE)
+_ET_LABEL_HINT_RE = re.compile(r"(?:\b(?:SET|EnT|HAT)\b|电子转移|单电子|电子|e[-\u2212])", re.IGNORECASE)
 _GE_LABEL_HINT_RE = re.compile(r"(?:transmetal|金属转移|转金属|基团交换|group[\s_-]?exchange)", re.IGNORECASE)
+
+_BARE_OX_BRACKET_RE = re.compile(r"\[([A-Z][a-z]?\((?:0|[IVX]{1,4})\))\](?![+-]|\d)")
+_COMPOUND_BADGE_RE = re.compile(r"^(?:\d+[A-Za-z]?|[A-Za-z]|[IVX]{1,4})$")
+_OUTER_BADGE_UNICODE_TRANS = str.maketrans("₀₁₂₃₄₅₆₇₈₉⁺⁻\u2212", "0123456789+--")
+_METAL_OX_CORE_RE = re.compile(r"\*?\b([A-Z][a-z]?)\((?:0|[IVX]{1,4})\)\*?")
+_CYCLE_STATE_GLOSS_RE = re.compile(
+    r"(?:激发态|光激发|基态|还原态|氧化态|催化物种|光催化剂|活性催化剂|中间体|excited|ground|reduced|oxidized|catalyst)",
+    re.IGNORECASE,
+)
+
+
+def clean_bare_oxidation_brackets(text: str) -> str:
+    """去除裸氧化态外冗余方括号（如 '[Ir(III)] 基态光催化剂' -> 'Ir(III) 基态光催化剂'），保留带配体或电荷的配合物括号（如 '[Ir(ppy)2(dtbbpy)]+'）。"""
+    if not text or "[" not in text:
+        return text
+    return _BARE_OX_BRACKET_RE.sub(r"\1", text)
+
+
+def outer_label_contains_main(outer_badge: str, main_disp: str) -> bool:
+    """判断节点外标是否严格包含主显示文本并附带更完整说明（如 outer='Ni(0)L2 催化物种', main='Ni(0)L2'）。"""
+    raw_outer = (outer_badge or "").strip()
+    raw_main = (main_disp or "").strip()
+    if not raw_outer or not raw_main or _COMPOUND_BADGE_RE.fullmatch(raw_outer):
+        return False
+    norm_outer = re.sub(r"[\s\[\]]+", "", raw_outer.translate(_OUTER_BADGE_UNICODE_TRANS)).lower()
+    norm_main = re.sub(r"[\s\[\]]+", "", raw_main.translate(_OUTER_BADGE_UNICODE_TRANS)).lower()
+    if not norm_outer or not norm_main or norm_outer == norm_main:
+        return False
+    return len(norm_main) >= 2 and norm_main in norm_outer
+
+
+def is_redundant_cycle_outer_label(outer_badge: str, main_disp: str) -> bool:
+    """双向判断节点外标是否与主显示文本冗余重叠（忽略空白、方括号与大小写；保留独立化合物编号如 'A'/'1'/'I'/'II' 与纯氧化态角标）。"""
+    raw_outer = (outer_badge or "").strip()
+    raw_main = (main_disp or "").strip()
+    if not raw_outer or not raw_main:
+        return False
+    norm_outer = re.sub(r"[\s\[\]]+", "", raw_outer.translate(_OUTER_BADGE_UNICODE_TRANS)).lower()
+    norm_main = re.sub(r"[\s\[\]]+", "", raw_main.translate(_OUTER_BADGE_UNICODE_TRANS)).lower()
+    if not norm_outer or not norm_main:
+        return False
+    if norm_outer == norm_main:
+        return True
+    if _COMPOUND_BADGE_RE.fullmatch(raw_outer):
+        return False
+    if len(norm_outer) >= 2 and norm_outer in norm_main:
+        return True
+    if len(norm_main) >= 2 and norm_main in norm_outer:
+        return True
+    if "*" in norm_outer and "*" in norm_main:
+        stripped_outer = norm_outer.replace("*", "")
+        stripped_main = norm_main.replace("*", "")
+        if (len(stripped_outer) >= 2 and stripped_outer in stripped_main) or (
+            len(stripped_main) >= 2 and stripped_main in stripped_outer
+        ):
+            return True
+    # 共享金属氧化态核心 + 激发/基态/催化物种说明（如 outer='激发态 *Ir(III)' 与 main='*[Ir(ppy)2(dtbbpy)]+'）
+    m_ox = _METAL_OX_CORE_RE.search(raw_outer)
+    if m_ox and _CYCLE_STATE_GLOSS_RE.search(raw_outer):
+        metal = m_ox.group(1)
+        if re.search(rf"(?:^|[\s*\[\-(]){re.escape(metal)}(?:\(|\[)", raw_main):
+            return True
+    return False
+
+
+def _parse_bool_flag(val: Any, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return default
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("true", "1", "yes", "y", "on"):
+            return True
+        if s in ("false", "0", "no", "n", "off", ""):
+            return False
+    return bool(val)
 
 _CYCLE_META_NOTE_RE = re.compile(
     r"(?:（[^）]*(?:全环统一|中文统一|英文统一|统一标注|统一配体|全图统一|含\s*2D|结构一致|保持一致|语种一致|配体守恒|质量守恒|不要重复|严禁重复)[^）]*）"
@@ -1355,6 +1540,46 @@ def _parse_branch_list(raw: Any, default_direction: str) -> list[CycleBranchIR]:
     return [CycleBranchIR.from_dict(item, default_direction=default_direction) for item in raw]
 
 
+_SET_DUP_REAGENT_TOKENS = frozenset({
+    "set",
+    "单电子转移",
+    "单电子氧化",
+    "单电子还原",
+    "electron transfer",
+    "single electron transfer",
+})
+
+
+def dedupe_cycle_reagents(label: str, reagents: list[str] | tuple[str, ...]) -> list[str]:
+    """去除边/桥接 reagents 中与主标签重复的词元（如 label='单电子转移 (SET)' 或 'SET 还原' 时剥离冗余 'SET'）及重复项。"""
+    lbl_low = re.sub(r"\s+", " ", (label or "").strip().lower())
+    lbl_has_set = bool(
+        lbl_low
+        and (
+            re.search(r"(?<![a-z0-9])set(?![a-z0-9])", lbl_low)
+            or "单电子" in lbl_low
+            or "electron transfer" in lbl_low
+        )
+    )
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in (reagents or ()):
+        r = str(raw or "").strip()
+        if not r:
+            continue
+        r_low = re.sub(r"\s+", " ", r.lower())
+        if r_low in seen:
+            continue
+        if lbl_low:
+            if r_low == lbl_low:
+                continue
+            if lbl_has_set and (r_low in _SET_DUP_REAGENT_TOKENS or (r_low in lbl_low and "set" in r_low)):
+                continue
+        seen.add(r_low)
+        out.append(r)
+    return out
+
+
 @dataclass
 class CycleEdgeIR:
     """催化循环相邻节点之间的机理步骤与支路。"""
@@ -1371,7 +1596,9 @@ class CycleEdgeIR:
         self.label = self.label.strip()
         if not isinstance(self.reagents, list):
             raise IRValidationError(f"edge reagents 必须为列表，收到 {type(self.reagents).__name__}")
-        self.reagents = [str(r).strip() for r in self.reagents if r is not None and str(r).strip()]
+        self.reagents = dedupe_cycle_reagents(
+            self.label, [str(r).strip() for r in self.reagents if r is not None and str(r).strip()]
+        )
         self.arrow_type = normalize_arrow_type(self.arrow_type)
         for br in self.entering:
             br.direction = "in"
@@ -1444,6 +1671,18 @@ class CycleNodeIR:
             raise IRValidationError(f"node sublabel 必须为字符串，收到 {type(self.sublabel).__name__}")
         self.label = self.label.strip()
         self.sublabel = self.sublabel.strip()
+        if self.species.placeholder:
+            self.species.name = clean_bare_oxidation_brackets(self.species.name)
+            self.species.label = clean_bare_oxidation_brackets(self.species.label)
+            main_disp = self.species.name or self.species.label
+            if self.label:
+                if outer_label_contains_main(self.label, main_disp):
+                    promoted = clean_bare_oxidation_brackets(self.label)
+                    self.species.name = promoted
+                    self.species.label = ""
+                    self.label = ""
+                elif is_redundant_cycle_outer_label(self.label, main_disp):
+                    self.label = ""
 
     @classmethod
     def from_dict(cls, d: dict | str) -> "CycleNodeIR":
@@ -1467,13 +1706,32 @@ class CycleNodeIR:
             if not is_ph and not raw_smiles and raw_name and _METAL_OR_COMPLEX_RE.search(raw_name):
                 is_ph = True
             if is_ph and raw_name and raw_label and raw_label != raw_name:
-                sp = SpeciesIR(name=raw_name, smiles=raw_smiles, label="", sublabel="", placeholder=True)
-                outer_label = str(d.get("node_label") or raw_label).strip()
+                clean_name = clean_bare_oxidation_brackets(raw_name)
+                cand_outer = str(d.get("node_label") or raw_label).strip()
+                if outer_label_contains_main(cand_outer, clean_name):
+                    clean_name = clean_bare_oxidation_brackets(cand_outer)
+                    cand_outer = ""
+                elif is_redundant_cycle_outer_label(cand_outer, clean_name):
+                    cand_outer = ""
+                sp = SpeciesIR(name=clean_name, smiles=raw_smiles, label="", sublabel="", placeholder=True)
+                outer_label = cand_outer
                 outer_sub = str(d.get("oxidation_state") or raw_sub).strip()
             else:
                 sp = SpeciesIR.from_dict(d)
+                if is_ph:
+                    sp.placeholder = True
                 outer_label = str(d.get("node_label") or "").strip()
                 outer_sub = str(d.get("oxidation_state") or "").strip()
+        if sp.placeholder:
+            sp.name = clean_bare_oxidation_brackets(sp.name)
+            sp.label = clean_bare_oxidation_brackets(sp.label)
+            if outer_label:
+                if outer_label_contains_main(outer_label, sp.name or sp.label):
+                    sp.name = clean_bare_oxidation_brackets(outer_label)
+                    sp.label = ""
+                    outer_label = ""
+                elif is_redundant_cycle_outer_label(outer_label, sp.name or sp.label):
+                    outer_label = ""
         ir = cls(species=sp, label=outer_label, sublabel=outer_sub)
         ir.validate()
         return ir
@@ -1804,7 +2062,9 @@ class CycleBridgeIR:
 
         if not isinstance(self.reagents, list):
             raise IRValidationError(f"bridge reagents 必须为列表，收到 {type(self.reagents).__name__}")
-        self.reagents = [str(r).strip() for r in self.reagents if r is not None and str(r).strip()]
+        self.reagents = dedupe_cycle_reagents(
+            self.label, [str(r).strip() for r in self.reagents if r is not None and str(r).strip()]
+        )
 
         if not isinstance(self.species, list):
             raise IRValidationError(f"bridge species 必须为列表，收到 {type(self.species).__name__}")
@@ -1924,6 +2184,7 @@ class CatalyticCycleIR:
     off_cycle: list[OffCycleBranchIR] = field(default_factory=list)
     cycles: list[CycleSubLoopIR] = field(default_factory=list)
     bridges: list[CycleBridgeIR] = field(default_factory=list)
+    color_cycles: bool = False
 
     @property
     def is_dual(self) -> bool:
@@ -1931,6 +2192,7 @@ class CatalyticCycleIR:
 
     def validate(self) -> None:
         self.direction = normalize_cycle_direction(self.direction)
+        self.color_cycles = _parse_bool_flag(self.color_cycles, False)
         for attr in ("title", "center_label", "center_sublabel", "style"):
             val = getattr(self, attr)
             if not isinstance(val, str):
@@ -2076,6 +2338,7 @@ class CatalyticCycleIR:
                     off_cycle=off_cycle,
                     cycles=cycles,
                     bridges=bridges,
+                    color_cycles=_parse_bool_flag(d.get("color_cycles"), False),
                 )
                 ir.validate()
                 return ir
@@ -2103,6 +2366,7 @@ class CatalyticCycleIR:
             off_cycle=off_cycle,
             cycles=[],
             bridges=bridges,
+            color_cycles=_parse_bool_flag(d.get("color_cycles"), False),
         )
         ir.validate()
         return ir
@@ -2124,6 +2388,8 @@ class CatalyticCycleIR:
                 out["style"] = self.style
             if self.revision_of:
                 out["revision_of"] = self.revision_of
+            if self.color_cycles:
+                out["color_cycles"] = True
             return out
 
         out = {
@@ -2143,6 +2409,8 @@ class CatalyticCycleIR:
             out["style"] = self.style
         if self.revision_of:
             out["revision_of"] = self.revision_of
+        if self.color_cycles:
+            out["color_cycles"] = True
         return out
 
 
@@ -2430,7 +2698,7 @@ VALID_MECH_ANNOT_SYMBOLS = (
     "radical",
     "ts",
 )
-VALID_MECH_LAYOUTS = ("linear", "branched")
+VALID_MECH_LAYOUTS = ("linear", "branched", "gallery")
 VALID_CURVED_ARROW_HEADS = ("full", "half_left", "half_right", "auto")
 VALID_CURVED_ARROW_SIDES = ("auto", "left", "right", "up", "down", "above", "below")
 VALID_CURVED_ENDPOINT_KINDS = ("atom", "bond")
@@ -2494,6 +2762,10 @@ _MECH_LAYOUT_ALIASES: dict[str, str] = {
     "branch": "branched",
     "tree": "branched",
     "fork": "branched",
+    "gallery": "gallery",
+    "grid": "gallery",
+    "row": "gallery",
+    "showcase": "gallery",
 }
 
 _CURVED_ARROW_HEAD_ALIASES: dict[str, str] = {
@@ -2832,6 +3104,34 @@ def normalize_mech_symbol(val: Any) -> str:
     )
 
 
+VALID_CHARGE_STYLES: tuple[str, ...] = ("superscript", "circled")
+
+_CHARGE_STYLE_ALIASES: dict[str, str] = {
+    "": "",
+    "auto": "",
+    "default": "",
+    "superscript": "superscript",
+    "bare": "superscript",
+    "plain": "superscript",
+    "circled": "circled",
+    "circle": "circled",
+}
+
+
+def normalize_charge_style(val: Any) -> str:
+    """规范化电荷样式：""（继承预设默认 superscript）、"superscript" 或 "circled"。"""
+    if val is None:
+        return ""
+    if not isinstance(val, str):
+        raise IRValidationError(f"charge_style 必须为字符串，收到 {type(val).__name__}")
+    s = val.strip().lower()
+    if s in _CHARGE_STYLE_ALIASES:
+        return _CHARGE_STYLE_ALIASES[s]
+    raise IRValidationError(
+        f"不支持的电荷样式 {val!r}，可选值：{', '.join(VALID_CHARGE_STYLES)}"
+    )
+
+
 def normalize_mech_layout(val: Any) -> str:
     s = str(val or "linear").strip().lower()
     if s in _MECH_LAYOUT_ALIASES:
@@ -2969,7 +3269,7 @@ class MechAnnotationIR:
 
 @dataclass
 class MechStageIR:
-    """机理图中的单个基元节点（普通物种/中间体、过渡态 [ ... ]‡、共振杂化 [ A ↔ B ]）。"""
+    """机理图中的单个基元节点（普通物种/中间体、过渡态 [ ... ]‡、共振杂化 [ A ↔ B ] 或配位/构象模板）。"""
 
     id: str = ""
     kind: str = "species"
@@ -2982,10 +3282,32 @@ class MechStageIR:
     bracket_charge: str = ""
     show_formal_charges: bool = True
     show_radicals: bool = True
+    coord_template: str = ""
+    template_params: dict[str, Any] = field(default_factory=dict)
 
     def validate(self) -> None:
         self.id = str(self.id or "").strip()
         self.kind = normalize_mech_stage_kind(self.kind)
+        raw_tpl = str(self.coord_template or "").strip()
+        if raw_tpl:
+            norm_tpl = normalize_coord_template(raw_tpl)
+            if not norm_tpl:
+                raise IRValidationError(
+                    f"不支持的配位/构象模板 {raw_tpl!r}，可选值：{', '.join(VALID_COORD_TEMPLATES)}"
+                )
+            self.coord_template = norm_tpl
+            if not isinstance(self.template_params, dict):
+                raise IRValidationError("stage.template_params 必须为字典")
+            if not self.species:
+                self.species = [
+                    SpeciesIR(
+                        name=self.label or norm_tpl,
+                        coord_template=norm_tpl,
+                        template_params=dict(self.template_params),
+                    )
+                ]
+        else:
+            self.coord_template = ""
         if not self.species:
             raise IRValidationError(f"机理阶段 {self.id or self.kind!r} 至少需要包含 1 个物种")
         for sp in self.species:
@@ -3006,9 +3328,23 @@ class MechStageIR:
     def from_dict(cls, d: dict) -> "MechStageIR":
         if not isinstance(d, dict):
             raise IRValidationError(f"MechStageIR 必须为字典，收到 {type(d).__name__}")
+        raw_tpl = str(d.get("coord_template") or "").strip()
+        raw_tp = d.get("template_params")
+        if raw_tp is None:
+            tp: dict[str, Any] = {}
+        elif isinstance(raw_tp, dict):
+            tp = dict(raw_tp)
+        else:
+            raise IRValidationError(f"stage.template_params 必须为字典，收到 {type(raw_tp).__name__}")
         raw_species = d.get("species")
         if raw_species is None:
-            if any(d.get(k) for k in ("name", "smiles", "label")):
+            if raw_tpl:
+                raw_species = [{
+                    "name": d.get("name", "") or d.get("label", ""),
+                    "coord_template": raw_tpl,
+                    "template_params": dict(tp),
+                }]
+            elif any(d.get(k) for k in ("name", "smiles", "label")):
                 raw_species = [{
                     "name": d.get("name", ""),
                     "smiles": d.get("smiles", ""),
@@ -3057,6 +3393,8 @@ class MechStageIR:
             bracket_charge=str(d.get("bracket_charge") or "").strip(),
             show_formal_charges=bool(d.get("show_formal_charges", True)),
             show_radicals=bool(d.get("show_radicals", True)),
+            coord_template=raw_tpl,
+            template_params=tp,
         )
         st.validate()
         return st
@@ -3083,6 +3421,10 @@ class MechStageIR:
             out["show_formal_charges"] = False
         if not self.show_radicals:
             out["show_radicals"] = False
+        if self.coord_template:
+            out["coord_template"] = self.coord_template
+        if self.template_params:
+            out["template_params"] = dict(self.template_params)
         return out
 
 
@@ -3159,12 +3501,15 @@ class MechanismIR:
     layout: str = "linear"
     title: str = ""
     style: str = ""
+    charge_style: str = ""
     revision_of: str = ""
+    expand_walden_3d: bool = False
 
     def validate(self) -> None:
         if not self.stages:
             raise IRValidationError("MechanismIR 至少需要包含 1 个阶段 (stages)")
         self.layout = normalize_mech_layout(self.layout)
+        self.charge_style = normalize_charge_style(self.charge_style)
 
         seen_ids: set[str] = set()
         for idx, st in enumerate(self.stages):
@@ -3178,7 +3523,15 @@ class MechanismIR:
                 raise IRValidationError(f"MechanismIR 存在重复的阶段 ID: {st.id!r}")
             seen_ids.add(st.id)
 
-        if not self.arrows and len(self.stages) >= 2:
+        all_coord_stages = len(self.stages) >= 2 and all(
+            bool(st.coord_template) or any(bool(sp.coord_template) for sp in st.species)
+            for st in self.stages
+        )
+        if self.layout == "gallery":
+            pass
+        elif not self.arrows and all_coord_stages:
+            self.layout = "gallery"
+        elif not self.arrows and len(self.stages) >= 2:
             self.arrows = [
                 MechArrowIR(from_stage=self.stages[i].id, to_stage=self.stages[i + 1].id)
                 for i in range(len(self.stages) - 1)
@@ -3206,6 +3559,7 @@ class MechanismIR:
         self.title = str(self.title or "").strip()
         self.style = str(self.style or "").strip()
         self.revision_of = str(self.revision_of or "").strip().lstrip("#")
+        self.expand_walden_3d = bool(self.expand_walden_3d)
 
     @classmethod
     def from_dict(cls, d: dict) -> "MechanismIR":
@@ -3231,7 +3585,9 @@ class MechanismIR:
             layout=d.get("layout") or "linear",
             title=str(d.get("title") or "").strip(),
             style=str(d.get("style") or "").strip(),
+            charge_style=str(d.get("charge_style") or "").strip(),
             revision_of=str(d.get("revision_of") or "").strip().lstrip("#"),
+            expand_walden_3d=_parse_bool_flag(d.get("expand_walden_3d"), False),
         )
         ir.validate()
         return ir
@@ -3246,8 +3602,12 @@ class MechanismIR:
             out["title"] = self.title
         if self.style:
             out["style"] = self.style
+        if self.charge_style:
+            out["charge_style"] = self.charge_style
         if self.revision_of:
             out["revision_of"] = self.revision_of
+        if self.expand_walden_3d:
+            out["expand_walden_3d"] = True
         return out
 
 

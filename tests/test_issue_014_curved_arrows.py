@@ -757,12 +757,12 @@ class TestAgentRunnerUndoAndMemory(unittest.TestCase):
         self.assertTrue(clean_merged.appended)
         self.assertIsNone(_detect_append_group_corruption(before_xml, clean_merged.cdxml, new_xml))
 
-        # Simulate ChemDraw stealing '+' and '•' out of existing Br2 group into the new Enolate group
+        # Simulate ChemDraw stealing '+' and caption text out of existing Br2 group into the new Enolate group
         corrupted_root = ET.fromstring(clean_merged.cdxml)
         top_groups = [c for c in corrupted_root.find("page") if c.tag == "group"]
         self.assertEqual(len(top_groups), 2)
         g_old, g_new = top_groups[0], top_groups[1]
-        stolen = [t for t in g_old.findall("t") if "".join(t.itertext()).strip() in ("+", "•")]
+        stolen = [t for t in g_old.findall("t") if "".join(t.itertext()).strip() in ("+", "Br2", "2 Br•", "hν")]
         self.assertGreaterEqual(len(stolen), 2)
         for t in stolen[:2]:
             g_old.remove(t)
@@ -825,11 +825,13 @@ class TestAgentRunnerUndoAndMemory(unittest.TestCase):
         ]
         self.assertEqual(bc_texts, ["\u2212"])
 
-        # (b) Left attacking [OH-] rendered explicitly as "HO" (O facing right toward CH3Br)
+        # (b) Left attacking [OH-] rendered as explicit "HO" + native bare SymbolType="Minus" (zero ChemDraw label warnings)
         first_frag = next(root.iter("fragment"))
         first_n_t = first_frag.find("n/t")
         self.assertIsNotNone(first_n_t)
         self.assertEqual("".join(first_n_t.itertext()), "HO")
+        first_sym = first_frag.find("graphic[@SymbolType='Minus']")
+        self.assertIsNotNone(first_sym)
 
         # (c) All 3 stage captions share the exact same horizontal baseline
         cap_ys = {}
@@ -847,10 +849,10 @@ class TestAgentRunnerUndoAndMemory(unittest.TestCase):
         for pt in plus_ts:
             self.assertEqual(pt.find("s").get("face"), "0")
 
-        # (e) Compact TS square bracket height (< 32 pt for single-line HO---CH3---Br)
+        # (e) Compact SN2 trigonal-bipyramidal TS square bracket height (< 62 pt with 3 explicit equatorial H's)
         ts_br = next(g for g in root.iter("graphic") if g.get("GraphicType") == "Bracket")
         bb_ts = parse_floats(ts_br.get("BoundingBox"), 4)
-        self.assertLess(bb_ts[3] - bb_ts[1], 32.0)
+        self.assertLess(bb_ts[3] - bb_ts[1], 62.0)
 
         # 2. Mismatched up/down Br2 homolytic fishhooks auto-normalized to symmetric upward fountain
         br2_mismatch = MechanismScheme(
@@ -978,7 +980,12 @@ class TestAgentRunnerUndoAndMemory(unittest.TestCase):
                 )
             ]
         )
-        res_en = plan_mechanism_layout(en_scheme)
+        # 默认 superscript 模式与显式 circled 模式均生成清晰的 O- -> C-O 与 C=C -> CH2 弯箭头
+        res_en_def = plan_mechanism_layout(en_scheme)
+        assert_valid_layout_cdxml(self, res_en_def.cdxml)
+        self.assertEqual(len(_curved_arrows_in_xml(res_en_def.cdxml)), 2)
+
+        res_en = plan_mechanism_layout(en_scheme, charge_style="circled")
         assert_valid_layout_cdxml(self, res_en.cdxml)
         en_root = ET.fromstring(res_en.cdxml)
         en_ars = _curved_arrows_in_xml(res_en.cdxml)
@@ -1040,13 +1047,13 @@ class TestAgentRunnerUndoAndMemory(unittest.TestCase):
         )
         ts_x = parse_floats(ts_t.get("p"), 2)[0]
         bc_x = parse_floats(bc_t.get("p"), 2)[0]
-        self.assertGreaterEqual(bc_x - ts_x, 6.5)
-        self.assertLessEqual(bc_x - ts_x, 6.8)
+        self.assertGreaterEqual(bc_x - ts_x, 4.5)
+        self.assertLessEqual(bc_x - ts_x, 5.2)
         bc_s = bc_t.find("s")
         self.assertEqual(bc_s.text, "\u2212")
-        self.assertEqual(bc_s.get("face"), "65")
+        self.assertEqual(bc_s.get("face"), "64")
 
-        # 3. Greek ν in hv uses Times New Roman italic and survives RSC style_apply
+        # 3. Greek ν in hv uses Georgia italic and survives RSC style_apply
         u_br2 = _mech_unit("[Br:1][Br:2]", "Br2")
         u_br = _mech_unit("[Br:1]", "Br•")
         hv_scheme = MechanismScheme(
@@ -1059,7 +1066,7 @@ class TestAgentRunnerUndoAndMemory(unittest.TestCase):
         res_hv = plan_mechanism_layout(hv_scheme)
         hv_root = ET.fromstring(res_hv.cdxml)
         font_map = {f.get("id"): f.get("name") for f in hv_root.findall("./fonttable/font")}
-        self.assertEqual(font_map.get(str(GREEK_FONT_ID)), "Times New Roman")
+        self.assertEqual(font_map.get(str(GREEK_FONT_ID)), "Georgia")
         hv_t = next(t for t in hv_root.iter("t") if "".join(t.itertext()).strip() == "h\u03bd")
         hv_runs = hv_t.findall("s")
         self.assertEqual(len(hv_runs), 1)
@@ -1070,7 +1077,7 @@ class TestAgentRunnerUndoAndMemory(unittest.TestCase):
         s_fonts = {f.get("id"): f.get("name") for f in shv_root.findall("./fonttable/font")}
         shv_t = next(t for t in shv_root.iter("t") if "".join(t.itertext()).strip() == "h\u03bd")
         nu_s = next(s for s in shv_t.findall("s") if "\u03bd" in (s.text or ""))
-        self.assertEqual(s_fonts.get(nu_s.get("font")), "Times New Roman")
+        self.assertEqual(s_fonts.get(nu_s.get("font")), "Georgia")
         self.assertEqual(int(nu_s.get("face") or "0") & 2, 2)
         self.assertEqual(lint_cdxml(styled_hv.cdxml, scope="all").error_count, 0)
 

@@ -80,8 +80,10 @@ class TestReactionSinglePrepareAndFallback(unittest.TestCase):
         res = r.run("画酯化反应", "sk")
         self.assertTrue(res.ok)
         self.assertEqual(res.mode, "live")
-        # 仅对 reactants 和 products 各调用一次，共 3 个化合物，绝不先合并再重复解析
-        self.assertEqual(calls, [["acetic acid", "ethanol"], ["ethyl acetate"]])
+        # W2.1 共享 RefPool 单次解析：反应物与产物在一次 prepare 调用中按去重清单各解析一次，绝不重复解析
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls[0]), 3)
+        self.assertEqual(set(calls[0]), {"acetic acid", "ethanol", "ethyl acetate"})
         self.assertEqual(len([w for w in res.warnings if "测试警告" in w]), 3)
         self.assertEqual((res.checks_ok, res.checked), (3, 3))
 

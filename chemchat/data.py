@@ -131,6 +131,7 @@ _COMMON_COMPOUNDS = [
     ("anisole", "Anisole", "苯甲醚", "COc1ccccc1"),
     ("cyclohexanone", "Cyclohexanone", "环己酮", "O=C1CCCCC1"),
     ("cyclohexene", "Cyclohexene", "环己烯", "C1=CCCCC1"),
+    ("salicylic acid", "Salicylic acid", "水杨酸", "O=C(O)c1ccccc1O"),
     ("aspirin", "Aspirin", "阿司匹林", "CC(=O)Oc1ccccc1C(=O)O"),
     ("caffeine", "Caffeine", "咖啡因", "Cn1cnc2c1c(=O)n(C)c(=O)n2C"),
     ("ibuprofen", "Ibuprofen", "布洛芬", "CC(C)Cc1ccc(C(C)C(=O)O)cc1"),

@@ -59,6 +59,9 @@ def write_reaction_file_mode(scheme, opts: RenderOptions, out_dir: str,
 
 def write_scope_file_mode(units: list[Unit], opts: RenderOptions, out_dir: str,
                           *, cols: int | None = None, title: str = "",
+                          header_reaction=None,
+                          highlight_substituents: bool = False,
+                          highlight_color: str = "",
                           font_size: float = 10.0, page=PAGE) -> tuple[str, str]:
     """底物拓展表离线兜底：生成整表 .cdxml 并返回 (文件路径, CDXML 文本)。"""
     from .scope import build_scope_cdxml
@@ -72,6 +75,9 @@ def write_scope_file_mode(units: list[Unit], opts: RenderOptions, out_dir: str,
         native_labels=opts.native_labels,
         style=getattr(opts, "style", None),
         title=title,
+        header_reaction=header_reaction,
+        highlight_substituents=highlight_substituents,
+        highlight_color=highlight_color,
     )
     d = pathlib.Path(out_dir)
     d.mkdir(parents=True, exist_ok=True)

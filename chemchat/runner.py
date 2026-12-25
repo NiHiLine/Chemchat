@@ -4,6 +4,7 @@
   实时插入走不通时退回"生成文件再打开"，并如实告诉用户实际用了哪种方式。"""
 from __future__ import annotations
 import datetime
+import inspect
 import pathlib
 import re
 import time
@@ -74,6 +75,20 @@ from .prepare import Unit, prepare_units
 from .styles import get_style, resolve_style, supported_style_names
 
 _LOG = get_logger(__name__)
+_RUNNER_CJK_RE = re.compile(r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]")
+_MECH_REACTION_VERB_RE = re.compile(
+    r"反应|机理|生成|转化|氧化加成|还原消除|迁移插入|催化循环|步骤|途径|路线|合成|变为|变成|"
+    r"->|→|⇌|<=>|=>|⇒|\breaction\b|\bmechanism\b|\bconvert|\byield|\bstep\b|\bpathway\b",
+    re.IGNORECASE,
+)
+_WALDEN_3D_CUE_RE = re.compile(
+    r"构型翻转|瓦尔登|walden|伞形|立体翻转|立体化学|inversion",
+    re.IGNORECASE,
+)
+
+
+def _has_cjk(text: str) -> bool:
+    return bool(text and _RUNNER_CJK_RE.search(text))
 
 
 @dataclass
@@ -112,6 +127,15 @@ class Runner:
         self.last_memory_update: dict | None = None
 
     def _commit_memory_update(self, update: dict | None, rep=None) -> None:
+        if isinstance(update, dict) and self.session_memory is not None:
+            lang = getattr(self.session_memory, "label_language", "")
+            pref = getattr(self.session_memory, "preferred_show_english", None)
+            if (lang and not update.get("label_language")) or (pref is not None and update.get("preferred_show_english") is None):
+                update = dict(update)
+                if lang and not update.get("label_language"):
+                    update["label_language"] = lang
+                if pref is not None and update.get("preferred_show_english") is None:
+                    update["preferred_show_english"] = pref
         self.last_memory_update = update
         if rep is not None and isinstance(getattr(rep, "meta", None), dict):
             rep.meta["memory_update"] = update
@@ -169,6 +193,7 @@ class Runner:
             port = self._port_factory()
             port.attach()
             port.restore_snapshot(snap)
+            port.clear_selection()
             if snapshot is None or snap == self.last_snapshot:
                 self.last_snapshot = None
             return RunResult(True, "已撤销上一次生成，恢复到修改前状态。")
@@ -198,6 +223,7 @@ class Runner:
             port = self._port_factory()
             port.attach()
             port.restore_snapshot(snapshot)
+            port.clear_selection()
             return RunResult(True, message)
         except Exception as e:                                 # noqa: BLE001
             return RunResult(False, f"重做失败：{e}")
@@ -304,7 +330,10 @@ class Runner:
                     compact_rows=bool(self.cfg.get("compact_rows", False)),
                     style=cycle_ir.style or self.cfg.get("style", "ACS 1996"),
                 )
-                return self._run_cycle(cycle_ir, p, base, out_dir, t0, target_snapshot=target_snap, raw_request=raw_request)
+                opts = agent.options_from_plan(p, base, request=raw_request, memory=self.session_memory)
+                if cycle_ir.style:
+                    opts.style = cycle_ir.style
+                return self._run_cycle(cycle_ir, p, opts, out_dir, t0, target_snapshot=target_snap, raw_request=raw_request)
 
         if p and (p.get("action") == "draw_mechanism" or p.get("draw_mechanism") or p.get("mechanism")):
             p, target_snap = backfill_mechanism_plan(p, self.session_memory, raw_request)
@@ -320,7 +349,10 @@ class Runner:
                     compact_rows=bool(self.cfg.get("compact_rows", False)),
                     style=mech_ir.style or self.cfg.get("style", "ACS 1996"),
                 )
-                return self._run_mechanism(mech_ir, p, base, out_dir, t0, target_snapshot=target_snap, raw_request=raw_request)
+                opts = agent.options_from_plan(p, base, request=raw_request, memory=self.session_memory)
+                if mech_ir.style:
+                    opts.style = mech_ir.style
+                return self._run_mechanism(mech_ir, p, opts, out_dir, t0, target_snapshot=target_snap, raw_request=raw_request)
 
         if p and (p.get("action") == "edit_canvas" or p.get("edit_canvas")):
             try:
@@ -356,7 +388,7 @@ class Runner:
         base = RenderOptions(native_labels=bool(self.cfg.get("native_labels", True)),
                              compact_rows=bool(self.cfg.get("compact_rows", False)),
                              style=self.cfg.get("style", "ACS 1996"))
-        opts = agent.options_from_plan(p, base, request=raw_request)
+        opts = agent.options_from_plan(p, base, request=raw_request, memory=self.session_memory)
 
         # ---- 化学反应式排版支持（支持单步/多步 IR、严格未解析拦截、离线反应式文件降级与结构自检）----
         if p.get("reaction_steps") or p.get("reaction"):
@@ -365,7 +397,19 @@ class Runner:
 
         p = backfill_compounds_plan(p, self.session_memory)
         compounds = agent.compounds_from_plan(p)
-        return self._draw_compounds(compounds, opts, out_dir, p, [], t0)
+        return self._draw_compounds(compounds, opts, out_dir, p, [], t0, raw_request=raw_request)
+
+    def _call_prepare(self, compounds: list[Compound], opts: RenderOptions, request: str = ""):
+        if request:
+            try:
+                sig = inspect.signature(self._prepare)
+                if "request" in sig.parameters or any(
+                    param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+                ):
+                    return self._prepare(compounds, opts, request=request)
+            except (TypeError, ValueError):
+                pass
+        return self._prepare(compounds, opts)
 
     def _draw_compounds(
         self,
@@ -375,9 +419,11 @@ class Runner:
         p: dict,
         extra_warnings: list[str],
         t0: float,
+        *,
+        raw_request: str = "",
     ) -> RunResult:
         self._emit("resolving", total=len(compounds))
-        units, errors = self._prepare(compounds, opts)
+        units, errors = self._call_prepare(compounds, opts, request=raw_request)
         if not units:
             self.last_snapshot = None
             return RunResult(False, "所有化合物都解析失败：" + "；".join(f"{e['name']}：{e['error']}" for e in errors[:3]),
@@ -422,32 +468,46 @@ class Runner:
 
     @staticmethod
     def _species_to_compound(sp: SpeciesIR) -> Compound:
+        disp = sp.label
+        if not disp and _has_cjk(sp.name):
+            disp = sp.name
         return Compound(
             query=sp.name,
-            display=sp.label,
+            display=disp,
             sub=sp.sublabel,
             smiles=sp.smiles,
             placeholder=sp.placeholder,
+            coord_template=sp.coord_template,
+            template_params=dict(sp.template_params or {}),
         )
 
     @staticmethod
-    def _species_key(sp: SpeciesIR) -> tuple[str, str, bool, str]:
+    def _species_key(sp: SpeciesIR) -> tuple[str, str, bool, str, str]:
         return (
             sp.name.strip().lower(),
             sp.smiles.strip(),
             bool(sp.placeholder),
             sp.label.strip(),
+            (sp.coord_template or "").strip().lower(),
         )
 
     @staticmethod
     def _resolved_species(sp: SpeciesIR, unit: Unit | None) -> SpeciesIR:
         smi = unit.smiles if (unit is not None and not unit.is_placeholder and unit.smiles) else sp.smiles
+        lbl = sp.label
+        if not lbl:
+            if unit is not None and unit.name and _has_cjk(unit.name):
+                lbl = unit.name
+            elif _has_cjk(sp.name):
+                lbl = sp.name
         return SpeciesIR(
             name=sp.name,
             smiles=smi,
-            label=sp.label,
+            label=lbl,
             sublabel=sp.sublabel,
             placeholder=sp.placeholder,
+            coord_template=sp.coord_template,
+            template_params=dict(sp.template_params or {}),
         )
 
     def _run_reaction(
@@ -485,15 +545,33 @@ class Runner:
             st0 = pathway.steps[0]
             r_c = [self._species_to_compound(s) for s in st0.reactants]
             p_c = [self._species_to_compound(s) for s in st0.products]
-            self._emit("resolving", total=len(r_c) + len(p_c))
-            r_units, r_err = self._prepare(r_c, opts) if r_c else ([], [])
-            p_units, p_err = self._prepare(p_c, opts) if p_c else ([], [])
-            errors = r_err + p_err
-            all_resolved = r_units + p_units
-            if not errors:
+            sa_c = [self._species_to_compound(s) for s in st0.structures_above]
+            sb_c = [self._species_to_compound(s) for s in st0.structures_below]
+            # 使用单一共享 RefPool 解析（产物优先作参考种子），确保单步反应物与产物骨架 MCS 一致
+            combined_c = p_c + r_c + sa_c + sb_c
+            self._emit("resolving", total=len(combined_c))
+            all_u, all_err = self._prepare(combined_c, opts) if combined_c else ([], [])
+            errors = list(all_err)
+            r_units: list[Unit] = []
+            p_units: list[Unit] = []
+            sa_units: list[Unit] = []
+            sb_units: list[Unit] = []
+            if not errors and len(all_u) == len(combined_c):
+                n_p = len(p_c)
+                n_r = len(r_c)
+                n_sa = len(sa_c)
+                p_units = all_u[:n_p]
+                r_units = all_u[n_p : n_p + n_r]
+                sa_units = all_u[n_p + n_r : n_p + n_r + n_sa]
+                sb_units = all_u[n_p + n_r + n_sa :]
+                all_resolved = r_units + sa_units + sb_units + p_units
                 for sp, u in zip(st0.reactants, r_units):
                     unit_to_sp[id(u)] = sp
                 for sp, u in zip(st0.products, p_units):
+                    unit_to_sp[id(u)] = sp
+                for sp, u in zip(st0.structures_above, sa_units):
+                    unit_to_sp[id(u)] = sp
+                for sp, u in zip(st0.structures_below, sb_units):
                     unit_to_sp[id(u)] = sp
                 resolved_steps.append(
                     ReactionStepIR(
@@ -503,8 +581,12 @@ class Runner:
                         conditions_below=list(st0.conditions_below),
                         yield_text=st0.yield_text,
                         arrow_type=st0.arrow_type,
+                        structures_above=[self._resolved_species(sp, u) for sp, u in zip(st0.structures_above, sa_units)],
+                        structures_below=[self._resolved_species(sp, u) for sp, u in zip(st0.structures_below, sb_units)],
                     )
                 )
+            else:
+                all_resolved = list(all_u)
             scheme = ReactionScheme(
                 reactants=r_units,
                 products=p_units,
@@ -515,12 +597,14 @@ class Runner:
                 arrow_type=st0.arrow_type,
                 reagents_above=list(st0.reagents_above),
                 conditions_below=list(st0.conditions_below),
+                structures_above=sa_units,
+                structures_below=sb_units,
             )
         else:
             unique_species: list[SpeciesIR] = []
             seen_keys: dict[tuple[str, str, bool, str], int] = {}
             for st in pathway.steps:
-                for sp in st.reactants + st.products:
+                for sp in st.reactants + st.products + st.structures_above + st.structures_below:
                     k = self._species_key(sp)
                     if k not in seen_keys:
                         seen_keys[k] = len(unique_species)
@@ -539,6 +623,8 @@ class Runner:
                 for st in pathway.steps:
                     r_u = [resolved_map[self._species_key(s)] for s in st.reactants]
                     p_u = [resolved_map[self._species_key(s)] for s in st.products]
+                    sa_u = [resolved_map[self._species_key(s)] for s in st.structures_above]
+                    sb_u = [resolved_map[self._species_key(s)] for s in st.structures_below]
                     step_specs.append(
                         ReactionStepSpec(
                             reactants=r_u,
@@ -547,6 +633,8 @@ class Runner:
                             conditions_below=list(st.conditions_below),
                             yield_text=st.yield_text,
                             arrow_type=st.arrow_type,
+                            structures_above=sa_u,
+                            structures_below=sb_u,
                         )
                     )
                     resolved_steps.append(
@@ -557,6 +645,8 @@ class Runner:
                             conditions_below=list(st.conditions_below),
                             yield_text=st.yield_text,
                             arrow_type=st.arrow_type,
+                            structures_above=[self._resolved_species(s, u) for s, u in zip(st.structures_above, sa_u)],
+                            structures_below=[self._resolved_species(s, u) for s, u in zip(st.structures_below, sb_u)],
                         )
                     )
             scheme = ReactionPathwayScheme(steps=step_specs, title=pathway.title)
@@ -991,6 +1081,7 @@ class Runner:
         ops_applied = meta.get("operations_applied") or []
         changed_ids = list(meta.get("changed_ids") or [])
         edited_fragments: list[dict] = []
+        edited_texts: list[dict] = []
         frag_idx = 0
         for op in (edit_ir.operations or []):
             if op.op == "replace_fragment":
@@ -999,15 +1090,29 @@ class Runner:
                     "old_id": op.target_id,
                     "new_id": new_id,
                     "target_name": op.target_name,
+                    "target_smiles": getattr(op, "target_smiles", ""),
                     "new_smiles": op.new_smiles,
                     "new_name": op.new_name,
                     "new_label": op.new_label,
                 })
                 frag_idx += 1
-            elif op.op in ("update_text", "resize_arrow"):
+            elif op.op == "update_text":
+                edited_texts.append({
+                    "target_id": op.target_id,
+                    "target_text": getattr(op, "target_text", ""),
+                    "old_text": getattr(op, "old_text", ""),
+                    "new_text": getattr(op, "new_text", ""),
+                })
                 frag_idx += 1
-        if edited_fragments:
-            self._commit_memory_update({"edited_fragments": edited_fragments}, rep)
+            elif op.op == "resize_arrow":
+                frag_idx += 1
+        if edited_fragments or edited_texts:
+            upd: dict = {}
+            if edited_fragments:
+                upd["edited_fragments"] = edited_fragments
+            if edited_texts:
+                upd["edited_texts"] = edited_texts
+            self._commit_memory_update(upd, rep)
 
         op_names = {
             "replace_fragment": "替换结构",
@@ -1062,7 +1167,7 @@ class Runner:
             compact_rows=bool(self.cfg.get("compact_rows", False)),
             style=self.cfg.get("style", "ACS 1996"),
         )
-        opts = agent.options_from_plan(p, base, request=request)
+        opts = agent.options_from_plan(p, base, request=request, memory=self.session_memory)
         if imp_ir.title and not opts.title:
             opts.title = imp_ir.title
 
@@ -1109,20 +1214,51 @@ class Runner:
                 show_ee=scope_ir.show_ee,
                 on_invalid=scope_ir.on_invalid,
                 opts=opts,
+                highlight_substituents=scope_ir.highlight_substituents,
+                highlight_color=scope_ir.highlight_color,
             )
         except (ScopeNeedsSite, ScopeNeedsCombination, ScopeCoreError, ScopeError, IRValidationError) as e:
             self.last_snapshot = None
             return RunResult(False, str(e), notes=p.get("notes", ""), elapsed=time.monotonic() - t0)
 
-        units = built.units
+        header_scheme = None
         warnings = list(built.warnings)
+        if scope_ir.header_reaction is not None:
+            from .reactions import ReactionStepSpec
+
+            hr = scope_ir.header_reaction
+            hr_c = (
+                [self._species_to_compound(s) for s in hr.products]
+                + [self._species_to_compound(s) for s in hr.reactants]
+                + [self._species_to_compound(s) for s in hr.structures_above]
+                + [self._species_to_compound(s) for s in hr.structures_below]
+            )
+            hr_u, hr_err = self._prepare(hr_c, opts) if hr_c else ([], [])
+            if hr_err:
+                warnings.append("顶部通用反应式部分物种未能解析，已跳过表头反应式。")
+            elif len(hr_u) == len(hr_c):
+                n_p = len(hr.products)
+                n_r = len(hr.reactants)
+                n_sa = len(hr.structures_above)
+                header_scheme = ReactionStepSpec(
+                    reactants=hr_u[n_p : n_p + n_r],
+                    products=hr_u[:n_p],
+                    reagents_above=list(hr.reagents_above),
+                    conditions_below=list(hr.conditions_below),
+                    yield_text=hr.yield_text,
+                    arrow_type=hr.arrow_type,
+                    structures_above=hr_u[n_p + n_r : n_p + n_r + n_sa],
+                    structures_below=hr_u[n_p + n_r + n_sa :],
+                )
+
+        units = built.units
         self._emit("drawing", total=len(units))
         try:
-            res = self._draw_scope_live(units, opts, scope_ir, out_dir, p, warnings, t0)
+            res = self._draw_scope_live(units, opts, scope_ir, out_dir, p, warnings, t0, header_reaction=header_scheme)
         except (LiveUnavailable, NotAvailable) as e:
             self.last_snapshot = None
             warnings.append(f"无法实时画进 ChemDraw（{e}），已改为生成底物拓展表文件再打开。")
-            res = self._draw_scope_file(units, opts, scope_ir, out_dir, p, warnings, t0)
+            res = self._draw_scope_file(units, opts, scope_ir, out_dir, p, warnings, t0, header_reaction=header_scheme)
         except (WedgedError, ChemDrawError) as e:
             self.last_snapshot = None
             return RunResult(False, str(e), warnings=warnings, notes=p.get("notes", ""),
@@ -1149,7 +1285,8 @@ class Runner:
         return res
 
     def _draw_scope_live(self, units, opts: RenderOptions, scope_ir: SubstrateScopeIR,
-                         out_dir: str, p: dict, warnings: list, t0: float) -> RunResult:
+                         out_dir: str, p: dict, warnings: list, t0: float,
+                         *, header_reaction=None) -> RunResult:
         port = self._port_factory()
         try:
             fmt = self.cfg.get("insert_format")
@@ -1162,7 +1299,15 @@ class Runner:
                 checker=self.checker,
                 backup_dir=str(pathlib.Path(out_dir) / "backups"),
             )
-            rep = session.draw_scope(units, opts, cols=scope_ir.columns, title=scope_ir.title)
+            rep = session.draw_scope(
+                units,
+                opts,
+                cols=scope_ir.columns,
+                title=scope_ir.title,
+                header_reaction=header_reaction,
+                highlight_substituents=scope_ir.highlight_substituents,
+                highlight_color=scope_ir.highlight_color,
+            )
             self.last_snapshot = getattr(rep, "snapshot", None) or getattr(session, "last_snapshot", None)
             self._save_preferred_format(session, fmt)
             saved = self._save_copy(port, out_dir)
@@ -1183,10 +1328,31 @@ class Runner:
                          rep.checks_ok, checked, elapsed, p.get("notes", ""), saved, warnings, [], rep)
 
     def _draw_scope_file(self, units, opts: RenderOptions, scope_ir: SubstrateScopeIR,
-                         out_dir: str, p: dict, warnings: list, t0: float) -> RunResult:
-        path, xml = write_scope_file_mode(units, opts, out_dir, cols=scope_ir.columns, title=scope_ir.title)
+                         out_dir: str, p: dict, warnings: list, t0: float,
+                         *, header_reaction=None) -> RunResult:
+        path, xml = write_scope_file_mode(
+            units,
+            opts,
+            out_dir,
+            cols=scope_ir.columns,
+            title=scope_ir.title,
+            header_reaction=header_reaction,
+            highlight_substituents=scope_ir.highlight_substituents,
+            highlight_color=scope_ir.highlight_color,
+        )
         opened = self._open_file_in_chemdraw(path)
-        checks = self.checker(units, xml, 0)
+        check_units = list(units)
+        if header_reaction is not None:
+            from .reactions import ReactionPathwayScheme, ReactionStepSpec, reaction_drawn_units
+
+            hdr_scheme = (
+                ReactionPathwayScheme(steps=[header_reaction])
+                if isinstance(header_reaction, ReactionStepSpec)
+                else header_reaction
+            )
+            check_units = reaction_drawn_units(hdr_scheme) + check_units
+        all_checks = self.checker(check_units, xml, 0)
+        checks = all_checks[-len(units):] if len(all_checks) >= len(units) else all_checks
         ok = sum(1 for c in checks if c.get("status") == "ok")
         checked = sum(1 for c in checks if c.get("status") != "unverified")
         if not opened:
@@ -1675,6 +1841,7 @@ class Runner:
                 center_sublabel=cycle_ir.center_sublabel,
                 cycles=sub_specs,
                 bridges=bridge_specs,
+                color_cycles=cycle_ir.color_cycles,
             )
         else:
             ns, es, ocs, resolved_nodes, resolved_edges, resolved_off = _build_loop_specs(
@@ -1689,6 +1856,7 @@ class Runner:
                 center_label=cycle_ir.center_label,
                 center_sublabel=cycle_ir.center_sublabel,
                 off_cycle=ocs,
+                color_cycles=cycle_ir.color_cycles,
             )
 
         drawn_units = cycle_drawn_units(scheme)
@@ -1769,7 +1937,7 @@ class Runner:
                     EntityRecord(
                         code=code,
                         name=(sp.name if sp else u.query) or u.name,
-                        label=outer_lbl or (sp.label if sp else ""),
+                        label=outer_lbl or (sp.label if sp else "") or (u.name if _has_cjk(u.name) else ""),
                         sublabel=(sp.sublabel if sp else ""),
                         smiles=u.smiles,
                         canvas_ids=[fid] if fid else [],
@@ -1806,6 +1974,7 @@ class Runner:
                 cycles=resolved_cycles,
                 bridges=resolved_bridges,
                 style=cycle_ir.style,
+                color_cycles=cycle_ir.color_cycles,
             )
             snap_obj = IRSnapshot(
                 uid=ir_uid,
@@ -1980,6 +2149,7 @@ class Runner:
         raw_request: str = "",
     ) -> RunResult:
         from .chem2d import depict_mechanism_smiles
+        from .coord_templates import build_coord_template, resolve_coord_template_spec
         from .ir import CurvedArrowEndpointIR, CurvedArrowIR, MechAnnotationIR, MechStageIR, PartialBondIR
         from .mechanism import (
             MechAnnotationSpec,
@@ -1997,29 +2167,67 @@ class Runner:
         warnings: list[str] = []
         errors: list[dict] = []
 
-        def _is_placeholder_sp(sp: SpeciesIR) -> bool:
-            return bool(sp.placeholder and not sp.smiles)
+        def _sp_coord_template(st: MechStageIR, sp: SpeciesIR) -> tuple[str, dict, str]:
+            explicit_tpl = (sp.coord_template or st.coord_template or "").strip()
+            explicit_params = dict(st.template_params or {})
+            explicit_params.update(dict(sp.template_params or {}))
+            if explicit_tpl:
+                return resolve_coord_template_spec(
+                    explicit_tpl,
+                    explicit_params,
+                    name=sp.name or st.label,
+                    label=sp.label or st.label,
+                    smiles=sp.smiles,
+                    request=raw_request,
+                )
+            if st.kind == "species" and not st.partial_bonds and not st.curved_arrows:
+                return resolve_coord_template_spec(
+                    "",
+                    {},
+                    name=sp.name or st.label,
+                    label=sp.label or st.label,
+                    smiles=sp.smiles,
+                    request=raw_request,
+                )
+            return "", {}, ""
+
+        def _is_placeholder_sp(sp: SpeciesIR, st: MechStageIR | None = None) -> bool:
+            if st is not None and _sp_coord_template(st, sp)[0]:
+                return False
+            return bool(sp.placeholder and not sp.smiles and not sp.coord_template)
 
         def _should_merge_ts_stage(st: MechStageIR) -> bool:
             if st.kind != "ts" or not st.partial_bonds:
                 return False
-            return sum(1 for sp in st.species if not _is_placeholder_sp(sp)) >= 2
+            return sum(1 for sp in st.species if not _is_placeholder_sp(sp, st)) >= 2
 
-        def _is_neutral_organic_part(smi: str) -> bool:
+        _METAL_CATION_Z = frozenset({
+            3, 4, 11, 12, 13, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+            37, 38, 39, 40, 41, 42, 44, 45, 46, 47, 48, 49, 50, 55, 56, 72,
+            73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83,
+        })
+
+        def _is_metal_salt_ion_pair(parts: list[str]) -> bool:
             try:
                 from rdkit import Chem
 
-                m = Chem.MolFromSmiles(smi)
-                if m is None:
+                mols = [Chem.MolFromSmiles(seg) for seg in parts]
+                if any(m is None for m in mols):
                     return False
-                has_c = any(a.GetAtomicNum() == 6 for a in m.GetAtoms())
-                chg = sum(a.GetFormalCharge() for a in m.GetAtoms())
-                return has_c and chg == 0
+                charges = [sum(a.GetFormalCharge() for a in m.GetAtoms()) for m in mols]
+                if sum(charges) != 0 or any(q == 0 for q in charges):
+                    return False
+                return any(
+                    m.GetNumAtoms() == 1
+                    and m.GetAtomWithIdx(0).GetAtomicNum() in _METAL_CATION_Z
+                    and m.GetAtomWithIdx(0).GetFormalCharge() > 0
+                    for m in mols
+                )
             except ImportError:
-                return bool(re.search(r"[Cc]", smi)) and not bool(re.search(r"[+-]\d*(?=\])", smi))
+                return bool(re.search(r"\[(?:Na|K|Li|Cs|Mg|Ca|Ba|Zn|Cu|Ag|Fe|Al)\+\d*\]", ".".join(parts)))
 
         def _split_dot_species_parts(st: MechStageIR, sp: SpeciesIR) -> list[str] | None:
-            if st.kind != "species" or st.partial_bonds or _is_placeholder_sp(sp):
+            if st.kind != "species" or st.partial_bonds or _is_placeholder_sp(sp, st):
                 return None
             raw_smi = (sp.smiles or "").strip()
             if "." not in raw_smi:
@@ -2037,10 +2245,9 @@ class Runner:
             has_atom_map = bool(re.search(r":\d+\]", raw_smi))
             lbl_candidates = (sp.name or "", sp.label or "", st.label or "", st.sublabel or "")
             has_plus_sep = any(re.search(r"\s\+\s", txt) for txt in lbl_candidates if txt)
-            has_neutral_org_single = len(st.species) == 1 and any(_is_neutral_organic_part(seg) for seg in parts)
-            if has_atom_map or has_plus_sep or has_neutral_org_single:
-                return parts
-            return None
+            if not has_atom_map and not has_plus_sep and _is_metal_salt_ion_pair(parts):
+                return None
+            return parts
 
         effective_stages: list[MechStageIR] = []
         for st in mech_ir.stages:
@@ -2100,6 +2307,55 @@ class Runner:
                         position=an.position,
                     )
                 )
+            def _remap_split_ep(ep: CurvedArrowEndpointIR) -> CurvedArrowEndpointIR:
+                new_sp = ep.species_index
+                if new_sp is not None:
+                    mapped = old_to_new_indices.get(new_sp)
+                    if not mapped:
+                        new_sp = None
+                    elif len(mapped) == 1:
+                        new_sp = mapped[0]
+                    else:
+                        found_idx: int | None = None
+                        if ep.atom_map > 0:
+                            pat = re.compile(rf":{ep.atom_map}\]")
+                            for e_idx in mapped:
+                                if pat.search(expanded_species[e_idx].smiles or ""):
+                                    found_idx = e_idx
+                                    break
+                        elif ep.bond_maps is not None:
+                            p1 = re.compile(rf":{ep.bond_maps[0]}\]")
+                            p2 = re.compile(rf":{ep.bond_maps[1]}\]")
+                            for e_idx in mapped:
+                                smi_e = expanded_species[e_idx].smiles or ""
+                                if p1.search(smi_e) and p2.search(smi_e):
+                                    found_idx = e_idx
+                                    break
+                        new_sp = found_idx
+                return CurvedArrowEndpointIR(
+                    kind=ep.kind,
+                    atom_map=ep.atom_map,
+                    bond_maps=ep.bond_maps,
+                    smarts=ep.smarts,
+                    smarts_index=ep.smarts_index,
+                    smarts_index2=ep.smarts_index2,
+                    site=ep.site,
+                    species_index=new_sp,
+                    occurrence=ep.occurrence,
+                )
+
+            new_curved_arrows = [
+                CurvedArrowIR(
+                    from_ep=_remap_split_ep(ca.from_ep),
+                    to_ep=_remap_split_ep(ca.to_ep),
+                    electrons=ca.electrons,
+                    arrow_head=ca.arrow_head,
+                    side=ca.side,
+                    curvature=ca.curvature,
+                    label=ca.label,
+                )
+                for ca in st.curved_arrows
+            ]
             effective_stages.append(
                 MechStageIR(
                     id=st.id,
@@ -2109,20 +2365,26 @@ class Runner:
                     sublabel=st.sublabel,
                     partial_bonds=list(st.partial_bonds),
                     annotations=new_annotations,
+                    curved_arrows=new_curved_arrows,
                     bracket_charge=st.bracket_charge,
                     show_formal_charges=st.show_formal_charges,
                     show_radicals=st.show_radicals,
+                    coord_template=st.coord_template,
+                    template_params=dict(st.template_params),
                 )
             )
 
         # 收集所有普通物种，先批量离线/本地准备
-        standard_items: list[tuple[SpeciesIR, tuple[str, str, bool, str]]] = []
-        seen_std: set[tuple[str, str, bool, str]] = set()
+        standard_items: list[tuple[SpeciesIR, tuple[str, str, bool, str, str]]] = []
+        seen_std: set[tuple[str, str, bool, str, str]] = set()
         for st in effective_stages:
             merge_ts = _should_merge_ts_stage(st)
             is_res_stage = (st.kind == "resonance")
             for sp_idx, sp in enumerate(st.species):
-                if _is_placeholder_sp(sp):
+                tpl_name, _, _ = _sp_coord_template(st, sp)
+                if tpl_name:
+                    continue
+                if _is_placeholder_sp(sp, st):
                     continue
                 has_pbs = merge_ts or any(pb.species_index == sp_idx for pb in st.partial_bonds)
                 is_res_with_smiles = bool(is_res_stage and sp.smiles)
@@ -2140,7 +2402,7 @@ class Runner:
                         seen_std.add(k)
                         standard_items.append((sp, k))
 
-        resolved_std: dict[tuple[str, str, bool, str], Unit] = {}
+        resolved_std: dict[tuple[str, str, bool, str, str], Unit] = {}
         if standard_items:
             std_units, std_errs = self._prepare([self._species_to_compound(sp) for sp, _ in standard_items], opts)
             if std_errs:
@@ -2314,7 +2576,160 @@ class Runner:
                         except ImportError:
                             pass
 
-                    if sp.placeholder and not sp.smiles:
+                    def _rescue_pentavalent_carbon_ts(raw_smi: str) -> tuple[str, list[tuple[int, int, str]]] | None:
+                        """拦截五配位实键碳 SN2 过渡态（如 [OH:1][CH3:2][Br:3] 或 OC(H)(H)(H)Br），
+                        自动识别亲核体与离去基并转为水平虚线 partial_bonds（forming/breaking）。"""
+                        try:
+                            from rdkit import Chem
+                        except ImportError:
+                            return None
+                        raw_m = Chem.MolFromSmiles(raw_smi, sanitize=False)
+                        if raw_m is None:
+                            return None
+                        try:
+                            raw_m.UpdatePropertyCache(strict=False)
+                        except Exception:
+                            pass
+                        rw_m = Chem.RWMol(raw_m)
+                        target_c = None
+                        for a in rw_m.GetAtoms():
+                            if a.GetAtomicNum() != 6:
+                                continue
+                            deg = a.GetDegree()
+                            tot_coord = deg + a.GetTotalNumHs()
+                            if deg >= 5 or tot_coord >= 5:
+                                target_c = a
+                                break
+                        if target_c is None:
+                            return None
+                        heavy_nbrs = [nb for nb in target_c.GetNeighbors() if nb.GetAtomicNum() > 1]
+                        if len(heavy_nbrs) < 2:
+                            return None
+
+                        def _axial_score(at) -> tuple[int, int]:
+                            z = at.GetAtomicNum()
+                            # 优先将卤素/氧/氮/硫/磷/氰基选为轴向亲核/离去基
+                            is_het = 1 if z in (7, 8, 9, 15, 16, 17, 35, 53) else 0
+                            if not is_het and z == 6:
+                                if any(
+                                    b.GetBondTypeAsDouble() >= 3.0 and b.GetOtherAtom(at).GetAtomicNum() == 7
+                                    for b in at.GetBonds()
+                                ):
+                                    is_het = 1
+                            lg_rank = {53: 90, 35: 80, 17: 70, 9: 60, 8: 40, 16: 35, 7: 30, 6: 25}.get(z, 10)
+                            if z == 8 and any(n2.GetAtomicNum() == 16 for n2 in at.GetNeighbors()):
+                                lg_rank = 75
+                            return (is_het, lg_rank)
+
+                        cands = sorted(heavy_nbrs, key=lambda at: (_axial_score(at)[0], _axial_score(at)[1]), reverse=True)[:2]
+                        a_hi, a_lo = cands[0], cands[1]
+                        if _axial_score(a_hi)[1] > _axial_score(a_lo)[1]:
+                            lg_at, nuc_at = a_hi, a_lo
+                        elif _axial_score(a_lo)[1] > _axial_score(a_hi)[1]:
+                            lg_at, nuc_at = a_lo, a_hi
+                        else:
+                            nuc_at, lg_at = (a_lo, a_hi) if a_lo.GetIdx() < a_hi.GetIdx() else (a_hi, a_lo)
+
+                        used_maps = {a.GetAtomMapNum() for a in rw_m.GetAtoms() if a.GetAtomMapNum() > 0}
+                        next_m = 1
+
+                        def _ensure_map(at) -> int:
+                            nonlocal next_m
+                            cur = at.GetAtomMapNum()
+                            if cur > 0:
+                                return cur
+                            while next_m in used_maps:
+                                next_m += 1
+                            used_maps.add(next_m)
+                            at.SetAtomMapNum(next_m)
+                            return next_m
+
+                        nuc_map = _ensure_map(nuc_at)
+                        c_map = _ensure_map(target_c)
+                        lg_map = _ensure_map(lg_at)
+                        return (
+                            Chem.MolToSmiles(rw_m),
+                            [(nuc_map, c_map, "forming"), (c_map, lg_map, "breaking")],
+                        )
+
+                    sp_smiles_eff = sp.smiles
+                    if st.kind == "ts" and not pbs_for_sp and sp_smiles_eff and not sp.placeholder:
+                        rescued = _rescue_pentavalent_carbon_ts(sp_smiles_eff)
+                        if rescued is not None:
+                            sp_smiles_eff, pbs_for_sp = rescued
+                            use_mech_depict = True
+
+                    tpl_name, tpl_params, clean_cap = _sp_coord_template(st, sp)
+                    if st.kind == "ts" and tpl_name == "trigonal_bipyramid":
+                        c_sym = str(tpl_params.get("center") or tpl_params.get("metal") or "C").strip()
+                        if c_sym == "C":
+                            if sp_smiles_eff and not sp.placeholder:
+                                if not pbs_for_sp:
+                                    rescued = _rescue_pentavalent_carbon_ts(sp_smiles_eff)
+                                    if rescued is not None:
+                                        sp_smiles_eff, pbs_for_sp = rescued
+                                if pbs_for_sp:
+                                    use_mech_depict = True
+                                    tpl_name = ""
+                            if tpl_name:
+                                tpl_params = {
+                                    **tpl_params,
+                                    "center": "C",
+                                    "axial": "horizontal",
+                                    "axial_display": "Dash",
+                                }
+                    if tpl_name:
+                        try:
+                            disp_name = clean_cap or sp.label or sp.name or st.label
+                            build_tpl_key = (
+                                "sn2_tbp"
+                                if (st.kind == "ts" and tpl_name == "trigonal_bipyramid" and str(tpl_params.get("center") or "C").strip() == "C")
+                                else tpl_name
+                            )
+                            mol_tpl = build_coord_template(
+                                build_tpl_key,
+                                tpl_params,
+                                bond_length=preset.bond_length,
+                                name=disp_name if disp_name and not is_raw_smiles_label(disp_name) else "",
+                                sub=sp.sublabel or st.sublabel,
+                            )
+                            u = Unit(
+                                mol_tpl,
+                                "",
+                                f"coord:{tpl_name}",
+                                "",
+                                None,
+                                [],
+                                is_placeholder=False,
+                                query=sp.name or disp_name or tpl_name,
+                            )
+                            st_units.append(u)
+                            st_resolved_sps.append(
+                                SpeciesIR(
+                                    name=sp.name or disp_name,
+                                    smiles="",
+                                    label=disp_name if (sp.label or clean_cap) else sp.label,
+                                    sublabel=sp.sublabel,
+                                    placeholder=False,
+                                    coord_template=tpl_name,
+                                    template_params=dict(tpl_params),
+                                )
+                            )
+                            unit_to_sp[id(u)] = (st_resolved_sps[-1], clean_cap or st.label)
+                            continue
+                        except Exception as e:
+                            errors.append({"name": sp.name or tpl_name, "error": str(e)})
+                            self.last_snapshot = None
+                            return RunResult(
+                                False,
+                                f"配位/构象模板“{tpl_name}”构建失败：{e}",
+                                warnings=warnings,
+                                errors=errors,
+                                notes=p.get("notes", ""),
+                                elapsed=time.monotonic() - t0,
+                            )
+
+                    if sp.placeholder and not sp_smiles_eff and not sp.coord_template:
                         lbl = sp.label or sp.name or "Species"
                         u = Unit(Mol2D([], [], name=lbl), "", "placeholder", "", None, [], is_placeholder=True, query=sp.name)
                         st_units.append(u)
@@ -2322,11 +2737,11 @@ class Runner:
                         unit_to_sp[id(u)] = (sp, st.label)
                         continue
 
-                    if use_mech_depict and sp.smiles:
+                    if use_mech_depict and sp_smiles_eff:
                         try:
                             disp_name = sp.label or sp.name
                             dep = depict_mechanism_smiles(
-                                sp.smiles,
+                                sp_smiles_eff,
                                 partial_bonds=pbs_for_sp,
                                 name=disp_name if disp_name and not is_raw_smiles_label(disp_name) else "",
                                 sub=sp.sublabel,
@@ -2334,7 +2749,7 @@ class Runner:
                             )
                             u = Unit(
                                 dep.mol2d,
-                                sp.smiles,
+                                sp_smiles_eff,
                                 "mechanism",
                                 "",
                                 None,
@@ -2420,18 +2835,40 @@ class Runner:
                 )
                 for ca in st_ca_ir
             ]
+            stage_label = st.label
+            if (
+                len(st_units) == 1
+                and getattr(st_units[0].mol, "coord_tag", "")
+                and st_units[0].mol.name
+                and (
+                    not stage_label
+                    or (stage_label.startswith("[") and stage_label.endswith("]"))
+                    or "（标" in stage_label
+                    or "(标" in stage_label
+                    or "ax/eq" in stage_label.lower()
+                )
+            ):
+                stage_label = st_units[0].mol.name
+            eff_stage_tpl = st.coord_template or (
+                st_resolved_sps[0].coord_template if len(st_resolved_sps) == 1 else ""
+            )
+            eff_stage_tp = dict(st.template_params or {}) or (
+                dict(st_resolved_sps[0].template_params or {}) if len(st_resolved_sps) == 1 else {}
+            )
             stage_specs.append(
                 MechStageSpec(
                     id=st.id,
                     kind=st.kind,
                     units=st_units,
-                    label=st.label,
+                    label=stage_label,
                     sublabel=st.sublabel,
                     annotations=ann_specs,
                     curved_arrows=ca_specs,
                     bracket_charge=st.bracket_charge,
                     show_formal_charges=st.show_formal_charges,
                     show_radicals=st.show_radicals,
+                    coord_template=eff_stage_tpl,
+                    template_params=eff_stage_tp,
                 )
             )
             resolved_stages.append(
@@ -2439,7 +2876,7 @@ class Runner:
                     id=st.id,
                     kind=st.kind,
                     species=st_resolved_sps,
-                    label=st.label,
+                    label=stage_label,
                     sublabel=st.sublabel,
                     partial_bonds=st_pb_ir,
                     annotations=st_ann_ir,
@@ -2447,8 +2884,34 @@ class Runner:
                     bracket_charge=st.bracket_charge,
                     show_formal_charges=st.show_formal_charges,
                     show_radicals=st.show_radicals,
+                    coord_template=eff_stage_tpl,
+                    template_params=eff_stage_tp,
                 )
             )
+
+        # 防误画反应箭头：无反应动词的多配合物/构象独立展示若误落入 draw_mechanism 并被自动串联裸单箭头，自动切换为无箭头 gallery
+        eff_layout = mech_ir.layout
+        eff_arrows_ir = list(mech_ir.arrows)
+        all_plain_coord = (
+            len(stage_specs) >= 2
+            and all(
+                st_s.kind == "species"
+                and not st_s.curved_arrows
+                and (bool(st_s.coord_template) or any(bool(getattr(u.mol, "coord_tag", "")) for u in st_s.units))
+                for st_s in stage_specs
+            )
+        )
+        all_bare_arrows = all(
+            ar.arrow_type == "single" and not ar.reagents_above and not ar.conditions_below and not ar.yield_text
+            for ar in eff_arrows_ir
+        )
+        prompt_text = f"{raw_request} {mech_ir.title}".strip()
+        has_rxn_verbs = bool(_MECH_REACTION_VERB_RE.search(prompt_text))
+        if eff_layout == "gallery":
+            eff_arrows_ir = []
+        elif all_plain_coord and all_bare_arrows and not has_rxn_verbs:
+            eff_layout = "gallery"
+            eff_arrows_ir = []
 
         arrow_specs = [
             MechArrowSpec(
@@ -2460,13 +2923,18 @@ class Runner:
                 yield_text=ar.yield_text,
                 branch=ar.branch,
             )
-            for ar in mech_ir.arrows
+            for ar in eff_arrows_ir
         ]
+        eff_expand_walden_3d = bool(getattr(mech_ir, "expand_walden_3d", False)) or bool(
+            _WALDEN_3D_CUE_RE.search(prompt_text)
+        )
         scheme = MechanismScheme(
             stages=stage_specs,
             arrows=arrow_specs,
-            layout=mech_ir.layout,
+            layout=eff_layout,
             title=mech_ir.title,
+            charge_style=mech_ir.charge_style,
+            expand_walden_3d=eff_expand_walden_3d,
         )
         drawn_units = mechanism_drawn_units(scheme)
 
@@ -2578,10 +3046,12 @@ class Runner:
                         )
             clean_mech = MechanismIR(
                 stages=resolved_stages,
-                arrows=list(mech_ir.arrows),
-                layout=mech_ir.layout,
+                arrows=list(eff_arrows_ir),
+                layout=eff_layout,
                 title=mech_ir.title,
                 style=mech_ir.style,
+                charge_style=mech_ir.charge_style,
+                expand_walden_3d=eff_expand_walden_3d,
             )
             snap_obj = IRSnapshot(
                 uid=ir_uid,
@@ -2650,7 +3120,8 @@ class Runner:
         checked = sum(1 for c in rep.checks if c.get("status") != "unverified")
         elapsed = time.monotonic() - t0
         rep.elapsed = elapsed
-        mode_txt = "分支" if (isinstance(rep.meta, dict) and rep.meta.get("layout_mode") == "branched") else "线性"
+        lm = rep.meta.get("layout_mode") if isinstance(rep.meta, dict) else ""
+        mode_txt = "分支" if lm == "branched" else ("并排展示" if lm == "gallery" else "线性")
         if isinstance(rep.meta, dict) and rep.meta.get("replaced_in_place"):
             summary = f"反应机理已原地更新到 ChemDraw（{len(scheme.stages)} 阶段 · {mode_txt}）"
         else:

@@ -1,10 +1,11 @@
-"""名称 / SMILES → 解析（本地词典优先 + PubChem 缓存/并行 + 内置兜底）→ 校验 → 命名。不涉及任何输出。
+"""名称 / SMILES → 解析（本地词典优先 + 离线简式解析器 + PubChem 缓存/并行 + 内置兜底）→ 校验 → 命名。不涉及任何输出。
 
 SMILES 来源优先级：
   1. 调用方显式给出的 SMILES（用户或 LLM 描述的结构；若同时有名称且未命中本地缩写词典、PubChem 能查到，会比对分子式，不一致则警告）
   2. 本地扩展化学词典（常见配体、保护基、催化剂、试剂、溶剂，零出网即时命中）
-  3. PubChem 按名称查询（带本地持久化缓存；若是内置氨基酸，还会校验 CIP 手性，不符则回退内置）
-  4. 内置库兜底
+  3. Clean-room 离线结构简式解析器（如 Me3SiCN、PhCH2Br、i-Pr2NEt、MeO2CCH2CH2CO2Me，零出网即时解析）
+  4. PubChem 按名称查询（带本地持久化缓存；若是内置氨基酸，还会校验 CIP 手性，不符则回退内置）
+  5. 内置库兜底
 """
 from __future__ import annotations
 from dataclasses import dataclass, field
@@ -12,6 +13,7 @@ import re
 
 from . import data, pubchem
 from .config import ConfidentialModeError, is_confidential_mode
+from .formula_parser import parse_condensed_formula
 
 
 @dataclass
@@ -24,6 +26,8 @@ class Compound:
     info: dict = field(default_factory=dict)
     warnings: list = field(default_factory=list)
     placeholder: bool = False   # 允许在无结构时保留文本占位符
+    coord_template: str = ""    # 可选配位/构象模板名（square_planar/octahedral/chair/...）
+    template_params: dict = field(default_factory=dict)
 
 
 def compounds_from_preset(preset: str, lang: str = "en") -> list[Compound]:
@@ -55,6 +59,16 @@ def lookup(name: str, use_pubchem: bool = True) -> dict:
         if local.get("group_smiles"):
             out["group_smiles"] = local["group_smiles"]
         return out
+    parsed_smi = parse_condensed_formula(name)
+    if parsed_smi:
+        return dict(
+            name=name,
+            cid=None,
+            smiles=parsed_smi,
+            source="formula-parser",
+            display=name.strip(),
+            **describe(parsed_smi),
+        )
     if use_pubchem:
         try:
             smi, cid = pubchem.fetch_smiles(name)
@@ -112,6 +126,11 @@ _ANY_CIP_RE = re.compile(r"\((?:\d*[RS])(?:\s*,\s*\d*[RS])*\)")
 _RAW_SMILES_SYNTAX_RE = re.compile(
     r"(?:\[C@+@?H?\]|\[[A-Z][a-z]?\d*[+-]\]|c1c|c2c|n1c|\(=O\)|\[O-\]|\[N\+\]|C\(F\)\(F\)F)"
 )
+_CJK_RE = re.compile(r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]")
+
+
+def _has_cjk(text: str) -> bool:
+    return bool(text and _CJK_RE.search(text))
 
 
 def is_raw_smiles_label(text: str, smiles: str = "") -> bool:
@@ -168,19 +187,36 @@ def _cross_check_builtin(c: Compound, builtin: dict, describe_fn) -> None:
     c.source = "built-in (replaced mismatched SMILES)"
 
 
-def resolve(c: Compound, use_pubchem: bool = True, prefetched: dict | None = None) -> Compound:
+def resolve(
+    c: Compound,
+    use_pubchem: bool = True,
+    prefetched: dict | None = None,
+    *,
+    prefer_chinese: bool = False,
+) -> Compound:
     from .chem2d import cip_labels, describe, invert_single_stereocenter
     local = (data.lookup_local_dict(c.query) if c.query else None) or (
         data.lookup_local_dict(c.display) if c.display else None
     )
+    parsed_formula_smi: str | None = None
+    if not (local and local.get("prefer_local", True)):
+        parsed_formula_smi = (
+            (parse_condensed_formula(c.query) if c.query else None)
+            or (parse_condensed_formula(c.display) if c.display else None)
+        )
     builtin = (data.lookup_builtin(c.query) if c.query else None) or (
         data.lookup_builtin(c.display) if c.display else None
     )
     meta = local or builtin
     if meta and not c.display:
-        c.display = meta["display"]
-        if meta.get("abbr3") or meta.get("abbr1"):
-            c.sub = c.sub or " · ".join(filter(None, [meta.get("abbr3"), meta.get("abbr1")]))
+        if _has_cjk(c.query):
+            c.display = c.query
+        elif prefer_chinese and meta.get("zh") and _has_cjk(meta.get("zh", "")):
+            c.display = meta["zh"]
+        else:
+            c.display = meta["display"]
+            if meta.get("abbr3") or meta.get("abbr1"):
+                c.sub = c.sub or " · ".join(filter(None, [meta.get("abbr3"), meta.get("abbr1")]))
     if c.smiles:
         if is_raw_smiles_label(c.display, c.smiles):
             c.display = ""
@@ -216,6 +252,19 @@ def resolve(c: Compound, use_pubchem: bool = True, prefetched: dict | None = Non
                     c.smiles = local["smiles"]
                     c.info = linfo
                     c.source = f"local-dict ({local['category']}, replaced mismatched SMILES)"
+        elif (c.query or c.display) and parsed_formula_smi:
+            finfo = describe(parsed_formula_smi)
+            if finfo["formula"] == c.info["formula"] and _same_connectivity(c.smiles, parsed_formula_smi):
+                c.source = "provided (matches formula-parser)"
+            else:
+                label_ref = c.query or c.display
+                c.warnings.append(
+                    f'给定 SMILES（{c.info["formula"]}）与 {label_ref!r} 简式解析结果（{finfo["formula"]}）不一致，'
+                    f'已自动改用离线简式解析标准结构'
+                )
+                c.smiles = parsed_formula_smi
+                c.info = finfo
+                c.source = "formula-parser (replaced mismatched SMILES)"
         elif (c.query or c.display) and builtin and (not use_pubchem or is_confidential_mode()):
             _cross_check_builtin(c, builtin, describe)
         elif c.query and use_pubchem:
@@ -272,7 +321,11 @@ def resolve(c: Compound, use_pubchem: bool = True, prefetched: dict | None = Non
             c.smiles = local["smiles"]
             c.source = f"local-dict ({local['category']})"
             got = True
-        if not got and use_pubchem and c.query:             # 3. PubChem（带持久化缓存）
+        if not got and parsed_formula_smi:                  # 3. 离线结构简式解析器（零出网）
+            c.smiles = parsed_formula_smi
+            c.source = "formula-parser"
+            got = True
+        if not got and use_pubchem and c.query:             # 4. PubChem（带持久化缓存）
             try:
                 smi, cid = _fetch(c.query, prefetched)
                 if builtin and cip_labels(smi) != builtin["cip"]:
@@ -344,13 +397,31 @@ def _pretty(name: str) -> str:
     return name[:1].upper() + name[1:]
 
 
-def name_lines(c: Compound, show_english: bool = True) -> tuple[str, str]:
+def name_lines(
+    c: Compound,
+    show_english: bool = True,
+    *,
+    prefer_chinese: bool = False,
+) -> tuple[str, str]:
     """决定名称区前两行：(第一行名称, 第二行)。
-    严禁将原始 SMILES 字符串回退为画布展示名称。"""
-    eng_raw = "" if is_raw_smiles_label(c.query, c.smiles) else c.query
-    disp_raw = "" if is_raw_smiles_label(c.display, c.smiles) else c.display
+    严禁将原始 SMILES 字符串回退为画布展示名称，亦严禁在中文查询/标签下被英文名覆写。"""
+    eng_raw = "" if is_raw_smiles_label(c.query, c.smiles) else (c.query or "").strip()
+    disp_raw = "" if is_raw_smiles_label(c.display, c.smiles) else (c.display or "").strip()
+    if not show_english and _has_cjk(eng_raw) and not _has_cjk(disp_raw):
+        return eng_raw, ""
+    if prefer_chinese and not show_english and not _has_cjk(disp_raw):
+        lookup_key = eng_raw or disp_raw
+        if lookup_key:
+            meta = data.lookup_local_dict(lookup_key) or data.lookup_builtin(lookup_key)
+            if meta and meta.get("zh") and _has_cjk(meta.get("zh", "")):
+                return meta["zh"], ""
     eng = _pretty(eng_raw) if eng_raw else ""
-    name = disp_raw or eng
+    if _has_cjk(disp_raw):
+        name = disp_raw
+    elif _has_cjk(eng_raw) and not disp_raw:
+        name = eng_raw
+    else:
+        name = disp_raw or eng
     parts = []
     if show_english and eng and eng.lower() != name.lower():
         parts.append(eng)

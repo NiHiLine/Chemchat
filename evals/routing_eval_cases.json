@@ -1,0 +1,561 @@
+{
+  "schema_version": 1,
+  "description": "Offline tool-routing, text-mode JSON extraction, alias normalization, pre-commit SMILES/cycle guard, and IR validation regression harness covering all 13 ChemChat tools.",
+  "cases": [
+    {
+      "id": "route_01_lookup_compound_local_dict",
+      "category": "tool_exec",
+      "tool": "lookup_compound",
+      "request": "查一下 PPh3 的分子式",
+      "args": {"name": "PPh3"},
+      "expect": {
+        "has_keys": ["smiles", "formula", "mw"],
+        "formula": "C18H15P",
+        "source_prefix": "local-dict"
+      }
+    },
+    {
+      "id": "route_02_lookup_compound_formula_parser",
+      "category": "tool_exec",
+      "tool": "lookup_compound",
+      "request": "查一下 Me3SiCN 的结构",
+      "args": {"name": "Me3SiCN"},
+      "expect": {
+        "has_keys": ["smiles", "formula", "mw"],
+        "formula": "C4H9NSi",
+        "source_prefix": "formula-parser"
+      }
+    },
+    {
+      "id": "route_03_check_smiles_valid",
+      "category": "tool_exec",
+      "tool": "check_smiles",
+      "request": "校验阿司匹林 SMILES",
+      "args": {"smiles": "CC(=O)Oc1ccccc1C(=O)O"},
+      "expect": {
+        "valid": true,
+        "formula": "C9H8O4"
+      }
+    },
+    {
+      "id": "route_04_check_smiles_invalid",
+      "category": "tool_exec",
+      "tool": "check_smiles",
+      "request": "校验非法 SMILES",
+      "args": {"smiles": "C(C)(C"},
+      "expect": {
+        "has_error": true
+      }
+    },
+    {
+      "id": "route_05_draw_compounds_text_tool_call",
+      "category": "routing_and_ir",
+      "tool": "draw",
+      "request": "画苯和甲苯",
+      "text_response": "<think>直接调用 draw</think>\n<tool_call>{\"name\": \"draw\", \"arguments\": {\"molecules\": [{\"name\": \"benzene\", \"smiles\": \"c1ccccc1\"}, {\"name\": \"toluene\", \"smiles\": \"Cc1ccccc1\"}]}}</tool_call>",
+      "expect": {
+        "tool": "draw",
+        "compounds_count": 2,
+        "ir_valid": false
+      }
+    },
+    {
+      "id": "route_06_draw_reaction_steps_alias_norm",
+      "category": "routing_and_ir",
+      "tool": "draw",
+      "request": "画两步反应",
+      "text_response": "```json\n{\"name\": \"draw\", \"arguments\": {\"steps\": [{\"reactants\": {\"name\": \"phenol\", \"smiles\": \"Oc1ccccc1\"}, \"products\": {\"name\": \"4-nitrophenol\", \"smiles\": \"O=[N+]([O-])c1ccc(O)cc1\"}, \"reagents\": \"HNO3, H2SO4\", \"conditions\": \"20 °C\", \"yield_pct\": \"45%\"}], \"journal\": \"acs\", \"preset\": \"standard_20\"}}\n```",
+      "expect": {
+        "tool": "draw",
+        "ir_kind": "pathway",
+        "step_count": 1,
+        "no_preset": true,
+        "style": "acs"
+      }
+    },
+    {
+      "id": "route_07_draw_preset_amino_acids",
+      "category": "routing_and_ir",
+      "tool": "draw",
+      "request": "画所有 20 种天然氨基酸，只要中文名",
+      "tool_call": {
+        "name": "draw",
+        "arguments": {"preset": "standard_20", "preset_language": "zh", "show_english": false}
+      },
+      "expect": {
+        "tool": "draw",
+        "preset": "standard_20"
+      }
+    },
+    {
+      "id": "route_08_format_style_alias_and_ir",
+      "category": "routing_and_ir",
+      "tool": "format_style",
+      "request": "按 RSC 期刊规范整理选中对象",
+      "tool_call": {
+        "name": "format_style",
+        "arguments": {"journal": "RSC", "target": "selection", "align_rows": true, "subscripts": true}
+      },
+      "expect": {
+        "action": "format_style",
+        "ir_kind": "format_style",
+        "style": "RSC",
+        "scope": "selection"
+      }
+    },
+    {
+      "id": "route_09_generate_scope_markush_and_aliases",
+      "category": "routing_and_ir",
+      "tool": "generate_scope",
+      "request": "基于对溴苯甲酸母核拓展底物表",
+      "tool_call": {
+        "name": "generate_scope",
+        "arguments": {
+          "scaffold": "O=C(O)c1ccc([R1])cc1",
+          "groups": "H, Me, OMe, Cl, CF3",
+          "cols": 3,
+          "start_label": "4a",
+          "highlight": true,
+          "header_reaction": {
+            "reactants": [{"name": "acid", "smiles": "O=C(O)c1ccccc1"}],
+            "products": [{"name": "ester", "smiles": "COC(=O)c1ccccc1"}],
+            "reagents": "MeOH, H2SO4"
+          }
+        }
+      },
+      "expect": {
+        "action": "generate_scope",
+        "ir_kind": "generate_scope",
+        "substituent_count": 5,
+        "columns": 3
+      }
+    },
+    {
+      "id": "route_10_lint_chemistry_alias_and_ir",
+      "category": "routing_and_ir",
+      "tool": "lint_chemistry",
+      "request": "检查并自动修复画布价键与标签错误",
+      "tool_call": {
+        "name": "lint_chemistry",
+        "arguments": {"target": "all", "auto_fix": true, "checks": "valence, topology, label_iupac", "tolerance": 3.0}
+      },
+      "expect": {
+        "action": "lint_chemistry",
+        "ir_kind": "lint_chemistry",
+        "fix": true,
+        "rules": ["valence", "topology", "label_iupac"]
+      }
+    },
+    {
+      "id": "route_11_annotate_properties_alias_and_ir",
+      "category": "routing_and_ir",
+      "tool": "annotate_properties",
+      "request": "标注选中分子的分子式、MW 和 HRMS 表格",
+      "tool_call": {
+        "name": "annotate_properties",
+        "arguments": {"target": "selection", "properties": "formula, mw, hrms", "ions": "[M+H]+, [M+Na]+", "write_canvas": false, "format": "latex"}
+      },
+      "expect": {
+        "action": "annotate_properties",
+        "ir_kind": "annotate_properties",
+        "fields": ["formula", "mw", "hrms"],
+        "adducts": ["[M+H]+", "[M+Na]+"],
+        "annotate": false
+      }
+    },
+    {
+      "id": "route_12_import_structures_batch_alias",
+      "category": "routing_and_ir",
+      "tool": "import_structures",
+      "request": "批量导入这些 SMILES",
+      "tool_call": {
+        "name": "import_structures",
+        "arguments": {"text": "c1ccccc1\nCc1ccccc1\nCCO", "mode": "structures"}
+      },
+      "expect": {
+        "action": "import_structures",
+        "ir_kind": "import_structures",
+        "source": "text"
+      }
+    },
+    {
+      "id": "route_13_import_structures_file_alias",
+      "category": "routing_and_ir",
+      "tool": "import_structures",
+      "request": "从本地文件导入结构",
+      "tool_call": {
+        "name": "import_structures",
+        "arguments": {"file_path": "batch.smi"}
+      },
+      "expect": {
+        "action": "import_structures",
+        "ir_kind": "import_structures",
+        "source": "file"
+      }
+    },
+    {
+      "id": "route_14_export_structures_alias_and_ir",
+      "category": "routing_and_ir",
+      "tool": "export_structures",
+      "request": "导出选区的 SMILES、InChI 和 XYZ 3D 构象",
+      "tool_call": {
+        "name": "export_structures",
+        "arguments": {"target": "selection", "format": "smiles, inchi, xyz", "ff": "mmff", "with_h": true}
+      },
+      "expect": {
+        "action": "export_structures",
+        "ir_kind": "export_structures",
+        "formats": ["smiles", "inchi", "xyz"],
+        "force_field": "mmff"
+      }
+    },
+    {
+      "id": "route_15_draw_catalytic_cycle_single_ir",
+      "category": "routing_and_ir",
+      "tool": "draw_catalytic_cycle",
+      "request": "画 Suzuki 催化循环",
+      "tool_call": {
+        "name": "draw_catalytic_cycle",
+        "arguments": {
+          "nodes": [
+            {"name": "Pd(0)L2", "placeholder": true},
+            {"name": "Ph-Pd(II)(Br)L2", "placeholder": true},
+            {"name": "Ph-Pd(II)(Ph)L2", "placeholder": true}
+          ],
+          "edges": [
+            {"label": "OA", "entering": [{"species": [{"name": "bromobenzene", "smiles": "Brc1ccccc1"}]}]},
+            {"label": "TM", "entering": [{"species": [{"name": "PhB(OH)2", "smiles": "OB(O)c1ccccc1"}]}]},
+            {"label": "RE", "leaving": [{"species": [{"name": "biphenyl", "smiles": "c1ccc(-c2ccccc2)cc1"}]}]}
+          ],
+          "direction": "cw",
+          "center_label": "Suzuki Cycle"
+        }
+      },
+      "expect": {
+        "action": "draw_catalytic_cycle",
+        "ir_kind": "draw_catalytic_cycle",
+        "node_count": 3
+      }
+    },
+    {
+      "id": "route_16_draw_catalytic_cycle_dual_ir",
+      "category": "routing_and_ir",
+      "tool": "draw_catalytic_cycle",
+      "request": "画光氧化还原/镍双催化循环",
+      "tool_call": {
+        "name": "draw_catalytic_cycle",
+        "arguments": {
+          "cycles": [
+            {
+              "id": "ir",
+              "direction": "ccw",
+              "center_label": "Ir Cycle",
+              "nodes": [
+                {"name": "Ir(III)", "placeholder": true},
+                {"name": "*Ir(III)", "placeholder": true},
+                {"name": "Ir(II)", "placeholder": true}
+              ],
+              "edges": [{"label": "hv"}, {"label": "SET"}, {"label": "SET"}]
+            },
+            {
+              "id": "ni",
+              "direction": "cw",
+              "center_label": "Ni Cycle",
+              "nodes": [
+                {"name": "Ni(0)L2", "placeholder": true},
+                {"name": "Ar-Ni(II)(Br)L2", "placeholder": true},
+                {"name": "Ni(I)(Br)L2", "placeholder": true}
+              ],
+              "edges": [{"label": "OA"}, {"label": "RE"}, {"label": "SET"}]
+            }
+          ],
+          "bridges": [
+            {"kind": "electron_transfer", "from_cycle": "ir", "from_edge": 2, "to_cycle": "ni", "to_edge": 2, "label": "SET"}
+          ]
+        }
+      },
+      "expect": {
+        "action": "draw_catalytic_cycle",
+        "ir_kind": "draw_catalytic_cycle",
+        "is_dual": true
+      }
+    },
+    {
+      "id": "route_17_draw_mechanism_sn2_ts_ir",
+      "category": "routing_and_ir",
+      "tool": "draw_mechanism",
+      "request": "画 HO- 与 CH3Br 的 SN2 机理",
+      "tool_call": {
+        "name": "draw_mechanism",
+        "arguments": {
+          "stages": [
+            {
+              "id": "s1",
+              "kind": "species",
+              "label": "反应物",
+              "species": [
+                {"name": "OH-", "smiles": "[OH-:1]"},
+                {"name": "CH3Br", "smiles": "[CH3:2][Br:3]"}
+              ],
+              "curved_arrows": [
+                {"from": {"atom_map": 1}, "to": {"atom_map": 2}, "electrons": 2},
+                {"from": {"bond_maps": [2, 3]}, "to": {"atom_map": 3}, "electrons": 2}
+              ]
+            },
+            {
+              "id": "ts1",
+              "kind": "ts",
+              "label": "过渡态",
+              "bracket_charge": "-",
+              "species": [{"name": "SN2 TS", "smiles": "[OH-:1].[CH3:2][Br:3]"}],
+              "partial_bonds": [
+                {"a_map": 1, "b_map": 2, "kind": "forming"},
+                {"a_map": 2, "b_map": 3, "kind": "breaking"}
+              ]
+            },
+            {
+              "id": "p1",
+              "kind": "species",
+              "label": "产物",
+              "species": [
+                {"name": "CH3OH", "smiles": "CO"},
+                {"name": "Br-", "smiles": "[Br-]"}
+              ]
+            }
+          ]
+        }
+      },
+      "expect": {
+        "action": "draw_mechanism",
+        "ir_kind": "draw_mechanism",
+        "stage_count": 3
+      }
+    },
+    {
+      "id": "route_18_edit_canvas_target_id_norm_and_ir",
+      "category": "routing_and_ir",
+      "tool": "edit_canvas",
+      "request": "把选中的结构替换成甲苯并把箭头拉长 30%",
+      "tool_call": {
+        "name": "edit_canvas",
+        "arguments": {
+          "operations": [
+            {"op": "replace_fragment", "target_id": "fragment#42", "new_smiles": "Cc1ccccc1", "new_name": "Toluene"},
+            {"op": "resize_arrow", "target_id": "arrow#50", "scale": 1.3, "anchor": "tail"}
+          ]
+        }
+      },
+      "expect": {
+        "action": "edit_canvas",
+        "ir_kind": "edit_canvas",
+        "op_count": 2,
+        "first_target_id": "42"
+      }
+    },
+    {
+      "id": "route_19_history_control_undo_ir",
+      "category": "routing_and_ir",
+      "tool": "history_control",
+      "request": "撤销两步",
+      "tool_call": {
+        "name": "history_control",
+        "arguments": {"action": "undo", "steps": 2}
+      },
+      "expect": {
+        "action": "history_control",
+        "ir_kind": "history_control",
+        "steps": 2
+      }
+    },
+    {
+      "id": "extract_20_bare_json_draw_fallback",
+      "category": "text_extraction",
+      "text": "{\"compounds\": [{\"name\": \"naphthalene\", \"smiles\": \"c1ccc2ccccc2c1\"}]}",
+      "expect": {
+        "call_count": 1,
+        "first_tool": "draw"
+      }
+    },
+    {
+      "id": "extract_21_plain_prose_no_false_tool_call",
+      "category": "text_extraction",
+      "text": "<think>需要反问</think>请提供目标底物的具体取代基列表。",
+      "expect": {
+        "call_count": 0,
+        "remaining_contains": "取代基列表"
+      }
+    },
+    {
+      "id": "guard_22_draw_invalid_smiles_structures_above",
+      "category": "guard_reject",
+      "tool": "draw",
+      "args": {
+        "reaction_steps": [
+          {
+            "reactants": [{"name": "benzene", "smiles": "c1ccccc1"}],
+            "products": [{"name": "toluene", "smiles": "Cc1ccccc1"}],
+            "structures_above": [{"name": "CustomCatZ", "smiles": "C(C)(C"}]
+          }
+        ]
+      },
+      "expect": {
+        "must_reject": true,
+        "error_contains": "CustomCatZ"
+      }
+    },
+    {
+      "id": "guard_23_cycle_too_few_nodes",
+      "category": "guard_reject",
+      "tool": "draw_catalytic_cycle",
+      "args": {
+        "nodes": [{"name": "Pd(0)L2", "placeholder": true}],
+        "edges": [{"label": "OA"}]
+      },
+      "expect": {
+        "must_reject": true,
+        "error_contains": "节点"
+      }
+    },
+    {
+      "id": "guard_24_cycle_empty_cycles_array",
+      "category": "guard_reject",
+      "tool": "draw_catalytic_cycle",
+      "args": {"cycles": []},
+      "expect": {
+        "must_reject": true,
+        "error_contains": "cycles"
+      }
+    },
+    {
+      "id": "guard_25_cycle_bridge_out_of_range_and_duplicate_id",
+      "category": "guard_reject",
+      "tool": "draw_catalytic_cycle",
+      "args": {
+        "cycles": [
+          {"id": "dup", "nodes": [{"name": "A", "placeholder": true}, {"name": "B", "placeholder": true}]},
+          {"id": "dup", "nodes": [{"name": "C", "placeholder": true}, {"name": "D", "placeholder": true}]}
+        ],
+        "bridges": [
+          {"kind": "set", "from_cycle": 0, "to_cycle": 3, "from_edge": 5}
+        ]
+      },
+      "expect": {
+        "must_reject": true,
+        "error_contains": "重复"
+      }
+    },
+    {
+      "id": "guard_26_cycle_invalid_smiles_in_entering",
+      "category": "guard_reject",
+      "tool": "draw_catalytic_cycle",
+      "args": {
+        "nodes": [
+          {"name": "Pd(0)L2", "placeholder": true},
+          {"name": "Ar-Pd(II)-Br", "placeholder": true},
+          {"name": "Ar-Pd(II)-R", "placeholder": true}
+        ],
+        "edges": [
+          {"label": "OA", "entering": [{"species": [{"name": "BadSub", "smiles": "c1cc(C(=O)O)cccc1"}]}]},
+          {"label": "TM"},
+          {"label": "RE"}
+        ]
+      },
+      "expect": {
+        "must_reject": true,
+        "error_contains": "BadSub"
+      }
+    },
+    {
+      "id": "guard_27_mechanism_invalid_species_smiles",
+      "category": "guard_reject",
+      "tool": "draw_mechanism",
+      "args": {
+        "stages": [
+          {"id": "s1", "kind": "species", "species": [{"name": "BadReactant", "smiles": "C(C)(C)(C)(C)C"}]}
+        ]
+      },
+      "expect": {
+        "must_reject": true,
+        "error_contains": "SMILES 无效"
+      }
+    },
+    {
+      "id": "guard_28_mechanism_invalid_ts_smiles",
+      "category": "guard_reject",
+      "tool": "draw_mechanism",
+      "args": {
+        "stages": [
+          {
+            "id": "ts1",
+            "kind": "ts",
+            "species": [{"name": "BadTS", "smiles": "[OH-:1].[CH3:2](("}],
+            "partial_bonds": [{"a_map": 1, "b_map": 2, "kind": "forming"}]
+          }
+        ]
+      },
+      "expect": {
+        "must_reject": true,
+        "error_contains": "BadTS"
+      }
+    },
+    {
+      "id": "guard_29_edit_canvas_invalid_new_and_target_smiles",
+      "category": "guard_reject",
+      "tool": "edit_canvas",
+      "args": {
+        "operations": [
+          {"op": "replace_fragment", "target_smiles": "C(C)(C", "new_smiles": "c1cc(C(=O)O)cccc1", "new_name": "BadMol"}
+        ]
+      },
+      "expect": {
+        "must_reject": true,
+        "error_contains": "new_smiles"
+      }
+    },
+    {
+      "id": "guard_30_scope_invalid_core_smiles_vs_valid_markush",
+      "category": "guard_reject",
+      "tool": "generate_scope",
+      "args": {
+        "core_smiles": "c1ccc([R1])cc1((",
+        "substituents": ["H", "Me"]
+      },
+      "expect": {
+        "must_reject": true,
+        "error_contains": "core_smiles"
+      }
+    },
+    {
+      "id": "guard_31_scope_valid_markush_tokens_pass",
+      "category": "guard_pass",
+      "tool": "generate_scope",
+      "args": {
+        "core_smiles": "[FG]c1ccc([R1])c([R2])c1[X]",
+        "substituents": {"R1": ["H", "Me"], "R2": ["F"], "X": ["Cl"], "FG": ["OMe"]},
+        "header_reaction": {
+          "reactants": [{"name": "PhBr", "smiles": "Brc1ccccc1"}],
+          "products": [{"name": "PhMe", "smiles": "Cc1ccccc1"}]
+        }
+      },
+      "expect": {
+        "must_reject": false
+      }
+    },
+    {
+      "id": "guard_32_self_repair_loop_edit_canvas",
+      "category": "self_repair",
+      "tool": "edit_canvas",
+      "request": "把选中片段换成对甲氧基苯甲醛",
+      "bad_args": {
+        "operations": [{"op": "replace_fragment", "target_id": "12", "new_smiles": "COc1ccc(C=O)cc", "new_name": "p-anisaldehyde"}]
+      },
+      "good_args": {
+        "operations": [{"op": "replace_fragment", "target_id": "12", "new_smiles": "COc1ccc(C=O)cc1", "new_name": "p-anisaldehyde"}]
+      },
+      "expect": {
+        "rounds": 2,
+        "action": "edit_canvas"
+      }
+    }
+  ]
+}

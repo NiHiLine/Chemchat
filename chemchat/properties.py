@@ -203,7 +203,20 @@ _SKIP_NODE_TYPES = _SITE_NODE_TYPES | frozenset({
 
 _VAR_LABEL_RE = re.compile(r"^(?:R\d*|R'+|X|Ar|\*|Het|PG|LG|EWG|EDG)$")
 
-# 常见无内嵌 <fragment> 的缩写基团（用 [*] 表示连接位点）
+_NICKNAME_TRANS = str.maketrans({
+    "\u2080": "0", "\u2081": "1", "\u2082": "2", "\u2083": "3", "\u2084": "4",
+    "\u2085": "5", "\u2086": "6", "\u2087": "7", "\u2088": "8", "\u2089": "9",
+    "\u2013": "-", "\u2014": "-", "\u2212": "-",
+})
+
+
+def _normalize_nickname_label(label: str) -> str:
+    return (label or "").strip().translate(_NICKNAME_TRANS)
+
+
+_SINGLE_ATOM_LABELS = frozenset({"Me", "OH", "HO", "SH", "HS", "NH2", "H2N"})
+
+# 常见无内嵌 <fragment> 的缩写基团（用 [*] 表示连接位点，含常见反向/保护基写法）
 _NICKNAME_SMILES: dict[str, str] = {
     "Me": "[*]C",
     "Et": "[*]CC",
@@ -215,8 +228,13 @@ _NICKNAME_SMILES: dict[str, str] = {
     "nBu": "[*]CCCC",
     "n-Bu": "[*]CCCC",
     "Bu": "[*]CCCC",
+    "iBu": "[*]CC(C)C",
+    "i-Bu": "[*]CC(C)C",
+    "sBu": "[*]C(C)CC",
+    "s-Bu": "[*]C(C)CC",
     "tBu": "[*]C(C)(C)C",
     "t-Bu": "[*]C(C)(C)C",
+    "Cy": "[*]C1CCCCC1",
     "OMe": "[*]OC",
     "MeO": "[*]OC",
     "OEt": "[*]OCC",
@@ -225,21 +243,50 @@ _NICKNAME_SMILES: dict[str, str] = {
     "HO": "[*]O",
     "SH": "[*]S",
     "HS": "[*]S",
+    "SMe": "[*]SC",
+    "MeS": "[*]SC",
     "NH2": "[*]N",
     "H2N": "[*]N",
     "NMe2": "[*]N(C)C",
+    "Me2N": "[*]N(C)C",
     "NEt2": "[*]N(CC)CC",
+    "Et2N": "[*]N(CC)CC",
     "Ph": "[*]c1ccccc1",
+    "OPh": "[*]Oc1ccccc1",
+    "PhO": "[*]Oc1ccccc1",
     "Bn": "[*]Cc1ccccc1",
     "OBn": "[*]OCc1ccccc1",
     "BnO": "[*]OCc1ccccc1",
+    "NHBn": "[*]NCc1ccccc1",
+    "BnHN": "[*]NCc1ccccc1",
     "Ac": "[*]C(=O)C",
     "OAc": "[*]OC(=O)C",
     "AcO": "[*]OC(=O)C",
+    "NHAc": "[*]NC(=O)C",
+    "AcHN": "[*]NC(=O)C",
+    "Bz": "[*]C(=O)c1ccccc1",
+    "OBz": "[*]OC(=O)c1ccccc1",
+    "BzO": "[*]OC(=O)c1ccccc1",
+    "Piv": "[*]C(=O)C(C)(C)C",
+    "OPiv": "[*]OC(=O)C(C)(C)C",
+    "PivO": "[*]OC(=O)C(C)(C)C",
+    "Tfa": "[*]C(=O)C(F)(F)F",
+    "NHTfa": "[*]NC(=O)C(F)(F)F",
+    "TfaHN": "[*]NC(=O)C(F)(F)F",
     "Boc": "[*]C(=O)OC(C)(C)C",
     "NHBoc": "[*]NC(=O)OC(C)(C)C",
+    "BocHN": "[*]NC(=O)OC(C)(C)C",
+    "Cbz": "[*]C(=O)OCc1ccccc1",
+    "NHCbz": "[*]NC(=O)OCc1ccccc1",
+    "CbzHN": "[*]NC(=O)OCc1ccccc1",
+    "BnO2CHN": "[*]NC(=O)OCc1ccccc1",
+    "Fmoc": "[*]C(=O)OCC1c2ccccc2-c2ccccc12",
+    "NHFmoc": "[*]NC(=O)OCC1c2ccccc2-c2ccccc12",
+    "FmocHN": "[*]NC(=O)OCC1c2ccccc2-c2ccccc12",
     "CF3": "[*]C(F)(F)F",
     "F3C": "[*]C(F)(F)F",
+    "OCF3": "[*]OC(F)(F)F",
+    "F3CO": "[*]OC(F)(F)F",
     "CN": "[*]C#N",
     "NC": "[*]C#N",
     "NO2": "[*][N+](=O)[O-]",
@@ -258,14 +305,45 @@ _NICKNAME_SMILES: dict[str, str] = {
     "EtOOC": "[*]C(=O)OCC",
     "CO2Et": "[*]C(=O)OCC",
     "EtO2C": "[*]C(=O)OCC",
+    "CO2tBu": "[*]C(=O)OC(C)(C)C",
+    "CO2t-Bu": "[*]C(=O)OC(C)(C)C",
+    "COOtBu": "[*]C(=O)OC(C)(C)C",
+    "tBuO2C": "[*]C(=O)OC(C)(C)C",
+    "t-BuO2C": "[*]C(=O)OC(C)(C)C",
+    "CONH2": "[*]C(=O)N",
+    "H2NOC": "[*]C(=O)N",
+    "CONMe2": "[*]C(=O)N(C)C",
+    "Me2NOC": "[*]C(=O)N(C)C",
+    "B(OH)2": "[*]B(O)O",
+    "(HO)2B": "[*]B(O)O",
+    "Bpin": "[*]B1OC(C)(C)C(C)(C)O1",
+    "SO3H": "[*]S(=O)(=O)O",
+    "HO3S": "[*]S(=O)(=O)O",
+    "SO2NH2": "[*]S(=O)(=O)N",
+    "H2NO2S": "[*]S(=O)(=O)N",
     "Ms": "[*]S(=O)(=O)C",
+    "OMs": "[*]OS(=O)(=O)C",
+    "MsO": "[*]OS(=O)(=O)C",
+    "NHMs": "[*]NS(=O)(=O)C",
+    "MsHN": "[*]NS(=O)(=O)C",
     "SO2Me": "[*]S(=O)(=O)C",
     "Ts": "[*]S(=O)(=O)c1ccc(C)cc1",
+    "OTs": "[*]OS(=O)(=O)c1ccc(C)cc1",
+    "TsO": "[*]OS(=O)(=O)c1ccc(C)cc1",
+    "NHTs": "[*]NS(=O)(=O)c1ccc(C)cc1",
+    "TsHN": "[*]NS(=O)(=O)c1ccc(C)cc1",
     "Tf": "[*]S(=O)(=O)C(F)(F)F",
     "OTf": "[*]OS(=O)(=O)C(F)(F)F",
+    "TfO": "[*]OS(=O)(=O)C(F)(F)F",
     "TMS": "[*][Si](C)(C)C",
-    "Cbz": "[*]C(=O)OCc1ccccc1",
-    "Fmoc": "[*]C(=O)OCC1c2ccccc2-c2ccccc12",
+    "OTMS": "[*]O[Si](C)(C)C",
+    "TMSO": "[*]O[Si](C)(C)C",
+    "TBS": "[*][Si](C)(C)C(C)(C)C",
+    "TBDMS": "[*][Si](C)(C)C(C)(C)C",
+    "OTBS": "[*]O[Si](C)(C)C(C)(C)C",
+    "TBSO": "[*]O[Si](C)(C)C(C)(C)C",
+    "OTBDMS": "[*]O[Si](C)(C)C(C)(C)C",
+    "TBDMSO": "[*]O[Si](C)(C)C(C)(C)C",
 }
 
 
@@ -536,10 +614,10 @@ def _bond_order_enum(order_str: str):
 
 
 def _graft_nickname(rw, attach_idx: int, label: str) -> bool:
-    """将常见有机缩写（如 OMe、tBu、CO2Me）通过 RDKit 接枝到 attach_idx。"""
+    """将常见有机缩写（如 OMe、tBu、CO2Me、BocHN、OCF3、B(OH)2）通过 RDKit 接枝到 attach_idx。"""
     from rdkit import Chem
 
-    smi = _NICKNAME_SMILES.get(label)
+    smi = _NICKNAME_SMILES.get(_normalize_nickname_label(label))
     if not smi:
         return False
     sub = Chem.MolFromSmiles(smi)
@@ -751,6 +829,7 @@ def fragment_to_mol(
 
         has_sub_frag = n.find("fragment") is not None
         txt = _node_text(n)
+        norm_txt = _normalize_nickname_label(txt)
         z_attr = n.get("Element")
         is_argon = z_attr == "18" and nt not in _SKIP_NODE_TYPES and not n.get("GenericNickname")
         if not has_sub_frag and not is_argon:
@@ -758,7 +837,12 @@ def fragment_to_mol(
             if site is not None or (txt and _VAR_LABEL_RE.match(txt) and nt != "Nickname"):
                 return None, f"含可变取代基 ({site or txt})，已跳过"
 
-        if has_sub_frag or nt == "Nickname":
+        is_text_abbrev = (
+            z_attr is None
+            and norm_txt in _NICKNAME_SMILES
+            and norm_txt not in _SINGLE_ATOM_LABELS
+        )
+        if has_sub_frag or nt == "Nickname" or is_text_abbrev:
             nid = n.get("id") or ""
             nicknames[nid] = n
 

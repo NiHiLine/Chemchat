@@ -12,11 +12,11 @@ from xml.sax.saxutils import escape
 from ..styles import DEFAULT_STYLE, StylePreset, get_color_palette, get_style
 
 FONT_ID = 3          # Primary atom-label & default text font (e.g. Arial)
-GREEK_FONT_ID = 4    # Serif Greek font (Times New Roman for hν / italic ν)
+GREEK_FONT_ID = 4    # Serif Greek font (Georgia for unmistakable curved italic ν in hν)
 CJK_FONT_ID = 5      # Sans-serif CJK font (Microsoft YaHei, prevents SimSun fallback)
 CAPTION_FONT_ID = 6  # Separate caption font (added ONLY when caption_font != label_font)
 
-GREEK_FONT_NAME = "Times New Roman"
+GREEK_FONT_NAME = "Georgia"
 CJK_FONT_NAME = "Microsoft YaHei"
 
 CDXML_XML_DECL = '<?xml version="1.0" encoding="UTF-8" ?>\n'
@@ -102,11 +102,14 @@ def build_cdxml_root_attrs(
     *,
     bounding_box: str | None = None,
     creation_program: str = "ChemChat",
+    print_margins: str | None = None,
 ) -> dict[str, str]:
     """Build the full dictionary of ChemDraw 23.1.1-calibrated `<CDXML>` root attributes."""
     attrs: dict[str, str] = {"CreationProgram": creation_program}
     if bounding_box:
         attrs["BoundingBox"] = bounding_box
+    if print_margins:
+        attrs["PrintMargins"] = print_margins
 
     attrs["BondLength"] = _fmt_num(preset.bond_length)
     attrs["BoldWidth"] = _fmt_num(preset.bold_width)
@@ -152,8 +155,10 @@ def wrap_cdxml_document(
     include_xml_header: bool = True,
     include_colortable: bool = True,
     include_greek: bool = True,
+    palette_id: str | None = None,
     page_id: int | str = 1,
     creation_program: str = "ChemChat",
+    print_margins: str | None = None,
 ) -> str:
     """Wrap page body XML into a complete, schema-valid CDXML document.
 
@@ -166,9 +171,14 @@ def wrap_cdxml_document(
     bbox_str = f"0 0 {pw_str} {ph_str}"
 
     cjk_needed = has_cjk_content(body_xml) if include_cjk is None else bool(include_cjk)
-    root_attrs = build_cdxml_root_attrs(p, bounding_box=bbox_str, creation_program=creation_program)
+    root_attrs = build_cdxml_root_attrs(
+        p,
+        bounding_box=bbox_str,
+        creation_program=creation_program,
+        print_margins=print_margins,
+    )
     fonttable = build_fonttable_xml(p, include_cjk=cjk_needed, include_greek=include_greek)
-    colortable = (build_colortable_xml(p) + "\n") if include_colortable else ""
+    colortable = (build_colortable_xml(p, palette_id=palette_id) + "\n") if include_colortable else ""
 
     header = CDXML_HEADER if include_xml_header else ""
     ds_attr = f' DrawingSpace="{escape(drawing_space)}"' if drawing_space else ""

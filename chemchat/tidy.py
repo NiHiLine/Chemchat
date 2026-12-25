@@ -38,7 +38,10 @@ def rotate(points, angle: float):
 
 
 def label_half_width(a, has_nbr: bool = True) -> float:
-    """估算（杂）原子标签的半宽（pt），用于包围盒与片段间距。a 需有 z/symbol/h/charge（可选 radical）。"""
+    """估算（杂）原子标签的半宽（pt），用于包围盒与片段间距。a 需有 z/symbol/h/charge（可选 radical/label）。"""
+    custom_lbl = (getattr(a, "label", "") or "").strip()
+    if custom_lbl:
+        return max(8.0, 3.6 * (len(custom_lbl) + (1 if getattr(a, "charge", 0) else 0)) + 3.0)
     rad = getattr(a, "radical", 0) or 0
     if a.z == 6 and not a.charge and not rad and has_nbr:
         return 8.0
