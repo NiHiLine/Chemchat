@@ -168,6 +168,93 @@ def probe_objecttag_roundtrip(
                 pass
 
 
+def probe_utf8_bytes_put(port, *, mime: str = "text/xml", restore_snapshot_xml: str | None = None) -> dict:
+    """W3.1 探测：经 data_put(..., as_utf8_bytes=True) 写入含中文 / hν / 真减号 − 的 CDXML 后读回 _text() 是否无乱码。"""
+    from .driver.com_port import _text, data_get, data_put
+
+    probe_label = "水杨酸 h\u03bd \u2212"
+    probe_xml = (
+        '<CDXML CreationProgram="ChemChat" BondLength="14.40" LineWidth="0.60" '
+        'LabelFont="3" LabelSize="10" CaptionFont="3" CaptionSize="10">\n'
+        '<fonttable><font id="3" charset="iso-8859-1" name="Arial"/></fonttable>\n'
+        '<page id="1" BoundingBox="0 0 540.00 720.00" HeightPages="1" WidthPages="1">\n'
+        '<group id="2">'
+        '<fragment id="3"><n id="4" p="65.00 70.00"/><n id="5" p="79.40 70.00"/>'
+        '<b id="6" B="4" E="5" Order="1"/></fragment>'
+        f'<t id="7" p="65.00 90.00" Justification="Left" InterpretChemically="no">'
+        f'<s font="3" size="10">{probe_label}</s></t>'
+        '</group>\n'
+        '</page>\n'
+        '</CDXML>'
+    )
+    try:
+        if hasattr(port, "_run") and hasattr(port, "_find_doc"):
+            def _do_roundtrip():
+                doc = port._find_doc(activate=True)
+                data_put(doc.Objects, mime, probe_xml, as_utf8_bytes=True)
+                return _text(data_get(doc.Objects, "text/xml"))
+            after = port._run(_do_roundtrip, op="diagnose_utf8_bytes_put")
+        else:
+            port.insert(probe_xml, mime)
+            after = port.export_cdxml()
+        plain = html.unescape(after or "")
+        chinese_ok = "水杨酸" in plain
+        hnu_ok = "h\u03bd" in plain
+        minus_ok = "\u2212" in plain
+        return {
+            "tested": True,
+            "ok": bool(chinese_ok and hnu_ok and minus_ok),
+            "mime": mime,
+            "chinese_ok": chinese_ok,
+            "hnu_ok": hnu_ok,
+            "minus_ok": minus_ok,
+        }
+    finally:
+        if restore_snapshot_xml is not None and mime == "text/xml" and hasattr(port, "restore_snapshot"):
+            try:
+                port.restore_snapshot(restore_snapshot_xml)
+            except Exception:                                      # noqa: BLE001
+                pass
+
+
+def probe_graphics_clear(port, *, restore_snapshot_xml: str | None = None) -> dict:
+    """W3.1 探测：检查 doc.Graphics 是否存在以及 doc.Graphics.Clear() 是否安全执行。"""
+    clear_called = False
+    try:
+        if hasattr(port, "_run") and hasattr(port, "_find_doc"):
+            def _do_check():
+                nonlocal clear_called
+                doc = port._find_doc(activate=False)
+                graphics = getattr(doc, "Graphics", None)
+                if graphics is None:
+                    return {"tested": True, "ok": True, "has_graphics": False, "clear_called": False, "clear_ok": None}
+                clear_called = True
+                graphics.Clear()
+                return {"tested": True, "ok": True, "has_graphics": True, "clear_called": True, "clear_ok": True}
+            return port._run(_do_check, op="diagnose_graphics_clear")
+        return {"tested": True, "ok": True, "has_graphics": False, "clear_called": False, "clear_ok": None}
+    finally:
+        if clear_called and restore_snapshot_xml is not None and hasattr(port, "restore_snapshot"):
+            try:
+                port.restore_snapshot(restore_snapshot_xml)
+            except Exception:                                      # noqa: BLE001
+                pass
+
+
+def probe_readonly_and_fast_status(port) -> dict:
+    """W3.1 探测：验证非阻塞 fast_status()、缓存 hwnd/pid 与只读导出不报错。"""
+    fs = port.fast_status() if hasattr(port, "fast_status") else {}
+    xml = port.export_cdxml()
+    return {
+        "ok": bool(xml) and isinstance(fs, dict),
+        "readonly_export_ok": bool(xml),
+        "hwnd": fs.get("hwnd") if isinstance(fs, dict) else None,
+        "pid": fs.get("pid") if isinstance(fs, dict) else None,
+        "process_alive": fs.get("process_alive") if isinstance(fs, dict) else None,
+        "fast_status": fs,
+    }
+
+
 def _try(report: dict, key: str, fn):
     try:
         report[key] = fn()
@@ -244,11 +331,16 @@ def run_diagnosis(port_factory, *, confirm=lambda q: False, report_path=None) ->
             exp_res["formats"] = supported_exports
         return exp_res
     _try(rep, "export", export)
+    ro_res = _try(rep, "readonly_no_focus", lambda: probe_readonly_and_fast_status(port))
+    if isinstance(ro_res, dict) and isinstance(ro_res.get("fast_status"), dict):
+        rep["fast_status"] = ro_res["fast_status"]
 
     if not confirm("将在当前 ChemDraw 文档里插入一个很小的测试结构（乙醇，带标注文字）。之后需要你手动删除。"
                    "建议先在一个新建的空白文档里运行。继续吗？"):
         rep["insert"] = {"tested": False}
         rep["objecttag_roundtrip"] = {"tested": False}
+        rep["utf8_bytes_put"] = {"tested": False}
+        rep["graphics_clear"] = {"tested": False}
         rep["verdict"] = "not_tested"
         return _save(rep, report_path)
 
@@ -387,8 +479,20 @@ def run_diagnosis(port_factory, *, confirm=lambda q: False, report_path=None) ->
             "objecttag_roundtrip",
             lambda: probe_objecttag_roundtrip(port, mime=working[0], restore_snapshot_xml=snap_before_ot),
         )
+        _try(
+            rep,
+            "utf8_bytes_put",
+            lambda: probe_utf8_bytes_put(port, mime=working[0], restore_snapshot_xml=snap_before_ot),
+        )
+        _try(
+            rep,
+            "graphics_clear",
+            lambda: probe_graphics_clear(port, restore_snapshot_xml=snap_before_ot),
+        )
     else:
         rep["objecttag_roundtrip"] = {"tested": False}
+        rep["utf8_bytes_put"] = {"tested": False}
+        rep["graphics_clear"] = {"tested": False}
     if hasattr(port, "describe_com"):                              # 只有成员名：用来核对我们假设的 API 名字是否存在
         try:
             rep["com_members"] = port.describe_com()

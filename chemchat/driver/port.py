@@ -77,6 +77,23 @@ class ChemDrawPort(ABC):
     def bring_to_front(self) -> None:
         return None
 
+    def reset_connection(self, *, kill_process: bool = False) -> None:
+        """重置 COM 连接（重建 STA 工作线程）；kill_process=True 时可终止无响应的 ChemDraw 进程。"""
+        return None
+
+    def fast_status(self) -> dict:
+        """非阻塞返回连接/工作线程/窗口进程状态快照（严禁触碰 COM 通道）。"""
+        return {
+            "connected": False,
+            "wedged": False,
+            "current_op": None,
+            "op_elapsed": 0.0,
+            "hwnd": None,
+            "pid": None,
+            "process_alive": None,
+            "doc_name": None,
+        }
+
     def close(self) -> None:
         return None
 
