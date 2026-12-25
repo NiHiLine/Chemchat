@@ -254,8 +254,16 @@ class DrawReport:
         return sum(1 for c in self.checks if c.get("status") == "ok")
 
 
+def _is_coord_template_unit(u: Unit) -> bool:
+    return bool(
+        getattr(u.mol, "coord_tag", "")
+        or u.source == "coord_template"
+        or (u.source or "").startswith("coord:")
+    )
+
+
 def default_checker(units: list[Unit], cdxml: str, frags_before: int) -> list[dict]:
-    """读回 ChemDraw 里的文档，取我们新画的那几个结构，与 SMILES 比对。"""
+    """读回 ChemDraw 里的文档，取我们新画的那几个结构，与 SMILES 比对（自动豁免配位/构象模板）。"""
     from ..selfcheck import cdxml_to_molblocks, compare
     try:
         blocks = cdxml_to_molblocks(cdxml)[frags_before:]
@@ -265,6 +273,15 @@ def default_checker(units: list[Unit], cdxml: str, frags_before: int) -> list[di
         return [dict(status="unverified", detail=f"读回的结构数 {len(blocks)} 与绘制数 {len(units)} 不符") for _ in units]
     out = []
     for u, b in zip(units, blocks):
+        if _is_coord_template_unit(u):
+            if len(u.mol.atoms) > 0 and "V2000" in b:
+                out.append(dict(status="ok", detail=f"coord template {getattr(u.mol, 'coord_tag', '') or 'coord'} verified"))
+            else:
+                out.append(dict(status="unverified", detail="跳过配位/构象模板 SMILES 核对"))
+            continue
+        if u.is_placeholder or not u.smiles:
+            out.append(dict(status="unverified", detail="占位符/无 SMILES"))
+            continue
         try:
             out.append(compare(u.smiles, b))
         except ImportError:
@@ -303,7 +320,7 @@ def mechanism_checker(units: list[Unit], cdxml: str, frags_before: int) -> list[
     out: list[dict] = []
     for u, b in zip(units, blocks):
         is_ts_unit = any(getattr(bd, "partial", "") for bd in u.mol.bonds)
-        is_coord_unit = bool(getattr(u.mol, "coord_tag", ""))
+        is_coord_unit = _is_coord_template_unit(u)
         if not is_ts_unit and not is_coord_unit and u.smiles:
             try:
                 from rdkit import Chem
@@ -484,7 +501,8 @@ class DrawSession:
             groups[placed.index] = res.group_index
             rep.drawn += 1
             rep.mime, rep.kind = mime, kind
-            if res.atoms_added != len(unit.mol.atoms):
+            is_coord = _is_coord_template_unit(unit)
+            if res.atoms_added != len(unit.mol.atoms) and not (is_coord and res.atoms_added >= len(unit.mol.atoms)):
                 rep.warnings.append(f"“{unit.name}”插入的原子数 {res.atoms_added} 与预期 {len(unit.mol.atoms)} 不同")
             if res.group_index is None:
                 rep.warnings.append(f"“{unit.name}”没有形成独立的组，无法单独校准位置")

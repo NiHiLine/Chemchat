@@ -49,7 +49,9 @@ _ITEM = {"type": "object", "properties": {
     "smiles": {"type": "string", "description": "仅用于内部构象解析的 SMILES（不会作为标题显示；自己写 SMILES 时必须先用 check_smiles 核对分子式与手性构型 (cip)）"},
     "label": {"type": "string", "description": "图上结构正下方展示的可读名称（用户要中文名时写中文，或填化合物编号如 3a；当仅靠 smiles 描述新结构时必须提供可读的 label 或 name，严禁填入 SMILES 串）"},
     "sublabel": {"type": "string", "description": "名称下方额外一行（缩写等），一般不需要"},
-    "placeholder": {"type": "boolean", "description": "仅当用户明确要求用文本占位符表示未知/通用物种时设为 true；默认 false"}}}
+    "placeholder": {"type": "boolean", "description": "仅当用户明确要求用文本占位符表示未知/通用物种时设为 true；默认 false"},
+    "coord_template": {"type": "string", "enum": ["square_planar", "octahedral", "tetrahedral", "trigonal_bipyramid", "chair", "metalloporphyrin"], "description": "立体配位/构象模板（平面四方、八面体、四面体、三角双锥、环己烷椅式、金属卟啉）"},
+    "template_params": {"type": "object", "description": "模板参数（如 metal, ligands, dative, isomer, net_charge, bracket_charge, substituents, show_ax_eq）"}}}
 
 _RXN_STEP_ITEM = {
     "type": "object",
@@ -433,7 +435,7 @@ TOOLS = [
                  "required": ["from_stage", "to_stage"],
              },
          },
-         "layout": {"type": "string", "enum": ["linear", "branched"], "description": "布局模式：linear(线性串联) 或 branched(分支分叉)"},
+         "layout": {"type": "string", "enum": ["linear", "branched", "gallery"], "description": "布局模式：linear(线性串联)、branched(分支分叉) 或 gallery(无箭头并排展示)"},
          "charge_style": {"type": "string", "enum": ["superscript", "circled"], "description": "全局电荷样式：superscript(默认上标+/-)或circled(圆圈⊕/⊖)"},
          "title": {"type": "string", "description": "仅当用户明确要求图标题时填写，默认留空（不要自行编造顶部标题）"},
          "style": {"type": "string", "description": "期刊排版样式预设，如 ACS 1996, RSC, Wiley, Nature"},
@@ -448,6 +450,7 @@ SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用�
 3. 名称语言听用户的：要“中文名称”时 label 写中文并设 show_english=false；没说用英文名，不写 label。严禁主动开启分子式（show_formula=false），仅当用户明确要求“分子式”或“化学式”时才设为 true。
 4. 排版参数：用户未明确指定列数时不要填 columns；未明确要求标题时 title 留空。
 5. 结构与 SMILES：已知化合物给英文名（PubChem/本地词典/简式解析）；手性带 L-/D-/(R)-/(S)-。新结构自写 SMILES 前先用 check_smiles 核对分子式与手性 (cip)；无论是否提供 smiles，name 或 label 必须为人类可读名称，严禁把原始 SMILES 串当作标签展示。
+   - 展示多个独立配合物/构象（平面四方、八面体、环己烷椅式标 ax/eq、金属卟啉）必须用 draw(compounds=[...]) 并设 coord_template 与 template_params（严禁用 [文本] 占位符，严禁在独立结构间画反应箭头）；核对过渡金属净电荷并补全电荷与方括号（如 [Ir(ppy)2Cl2]⁻）。
 6. 反应式（优先 draw 的 reaction_steps，单步也可用 reaction）：
    - reactants/products 只放主链有机底物、中间体和目标产物（主产物置首位，多步自动串联）；无机酸碱、气体、催化剂、氧化还原剂及常见小分子试剂（如 HNO3、H2SO4、NaOH、H2、Pd/C、Ac2O、NaBH4、Br2 等）写进 reagents_above，溶剂/温度/时间写进 conditions_below，收率填 yield，严禁在 reactants 与 reagents_above 重复列出。
    - 支持 arrow_type（single/equilibrium/resonance/dashed/retrosynthesis/failed）及箭头上下 2D 结构（structures_above/structures_below）；仅明确要求占位符时设 placeholder=true。
@@ -937,6 +940,16 @@ def normalize_tool_args(name: str, args: dict, request: str = "") -> dict:
             out["reaction"] = rxn
         if "compounds" in out and isinstance(out["compounds"], (dict, str)):
             out["compounds"] = _as_species_list(out["compounds"])
+        if isinstance(out.get("compounds"), list):
+            norm_comps = []
+            for item in out["compounds"]:
+                if isinstance(item, dict) and "template_params" in item:
+                    ic = dict(item)
+                    ic["template_params"] = _decode_json_container(ic["template_params"])
+                    norm_comps.append(ic)
+                else:
+                    norm_comps.append(item)
+            out["compounds"] = norm_comps
 
         has_explicit = bool(out.get("reaction_steps") or out.get("reaction") or out.get("compounds"))
         req_low = (request or "").lower()
@@ -1875,17 +1888,23 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
         "edit_canvas",
         "history_control",
     ):
-        p["compounds"] = [c for c in (p.get("compounds") or []) if c.get("name") or c.get("smiles")]
+        p["compounds"] = [
+            c for c in (p.get("compounds") or [])
+            if c.get("name") or c.get("smiles") or c.get("coord_template")
+        ]
     return dict(text=text, plan=p)
 
 
 def _compound_from_item(c: dict) -> Compound:
+    tp = c.get("template_params")
     return Compound(
         query=c.get("name", ""),
         display=c.get("label", ""),
         sub=c.get("sublabel", ""),
         smiles=c.get("smiles", ""),
         placeholder=bool(c.get("placeholder", False)),
+        coord_template=str(c.get("coord_template") or "").strip(),
+        template_params=dict(tp) if isinstance(tp, dict) else {},
     )
 
 

@@ -53,6 +53,23 @@ def _has_coord_tag(el: ET.Element) -> bool:
     return any(ot.get("Name") == COORD_TAG_NAME for ot in el.findall("objecttag"))
 
 
+def _is_coord_bracket(el: ET.Element) -> bool:
+    return (
+        el.tag == "graphic"
+        and _has_coord_tag(el)
+        and (el.get("GraphicType") or "").strip() == "Bracket"
+    )
+
+
+def _is_coord_bracket_charge(el: ET.Element) -> bool:
+    if el.tag != "t":
+        return False
+    return any(
+        ot.get("Name") == COORD_TAG_NAME and (ot.get("Value") or "").strip() == "bracket_charge"
+        for ot in el.findall("objecttag")
+    )
+
+
 def _mech_tag_values(el: ET.Element) -> list[str]:
     return [
         (ot.get("Value") or "").strip()
@@ -1440,19 +1457,38 @@ def _refresh_group_bounds_and_caption(
     *,
     scaled_frags: dict[ET.Element, tuple[Rect, Rect]] | None = None,
 ) -> None:
-    """缩放组内片段后刷新 <group> BoundingBox；仅对单分子组且片段确实向下放大时微调组标题，严禁破坏多步反应组内文本位置。"""
+    """缩放组内片段后刷新 <group> BoundingBox；仅对单分子组（含带外方括号的配位模板组）且结构确实向下放大时微调组标题，严禁破坏多步反应组内文本位置。"""
     frags = grp.findall("fragment")
-    is_single_mol_group = len(frags) == 1 and not grp.findall("arrow") and not grp.findall("graphic")
+    graphics = grp.findall("graphic")
+    is_coord_single_mol = (
+        len(frags) == 1
+        and not grp.findall("arrow")
+        and _has_coord_tag(grp)
+        and all(_is_coord_bracket(g) for g in graphics)
+    )
+    is_single_mol_group = (
+        (len(frags) == 1 and not grp.findall("arrow") and not graphics)
+        or is_coord_single_mol
+    )
     if is_single_mol_group:
         frag = frags[0]
         old_bb, new_bb = (scaled_frags or {}).get(frag, (None, None))
-        if old_bb is not None and new_bb is not None and new_bb.bottom > old_bb.bottom + 0.5:
-            for t in grp.findall("t"):
-                tp = _floats(t.get("p"), 2)
-                if tp and tp[1] >= old_bb.bottom - 2.0 and tp[1] < new_bb.bottom + 8.0:
-                    dy = (new_bb.bottom + 10.0) - tp[1]
-                    if dy > 0:
-                        _shift_element(t, 0.0, dy)
+        if old_bb is not None and new_bb is not None:
+            new_struct_bot = new_bb.bottom
+            if is_coord_single_mol:
+                for g in graphics:
+                    gb_el = _element_bbox(g)
+                    if gb_el is not None:
+                        new_struct_bot = max(new_struct_bot, gb_el.bottom)
+            if new_struct_bot > old_bb.bottom + 0.5:
+                for t in grp.findall("t"):
+                    if _has_coord_tag(t):
+                        continue
+                    tp = _floats(t.get("p"), 2)
+                    if tp and tp[1] >= old_bb.bottom - 2.0 and tp[1] < new_struct_bot + 10.0:
+                        dy = (new_struct_bot + 12.0) - tp[1]
+                        if dy > 0:
+                            _shift_element(t, 0.0, dy)
 
     if grp.get("BoundingBox") is not None:
         gb = _children_bbox(grp) or _element_bbox(grp)
@@ -1957,6 +1993,48 @@ def apply_style_to_cdxml(
                         top_group_scales[cur_anc] = max(top_group_scales.get(cur_anc, 1.0), applied_scale)
                         break
                     cur_anc = parent_map.get(cur_anc)
+            if p is not None and p.tag == "group" and _has_coord_tag(p) and not _has_mech_tag(p) and p not in scaled_mech_groups and pre_pts and abs(applied_scale - 1.0) > 1e-4:
+                c_scale = applied_scale
+                cx = sum(pt[0] for pt in pre_pts) / len(pre_pts)
+                cy = sum(pt[1] for pt in pre_pts) / len(pre_pts)
+                updated_bracket_bb: tuple[float, float, float, float] | None = None
+                for sib in p:
+                    if _is_coord_bracket(sib):
+                        gbb = _floats(sib.get("BoundingBox"), 4)
+                        if gbb:
+                            nx0 = cx + (gbb[0] - cx) * c_scale
+                            ny0 = cy + (gbb[1] - cy) * c_scale
+                            nx1 = cx + (gbb[2] - cx) * c_scale
+                            ny1 = cy + (gbb[3] - cy) * c_scale
+                            # 保护缩放后括号内边距，确保零裁剪 (MECH-02)
+                            pad_x = max(7.5, preset.ratio("ts_bracket_pad_x_bl", 0.56) * preset.bond_length)
+                            pad_y = max(5.5, preset.ratio("ts_bracket_pad_y_bl", 0.38) * preset.bond_length)
+                            vis_span = _frag_visual_x_span(frag, default_fs=preset.label_size)
+                            if vis_span is not None:
+                                nx0 = min(nx0, vis_span[0] - pad_x)
+                                nx1 = max(nx1, vis_span[1] + pad_x)
+                            if new_bb is not None:
+                                ny0 = min(ny0, new_bb.top - pad_y)
+                                ny1 = max(ny1, new_bb.bottom + pad_y)
+                            sib.set("BoundingBox", f"{_fmt(nx0)} {_fmt(ny0)} {_fmt(nx1)} {_fmt(ny1)}")
+                            updated_bracket_bb = (nx0, ny0, nx1, ny1)
+                    elif sib.tag == "t" and _has_coord_tag(sib) and not _is_coord_bracket_charge(sib):
+                        tp = _floats(sib.get("p"), 2)
+                        if tp:
+                            _shift_element(sib, (tp[0] - cx) * (c_scale - 1.0), (tp[1] - cy) * (c_scale - 1.0))
+                for sib in p:
+                    if _is_coord_bracket_charge(sib):
+                        tp = _floats(sib.get("p"), 2)
+                        if updated_bracket_bb is not None:
+                            mark_dx = max(2.8, preset.ratio("bracket_mark_dx_bl", 0.20) * preset.bond_length)
+                            tx = updated_bracket_bb[2] + mark_dx + 0.4
+                            ty = updated_bracket_bb[1] + preset.label_size * 0.65
+                            if tp:
+                                _shift_element(sib, tx - tp[0], ty - tp[1])
+                            else:
+                                sib.set("p", f"{_fmt(tx)} {_fmt(ty)}")
+                        elif tp:
+                            _shift_element(sib, (tp[0] - cx) * (c_scale - 1.0), (tp[1] - cy) * (c_scale - 1.0))
             if p is not None and p.tag == "group" and _has_mech_tag(p) and p not in scaled_mech_groups and pre_pts and abs(applied_scale - 1.0) > 1e-4:
                 scale = applied_scale
                 mech_groups_scaled.add(p)
@@ -2137,6 +2215,36 @@ def apply_style_to_cdxml(
                             resized_any = True
                 if resized_any and t.get("BoundingBox") is not None:
                     _refresh_text_bbox(t, font_map, preset.caption_font, preset.caption_size)
+            texts_styled += 1
+            continue
+        if _has_coord_tag(t):
+            s_pub = float(preset.publisher_constraints.get("nominal_scale", 1.0))
+            pub_floor = max(5.0, float(preset.publisher_constraints.get("min_final_font_pt", 5.0)))
+            floor_src = math.ceil((pub_floor / max(0.25, s_pub)) * 2.0 - 1e-9) / 2.0
+            if _is_coord_bracket_charge(t):
+                btxt = "".join(t.itertext()).strip()
+                bc_sz = max(
+                    floor_src,
+                    round(preset.label_size + 1.0, 1) if btxt in ("\u2212", "+", "-") else preset.label_size,
+                )
+                _apply_font_to_runs(
+                    t,
+                    label_font_id,
+                    target_size=bc_sz,
+                    greek_font_id=greek_font_id,
+                    cjk_font_id=cjk_font_id,
+                )
+            else:
+                lbl_sz = max(floor_src, round(preset.caption_size * 0.72, 1))
+                _apply_font_to_runs(
+                    t,
+                    caption_font_id,
+                    target_size=lbl_sz,
+                    greek_font_id=greek_font_id,
+                    cjk_font_id=cjk_font_id,
+                )
+            if t.get("BoundingBox") is not None:
+                _refresh_text_bbox(t, font_map, preset.caption_font, preset.caption_size)
             texts_styled += 1
             continue
         parent = parent_map.get(t)

@@ -2611,7 +2611,7 @@ VALID_MECH_ANNOT_SYMBOLS = (
     "radical",
     "ts",
 )
-VALID_MECH_LAYOUTS = ("linear", "branched")
+VALID_MECH_LAYOUTS = ("linear", "branched", "gallery")
 VALID_CURVED_ARROW_HEADS = ("full", "half_left", "half_right", "auto")
 VALID_CURVED_ARROW_SIDES = ("auto", "left", "right", "up", "down", "above", "below")
 VALID_CURVED_ENDPOINT_KINDS = ("atom", "bond")
@@ -2675,6 +2675,10 @@ _MECH_LAYOUT_ALIASES: dict[str, str] = {
     "branch": "branched",
     "tree": "branched",
     "fork": "branched",
+    "gallery": "gallery",
+    "grid": "gallery",
+    "row": "gallery",
+    "showcase": "gallery",
 }
 
 _CURVED_ARROW_HEAD_ALIASES: dict[str, str] = {
@@ -3431,7 +3435,15 @@ class MechanismIR:
                 raise IRValidationError(f"MechanismIR 存在重复的阶段 ID: {st.id!r}")
             seen_ids.add(st.id)
 
-        if not self.arrows and len(self.stages) >= 2:
+        all_coord_stages = len(self.stages) >= 2 and all(
+            bool(st.coord_template) or any(bool(sp.coord_template) for sp in st.species)
+            for st in self.stages
+        )
+        if self.layout == "gallery":
+            pass
+        elif not self.arrows and all_coord_stages:
+            self.layout = "gallery"
+        elif not self.arrows and len(self.stages) >= 2:
             self.arrows = [
                 MechArrowIR(from_stage=self.stages[i].id, to_stage=self.stages[i + 1].id)
                 for i in range(len(self.stages) - 1)

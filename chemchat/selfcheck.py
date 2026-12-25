@@ -99,11 +99,16 @@ def _mol_to_stereo_molblock(mol) -> str:
     return mb
 
 
+def _is_coord_fragment(frag: ET.Element) -> bool:
+    return any(ot.get("Name") == "ChemChat_Coord" for ot in frag.findall("objecttag"))
+
+
 def cdxml_to_molblocks(xml: str) -> list[str]:
     root = ET.fromstring(xml)
     blocks = []
     for frag in top_fragments(root):
-        if _frag_needs_nickname_expansion(frag):
+        is_coord = _is_coord_fragment(frag)
+        if not is_coord and _frag_needs_nickname_expansion(frag):
             from .properties import fragment_to_mol
 
             mol, reason = fragment_to_mol(frag, keep_stereo=True)
@@ -130,7 +135,7 @@ def cdxml_to_molblocks(xml: str) -> list[str]:
 
         idx, atoms, charges, radicals = {}, [], [], []
         for n in frag.findall("n"):
-            if n.find("fragment") is not None:
+            if not is_coord and n.find("fragment") is not None:
                 raise ValueError("含缩写基团（Nickname），无法读回核对")
             x, y = (float(v) for v in n.get("p").split()[:2])
             z = int(n.get("Element", "6"))

@@ -553,7 +553,7 @@ def _unit_struct_rect(u: Unit) -> Rect:
 
 
 def _order_stages_and_mode(scheme: MechanismScheme) -> tuple[list[MechStageSpec], str]:
-    """确定机理阶段的排版模式（linear/branched）与发射顺序。"""
+    """确定机理阶段的排版模式（linear/branched/gallery）与发射顺序。"""
     if not scheme.stages:
         return [], "linear"
     stage_map = {st.id: st for st in scheme.stages}
@@ -565,6 +565,15 @@ def _order_stages_and_mode(scheme: MechanismScheme) -> tuple[list[MechStageSpec]
             in_deg[ar.to_stage] += 1
 
     mode = normalize_mech_layout(scheme.layout)
+    if mode == "gallery":
+        return list(scheme.stages), "gallery"
+    all_coord_stages = len(scheme.stages) >= 2 and all(
+        bool(st.coord_template)
+        or any(bool(getattr(u.mol, "coord_tag", "")) for u in st.units)
+        for st in scheme.stages
+    )
+    if not scheme.arrows and all_coord_stages:
+        return list(scheme.stages), "gallery"
     if any(len(v) >= 2 for v in out_edges.values()) or any(v >= 2 for v in in_deg.values()):
         mode = "branched"
 
@@ -1050,6 +1059,7 @@ def _clone_scaled_mol(mol: Mol2D, scale: float) -> Mol2D:
         formula=mol.formula,
         coord_tag=getattr(mol, "coord_tag", ""),
         extra_labels=extra_lbls,
+        bracket_charge=getattr(mol, "bracket_charge", ""),
     )
 
 
@@ -1340,6 +1350,7 @@ class _MechSymbolSceneItem:
 class _BracketSceneItem:
     rect: Rect
     tag_value: str
+    coord_tag: str = ""
 
     def shift(self, dx: float, dy: float) -> None:
         self.rect = self.rect.moved(dx, dy)
@@ -1349,11 +1360,12 @@ class _BracketSceneItem:
 
     def emit_xml(self, ids, preset: StylePreset) -> list[str]:
         b_tag = _mech_tag(next(ids), self.tag_value)
+        c_tag = _coord_tag(next(ids), self.coord_tag) if self.coord_tag else ""
         return [
             f'<graphic id="{next(ids)}" BoundingBox="{_fmt(self.rect.left)} {_fmt(self.rect.top)} '
             f'{_fmt(self.rect.right)} {_fmt(self.rect.bottom)}" '
             f'GraphicType="Bracket" BracketType="SquarePair">'
-            f"{b_tag}</graphic>"
+            f"{b_tag}{c_tag}</graphic>"
         ]
 
 
@@ -1364,6 +1376,7 @@ class _BracketChargeSceneItem:
     text: str
     fs: float
     face: int
+    coord_tag: str = ""
 
     def shift(self, dx: float, dy: float) -> None:
         self.x += dx
@@ -1374,6 +1387,7 @@ class _BracketChargeSceneItem:
 
     def emit_xml(self, ids, preset: StylePreset) -> list[str]:
         bc_tag = _mech_tag(next(ids), "bracket_charge")
+        c_tag = _coord_tag(next(ids), self.coord_tag) if self.coord_tag else ""
         runs = [(self.text, self.face)]
         inner = runs_to_cdxml(
             runs,
@@ -1385,7 +1399,7 @@ class _BracketChargeSceneItem:
         return [
             f'<t id="{next(ids)}" p="{_fmt(self.x)} {_fmt(self.y)}" Justification="Left" '
             f'WordWrapWidth="{_wrap_width(self.text, self.fs)}" InterpretChemically="no">'
-            f"{inner}{bc_tag}</t>"
+            f"{inner}{bc_tag}{c_tag}</t>"
         ]
 
 
@@ -1584,6 +1598,7 @@ def _build_fragment_scene(
     ]
     coord_tag = (getattr(mol, "coord_tag", "") or "").strip()
     extra_mol_labels = list(getattr(mol, "extra_labels", []) or [])
+    mol_bchg = (getattr(mol, "bracket_charge", "") or "").strip().replace("-", "\u2212")
     work_mol = Mol2D(
         work_atoms,
         list(mol.bonds),
@@ -1592,6 +1607,7 @@ def _build_fragment_scene(
         formula=mol.formula,
         coord_tag=coord_tag,
         extra_labels=extra_mol_labels,
+        bracket_charge=mol_bchg,
     )
 
     has_nbrs = [False] * n
@@ -2211,6 +2227,42 @@ def _build_fragment_scene(
         )
         combined_rect = combined_rect.union(_symbol_box(ox, oy, an.symbol, fs, just="Center"))
 
+    if mol_bchg and not is_ts and not has_bracket_charge:
+        bx0, by0, bx1, by1 = work_mol.coord_bracket_box(font_size=fs, bond_length=eff_bl)
+        pad_x = max(7.5, preset.ratio("ts_bracket_pad_x_bl", 0.56) * eff_bl)
+        pad_y = max(5.5, preset.ratio("ts_bracket_pad_y_bl", 0.38) * eff_bl)
+        bx0 = min(bx0 + dx, combined_rect.left - pad_x)
+        by0 = min(by0 + dy, combined_rect.top - pad_y)
+        bx1 = max(bx1 + dx, combined_rect.right + pad_x)
+        by1 = max(by1 + dy, combined_rect.bottom + pad_y)
+        b_rect = Rect(bx0, by0, bx1, by1)
+        overlay_items.append(
+            _BracketSceneItem(
+                rect=b_rect,
+                tag_value="coord_bracket",
+                coord_tag=coord_tag or "coord_bracket",
+            )
+        )
+        mark_dx = max(2.8, preset.ratio("bracket_mark_dx_bl", 0.20) * eff_bl)
+        bc_x = bx1 + mark_dx + 0.4
+        bc_y = by0 + fs * 0.65
+        bc_fs = round(fs + 1.0, 1) if mol_bchg in ("\u2212", "+") else fs
+        bc_face = 65 if mol_bchg in ("\u2212", "+") else 64
+        overlay_items.append(
+            _BracketChargeSceneItem(
+                x=bc_x,
+                y=bc_y,
+                text=mol_bchg,
+                fs=bc_fs,
+                face=bc_face,
+                coord_tag="bracket_charge",
+            )
+        )
+        bc_w = max(8.0, text_width(mol_bchg, bc_fs) + 2.0)
+        combined_rect = combined_rect.union(b_rect).union(
+            Rect(bc_x, bc_y - bc_fs, bc_x + bc_w, bc_y + 2.0)
+        )
+
     placed_atoms = [
         Atom2D(
             z=a.z,
@@ -2236,6 +2288,7 @@ def _build_fragment_scene(
         formula=work_mol.formula,
         coord_tag=coord_tag,
         extra_labels=extra_mol_labels,
+        bracket_charge=mol_bchg,
     )
     placed_geom = _PlacedUnitGeom(
         species_index=species_index,
@@ -4428,7 +4481,64 @@ def plan_mechanism_layout(
 
         stage_centers: dict[str, tuple[float, float]] = {}
         fork_target_cols: set[int] = set()
-        if mode == "linear":
+        if mode == "gallery":
+            min_gap = max(2.2 * eff_bl, 32.0)
+            n_st = len(work_stages)
+
+            def _gallery_rows_for_cols(cols_try: int) -> list[list[str]]:
+                return [
+                    [st.id for st in work_stages[start : start + cols_try]]
+                    for start in range(0, n_st, cols_try)
+                ]
+
+            def _row_min_w(row_ids: list[str]) -> float:
+                return sum(stage_scenes[sid].width for sid in row_ids) + max(0, len(row_ids) - 1) * min_gap
+
+            best_rows: list[list[str]] | None = None
+            all_ids = [st.id for st in work_stages]
+            if n_st <= 1 or _row_min_w(all_ids) <= usable_w + 0.5:
+                best_rows = [all_ids]
+            else:
+                best_key = None
+                for c_try in range(n_st - 1, 0, -1):
+                    cand_rows = _gallery_rows_for_cols(c_try)
+                    max_w_c = max(_row_min_w(r) for r in cand_rows)
+                    fits = max_w_c <= usable_w + 0.5
+                    last_fill = len(cand_rows[-1]) / float(c_try)
+                    key = (
+                        0 if fits else 1,
+                        round(max(0.0, max_w_c - usable_w), 1),
+                        len(cand_rows),
+                        round(1.0 - last_fill, 3),
+                        -c_try,
+                    )
+                    if best_key is None or key < best_key:
+                        best_key = key
+                        best_rows = cand_rows
+            assert best_rows is not None
+
+            title_h = (fs + 16.0) if scheme.title else 0.0
+            row_vgap = max(24.0, 1.8 * eff_bl)
+            cur_y = origin_y + title_h
+            for row in best_rows:
+                k = len(row)
+                row_top = max(stage_scenes[sid].top_span for sid in row)
+                row_bot = max(stage_scenes[sid].bot_span for sid in row)
+                raw_sum = sum(stage_scenes[sid].width for sid in row)
+                if k > 1:
+                    spare = max(0.0, usable_w - (raw_sum + (k - 1) * min_gap))
+                    eff_gap = min(3.0 * eff_bl, min_gap + spare / (k - 1))
+                else:
+                    eff_gap = 0.0
+                row_w = raw_sum + max(0, k - 1) * eff_gap
+                yc = cur_y + row_top
+                cur_x = max(MARGIN, (page_w - row_w) / 2.0)
+                for sid in row:
+                    sm = stage_scenes[sid]
+                    stage_centers[sid] = (cur_x + sm.width / 2.0, yc)
+                    cur_x += sm.width + eff_gap
+                cur_y = yc + row_bot + row_vgap
+        elif mode == "linear":
             rows: list[list[str]] = []
             row_lead_arrow: list[_ArrowSpec | None] = []
             cur_row: list[str] = []
@@ -4638,7 +4748,7 @@ def plan_mechanism_layout(
 
         stage_obs_rects = [sc.bbox for sc in stage_scenes.values()]
         inter_stage_items: list = []
-        for ar in scheme.arrows:
+        for ar in ([] if mode == "gallery" else scheme.arrows):
             if ar.from_stage not in stage_scenes or ar.to_stage not in stage_scenes:
                 continue
             sc_from = stage_scenes[ar.from_stage]

@@ -223,7 +223,7 @@ def _fragment(mol: Mol2D, dx: float, dy: float, ids, size: float, native_labels:
         for idx_c, info_c in single_c.items():
             if idx_c not in labels:
                 labels[idx_c] = info_c
-    x0, y0, x1, y1 = mol.bbox()
+    x0, y0, x1, y1 = mol.inner_bbox()
     atom_id = {}
     coord_tag = (getattr(mol, "coord_tag", "") or "").strip()
     parts = [f'<fragment id="{next(ids)}" BoundingBox="{_fmt(x0+dx)} {_fmt(y0+dy)} '
@@ -363,7 +363,50 @@ def write_cdxml(layout: Layout, native_labels: bool = True, style: str | StylePr
             grp.append(_coord_objecttag_xml(next(ids), ctag))
         grp.append(_fragment(m, c.dx, c.dy, ids, fs, native_labels))
         for lx, ly, ltext, lface, lratio in getattr(m, "extra_labels", []) or []:
-            grp.append(_text_el(next(ids), c.dx + lx, c.dy + ly, ltext, max(6.0, fs * lratio), face=lface, font_id=cap_fid))
+            extra_tag = _coord_objecttag_xml(next(ids), ctag) if ctag else ""
+            lbl_fs = max(6.0, fs * lratio)
+            inner_lbl = runs_to_cdxml(
+                [(ltext, lface)],
+                cap_fid,
+                lbl_fs,
+                greek_font_id=GREEK_FONT_ID,
+                cjk_font_id=CJK_FONT_ID,
+            )
+            grp.append(
+                f'<t id="{next(ids)}" p="{_fmt(c.dx + lx)} {_fmt(c.dy + ly)}" Justification="Center" '
+                f'WordWrapWidth="{_wrap_width(ltext, lbl_fs)}" InterpretChemically="no">'
+                f'{inner_lbl}{extra_tag}</t>'
+            )
+        bchg = (getattr(m, "bracket_charge", "") or "").strip().replace("-", "\u2212")
+        if bchg:
+            bx0, by0, bx1, by1 = m.coord_bracket_box(font_size=fs, bond_length=preset.bond_length)
+            bx0 += c.dx
+            by0 += c.dy
+            bx1 += c.dx
+            by1 += c.dy
+            brk_tag = _coord_objecttag_xml(next(ids), ctag or "coord_bracket")
+            grp.append(
+                f'<graphic id="{next(ids)}" BoundingBox="{_fmt(bx0)} {_fmt(by0)} {_fmt(bx1)} {_fmt(by1)}" '
+                f'GraphicType="Bracket" BracketType="SquarePair">{brk_tag}</graphic>'
+            )
+            mark_dx = max(2.8, preset.ratio("bracket_mark_dx_bl", 0.20) * preset.bond_length)
+            bc_x = bx1 + mark_dx + 0.4
+            bc_y = by0 + fs * 0.65
+            bc_fs = round(fs + 1.0, 1) if bchg in ("\u2212", "+") else fs
+            bc_face = 65 if bchg in ("\u2212", "+") else 64
+            bc_inner = runs_to_cdxml(
+                [(bchg, bc_face)],
+                FONT_ID,
+                bc_fs,
+                greek_font_id=GREEK_FONT_ID,
+                cjk_font_id=CJK_FONT_ID,
+            )
+            bc_tag = _coord_objecttag_xml(next(ids), "bracket_charge")
+            grp.append(
+                f'<t id="{next(ids)}" p="{_fmt(bc_x)} {_fmt(bc_y)}" Justification="Left" '
+                f'WordWrapWidth="{_wrap_width(bchg, bc_fs)}" InterpretChemically="no">'
+                f'{bc_inner}{bc_tag}</t>'
+            )
         if m.name and m.name.strip():
             grp.append(
                 _rich_text_el(

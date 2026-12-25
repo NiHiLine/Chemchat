@@ -805,5 +805,406 @@ class TestW22Round2LiveChemDrawFixes(unittest.TestCase):
         self.assertGreaterEqual(pb.min_x, 49.0)
 
 
+class TestW22BatchBCoordRoutingGalleryAndChargeLint(unittest.TestCase):
+    """Batch B regression suite: coord/chair template routing, arrowless gallery,
+    automatic template inference, organometallic charge lint (GR8-03), and 5-journal scaling.
+    """
+
+    @staticmethod
+    def _assert_pure_monochrome(tc: unittest.TestCase, xml: str, msg: str = "") -> None:
+        root = ga.parse_cdxml_root(xml)
+        colored = [
+            (el.tag, el.get("id"), el.get("color"))
+            for el in root.iter()
+            if el.tag in ("n", "b", "s", "t", "graphic", "arrow", "curve") and el.get("color") is not None
+        ]
+        tc.assertEqual(colored, [], f"Expected pure monochrome black & white {msg}, found color attrs: {colored}")
+
+    def test_batch_b_e2e_draw_gallery_coord_chair_monochrome_and_5_journals(self):
+        from chemchat.filemode import build_file_cdxml
+        from chemchat.options import RenderOptions
+        from chemchat.prepare import prepare_units
+
+        plan_dict = {
+            "compounds": [
+                {
+                    "name": "PdCl2(PPh3)2",
+                    "coord_template": "square_planar",
+                    "template_params": {"metal": "Pd", "ligands": ["PPh3", "Cl", "Cl", "PPh3"], "dative": "auto", "isomer": "trans"},
+                },
+                {
+                    "name": "[Ir(ppy)2Cl2]-",
+                    "coord_template": "octahedral",
+                    "template_params": {"metal": "Ir", "ligands": ["ppy", "Cl", "ppy", "Cl", "ppy", "ppy"], "dative": [0, 2, 4, 5], "net_charge": -1},
+                },
+                {
+                    "name": "甲基环己烷 椅式构象",
+                    "coord_template": "chair",
+                    "template_params": {"substituents": {"C1": {"ax": "H", "eq": "Me"}, "C4": {"ax": "H", "eq": "H"}}, "show_ax_eq": True},
+                },
+            ],
+            "show_english": False,
+        }
+
+        # 1. File-mode gallery via prepare_units + build_file_cdxml
+        compounds = agent.compounds_from_plan(plan_dict)
+        self.assertEqual([c.coord_template for c in compounds], ["square_planar", "octahedral", "chair"])
+        opts = RenderOptions(show_english=False, style="ACS 1996")
+        units, errors = prepare_units(compounds, opts)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(units), 3)
+        self.assertTrue(all(u.source == "coord_template" and not u.is_placeholder for u in units))
+        self.assertEqual(units[1].mol.bracket_charge, "\u2212")
+
+        xml = build_file_cdxml(units, opts)
+        root = ga.parse_cdxml_root(xml)
+
+        # Zero reaction arrows, zero prose placeholders, real bond primitives & native square bracket
+        self.assertEqual(list(root.iter("arrow")), [], "Gallery must have ZERO reaction arrows")
+        all_texts = ["".join(t.itertext()).strip() for t in root.iter("t")]
+        self.assertFalse(any("平面四方" in tx and tx.startswith("[") for tx in all_texts), all_texts)
+        self.assertIn("ax", all_texts)
+        self.assertIn("eq", all_texts)
+        self.assertIn("\u2212", all_texts)
+
+        bond_orders = {(b.get("Order") or "").lower() for b in root.iter("b")}
+        bond_disps = {b.get("Display") or "" for b in root.iter("b")}
+        self.assertIn("dative", bond_orders)
+        self.assertTrue({"WedgeBegin", "WedgedHashBegin", "Bold"}.issubset(bond_disps), bond_disps)
+
+        brackets = [
+            g for g in root.iter("graphic")
+            if g.get("GraphicType") == "Bracket" and g.get("BracketType") == "SquarePair"
+        ]
+        self.assertEqual(len(brackets), 1)
+        self.assertTrue(any(ot.get("Name") == COORD_TAG_NAME for ot in brackets[0].findall("objecttag")))
+
+        # Monochrome, single-page width, zero overlaps, zero lint errors & zero GR8-03
+        self._assert_pure_monochrome(self, xml, "ACS file gallery")
+        pb = ga.audit_page_and_bounds(xml, max_width_pt=504.0, min_left_pt=36.0)
+        self.assertTrue(pb.passed, pb)
+        self.assertEqual(pb.width_pages, 1)
+        ov = ga.audit_pairwise_text_overlaps(xml)
+        self.assertTrue(ov.passed, ov)
+        lint_rep = lint_cdxml(xml)
+        self.assertEqual([i for i in lint_rep.issues if i.severity == "error"], [], lint_rep.issues)
+        self.assertFalse(any(i.rule_id == "GR8-03" for i in lint_rep.issues), lint_rep.issues)
+
+        # 2. Live Runner + FakeApp draw path + selfcheck passes cleanly on coord_template units
+        app = FakeApp()
+        runner = Runner(
+            {"out_dir": tempfile.mkdtemp()},
+            port_factory=lambda: ComPort(
+                worker=ComWorker(timeout=2, grace=0.2),
+                app_factory=lambda: app,
+                settle=0.0,
+            ),
+            plan_fn=lambda req, k, m, log=None, **kw: {"text": "", "plan": dict(plan_dict)},
+        )
+        res = runner.run("画 PdCl2(PPh3)2、[Ir(ppy)2Cl2]- 和甲基环己烷椅式构象", "sk-test")
+        self.assertTrue(res.ok, res)
+        self.assertEqual(res.mode, "live")
+        self.assertEqual(res.drawn, 3)
+        self.assertEqual(res.checks_ok, 3, res.report.checks if res.report else res)
+        self.assertEqual(res.warnings, [], res.warnings)
+        live_xml = app.docs[0]._export()
+        self.assertEqual(list(ga.parse_cdxml_root(live_xml).iter("arrow")), [])
+        self._assert_pure_monochrome(self, live_xml, "live gallery")
+
+        # 3. 5-journal style switching scales ChemChat_Coord brackets & charges cleanly with 0 overlaps & 0 MECH-02 errors
+        for journal in ALL_FIVE_JOURNALS:
+            styled = apply_style_to_cdxml(xml, journal).cdxml
+            s_root = ga.parse_cdxml_root(styled)
+            self.assertTrue(ga.audit_root_style_attrs(styled, journal).passed, journal)
+            s_brackets = [
+                g for g in s_root.iter("graphic")
+                if g.get("GraphicType") == "Bracket" and g.get("BracketType") == "SquarePair"
+            ]
+            self.assertEqual(len(s_brackets), 1, journal)
+            bchg_t = next(
+                (
+                    t for t in s_root.iter("t")
+                    if any(ot.get("Name") == COORD_TAG_NAME and ot.get("Value") == "bracket_charge" for ot in t.findall("objecttag"))
+                ),
+                None,
+            )
+            self.assertIsNotNone(bchg_t, journal)
+            self.assertEqual("".join(bchg_t.itertext()).strip(), "\u2212", journal)
+            s_el = bchg_t.find("s")
+            self.assertIsNotNone(s_el, journal)
+            self.assertTrue(int(s_el.get("face") or "0") & 64, f"bracket_charge lost superscript in {journal}")
+            s_ov = ga.audit_pairwise_text_overlaps(styled)
+            self.assertTrue(s_ov.passed, (journal, s_ov))
+            s_lint = lint_cdxml(styled)
+            s_errs = [i for i in s_lint.issues if i.severity == "error"]
+            self.assertEqual(s_errs, [], (journal, s_errs))
+            self._assert_pure_monochrome(self, styled, f"styled {journal}")
+
+    def test_batch_b_auto_inference_rescues_placeholders_and_flat_smiles_without_false_positives(self):
+        from chemchat.compounds import Compound
+        from chemchat.coord_templates import infer_coord_template
+        from chemchat.filemode import build_file_cdxml
+        from chemchat.options import RenderOptions
+        from chemchat.prepare import prepare_units
+
+        # 1. Rescue placeholder="[平面四方 PdCl2(PPh3)2]", placeholder="[八面体 Ir(ppy)2Cl2]", and flat SMILES CC1CCCCC1
+        req = "在同一页画平面四方 PdCl2(PPh3)2、八面体 Ir(ppy)2Cl2 和 甲基环己烷 椅式构象（标 ax/eq）"
+        bad_compounds = [
+            Compound(query="[平面四方 PdCl2(PPh3)2]", display="[平面四方 PdCl2(PPh3)2]", placeholder=True),
+            Compound(query="[八面体 Ir(ppy)2Cl2]", display="[八面体 Ir(ppy)2Cl2]", placeholder=True),
+            Compound(query="甲基环己烷 椅式构象（标 ax/eq）", display="甲基环己烷 椅式构象（标 ax/eq）", smiles="CC1CCCCC1"),
+        ]
+        units, errors = prepare_units(bad_compounds, RenderOptions(show_english=False), request=req)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(units), 3)
+        self.assertEqual([u.mol.coord_tag for u in units], ["square_planar", "octahedral", "chair"])
+        self.assertTrue(all(not u.is_placeholder for u in units))
+        self.assertEqual(units[0].name, "trans-PdCl2(PPh3)2")
+        self.assertEqual(units[1].name, "[Ir(ppy)2Cl2]\u207b")
+        self.assertEqual(units[1].mol.bracket_charge, "\u2212")
+        self.assertEqual(units[2].name, "甲基环己烷 椅式构象")
+
+        xml = build_file_cdxml(units, RenderOptions(show_english=False))
+        root = ga.parse_cdxml_root(xml)
+        self.assertEqual(list(root.iter("arrow")), [])
+        self.assertIn("Bold", {b.get("Display") for b in root.iter("b")})
+        self.assertIn("dative", {(b.get("Order") or "").lower() for b in root.iter("b")})
+        self.assertTrue(ga.audit_pairwise_text_overlaps(xml).passed)
+        self.assertEqual(ga.audit_page_and_bounds(xml, max_width_pt=504.0).width_pages, 1)
+        self._assert_pure_monochrome(self, xml, "auto-inferred gallery")
+
+        # 2. Zero false positives on ordinary organic/reaction/cycle species (GF-01 ~ GF-07)
+        non_coord_cases = [
+            ("Salicylic acid", "", "O=C(O)c1ccccc1O", "画阿司匹林合成反应"),
+            ("Aspirin", "", "CC(=O)Oc1ccccc1C(=O)O", ""),
+            ("tert-Butyl bromide", "", "CC(C)(C)Br", "画叔丁基溴的 SN1/E1 竞争机理"),
+            ("Br2", "", "BrBr", "画 Br2 光解均裂机理"),
+            ("cyclohexane", "", "C1CCCCC1", "画环己烷结构式"),
+            ("methylcyclohexane", "", "CC1CCCCC1", "画甲基环己烷"),
+            ("Pd(0)L2", "", "", "画 Suzuki 催化循环"),
+            ("[Ir(ppy)2(dtbbpy)]+", "", "", "画 Ir/Ni 光氧化还原双催化循环"),
+            ("Ar-Ni(II)(Br)L2", "", "", "画 Ir/Ni 光氧化还原双催化循环"),
+        ]
+        for nm, lbl, smi, r_ctx in non_coord_cases:
+            self.assertIsNone(infer_coord_template(nm, lbl, smi, request=r_ctx), (nm, smi, r_ctx))
+
+    def test_batch_b_draw_mechanism_coord_with_smiles_arrowless_gallery_and_undo_redo(self):
+        # 1. MechanismIR does NOT auto-synthesize arrows for gallery or independent coord stages
+        ir_auto = MechanismIR.from_dict({
+            "stages": [
+                {"id": "a", "coord_template": "square_planar", "label": "PdCl2(PPh3)2"},
+                {"id": "b", "coord_template": "chair", "label": "甲基环己烷 椅式构象"},
+            ],
+        })
+        self.assertEqual(ir_auto.layout, "gallery")
+        self.assertEqual(ir_auto.arrows, [])
+
+        ir_explicit = MechanismIR.from_dict({
+            "layout": "gallery",
+            "stages": [
+                {"id": "a", "species": [{"name": "Benzene", "smiles": "c1ccccc1"}], "label": "Benzene"},
+                {"id": "b", "species": [{"name": "Toluene", "smiles": "Cc1ccccc1"}], "label": "Toluene"},
+            ],
+        })
+        self.assertEqual(ir_explicit.layout, "gallery")
+        self.assertEqual(ir_explicit.arrows, [])
+
+        # 2. Mistaken draw_mechanism call for a pure gallery prompt with bare auto-arrows,
+        #    placeholder="[平面四方 PdCl2(PPh3)2]", AND st.coord_template="chair" + flat sp.smiles="CC1CCCCC1"
+        mistaken_mech_plan = {
+            "draw_mechanism": {
+                "stages": [
+                    {
+                        "id": "s1",
+                        "kind": "species",
+                        "label": "[平面四方 PdCl2(PPh3)2]",
+                        "species": [{"name": "[平面四方 PdCl2(PPh3)2]", "placeholder": True}],
+                    },
+                    {
+                        "id": "s2",
+                        "kind": "species",
+                        "label": "[Ir(ppy)2Cl2]-",
+                        "species": [{"name": "[Ir(ppy)2Cl2]-", "placeholder": True}],
+                    },
+                    {
+                        "id": "s3",
+                        "kind": "species",
+                        "label": "甲基环己烷 椅式构象（标 ax/eq）",
+                        "coord_template": "chair",
+                        "species": [{"name": "甲基环己烷", "smiles": "CC1CCCCC1"}],
+                    },
+                ],
+                "arrows": [
+                    {"from_stage": "s1", "to_stage": "s2"},
+                    {"from_stage": "s2", "to_stage": "s3"},
+                ],
+            }
+        }
+        app = FakeApp()
+
+        class FakeView:
+            def __init__(self):
+                self.msgs = []
+            def get_input(self):
+                return "test"
+            def clear_input(self):
+                pass
+            def set_status(self, t):
+                pass
+            def set_busy(self, b):
+                pass
+            def show_message(self, t, level):
+                self.msgs.append((t, level))
+            def focus_input(self):
+                pass
+            def open_settings(self):
+                pass
+
+        class SyncThread:
+            def __init__(self, target=None, args=(), daemon=None):
+                self.t, self.a = target, args
+            def start(self):
+                self.t(*self.a)
+
+        prompt = "在同一页画平面四方 PdCl2(PPh3)2、八面体 [Ir(ppy)2Cl2]- 和 甲基环己烷 椅式构象（标 ax/eq）"
+        runner = Runner(
+            {"out_dir": tempfile.mkdtemp()},
+            port_factory=lambda: ComPort(
+                worker=ComWorker(timeout=2, grace=0.2),
+                app_factory=lambda: app,
+                settle=0.0,
+            ),
+            plan_fn=lambda req, k, m, log=None, **kw: {"text": "", "plan": mistaken_mech_plan},
+        )
+        ctrl = PanelController(
+            FakeView(),
+            {"api_key": "sk-test"},
+            runner_factory=lambda cfg, emit: runner,
+            thread_factory=SyncThread,
+        )
+        ctrl.submit(prompt)
+        ctrl.pump()
+        self.assertTrue(ctrl.last_result.ok, ctrl.last_result)
+        self.assertEqual(ctrl.last_result.report.meta.get("layout_mode"), "gallery")
+        self.assertEqual(ctrl.last_result.checks_ok, 3)
+
+        drawn_xml = app.docs[0]._export()
+        root = ga.parse_cdxml_root(drawn_xml)
+        self.assertEqual(list(root.iter("arrow")), [], "Gallery auto-switch must strip bogus arrows")
+        self.assertIn("Bold", {b.get("Display") for b in root.iter("b")})
+        self.assertIn("dative", {(b.get("Order") or "").lower() for b in root.iter("b")})
+        self.assertTrue(any(g.get("GraphicType") == "Bracket" for g in root.iter("graphic")))
+        self.assertIn("ax", {"".join(t.itertext()).strip() for t in root.iter("t")})
+        self.assertIn("eq", {"".join(t.itertext()).strip() for t in root.iter("t")})
+        self._assert_pure_monochrome(self, drawn_xml, "mechanism gallery")
+        self.assertTrue(ga.audit_pairwise_text_overlaps(drawn_xml).passed)
+        pb = ga.audit_page_and_bounds(drawn_xml, max_width_pt=504.0, min_left_pt=36.0)
+        self.assertTrue(pb.passed, pb)
+        self.assertEqual(pb.width_pages, 1)
+
+        # Verify horizontal spacing between adjacent stage fragments is >= 2.2 * BL (using stage bboxes)
+        # Check via plan_mechanism_layout directly for exact stage_boxes gap >= 2.2 * 14.4
+        from chemchat.prepare import prepare_units
+        from chemchat.compounds import Compound
+        from chemchat.options import RenderOptions
+        u_gal, _ = prepare_units(
+            [
+                Compound(query="PdCl2(PPh3)2"),
+                Compound(query="[Ir(ppy)2Cl2]-"),
+                Compound(query="甲基环己烷 椅式构象"),
+            ],
+            RenderOptions(show_english=False),
+        )
+        gal_res = plan_mechanism_layout(
+            MechanismScheme(
+                stages=[
+                    MechStageSpec("s1", "species", [u_gal[0]], label=u_gal[0].name, coord_template="square_planar"),
+                    MechStageSpec("s2", "species", [u_gal[1]], label=u_gal[1].name, coord_template="octahedral"),
+                    MechStageSpec("s3", "species", [u_gal[2]], label=u_gal[2].name, coord_template="chair"),
+                ],
+                arrows=[],
+                layout="gallery",
+            ),
+            style="ACS 1996",
+        )
+        self.assertEqual(gal_res.layout_mode, "gallery")
+        self.assertEqual(list(ga.parse_cdxml_root(gal_res.cdxml).iter("arrow")), [])
+        boxes = [gal_res.stage_boxes["s1"], gal_res.stage_boxes["s2"], gal_res.stage_boxes["s3"]]
+        acs_bl = get_style("ACS 1996").bond_length
+        self.assertGreaterEqual(boxes[1].left - boxes[0].right, 2.2 * acs_bl - 0.1)
+        self.assertGreaterEqual(boxes[2].left - boxes[1].right, 2.2 * acs_bl - 0.1)
+
+        # Atomic Undo/Redo via PanelController
+        self.assertTrue(ctrl.undo())
+        ctrl.pump()
+        self.assertEqual(len(app.docs[0].groups), 0)
+        self.assertTrue(ctrl.redo())
+        ctrl.pump()
+        self.assertEqual(len(app.docs[0].groups), 1)
+        self.assertEqual(list(ga.parse_cdxml_root(app.docs[0]._export()).iter("arrow")), [])
+
+    def test_batch_b_gr8_03_coord_charge_mismatch_and_agent_schema_budget(self):
+        import json
+        from chemchat.coord_templates import check_coordination_charge
+
+        # 1. Direct charge checker unit assertions
+        self.assertIsNotNone(check_coordination_charge("Ir(ppy)2Cl2"))
+        self.assertIsNotNone(check_coordination_charge("Ru(bpy)3"))
+        self.assertIsNotNone(check_coordination_charge("[Fe(CN)6]"))
+        self.assertIsNone(check_coordination_charge("[Ir(ppy)2Cl2]\u207b"))
+        self.assertIsNone(check_coordination_charge("[Ir(ppy)2Cl2]-"))
+        self.assertIsNone(check_coordination_charge("[(ppy)2Ir(\u03bc-Cl)]2"))
+        self.assertIsNone(check_coordination_charge("PdCl2(PPh3)2"))
+        self.assertIsNone(check_coordination_charge("Fe-porphyrin"))
+        self.assertIsNone(check_coordination_charge("Ru(bpy)3Cl2"))
+        self.assertIsNone(check_coordination_charge("fac-Ir(ppy)3"))
+
+        # 2. Linter GR8-03 flags neutral Ir(ppy)2Cl2 without bracket charge
+        m_neutral_ir = build_coord_template(
+            "octahedral",
+            {"metal": "Ir", "ligands": ["ppy", "Cl", "ppy", "Cl", "ppy", "ppy"], "dative": [0, 2, 4, 5]},
+            name="Ir(ppy)2Cl2",
+        )
+        bad_xml, _ = build_cdxml([m_neutral_ir], style="ACS 1996")
+        bad_rep = lint_cdxml(bad_xml, rules=["valence_iupac"])
+        gr803 = [i for i in bad_rep.issues if i.rule_id == "GR8-03"]
+        self.assertEqual(len(gr803), 1, bad_rep.issues)
+        self.assertEqual(gr803[0].code, "coord_charge_mismatch")
+        self.assertEqual(gr803[0].severity, "warning")
+        self.assertFalse(gr803[0].fixable)
+
+        # 3. Linter GR8-03 passes [Ir(ppy)2Cl2]⁻ with bracket charge, PdCl2(PPh3)2, and Fe-porphyrin
+        ok_mols = [
+            build_coord_template(
+                "octahedral",
+                {"metal": "Ir", "ligands": ["ppy", "Cl", "ppy", "Cl", "ppy", "ppy"], "dative": [0, 2, 4, 5], "net_charge": -1},
+                name="[Ir(ppy)2Cl2]\u207b",
+            ),
+            build_coord_template(
+                "square_planar",
+                {"metal": "Pd", "ligands": ["PPh3", "Cl", "Cl", "PPh3"], "dative": "auto"},
+                name="trans-PdCl2(PPh3)2",
+            ),
+            build_coord_template("metalloporphyrin", {"metal": "Fe"}, name="Fe-porphyrin"),
+        ]
+        ok_xml, _ = build_cdxml(ok_mols, style="ACS 1996")
+        ok_rep = lint_cdxml(ok_xml, rules=["valence_iupac"])
+        self.assertEqual([i for i in ok_rep.issues if i.rule_id == "GR8-03"], [], ok_rep.issues)
+
+        # 4. Agent schema & budget redlines
+        draw_tool = next(t for t in agent.TOOLS if t["name"] == "draw")
+        item_props = draw_tool["input_schema"]["properties"]["compounds"]["items"]["properties"]
+        self.assertIn("coord_template", item_props)
+        self.assertIn("template_params", item_props)
+        dm_tool = next(t for t in agent.TOOLS if t["name"] == "draw_mechanism")
+        self.assertIn("gallery", dm_tool["input_schema"]["properties"]["layout"]["enum"])
+        self.assertEqual(len(agent.TOOLS), 13)
+        self.assertLessEqual(len(agent.SYSTEM), 6000)
+        full_chars = len(agent.SYSTEM) + len(json.dumps(agent._tools_openai(compact=False), ensure_ascii=False))
+        compact_chars = len(agent.LOCAL_SYSTEM) + len(json.dumps(agent._tools_openai(compact=True), ensure_ascii=False))
+        self.assertLess(compact_chars, 15000)
+        self.assertLess(compact_chars * 2, full_chars)
+
+
 if __name__ == "__main__":
     unittest.main()

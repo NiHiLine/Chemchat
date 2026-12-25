@@ -10,7 +10,7 @@
     5. style_pub     — PUB-01~06（终稿字号/线宽底线、栏宽、混排字体、红绿色盲冲突、根样式属性缺失）
     6. bond_geom     — GR1-01~08（键长一致、线宽字高比、过短端键、双键间距、部分键长、芳环双键朝内、可见键长保护、季碳锐角）
     7. label_iupac   — GR2-01~07（共线未标碳、末端裸C、CH3/Me混用、末端多行、标签吞键、CJK字体声明、SN1/2倒置下标）
-    8. valence_iupac — GR8-01~02（五价硝基/叠氮、未标记金属虚线/配位键）
+    8. valence_iupac — GR8-01~03（五价硝基/叠氮、未标记金属虚线/配位键、单核有机金属配合物净电荷守恒）
     9. charge_stereo — GR5-01~03, GR11-01~02, STEP-01~02（多电荷禁圈、偏电荷配对、共振电荷混用、编号距底缘、孤立*号、步级质量/同位素/电荷守恒、电荷风格统一）
    10. mech_cycle    — MECH-01~05（弯箭头碰撞、TS括号裁剪/箭距对称、SN2部分键共线、循环/文本重叠、弯箭头电子源合法性）
 
@@ -2684,13 +2684,26 @@ def _check_label_iupac(
         )
 
 
-# ------------------------------------------------------------ 规则组 8：valence_iupac (GR8-01 ~ GR8-02)
+# ------------------------------------------------------------ 规则组 8：valence_iupac (GR8-01 ~ GR8-03)
+def _is_coord_bracket_charge_text(t: ET.Element) -> bool:
+    if _has_mech_tag(t, ("bracket_charge",)):
+        return True
+    return any(
+        ot.get("Name") == COORD_TAG_NAME and (ot.get("Value") or "").strip() == "bracket_charge"
+        for ot in t.findall("objecttag")
+    )
+
+
 def _check_valence_iupac(
     frags: list[ET.Element],
     targets: set[ET.Element],
     issues: list[LintIssue],
     parent_map: dict[ET.Element, ET.Element],
+    root: ET.Element | None = None,
 ) -> None:
+    from .coord_templates import check_coordination_charge
+
+    checked_caption_ids: set[int] = set()
     for frag in frags:
         if frag not in targets:
             continue
@@ -2763,6 +2776,82 @@ def _check_valence_iupac(
                             fixable=False,
                         )
                     )
+
+        # GR8-03: coord_charge_mismatch（检查 ChemChat_Coord 配位模板组的标题与结构/方括号净电荷守恒）
+        if in_coord:
+            grp = parent_map.get(frag)
+            if grp is not None and grp.tag == "group":
+                grp_frags = grp.findall("fragment")
+                f_pts = [p for n in frag.findall("n") if (p := parse_floats(n.get("p"), 2)) is not None]
+                f_cx = (sum(p[0] for p in f_pts) / len(f_pts)) if f_pts else 0.0
+                f_min_y = min((p[1] for p in f_pts), default=0.0)
+                f_max_x = max((p[0] for p in f_pts), default=0.0)
+                f_span_x = max(48.0, (f_max_x - min((p[0] for p in f_pts), default=0.0)) + 24.0)
+
+                drawn_q = sum(int(n.get("Charge") or "0") for n in frag.findall("n") if (n.get("Charge") or "").lstrip("+-").isdigit())
+                for sib_t in grp.findall("t"):
+                    if not _is_coord_bracket_charge_text(sib_t):
+                        continue
+                    if len(grp_frags) > 1:
+                        tp = parse_floats(sib_t.get("p"), 2)
+                        if tp is None or abs(tp[0] - (f_max_x + 12.0)) > f_span_x * 0.9:
+                            continue
+                    drawn_q += _parse_charge_text("".join(sib_t.itertext()))
+
+                for sib_t in grp.findall("t"):
+                    if sib_t not in targets or id(sib_t) in checked_caption_ids:
+                        continue
+                    if _has_coord_tag(sib_t) or _has_mech_tag(sib_t):
+                        continue
+                    if len(grp_frags) > 1:
+                        tp = parse_floats(sib_t.get("p"), 2)
+                        if tp is None or abs(tp[0] - f_cx) > f_span_x * 0.85 or tp[1] < f_min_y:
+                            continue
+                    checked_caption_ids.add(id(sib_t))
+                    raw_cap = "".join(sib_t.itertext()).strip()
+                    warn_msg = check_coordination_charge(raw_cap, net_charge=(drawn_q if drawn_q != 0 else None))
+                    if warn_msg:
+                        tid = sib_t.get("id") or ""
+                        tp = parse_floats(sib_t.get("p"), 2)
+                        issues.append(
+                            LintIssue(
+                                rule="valence_iupac",
+                                rule_id="GR8-03",
+                                code="coord_charge_mismatch",
+                                severity="warning",
+                                message=warn_msg,
+                                element_ids=[tid] if tid else [],
+                                pos=(round(tp[0], 2), round(tp[1], 2)) if tp else None,
+                                fixable=False,
+                            )
+                        )
+
+    # GR8-03: 独立有机金属配合物文本标注校验（非内嵌原子标签、非已检组标题）
+    if root is not None:
+        for t in root.iter("t"):
+            if t not in targets or id(t) in checked_caption_ids:
+                continue
+            if _is_embedded_text(t, parent_map) or _has_coord_tag(t) or _has_mech_tag(t):
+                continue
+            raw_txt = "".join(t.itertext()).strip()
+            if not raw_txt:
+                continue
+            warn_msg = check_coordination_charge(raw_txt, net_charge=None)
+            if warn_msg:
+                tid = t.get("id") or ""
+                tp = parse_floats(t.get("p"), 2)
+                issues.append(
+                    LintIssue(
+                        rule="valence_iupac",
+                        rule_id="GR8-03",
+                        code="coord_charge_mismatch",
+                        severity="warning",
+                        message=warn_msg,
+                        element_ids=[tid] if tid else [],
+                        pos=(round(tp[0], 2), round(tp[1], 2)) if tp else None,
+                        fixable=False,
+                    )
+                )
 
 
 # ------------------------------------------------------------ 步级质量 / 同位素 / 电荷守恒（STEP-01）
@@ -4240,7 +4329,7 @@ def lint_cdxml(
     if "label_iupac" in active_rules:
         _check_label_iupac(root, frags, targets, preset, bl, issues, parent_map)
     if "valence_iupac" in active_rules:
-        _check_valence_iupac(frags, targets, issues, parent_map)
+        _check_valence_iupac(frags, targets, issues, parent_map, root=root)
     if "charge_stereo" in active_rules:
         _check_charge_stereo(
             root,

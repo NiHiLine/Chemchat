@@ -26,6 +26,8 @@ class Compound:
     info: dict = field(default_factory=dict)
     warnings: list = field(default_factory=list)
     placeholder: bool = False   # 允许在无结构时保留文本占位符
+    coord_template: str = ""    # 可选配位/构象模板名（square_planar/octahedral/chair/...）
+    template_params: dict = field(default_factory=dict)
 
 
 def compounds_from_preset(preset: str, lang: str = "en") -> list[Compound]:
