@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 from ..cdxml_read import content_bounds
 from ..log import get_logger
 from ..model import Rect
-from . import winutil
+from . import pngutil, winutil
 from .payload import strip_xml_header
 from .port import ChemDrawError, ChemDrawPort, InsertResult, NotAvailable
 from .worker import BULK_TIMEOUT, DEFAULT_TIMEOUT, SLOW_TIMEOUT, ComWorker, WedgedError
@@ -676,6 +676,79 @@ class ComPort(ChemDrawPort):
             self._doc_name = str(doc.Name)
             return self._doc_name
         return self._run(f, timeout=DEFAULT_TIMEOUT, op="ensure_document", retry_dead_proxy=True)
+
+    def new_document(self) -> str:
+        """在 STA 线程内新建独立空白文档并激活跟踪，确保绝不污染用户原有打开文档。"""
+        def f():
+            app = self._need_app()
+            doc = app.Documents.Add()
+            try:
+                doc.Activate()
+            except Exception as e:                                   # noqa: BLE001
+                if _is_dead_proxy_error(e):
+                    raise
+            if self._settle > 0:
+                time.sleep(self._settle)
+            self._doc_name = str(doc.Name)
+            return self._doc_name
+        return self._run(f, timeout=DEFAULT_TIMEOUT, op="new_document", retry_dead_proxy=True)
+
+    def close_document(self, *, save: bool = False) -> None:
+        """在 STA 线程内安全关闭当前跟踪的文档（仅关闭 self._doc_name）并清空文档跟踪状态。"""
+        def f():
+            if self._app is None:
+                self._doc_name = None
+                return
+            doc = self._doc_by_name(self._doc_name) if self._doc_name else None
+            try:
+                if doc is not None:
+                    try:
+                        doc.Close(bool(save))
+                    except Exception as e1:                          # noqa: BLE001
+                        if _is_dead_proxy_error(e1):
+                            raise
+                        try:
+                            doc.Close()
+                        except Exception as e2:                      # noqa: BLE001
+                            if _is_dead_proxy_error(e2):
+                                raise
+                            _LOG.debug("close_document 忽略关闭异常: %s / %s", e1, e2)
+            finally:
+                self._doc_name = None
+        self._run(f, timeout=DEFAULT_TIMEOUT, op="close_document")
+
+    def export_png(self, path: str, *, dpi: int = 300, prefer_emf_300dpi: bool = False) -> dict:
+        """在 STA 线程内按多级可靠通道将当前文档导出为校验通过的 PNG 文件。"""
+        if not path or not str(path).strip():
+            raise ChemDrawError("PNG 导出路径不能为空")
+        abs_path = os.path.abspath(str(path).strip())
+        parent_dir = os.path.dirname(abs_path)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+
+        def f():
+            doc = self._find_doc(activate=False)
+            try:
+                doc.Objects.Unselect()
+            except Exception as e:                                   # noqa: BLE001
+                if _is_dead_proxy_error(e):
+                    raise
+            res = pngutil.export_doc_png(
+                doc,
+                abs_path,
+                dpi=dpi,
+                prefer_emf_300dpi=prefer_emf_300dpi,
+                data_get_fn=data_get,
+                is_dead_proxy_fn=_is_dead_proxy_error,
+            )
+            updated_name = res.pop("doc_name", "")
+            if updated_name:
+                self._doc_name = updated_name
+            if not res.get("ok"):
+                raise ChemDrawError(f"无法导出 PNG（{res.get('error') or '所有通道均失败'}）")
+            return res
+
+        return self._run(f, timeout=SLOW_TIMEOUT, op="export_png", retry_dead_proxy=True)
 
     def export_cdxml(self) -> str:
         return self._run(

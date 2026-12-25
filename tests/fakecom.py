@@ -19,6 +19,7 @@
 """
 import copy
 import math
+import os
 import re
 import xml.etree.ElementTree as ET
 
@@ -189,6 +190,16 @@ class FakeObjects:
     def _get(self, mime):
         app = self.doc.app
         app._maybe_raise_dead_proxy("get")
+        if mime == "image/png":
+            src = app.png_data_bytes
+            if src is None:
+                return None
+            return src(self.doc) if callable(src) else src
+        if mime == "image/x-emf":
+            src = app.emf_data_bytes
+            if src is None:
+                return None
+            return src(self.doc) if callable(src) else src
         if mime != "text/xml":
             return None
         xml = self.doc._export()
@@ -253,6 +264,9 @@ class FakeDoc:
         self.selected_xml = None
         self.unselect_calls: int = 0
         self.has_selection: bool = False
+        self.closed: bool = False
+        self.closed_with_save: bool | None = None
+        self.saved_as: list[tuple[str, str | None]] = []
         self._root_attrs: dict[str, str] = {}
         self._fonttable: ET.Element | None = None
 
@@ -263,6 +277,32 @@ class FakeDoc:
     def Activate(self):
         self.app._maybe_raise_dead_proxy("activate")
         self.activate_count += 1
+
+    def Close(self, save=False):
+        self.app._maybe_raise_dead_proxy("close")
+        self.closed = True
+        self.closed_with_save = bool(save)
+        if self in self.app.docs:
+            self.app.docs.remove(self)
+
+    def SaveAs(self, path, mime=None):
+        self.app._maybe_raise_dead_proxy("save_as")
+        path_str = str(path)
+        self.saved_as.append((path_str, mime))
+        low = path_str.lower()
+        data = None
+        if (mime == "image/png" or low.endswith(".png")) and self.app.save_png_bytes is not None:
+            src = self.app.save_png_bytes
+            data = src(self) if callable(src) else src
+        elif (mime == "image/x-emf" or low.endswith(".emf")) and self.app.save_emf_bytes is not None:
+            src = self.app.save_emf_bytes
+            data = src(self) if callable(src) else src
+        if data is not None:
+            parent = os.path.dirname(os.path.abspath(path_str))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(path_str, "wb") as fh:
+                fh.write(bytes(data))
 
     @property
     def NumPagesWide(self):
@@ -492,7 +532,9 @@ class FakeApp:
                  return_memoryview=False, return_mojibake_bytes=False, mojibake_export=False,
                  dead_proxy_hresult=None, dead_proxy_calls_before_fail=0,
                  dead_proxy_visible_fails=True, dead_proxy_methods=None,
-                 main_hwnd=None, open_returns_none=False, put_reject_bytes=False):
+                 main_hwnd=None, open_returns_none=False, put_reject_bytes=False,
+                 save_png_bytes=None, png_data_bytes=None,
+                 save_emf_bytes=None, emf_data_bytes=None):
         self.counts_broken, self.tuple_ids, self.version_error = counts_broken, tuple_ids, version_error
         self.drawing_space = drawing_space
         self.return_memoryview = return_memoryview
@@ -507,6 +549,10 @@ class FakeApp:
         self.MainWindow = main_hwnd
         self.open_returns_none = open_returns_none
         self.put_reject_bytes = put_reject_bytes
+        self.save_png_bytes = save_png_bytes
+        self.png_data_bytes = png_data_bytes
+        self.save_emf_bytes = save_emf_bytes
+        self.emf_data_bytes = emf_data_bytes
         self.supported_mimes = set(supported_mimes)
         self.recenter, self.stale_reads, self._active_none = recenter, stale_reads, active_none
         self.move_sign, self.inflate, self.put_error = move_sign, inflate, put_error
