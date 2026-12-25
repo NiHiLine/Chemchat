@@ -1,0 +1,100 @@
+"""自然语言 → 化合物清单。使用 DeepSeek / Google AI Studio (Gemini) 等 OpenAI 兼容格式 API（仅用标准库 urllib）。
+
+和之前不同：清单提交后会被**直接画进 ChemDraw，没有确认环节**，所以提示词要求模型一次做对——
+完整、顺序合乎逻辑、名称语言符合用户要求、列数只在用户明确指定时才填。"""
+from __future__ import annotations
+
+from .client import (
+    API_URL,
+    DEFAULT_MODEL,
+    LLMError,
+    _CODE_FENCE_RE,
+    _THINK_CLOSED_RE,
+    _THINK_OPEN_TAIL_RE,
+    _THINK_ORPHAN_HEAD_RE,
+    _TOOL_CALL_TAG_RE,
+    _coerce_tool_calls,
+    _explain_http,
+    _is_timeout_error,
+    _is_tools_unsupported_error,
+    _loop,
+    chat,
+    extract_tool_calls_from_text,
+    plan,
+    resolve_api_url,
+    run_tool,
+    strip_markdown,
+    strip_think_blocks,
+)
+from .guards import (
+    _DEPROTONATION_OR_BASE_RE,
+    _HALIDE_SYMBOLS,
+    _HOMOLYSIS_OR_RAD_ARROW_RE,
+    _HYDROXIDE_NAME_RE,
+    _MARKUSH_CORE_TOKEN_RE,
+    _collect_cycle_species,
+    _find_cycle_structure_errors,
+    _find_edit_canvas_smiles_errors,
+    _find_mechanism_curved_arrow_errors,
+    _find_mechanism_integrity_errors,
+    _find_mechanism_species_smiles_errors,
+    _find_scope_validation_errors,
+    _find_tool_validation_errors,
+    _find_unrescuable_invalid_smiles,
+    _is_rescuable_name,
+    _validate_markush_core_smiles,
+    _validate_species_smiles,
+)
+from .normalize import (
+    _AGENT_CJK_RE,
+    _BILINGUAL_OR_ENGLISH_CUES,
+    _CHINESE_ONLY_CUES,
+    _CSV_SPLIT_RE,
+    _JSON_CONTAINER_FIELDS,
+    _TARGET_ID_PREFIX_RE,
+    _alias_first,
+    _as_csv_str_list,
+    _as_species_list,
+    _as_str_list,
+    _compound_from_item,
+    _decode_json_container,
+    _normalize_reaction_steps_list,
+    _plan_has_cjk_species_labels,
+    compounds_from_plan,
+    normalize_tool_args,
+    options_from_plan,
+)
+from .prompts import (
+    LOCAL_SYSTEM,
+    SYSTEM,
+    _build_fallback_tools_prompt,
+    _inject_fallback_prompt,
+)
+from .schemas import (
+    TOOLS,
+    _COMPACT_FIELD_HINTS,
+    _ITEM,
+    _RXN_STEP_ITEM,
+    _compact_schema,
+    _short_desc,
+    _tools_openai,
+)
+
+__all__ = [
+    "API_URL",
+    "DEFAULT_MODEL",
+    "LLMError",
+    "LOCAL_SYSTEM",
+    "SYSTEM",
+    "TOOLS",
+    "chat",
+    "compounds_from_plan",
+    "extract_tool_calls_from_text",
+    "normalize_tool_args",
+    "options_from_plan",
+    "plan",
+    "resolve_api_url",
+    "run_tool",
+    "strip_markdown",
+    "strip_think_blocks",
+]
