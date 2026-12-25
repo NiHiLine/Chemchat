@@ -442,6 +442,19 @@ class TestWave3SessionHardening(unittest.TestCase):
         self.assertNotIn("CycA", xml_cyc)
         p_cyc.close()
 
+    def test_draw_reaction_a4_518pt_stays_single_page_without_poster_bloat(self):
+        from scripts.smoke_live import _build_gf01_scheme
+
+        app = FakeApp(page=(523.2, 769.8), drawing_space=0)
+        p = ComPort(worker=ComWorker(timeout=2, grace=0.2), app_factory=lambda: app, settle=0.0)
+        sess = DrawSession(p, checker=lambda u, x, n: [dict(status="ok") for _ in u])
+        sess.draw_reaction(_build_gf01_scheme(), RenderOptions(style="ACS 1996"))
+        self.assertEqual(app.docs[0].DrawingSpace, 1)
+        self.assertEqual(app.docs[0].NumPagesWide, 1)
+        self.assertAlmostEqual(app.docs[0].Width, 523.2, places=2)
+        self.assertIn('WidthPages="1"', p.export_cdxml())
+        p.close()
+
 
 if __name__ == "__main__":
     unittest.main()

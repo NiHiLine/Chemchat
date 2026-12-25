@@ -42,11 +42,11 @@ def _needed_page_width(
     *,
     is_poster: bool = False,
 ) -> float:
-    """ChemDraw 分页/海报模式下若内容右缘 + 8pt 呼吸留白仍在单页 page_w 内，保持单页不触发 NumPagesWide=2；
+    """ChemDraw 分页/海报模式下若内容右缘仍在单页 page_w 内，保持单页不触发 NumPagesWide=2；
     仅当确实超出单页宽时附带完整 margin 扩展画布。
     """
-    if right + _SINGLE_PAGE_X_PAD <= page_w + 0.5:
-        return right + _SINGLE_PAGE_X_PAD
+    if right <= page_w + 0.5:
+        return min(page_w, right + _SINGLE_PAGE_X_PAD)
     return right + margin
 
 
@@ -584,7 +584,9 @@ class DrawSession:
         need_w = _needed_page_width(plan.content.right, page_w, is_poster=is_poster)
         need_h = plan.content.bottom + MARGIN
         if before_is_empty:
-            self.port.set_poster_mode(plan.content.right + 12.0, plan.content.bottom + 12.0)
+            poster_w = min(plan.content.right + 12.0, page_w) if plan.content.right <= page_w + 0.5 else (plan.content.right + 12.0)
+            poster_h = min(plan.content.bottom + 12.0, page_h) if plan.content.bottom <= page_h + 0.5 else (plan.content.bottom + 12.0)
+            self.port.set_poster_mode(poster_w, poster_h)
         # 根据排版内容所需的总宽高，自动扩展 ChemDraw 画布（空文档已切入 Poster 模式，消除灰色分页虚线）
         wp, hp = self.port.ensure_page_size(need_w, need_h)
         doc_page_w, doc_page_h = wp * page_w, hp * page_h
@@ -874,7 +876,9 @@ class DrawSession:
         need_w = _needed_page_width(max_r, page_w, is_poster=is_poster)
         need_h = max_b + MARGIN
         if before_is_empty:
-            self.port.set_poster_mode(max_r + 12.0, max_b + 12.0)
+            poster_w = min(max_r + 12.0, page_w) if max_r <= page_w + 0.5 else (max_r + 12.0)
+            poster_h = min(max_b + 12.0, page_h) if max_b <= page_h + 0.5 else (max_b + 12.0)
+            self.port.set_poster_mode(poster_w, poster_h)
         self.port.ensure_page_size(need_w, need_h)
 
         try:

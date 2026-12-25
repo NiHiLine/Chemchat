@@ -366,6 +366,47 @@ def _put_cdxml_preserving_coord_bonds(doc, mime: str, payload: str, clean_cdxml:
                 pass
 
 
+def _clear_doc_graphics(doc) -> dict:
+    """安全清空 doc.Graphics（兼容 ChemDraw 26 .Clear() 与 ChemDraw 23.1.1 逐项 Delete 回退）。"""
+    graphics = getattr(doc, "Graphics", None)
+    if graphics is None:
+        return {"has_graphics": False, "method": "none", "cleared": 0, "remaining": 0, "ok": True}
+    try:
+        before_cnt = int(getattr(graphics, "Count", 0) or 0)
+    except Exception as e:                                           # noqa: BLE001
+        if _is_dead_proxy_error(e):
+            raise
+        before_cnt = 0
+    try:
+        graphics.Clear()
+        return {"has_graphics": True, "method": "clear", "cleared": before_cnt, "remaining": 0, "ok": True}
+    except Exception as e:                                           # noqa: BLE001
+        if _is_dead_proxy_error(e):
+            raise
+        if not isinstance(e, AttributeError) and _extract_hresult(e) != 0x80020003:
+            raise
+    cnt = int(getattr(graphics, "Count", 0) or 0)
+    if cnt <= 0:
+        return {"has_graphics": True, "method": "already_empty", "cleared": 0, "remaining": 0, "ok": True}
+    for i in range(cnt, 0, -1):
+        g = graphics.Item(i)
+        for fn in (lambda x: x.Delete(), lambda x: x.Objects.Clear()):
+            try:
+                fn(g)
+                break
+            except Exception as e:                                   # noqa: BLE001
+                if _is_dead_proxy_error(e):
+                    raise
+    remaining = int(getattr(graphics, "Count", 0) or 0)
+    return {
+        "has_graphics": True,
+        "method": "item_delete",
+        "cleared": max(0, cnt - remaining),
+        "remaining": remaining,
+        "ok": remaining == 0,
+    }
+
+
 def _sync_doc_settings_from_cdxml(doc, clean_cdxml: str) -> None:
     """将 CDXML 根样式属性与字体名同步写入 ChemDraw doc.Settings，并在宽幅 poster 模式下切入连续海报画布。"""
     if not clean_cdxml:
@@ -424,8 +465,8 @@ def _sync_doc_settings_from_cdxml(doc, clean_cdxml: str) -> None:
             bounds = content_bounds(clean_cdxml)
             content_right = bounds.right if bounds is not None else 0.0
             content_bottom = bounds.bottom if bounds is not None else 0.0
-            target_w = cur_w if content_right <= cur_w - 8.0 else float(math.ceil(content_right + 72.0))
-            target_h = cur_h if content_bottom <= cur_h - 8.0 else float(math.ceil(content_bottom + 72.0))
+            target_w = cur_w if content_right <= cur_w + 0.5 else float(math.ceil(content_right + 72.0))
+            target_h = cur_h if content_bottom <= cur_h + 0.5 else float(math.ceil(content_bottom + 72.0))
             if hasattr(doc, "DrawingSpace"):
                 doc.DrawingSpace = 1
             if hasattr(doc, "Width"):
@@ -920,10 +961,10 @@ class ComPort(ChemDrawPort):
                 if hasattr(doc, "DrawingSpace"):
                     doc.DrawingSpace = 1
                 if hasattr(doc, "Width"):
-                    target_w = cur_w if min_w <= cur_w + 4.0 else float(math.ceil(min_w))
+                    target_w = cur_w if min_w <= cur_w + 16.0 else float(math.ceil(min_w))
                     doc.Width = max(base_w, target_w)
                 if hasattr(doc, "Height"):
-                    target_h = cur_h if min_h <= cur_h + 4.0 else float(math.ceil(min_h))
+                    target_h = cur_h if min_h <= cur_h + 16.0 else float(math.ceil(min_h))
                     doc.Height = max(base_h, target_h)
             except Exception as e:                                   # noqa: BLE001
                 if _is_dead_proxy_error(e):
@@ -1013,13 +1054,11 @@ class ComPort(ChemDrawPort):
             except Exception as e:                                   # noqa: BLE001
                 if _is_dead_proxy_error(e):
                     raise
-            graphics = getattr(doc, "Graphics", None)
-            if graphics is not None:
-                try:
-                    graphics.Clear()
-                except Exception as e:                               # noqa: BLE001
-                    if _is_dead_proxy_error(e):
-                        raise
+            try:
+                _clear_doc_graphics(doc)
+            except Exception as e:                                   # noqa: BLE001
+                if _is_dead_proxy_error(e):
+                    raise
             clean = strip_xml_header(snapshot) if snapshot else ""
             if clean and "<CDXML" in clean:
                 _sync_doc_settings_from_cdxml(doc, clean)
@@ -1027,16 +1066,15 @@ class ComPort(ChemDrawPort):
                 expected = content_bounds(clean)
                 if expected is not None:
                     try:
-                        cur_ds = int(getattr(doc, "DrawingSpace", 0) or 0)
                         cur_wp = max(1, int(getattr(doc, "NumPagesWide", 1) or 1))
+                        cur_hp = max(1, int(getattr(doc, "NumPagesHigh", 1) or 1))
                         cur_doc_w = float(getattr(doc, "Width", 540.0) or 540.0)
-                        single_w = cur_doc_w / cur_wp if (cur_ds == 0 and cur_wp > 0) else cur_doc_w
-                        need_w = (
-                            expected.right + 8.0
-                            if (cur_ds == 0 and expected.right + 8.0 <= single_w + 0.5)
-                            else expected.right + 36.0
-                        )
-                        self._ensure_doc_page_size(doc, need_w, expected.bottom + 36.0)
+                        cur_doc_h = float(getattr(doc, "Height", 720.0) or 720.0)
+                        single_w = cur_doc_w / cur_wp if cur_wp > 0 else cur_doc_w
+                        single_h = cur_doc_h / cur_hp if cur_hp > 0 else cur_doc_h
+                        need_w = min(single_w, expected.right + 8.0) if expected.right <= single_w + 0.5 else expected.right + 36.0
+                        need_h = min(single_h, expected.bottom + 8.0) if expected.bottom <= single_h + 0.5 else expected.bottom + 36.0
+                        self._ensure_doc_page_size(doc, need_w, need_h)
                     except Exception as e:                           # noqa: BLE001
                         if _is_dead_proxy_error(e):
                             raise

@@ -218,23 +218,43 @@ def probe_utf8_bytes_put(port, *, mime: str = "text/xml", restore_snapshot_xml: 
 
 
 def probe_graphics_clear(port, *, restore_snapshot_xml: str | None = None) -> dict:
-    """W3.1 探测：检查 doc.Graphics 是否存在以及 doc.Graphics.Clear() 是否安全执行。"""
-    clear_called = False
+    """W3.1 探测：检查 doc.Graphics 清理能力（兼容 ChemDraw 26 .Clear() 与 ChemDraw 23.1.1 逐项回退）。"""
+    from .driver.com_port import _clear_doc_graphics
+
+    cleared_any = False
     try:
         if hasattr(port, "_run") and hasattr(port, "_find_doc"):
             def _do_check():
-                nonlocal clear_called
+                nonlocal cleared_any
                 doc = port._find_doc(activate=False)
-                graphics = getattr(doc, "Graphics", None)
-                if graphics is None:
-                    return {"tested": True, "ok": True, "has_graphics": False, "clear_called": False, "clear_ok": None}
-                clear_called = True
-                graphics.Clear()
-                return {"tested": True, "ok": True, "has_graphics": True, "clear_called": True, "clear_ok": True}
+                res = _clear_doc_graphics(doc)
+                cleared_any = int(res.get("cleared", 0) or 0) > 0
+                method = str(res.get("method") or "none")
+                has_g = bool(res.get("has_graphics", False))
+                ok = bool(res.get("ok", False))
+                return {
+                    "tested": True,
+                    "ok": ok,
+                    "has_graphics": has_g,
+                    "method": method,
+                    "cleared": int(res.get("cleared", 0) or 0),
+                    "remaining": int(res.get("remaining", 0) or 0),
+                    "clear_called": method not in ("none", "already_empty"),
+                    "clear_ok": ok if has_g else None,
+                }
             return port._run(_do_check, op="diagnose_graphics_clear")
-        return {"tested": True, "ok": True, "has_graphics": False, "clear_called": False, "clear_ok": None}
+        return {
+            "tested": True,
+            "ok": True,
+            "has_graphics": False,
+            "method": "none",
+            "cleared": 0,
+            "remaining": 0,
+            "clear_called": False,
+            "clear_ok": None,
+        }
     finally:
-        if clear_called and restore_snapshot_xml is not None and hasattr(port, "restore_snapshot"):
+        if cleared_any and restore_snapshot_xml is not None and hasattr(port, "restore_snapshot"):
             try:
                 port.restore_snapshot(restore_snapshot_xml)
             except Exception:                                      # noqa: BLE001

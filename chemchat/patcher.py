@@ -29,6 +29,7 @@ from .style_apply import (
     element_bbox,
     extract_xml_header,
     max_numeric_id,
+    normalize_bloated_page_width_pages,
     parse_floats,
     resolve_target_elements,
     serialize_cdxml,
@@ -1114,6 +1115,7 @@ def apply_patch_to_cdxml(
             changed_ids.append(cid)
         ops_done.append(op.op)
 
+    normalize_bloated_page_width_pages(root)
     patched_xml = serialize_cdxml(root, header, ensure_header=True)
     return PatchReport(
         cdxml=patched_xml,

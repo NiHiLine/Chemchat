@@ -597,5 +597,134 @@ class TestGraphicsPutBytesReadonlyAndOpenFile(unittest.TestCase):
         self.assertIsNone(winutil.window_pid(0))
 
 
+class _ChemDraw23GraphicItem:
+    def __init__(self, owner, *, use_objects_clear: bool = False):
+        self._owner = owner
+        self._use_objects_clear = use_objects_clear
+        self.deleted = False
+
+    def Delete(self):
+        if self._use_objects_clear:
+            raise AttributeError("Delete")
+        self.deleted = True
+        if self in self._owner._items:
+            self._owner._items.remove(self)
+
+    @property
+    def Objects(self):
+        item = self
+
+        class _Obj:
+            @staticmethod
+            def Clear():
+                item.deleted = True
+                if item in item._owner._items:
+                    item._owner._items.remove(item)
+
+        return _Obj()
+
+
+class _ChemDraw23GraphicsCollection:
+    """模拟 ChemDraw 23.1.1.3 的 doc.Graphics：仅有 Count / Item，无 .Clear()。"""
+
+    def __init__(self, *, com_member_not_found: bool = False):
+        self._items: list[_ChemDraw23GraphicItem] = []
+        self._com_member_not_found = com_member_not_found
+
+    def add_item(self, *, use_objects_clear: bool = False):
+        it = _ChemDraw23GraphicItem(self, use_objects_clear=use_objects_clear)
+        self._items.append(it)
+        return it
+
+    @property
+    def Count(self):
+        return len(self._items)
+
+    def Item(self, idx: int):
+        return self._items[idx - 1]
+
+    def __getattr__(self, name: str):
+        if name == "Clear" and self._com_member_not_found:
+            from fakecom import FakeComError
+
+            def _raise_missing():
+                raise FakeComError(0x80020003, "DISP_E_MEMBERNOTFOUND")
+
+            return _raise_missing
+        raise AttributeError(f"<unknown>.{name}")
+
+
+class TestWave3DefectsComPort(unittest.TestCase):
+    def test_clear_doc_graphics_and_restore_snapshot_without_clear_method(self):
+        from chemchat.driver.com_port import _clear_doc_graphics
+
+        # 1. 空 Graphics 集合（无 .Clear()）-> already_empty, ok=True
+        app_empty = FakeApp()
+        app_empty.docs[0].Graphics = _ChemDraw23GraphicsCollection()
+        res_empty = _clear_doc_graphics(app_empty.docs[0])
+        self.assertEqual(
+            res_empty,
+            {"has_graphics": True, "method": "already_empty", "cleared": 0, "remaining": 0, "ok": True},
+        )
+        p_empty = port(app_empty)
+        p_empty.restore_snapshot(payload(3, "ok_empty")[0])
+        self.assertIn("ok_empty", p_empty.export_cdxml())
+        p_empty.close()
+
+        # 2. 非空 Graphics 集合（无 .Clear()，含 Delete 与 Objects.Clear 两种项）-> 逆序清空, ok=True
+        for use_com_err in (False, True):
+            with self.subTest(com_member_not_found=use_com_err):
+                app_nonempty = FakeApp()
+                gcol = _ChemDraw23GraphicsCollection(com_member_not_found=use_com_err)
+                gcol.add_item(use_objects_clear=False)
+                gcol.add_item(use_objects_clear=True)
+                app_nonempty.docs[0].Graphics = gcol
+                p_ne = port(app_nonempty)
+                p_ne.restore_snapshot(payload(3, "ok_deleted")[0])
+                self.assertEqual(gcol.Count, 0)
+                self.assertIn("ok_deleted", p_ne.export_cdxml())
+                p_ne.close()
+
+    def test_clear_doc_graphics_rethrows_dead_proxy_error(self):
+        from chemchat.driver.com_port import _clear_doc_graphics
+        from fakecom import FakeComError
+
+        class _DeadGraphics:
+            Count = 1
+
+            def Clear(self):
+                raise FakeComError(0x800706BA, "RPC_S_SERVER_UNAVAILABLE")
+
+        doc = type("_Doc", (), {"Graphics": _DeadGraphics()})()
+        with self.assertRaises(FakeComError):
+            _clear_doc_graphics(doc)
+
+    def test_single_page_a4_poster_does_not_bloat_width_pages_for_518pt_content(self):
+        # 复现实机 GF-01（空白 A4 宽 523.20pt，内容右缘 518.23pt）：绝不能扩到 591/627pt
+        app = FakeApp(page=(523.2, 769.8), drawing_space=0)
+        p = port(app)
+        p.set_poster_mode(518.23 + 12.0, 151.8)
+        self.assertEqual(app.docs[0].DrawingSpace, 1)
+        self.assertAlmostEqual(app.docs[0].Width, 523.2, places=2)
+        self.assertEqual(app.docs[0].NumPagesWide, 1)
+
+        gf01_style_xml = (
+            '<CDXML BondLength="14.4"><fonttable><font id="3" name="Arial"/></fonttable>'
+            '<page id="1" BoundingBox="0 0 523.20 769.80" WidthPages="1" HeightPages="1" DrawingSpace="poster">'
+            '<group id="2"><fragment id="3">'
+            '<n id="4" p="41.23 76.85"/><n id="5" p="518.23 76.85"/>'
+            '<b id="6" B="4" E="5" Order="1"/></fragment></group></page></CDXML>'
+        )
+        p.insert(gf01_style_xml, "text/xml")
+        self.assertAlmostEqual(app.docs[0].Width, 523.2, places=2)
+        self.assertEqual(app.docs[0].NumPagesWide, 1)
+
+        # restore_snapshot 在海报模式下也不得把 513pt 内容撑过单页宽 523.2pt
+        p.restore_snapshot(gf01_style_xml.replace("518.23", "513.00"))
+        self.assertAlmostEqual(app.docs[0].Width, 523.2, places=2)
+        self.assertEqual(app.docs[0].NumPagesWide, 1)
+        p.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -493,9 +493,14 @@ class TestSmokeLiveEndToEndHeadless(unittest.TestCase):
             loaded = json.loads((out_dir / "gallery_report.json").read_text(encoding="utf-8"))
             self.assertEqual(loaded["passed"], 10)
             self.assertEqual(loaded["total"], 10)
+            for c in loaded["cases"]:
+                expected_eff = round(c["png"]["width"] / (c["bbox"]["width"] / 72.0), 1)
+                self.assertEqual(c["effective_dpi"], expected_eff, c["id"])
+                self.assertEqual(c["png"]["effective_dpi"], expected_eff, c["id"])
 
             md_text = (out_dir / "gallery.md").read_text(encoding="utf-8")
             self.assertIn("10/10 PASS", md_text)
+            self.assertIn("eff", md_text)
 
             for cid in ALL_CASE_IDS:
                 self.assertTrue((out_dir / f"{cid}_generated.cdxml").is_file(), cid)

@@ -721,5 +721,171 @@ class TestSmilesDisplayNameSeparation(unittest.TestCase):
             self.assertEqual(c_rev.display, "(S)-3-chloro-1-phenylpropan-1-ol")
 
 
+_LIVE_GF01_EQUILIBRIUM_BLOATED_CDXML = (
+    '<?xml version="1.0"  ?>\n'
+    '<!DOCTYPE CDXML SYSTEM "https://static.chemistry.revvitycloud.com/cdxml/CDXML.dtd" >\n'
+    '<CDXML CreationProgram="ChemDraw 23.1.1.3" BoundingBox="41.23 44.45 513 137.35" '
+    'LabelFont="3" LabelSize="10" LabelFace="96" CaptionFont="3" CaptionSize="10" '
+    'HashSpacing="2.50" MarginWidth="1.60" LineWidth="0.60" BoldWidth="2" '
+    'BondLength="14.40" BondSpacing="18" ChainAngle="120" LabelJustification="Auto" '
+    'CaptionJustification="Left" FractionalWidths="yes" InterpretChemically="yes">\n'
+    '<fonttable><font id="3" charset="iso-8859-1" name="Arial"/></fonttable>\n'
+    '<page id="436" BoundingBox="0 0 627 769.80" Width="627" Height="769.80" '
+    'HeightPages="1" WidthPages="2" DrawingSpace="poster">\n'
+    '<group id="300" BoundingBox="41.23 44.45 513 137.35">\n'
+    '  <fragment id="302" BoundingBox="46.30 50.63 107.59 98.80">'
+    '<n id="303" p="50.00 76.85"/><n id="304" p="64.40 76.85"/>'
+    '<n id="305" p="78.80 76.85"/><n id="306" p="93.20 76.85"/>'
+    '<b id="313" B="303" E="304" Order="1"/><b id="314" B="304" E="305" Order="1"/>'
+    '<b id="315" B="305" E="306" Order="1"/></fragment>\n'
+    '  <fragment id="333" BoundingBox="163.89 44.45 241.26 109.60">'
+    '<n id="334" p="170.00 76.85"/><n id="335" p="184.40 76.85"/>'
+    '<n id="336" p="198.80 76.85"/><n id="337" p="213.20 76.85"/>'
+    '<n id="338" p="227.60 76.85"/>'
+    '<b id="347" B="334" E="335" Order="1"/><b id="348" B="335" E="336" Order="1"/>'
+    '<b id="349" B="336" E="337" Order="1"/><b id="350" B="337" E="338" Order="1"/></fragment>\n'
+    '  <fragment id="369" BoundingBox="297.46 44.45 369.54 109.60">'
+    '<n id="370" p="304.00 76.85"/><n id="371" p="318.40 76.85"/>'
+    '<n id="372" p="332.80 76.85"/><n id="373" p="347.20 76.85"/>'
+    '<n id="374" p="361.60 76.85"/>'
+    '<b id="383" B="370" E="371" Order="1"/><b id="384" B="371" E="372" Order="1"/>'
+    '<b id="385" B="372" E="373" Order="1"/><b id="386" B="373" E="374" Order="1"/></fragment>\n'
+    '  <fragment id="405" BoundingBox="434.12 44.45 513.00 109.60">'
+    '<n id="406" p="440.00 76.85"/><n id="407" p="454.40 76.85"/>'
+    '<n id="408" p="468.80 76.85"/><n id="409" p="483.20 76.85"/>'
+    '<n id="410" p="497.60 76.85"/><n id="411" p="512.00 76.85"/>'
+    '<b id="420" B="406" E="407" Order="1"/><b id="421" B="407" E="408" Order="1"/>'
+    '<b id="422" B="408" E="409" Order="1"/><b id="423" B="409" E="410" Order="1"/>'
+    '<b id="424" B="410" E="411" Order="1"/></fragment>\n'
+    '  <t id="323" p="72.64 135.25" BoundingBox="41.23 126.74 104.05 137.35" Justification="Center">'
+    '<s font="3" size="10" face="1">Salicylic acid</s></t>\n'
+    '  <t id="327" p="133.23 66.85" BoundingBox="122.60 59.21 143.86 68.80" Justification="Center">'
+    '<s font="3" size="9" face="96">Ac2O</s></t>\n'
+    '  <t id="330" p="133.23 92.85" BoundingBox="124.22 85.21 142.24 94.10" Justification="Center">'
+    '<s font="3" size="9">92%</s></t>\n'
+    '  <t id="360" p="200.06 135.25" BoundingBox="182.84 126.91 217.29 137.20" Justification="Center">'
+    '<s font="3" size="10" face="1">Aspirin</s></t>\n'
+    '  <t id="365" p="266.85 66.85" BoundingBox="254.22 59.21 279.47 68.80" Justification="Center">'
+    '<s font="3" size="9" face="96">SOCl2</s></t>\n'
+    '  <t id="366" p="266.85 92.85" BoundingBox="247.09 85.21 286.61 94.10" Justification="Center">'
+    '<s font="3" size="9">reflux, 2 h</s></t>\n'
+    '  <t id="396" p="333.63 135.25" BoundingBox="302.23 126.91 365.03 137.35" Justification="Center">'
+    '<s font="3" size="10" face="1">Acyl chloride</s></t>\n'
+    '  <t id="400" p="401.96 66.85" BoundingBox="387.33 59.32 416.59 68.80" Justification="Center">'
+    '<s font="3" size="9" face="96">MeNH2</s></t>\n'
+    '  <t id="434" p="475.43 135.25" BoundingBox="460.14 126.91 490.71 135.35" Justification="Center">'
+    '<s font="3" size="10" face="1">Amide</s></t>\n'
+    '  <graphic id="326" SupersededBy="437" BoundingBox="155.28 76.85 111.18 76.85" GraphicType="Line" ArrowType="FullHead" HeadSize="1000"/>\n'
+    '  <graphic id="363" SupersededBy="438" BoundingBox="288.85 74.65 244.85 74.65" GraphicType="Line" ArrowType="HalfHead" HeadSize="1000"/>\n'
+    '  <graphic id="364" SupersededBy="439" BoundingBox="244.85 79.05 288.85 79.05" GraphicType="Line" ArrowType="HalfHead" HeadSize="1000"/>\n'
+    '  <graphic id="399" SupersededBy="440" BoundingBox="425.51 76.85 378.41 76.85" GraphicType="Line" ArrowType="FullHead" HeadSize="1000"/>\n'
+    '  <arrow id="437" BoundingBox="111.18 74.84 155.28 78.35" FillType="None" ArrowheadHead="Full" ArrowheadType="Solid" HeadSize="1000" '
+    'Head3D="155.28 76.85 0" Tail3D="111.18 76.85 0" Center3D="209.57 117.55 0" MajorAxisEnd3D="253.68 117.55 0" MinorAxisEnd3D="209.57 161.65 0"/>\n'
+    '  <arrow id="438" BoundingBox="244.85 72.64 288.85 74.95" FillType="None" ArrowheadHead="HalfLeft" ArrowheadType="Solid" HeadSize="1000" '
+    'Head3D="288.85 74.65 0" Tail3D="244.85 74.65 0" Center3D="409.97 114.25 0" MajorAxisEnd3D="453.97 114.25 0" MinorAxisEnd3D="409.97 158.25 0"/>\n'
+    '  <arrow id="439" BoundingBox="244.85 78.75 288.85 80.55" FillType="None" ArrowheadHead="HalfLeft" ArrowheadType="Solid" HeadSize="1000" '
+    'Head3D="244.85 79.05 0" Tail3D="288.85 79.05 0" Center3D="387.97 120.85 0" MajorAxisEnd3D="431.97 120.85 0" MinorAxisEnd3D="387.97 164.85 0"/>\n'
+    '  <arrow id="440" BoundingBox="378.41 74.84 425.51 78.35" FillType="None" ArrowheadHead="Full" ArrowheadType="Solid" HeadSize="1000" '
+    'Head3D="425.51 76.85 0" Tail3D="378.41 76.85 0" Center3D="613.42 117.55 0" MajorAxisEnd3D="660.52 117.55 0" MinorAxisEnd3D="613.42 164.65 0"/>\n'
+    '</group>\n'
+    '</page></CDXML>\n'
+)
+
+
+class TestWave3EquilibriumArrowAndPageNormalization(unittest.TestCase):
+    @staticmethod
+    def _arrow_x_span(ar: ET.Element) -> tuple[float, float, float]:
+        h = [float(v) for v in ar.get("Head3D").split()[:2]]
+        t = [float(v) for v in ar.get("Tail3D").split()[:2]]
+        return min(h[0], t[0]), max(h[0], t[0]), (h[1] + t[1]) / 2.0
+
+    def test_equilibrium_arrow_pair_never_splits_and_conditions_align_on_nature_and_wiley(self):
+        import golden_auditor as ga
+
+        orig_pb = ga.audit_page_and_bounds(_LIVE_GF01_EQUILIBRIUM_BLOATED_CDXML, max_width_pt=540.0)
+
+        # 1. Nature 缩小样式切换：双半箭严禁水平裂开，条件严格居中，整图总宽合理收缩且 WidthPages="1"
+        nat = apply_style_to_cdxml(_LIVE_GF01_EQUILIBRIUM_BLOATED_CDXML, resolve_style("nature"), align=True)
+        root = ET.fromstring(extract_xml_header(nat.cdxml)[1])
+        a438 = next(a for a in root.iter("arrow") if a.get("id") == "438")
+        a439 = next(a for a in root.iter("arrow") if a.get("id") == "439")
+        x0_1, x1_1, y1 = self._arrow_x_span(a438)
+        x0_2, x1_2, y2 = self._arrow_x_span(a439)
+        w1, w2 = x1_1 - x0_1, x1_2 - x0_2
+        overlap_ratio = (min(x1_1, x1_2) - max(x0_1, x0_2)) / min(w1, w2)
+        cx1, cx2 = (x0_1 + x1_1) / 2.0, (x0_2 + x1_2) / 2.0
+        eq_cx = (cx1 + cx2) / 2.0
+
+        self.assertGreaterEqual(overlap_ratio, 0.90)
+        self.assertLessEqual(abs(cx1 - cx2), 1.0)
+        self.assertGreaterEqual(abs(y2 - y1), 2.5)
+        self.assertLess(y1, y2)
+
+        t_socl2 = next(t for t in root.iter("t") if t.get("id") == "365")
+        t_reflux = next(t for t in root.iter("t") if t.get("id") == "366")
+        self.assertLessEqual(abs(float(t_socl2.get("p").split()[0]) - eq_cx), 2.0)
+        self.assertLessEqual(abs(float(t_reflux.get("p").split()[0]) - eq_cx), 2.0)
+
+        nat_pb = ga.audit_page_and_bounds(nat.cdxml, max_width_pt=540.0, min_left_pt=36.0)
+        self.assertTrue(nat_pb.passed, nat_pb.violations)
+        self.assertEqual(root.find("page").get("WidthPages"), "1")
+        self.assertLess(nat_pb.content_width, orig_pb.content_width)
+
+        # 2. Wiley 放大触发横向推进 + 初始偏移条件文本：两支半箭、SupersededBy graphic 与条件同步平移居中
+        shifted_src = _LIVE_GF01_EQUILIBRIUM_BLOATED_CDXML.replace('p="266.85 66.85"', 'p="273.50 66.85"')
+        wil = apply_style_to_cdxml(shifted_src, resolve_style("wiley"), align=True)
+        wroot = ET.fromstring(extract_xml_header(wil.cdxml)[1])
+        wa438 = next(a for a in wroot.iter("arrow") if a.get("id") == "438")
+        wa439 = next(a for a in wroot.iter("arrow") if a.get("id") == "439")
+        wg363 = next(g for g in wroot.iter("graphic") if g.get("id") == "363")
+        wg364 = next(g for g in wroot.iter("graphic") if g.get("id") == "364")
+        wx0_1, wx1_1, wy1 = self._arrow_x_span(wa438)
+        wx0_2, wx1_2, wy2 = self._arrow_x_span(wa439)
+        w_ov = (min(wx1_1, wx1_2) - max(wx0_1, wx0_2)) / min(wx1_1 - wx0_1, wx1_2 - wx0_2)
+        w_cx1, w_cx2 = (wx0_1 + wx1_1) / 2.0, (wx0_2 + wx1_2) / 2.0
+        w_eq_cx = (w_cx1 + w_cx2) / 2.0
+
+        self.assertGreaterEqual(w_ov, 0.90)
+        self.assertLessEqual(abs(w_cx1 - w_cx2), 1.0)
+        self.assertGreaterEqual(abs(wy2 - wy1), 2.5)
+        g363_bb = [float(v) for v in wg363.get("BoundingBox").split()]
+        g364_bb = [float(v) for v in wg364.get("BoundingBox").split()]
+        self.assertAlmostEqual((g363_bb[0] + g363_bb[2]) / 2.0, w_cx1, delta=1.0)
+        self.assertAlmostEqual((g364_bb[0] + g364_bb[2]) / 2.0, w_cx2, delta=1.0)
+
+        wt_socl2 = next(t for t in wroot.iter("t") if t.get("id") == "365")
+        wt_reflux = next(t for t in wroot.iter("t") if t.get("id") == "366")
+        self.assertLessEqual(abs(float(wt_socl2.get("p").split()[0]) - w_eq_cx), 2.0)
+        self.assertLessEqual(abs(float(wt_reflux.get("p").split()[0]) - w_eq_cx), 2.0)
+
+    def test_bloated_width_pages_normalized_by_style_apply_and_patcher(self):
+        import golden_auditor as ga
+        from chemchat.ir import EditCanvasIR, PatchOperationIR
+        from chemchat.patcher import apply_patch_to_cdxml
+
+        # 1. 同键长 ACS -> ACS 也会将虚胖 WidthPages="2" 归一化为 "1"
+        acs_rep = apply_style_to_cdxml(_LIVE_GF01_EQUILIBRIUM_BLOATED_CDXML, resolve_style("acs"), align=True)
+        acs_root = ET.fromstring(extract_xml_header(acs_rep.cdxml)[1])
+        self.assertEqual(acs_root.find("page").get("WidthPages"), "1")
+        acs_pb = ga.audit_page_and_bounds(acs_rep.cdxml, max_width_pt=504.0, min_left_pt=36.0)
+        self.assertTrue(acs_pb.passed, acs_pb.violations)
+
+        # 2. Patcher 差量微调同样归一化虚胖 WidthPages="2" -> "1" 且不触碰 <CDXML> 根属性
+        edit_ir = EditCanvasIR(
+            operations=[
+                PatchOperationIR(op="update_text", target_text="reflux, 2 h", old_text="reflux, 2 h", new_text="80 °C, 3 h"),
+                PatchOperationIR(op="update_text", target_text="92%", old_text="92%", new_text="96%"),
+            ],
+            use_selection=False,
+        )
+        pat = apply_patch_to_cdxml(_LIVE_GF01_EQUILIBRIUM_BLOATED_CDXML, edit_ir)
+        self.assertEqual(pat.applied, 2)
+        pat_root = ET.fromstring(extract_xml_header(pat.cdxml)[1])
+        self.assertEqual(pat_root.find("page").get("WidthPages"), "1")
+        self.assertEqual(pat_root.get("BondLength"), "14.40")
+        pat_pb = ga.audit_page_and_bounds(pat.cdxml, max_width_pt=504.0, min_left_pt=36.0)
+        self.assertTrue(pat_pb.passed, pat_pb.violations)
+
+
 if __name__ == "__main__":
     unittest.main()

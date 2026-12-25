@@ -843,7 +843,7 @@ def _render_gallery_markdown(report: dict[str, Any]) -> str:
         "",
         "## Summary Table",
         "",
-        "| Case | Status | Time | BBox (W×H pt) | PNG (W×H @ DPI, ink%) | Channel | Auditor | Errors |",
+        "| Case | Status | Time | BBox (W×H pt) | PNG (W×H @ pHYs / eff DPI, ink%) | Channel | Auditor | Errors |",
         "|---|---|---:|---|---|---|---|---|",
     ]
     for c in report["cases"]:
@@ -854,7 +854,11 @@ def _render_gallery_markdown(report: dict[str, Any]) -> str:
         if png.get("width"):
             dpi_val = png.get("dpi_x")
             dpi_s = f"{dpi_val:.0f}" if dpi_val else "-"
-            png_str = f"{png['width']}×{png['height']} @ {dpi_s}, {png.get('ink_ratio', 0.0) * 100:.2f}%"
+            eff_val = c.get("effective_dpi")
+            if eff_val is None:
+                eff_val = png.get("effective_dpi")
+            eff_s = f"{eff_val:.1f}" if eff_val is not None else "-"
+            png_str = f"{png['width']}×{png['height']} @ {dpi_s} / {eff_s} eff, {png.get('ink_ratio', 0.0) * 100:.2f}%"
         else:
             png_str = "FAIL"
         gen_ok = bool((c.get("generated_audit") or {}).get("ok"))
@@ -962,6 +966,11 @@ def run_smoke_suite(
                     except Exception as e:                           # noqa: BLE001
                         errors.append(f"close_document 异常: {type(e).__name__}: {e}")
 
+            effective_dpi: float | None = None
+            if isinstance(png_info, dict) and png_info.get("width") and bbox_dict and bbox_dict.get("width", 0.0) > 0:
+                effective_dpi = round(float(png_info["width"]) / (float(bbox_dict["width"]) / 72.0), 1)
+                png_info["effective_dpi"] = effective_dpi
+
             case_reports.append(
                 {
                     "id": case_id,
@@ -974,6 +983,7 @@ def run_smoke_suite(
                     "png_path": str(png_path),
                     "export_channel": export_channel,
                     "bbox": bbox_dict,
+                    "effective_dpi": effective_dpi,
                     "png": png_info,
                     "generated_audit": gen_audit,
                     "live_audit": live_audit,
@@ -1039,7 +1049,8 @@ def main(argv: list[str] | None = None) -> int:
         png = c.get("png") or {}
         print(
             f"[{status}] {c['id']:<18} {c['elapsed_sec']:5.2f}s  "
-            f"png={png.get('width', 0)}x{png.get('height', 0)}@{png.get('dpi_x') or '-'} "
+            f"png={png.get('width', 0)}x{png.get('height', 0)}@{png.get('dpi_x') or '-'}"
+            f"(eff={c.get('effective_dpi') or '-'}) "
             f"ink={png.get('ink_ratio', 0.0) * 100:.2f}%  ch={c.get('export_channel') or '-'}"
         )
         for err in c.get("errors") or []:
