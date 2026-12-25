@@ -12,7 +12,7 @@
     7. label_iupac   — GR2-01~07（共线未标碳、末端裸C、CH3/Me混用、末端多行、标签吞键、CJK字体声明、SN1/2倒置下标）
     8. valence_iupac — GR8-01~03（五价硝基/叠氮、未标记金属虚线/配位键、单核有机金属配合物净电荷守恒）
     9. charge_stereo — GR5-01~03, GR11-01~02, STEP-01~02（多电荷禁圈、偏电荷配对、共振电荷混用、编号距底缘、孤立*号、步级质量/同位素/电荷守恒、电荷风格统一）
-   10. mech_cycle    — MECH-01~05（弯箭头碰撞、TS括号裁剪/箭距对称、SN2部分键共线、循环/文本重叠、弯箭头电子源合法性）
+   10. mech_cycle    — MECH-01~06（弯箭头碰撞、TS括号裁剪/箭距对称、SN2部分键共线、循环/文本重叠、弯箭头电子源合法性、TS方括号内禁画弯箭头）
 
 DOM 局部修改严格遵循三红线：
   ① 完整保留 <?xml ...?> 与 <!DOCTYPE CDXML ...> 头；
@@ -135,7 +135,7 @@ _GROUP_LABELS: tuple[str, ...] = (
     "Bn", "Bz", "Ac", "Ts", "Ms", "Tf", "Piv", "Boc", "Fmoc", "Cbz", "Alloc",
     "TMS", "TBS", "TBDMS", "TIPS", "MOM", "THP", "PMB",
     "Me", "Et", "Pr", "Bu", "iPr", "nPr", "nBu", "sBu", "tBu",
-    "PPh3", "BF4", "PF6", "ClO4", "H2O", "OH2", "O2", "N2",
+    "PPh3", "BF4", "PF6", "ClO4", "H2O", "OH2", "H3O", "HCl", "HBr", "HI", "HF", "H2S", "H2Se", "O2", "N2",
 )
 
 _CANONICAL_LABELS: frozenset[str] = _SYMBOL_SET | frozenset(_GROUP_LABELS)
@@ -3707,7 +3707,7 @@ def _check_charge_stereo(
             )
 
 
-# ------------------------------------------------------------ 规则组 10：mech_cycle (MECH-01 ~ MECH-05)
+# ------------------------------------------------------------ 规则组 10：mech_cycle (MECH-01 ~ MECH-06)
 def _check_mech_cycle(
     root: ET.Element,
     frags: list[ET.Element],
@@ -4002,7 +4002,18 @@ def _check_mech_cycle(
                 )
             )
 
-    # MECH-02: ts_bracket_clipping_or_asym
+    # MECH-02: ts_bracket_clipping_or_asym + 收集 TS 方括号包围框供 MECH-06 使用
+    ts_bracket_boxes: list[tuple[str, BBox]] = []
+    ts_mark_pts: list[tuple[float, float]] = []
+    for t_el in root.iter("t"):
+        if _has_ancestor_tag(t_el, parent_map, ("objecttag",)):
+            continue
+        txt_t = "".join(t_el.itertext()).strip()
+        if "\u2021" in txt_t or _has_mech_tag(t_el, ("ts_mark",)):
+            tp = parse_floats(t_el.get("p"), 2)
+            if tp:
+                ts_mark_pts.append((tp[0], tp[1]))
+
     h_arrows: list[tuple[str, float, float, float]] = []
     for ar in root.iter("arrow"):
         if not _is_straight_reaction_arrow(ar) or _in_cycle_block(ar, parent_map):
@@ -4015,14 +4026,25 @@ def _check_mech_cycle(
             h_arrows.append((ar.get("id") or "?", min(t3[0], h3[0]), max(t3[0], h3[0]), 0.5 * (t3[1] + h3[1])))
 
     for g in root.iter("graphic"):
-        if g not in targets or (g.get("GraphicType") or "").strip() != "Bracket":
+        if (g.get("GraphicType") or "").strip() != "Bracket":
             continue
         bb_raw = parse_floats(g.get("BoundingBox"), 4)
         if not bb_raw:
             continue
         b_box = BBox.from_coords(*bb_raw)
         bid = g.get("id") or ""
+        is_res_brk = _has_mech_tag(g, ("resonance_bracket",))
         is_ts_brk = _has_mech_tag(g, ("ts_bracket",))
+        if not is_ts_brk and not is_res_brk and ts_mark_pts:
+            if any(
+                abs(mx - b_box.right) <= 1.8 * bl and abs(my - b_box.top) <= 1.8 * bl
+                for mx, my in ts_mark_pts
+            ):
+                is_ts_brk = True
+        if is_ts_brk and not is_res_brk:
+            ts_bracket_boxes.append((bid, b_box))
+        if g not in targets:
+            continue
         grp = parent_map.get(g)
 
         # Sub-check 1: inner content clipping（仅统计中心落在本括号范围内的子元素，排除同外层 <group> 的其他阶段）
@@ -4121,6 +4143,49 @@ def _check_mech_cycle(
                     },
                 )
             )
+
+    # MECH-06: curved_arrow_in_ts_bracket（过渡态方括号 ts_bracket 内严禁绘制弯箭头；resonance_bracket 合法豁免）
+    if ts_bracket_boxes:
+        for ar in root.iter("arrow"):
+            if ar not in targets:
+                continue
+            if not (
+                _is_curved_mech_arrow(ar)
+                or (ar.get("AngularSize") is not None and not _in_cycle_block(ar, parent_map))
+            ):
+                continue
+            tail = parse_floats(ar.get("Tail3D"), 2)
+            head = parse_floats(ar.get("Head3D"), 2)
+            if tail is None or head is None:
+                continue
+            tail_pt = (tail[0], tail[1])
+            head_pt = (head[0], head[1])
+            arc_pts = _arc_sample_points(ar, steps=15)
+            mid_pt = (
+                arc_pts[len(arc_pts) // 2]
+                if arc_pts
+                else (0.5 * (tail_pt[0] + head_pt[0]), 0.5 * (tail_pt[1] + head_pt[1]))
+            )
+            aid = ar.get("id") or ""
+            for ts_bid, ts_box in ts_bracket_boxes:
+                hit_pt = next((pt for pt in (tail_pt, head_pt, mid_pt) if ts_box.contains_point(pt)), None)
+                if hit_pt is not None:
+                    issues.append(
+                        LintIssue(
+                            rule="mech_cycle",
+                            rule_id="MECH-06",
+                            code="curved_arrow_in_ts_bracket",
+                            severity="error",
+                            message=(
+                                f"过渡态方括号 #{ts_bid or '?'} 内严禁绘制电子推动弯箭头 #{aid or '?'}"
+                                "（弯箭头仅允许画在反应物或中间体上）"
+                            ),
+                            element_ids=[x for x in (aid, ts_bid) if x],
+                            pos=(round(hit_pt[0], 2), round(hit_pt[1], 2)),
+                            fixable=False,
+                        )
+                    )
+                    break
 
     # MECH-04: cycle_or_text_pairwise_overlap（全图独立 <t> > 0.5 pt²；cycle_block 内 > 0.0 pt²）
     reported_pairs: set[frozenset[int]] = set()

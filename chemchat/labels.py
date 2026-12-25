@@ -15,6 +15,17 @@ from .tidy import char_width
 H_FIRST_WHEN_ISOLATED = (8, 9, 16, 17, 34, 35, 53)
 
 
+def isolated_atom_formula(z: int, symbol: str, h: int) -> str:
+    """孤立单重原子物种的标准化学式文本（O/S/Se/卤素恒为 H 在前：H3O、H2O、HO、H2S、HCl、HBr、HI、HF；N/C/P 为 H 在后：NH3、NH4、CH4）。"""
+    sym = symbol or "X"
+    if h <= 0:
+        return sym
+    hs = "H" if h == 1 else f"H{h}"
+    if z in H_FIRST_WHEN_ISOLATED:
+        return f"{hs}{sym}"
+    return f"{sym}{hs}"
+
+
 def needs_label(a: Atom2D, has_nbrs: bool) -> bool:
     return not (a.z == 6 and a.charge == 0 and has_nbrs)
 
@@ -177,8 +188,8 @@ def compute_labels(mol: Mol2D, size: float) -> dict:
     for i, a in enumerate(atoms):
         if not needs_label(a, bool(nb[i])):
             continue
-        if not nb[i]:                                    # 单原子（水、氨、离子）：居中
-            state[i] = (_build_text(a, a.h > 0 and a.z in H_FIRST_WHEN_ISOLATED), "Center")
+        if not nb[i]:                                    # 单原子（水、水合氢离子、氨、卤化氢、离子）：居中
+            state[i] = (isolated_atom_formula(a.z, a.symbol, a.h), "Center")
         else:
             mean_dx = sum(atoms[j].x - a.x for j in nb[i]) / len(nb[i])
             h_first = a.h > 0 and mean_dx > 0.5          # 邻居在右侧 → H 写在前面（H2N / HO / HN）

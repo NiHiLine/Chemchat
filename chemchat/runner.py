@@ -2195,21 +2195,33 @@ class Runner:
                 return False
             return sum(1 for sp in st.species if not _is_placeholder_sp(sp, st)) >= 2
 
-        def _is_neutral_organic_part(smi: str) -> bool:
+        _METAL_CATION_Z = frozenset({
+            3, 4, 11, 12, 13, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+            37, 38, 39, 40, 41, 42, 44, 45, 46, 47, 48, 49, 50, 55, 56, 72,
+            73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83,
+        })
+
+        def _is_metal_salt_ion_pair(parts: list[str]) -> bool:
             try:
                 from rdkit import Chem
 
-                m = Chem.MolFromSmiles(smi)
-                if m is None:
+                mols = [Chem.MolFromSmiles(seg) for seg in parts]
+                if any(m is None for m in mols):
                     return False
-                has_c = any(a.GetAtomicNum() == 6 for a in m.GetAtoms())
-                chg = sum(a.GetFormalCharge() for a in m.GetAtoms())
-                return has_c and chg == 0
+                charges = [sum(a.GetFormalCharge() for a in m.GetAtoms()) for m in mols]
+                if sum(charges) != 0 or any(q == 0 for q in charges):
+                    return False
+                return any(
+                    m.GetNumAtoms() == 1
+                    and m.GetAtomWithIdx(0).GetAtomicNum() in _METAL_CATION_Z
+                    and m.GetAtomWithIdx(0).GetFormalCharge() > 0
+                    for m in mols
+                )
             except ImportError:
-                return bool(re.search(r"[Cc]", smi)) and not bool(re.search(r"[+-]\d*(?=\])", smi))
+                return bool(re.search(r"\[(?:Na|K|Li|Cs|Mg|Ca|Ba|Zn|Cu|Ag|Fe|Al)\+\d*\]", ".".join(parts)))
 
         def _split_dot_species_parts(st: MechStageIR, sp: SpeciesIR) -> list[str] | None:
-            if st.kind != "species" or st.partial_bonds or _is_placeholder_sp(sp):
+            if st.kind != "species" or st.partial_bonds or _is_placeholder_sp(sp, st):
                 return None
             raw_smi = (sp.smiles or "").strip()
             if "." not in raw_smi:
@@ -2227,10 +2239,9 @@ class Runner:
             has_atom_map = bool(re.search(r":\d+\]", raw_smi))
             lbl_candidates = (sp.name or "", sp.label or "", st.label or "", st.sublabel or "")
             has_plus_sep = any(re.search(r"\s\+\s", txt) for txt in lbl_candidates if txt)
-            has_neutral_org_single = len(st.species) == 1 and any(_is_neutral_organic_part(seg) for seg in parts)
-            if has_atom_map or has_plus_sep or has_neutral_org_single:
-                return parts
-            return None
+            if not has_atom_map and not has_plus_sep and _is_metal_salt_ion_pair(parts):
+                return None
+            return parts
 
         effective_stages: list[MechStageIR] = []
         for st in mech_ir.stages:
@@ -2290,6 +2301,55 @@ class Runner:
                         position=an.position,
                     )
                 )
+            def _remap_split_ep(ep: CurvedArrowEndpointIR) -> CurvedArrowEndpointIR:
+                new_sp = ep.species_index
+                if new_sp is not None:
+                    mapped = old_to_new_indices.get(new_sp)
+                    if not mapped:
+                        new_sp = None
+                    elif len(mapped) == 1:
+                        new_sp = mapped[0]
+                    else:
+                        found_idx: int | None = None
+                        if ep.atom_map > 0:
+                            pat = re.compile(rf":{ep.atom_map}\]")
+                            for e_idx in mapped:
+                                if pat.search(expanded_species[e_idx].smiles or ""):
+                                    found_idx = e_idx
+                                    break
+                        elif ep.bond_maps is not None:
+                            p1 = re.compile(rf":{ep.bond_maps[0]}\]")
+                            p2 = re.compile(rf":{ep.bond_maps[1]}\]")
+                            for e_idx in mapped:
+                                smi_e = expanded_species[e_idx].smiles or ""
+                                if p1.search(smi_e) and p2.search(smi_e):
+                                    found_idx = e_idx
+                                    break
+                        new_sp = found_idx
+                return CurvedArrowEndpointIR(
+                    kind=ep.kind,
+                    atom_map=ep.atom_map,
+                    bond_maps=ep.bond_maps,
+                    smarts=ep.smarts,
+                    smarts_index=ep.smarts_index,
+                    smarts_index2=ep.smarts_index2,
+                    site=ep.site,
+                    species_index=new_sp,
+                    occurrence=ep.occurrence,
+                )
+
+            new_curved_arrows = [
+                CurvedArrowIR(
+                    from_ep=_remap_split_ep(ca.from_ep),
+                    to_ep=_remap_split_ep(ca.to_ep),
+                    electrons=ca.electrons,
+                    arrow_head=ca.arrow_head,
+                    side=ca.side,
+                    curvature=ca.curvature,
+                    label=ca.label,
+                )
+                for ca in st.curved_arrows
+            ]
             effective_stages.append(
                 MechStageIR(
                     id=st.id,
@@ -2299,9 +2359,12 @@ class Runner:
                     sublabel=st.sublabel,
                     partial_bonds=list(st.partial_bonds),
                     annotations=new_annotations,
+                    curved_arrows=new_curved_arrows,
                     bracket_charge=st.bracket_charge,
                     show_formal_charges=st.show_formal_charges,
                     show_radicals=st.show_radicals,
+                    coord_template=st.coord_template,
+                    template_params=dict(st.template_params),
                 )
             )
 

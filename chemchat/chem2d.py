@@ -966,8 +966,8 @@ def _enforce_sn2_collinear_geometry(mol2d: Mol2D, target_bl: float) -> None:
         eq_len = target_bl
         h_specs = [
             (-math.pi / 2.0, None, ""),
-            (math.radians(130.0), "wedge", "WedgeBegin"),
-            (math.radians(50.0), "hash", "WedgedHashBegin"),
+            (math.radians(122.0), "wedge", "WedgeBegin"),
+            (math.radians(58.0), "hash", "WedgedHashBegin"),
         ]
         for ang, st, disp in h_specs:
             h_idx = len(mol2d.atoms)
@@ -1008,7 +1008,7 @@ def _enforce_sn2_collinear_geometry(mol2d: Mol2D, target_bl: float) -> None:
         elif len(branches) == 2:
             tgt_angles = [-math.pi / 2.0, math.pi / 2.0]
         else:
-            tgt_angles = [-math.pi / 2.0, math.radians(130.0), math.radians(50.0)]
+            tgt_angles = [-math.pi / 2.0, math.radians(122.0), math.radians(58.0)]
             extra_idx = 0
             while len(tgt_angles) < len(branches):
                 ang = -0.35 * math.pi if extra_idx % 2 == 0 else -0.65 * math.pi
@@ -1114,7 +1114,8 @@ def depict_mechanism_smiles(
             if i1 != i2:
                 partial_pairs[(min(i1, i2), max(i1, i2))] = kind or "partial"
 
-    orig_radicals = [a.GetNumRadicalElectrons() for a in raw.GetAtoms()]
+    explicit_radicals = [a.GetNumRadicalElectrons() for a in raw.GetAtoms()]
+    orig_radicals = list(explicit_radicals)
     try:
         m_raw = Chem.Mol(raw)
         m_raw.UpdatePropertyCache(strict=False)
@@ -1135,7 +1136,12 @@ def depict_mechanism_smiles(
     except Exception:
         rad_nopb = list(rad_raw)
 
-    orig_radicals = [min(r1, r2) for r1, r2 in zip(rad_raw, rad_nopb)]
+    # 闭壳层/部分键端点绝不由 RDKit SANITIZE_FINDRADICALS 凭空合成虚假自由基电子点（如 [O-:1].[CH3:2].[Br:3] 或 [OH:1].[CH3:2].[Br:3]）
+    partial_atoms = {idx for pair in partial_pairs for idx in pair}
+    orig_radicals = [
+        explicit_radicals[i] if i in partial_atoms else min(r1, r2)
+        for i, (r1, r2) in enumerate(zip(rad_raw, rad_nopb))
+    ]
 
     for i1, i2 in partial_pairs:
         if rw.GetBondBetweenAtoms(i1, i2) is None:

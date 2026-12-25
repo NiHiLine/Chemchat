@@ -474,8 +474,9 @@ SYSTEM = """你是 ChemChat，一个在 ChemDraw 里画结构式的助手。用�
 17. 基元机理与电子推动（draw_mechanism）：
    - 用于过渡态 `[ ... ]‡`、共振 `[ A ↔ B ]`、虚线部分键、电荷/偶极/自由基原语、立体配位/构象模板（coord_template）与电子推动弯箭头（2e 全箭头 / 1e 鱼钩半箭头）；TBP 过渡态构型、对称鱼钩与上标电荷由引擎自动规范。
    - 多物种拆为独立 species 条目（SN2 主产物在前、离去基在后）；过渡态断成键放入同一 species 条目用点号拼接并标 SMILES 原子映射号配合 partial_bonds（禁止猜原子序号）；带净电荷的过渡态填 bracket_charge（与 δ± 不混排；kind="ts" 勿在 annotations 重复填 "ts"）。
-   - 弯箭头放在 stage.curved_arrows，必须从富电子处（负电荷/孤对/π或σ键中点）指向缺电子/成键处，严禁推入负电荷原子致超价；3 原子共轭负离子共振须协同画 2 条弯箭头并指定 species_index=0；光解均裂标 reagents_above:["hν"]；无弯箭头需求勿硬塞。
-   - 同一机理图阶段 label 须与用户语种严格统一（中文请求全中文如「反应物」「过渡态」「产物」，严禁中英混排）；条件写在 反应物 → 过渡态 箭头上，过渡态 → 产物 默认留空；title 除非明确要求否则留空。
+   - 过渡态 stage（kind="ts"）方括号内严禁绘制 curved_arrows，严禁出现虚假自由基或亲核试剂丢 H（必须保留完整 H 如 [OH-:1].[CH3:2][Br:3] 并填守恒 bracket_charge="-"/"+"）；各步骤须满足质量与电荷守恒（离去基与脱质子须写 '- Br-'/'- H+' 或补全 [Br-]/[OH3+]）。
+   - 弯箭头放在基态反应物/中间体 stage.curved_arrows，必须从富电子处（负电荷/孤对/π或σ键中点）指向缺电子/成键处，严禁推入负电荷原子致超价；3 原子共轭负离子共振须协同画 2 条弯箭头并指定 species_index=0；光解均裂标 reagents_above:["hν"]；无弯箭头需求勿硬塞。
+   - 除非用户明确要求，省略「反应物」「过渡态」「产物」等泛化阶段 label（仅在确需标注时与用户语种严格统一，严禁中英混排）；条件写在 反应物 → 过渡态 箭头上，过渡态 → 产物 默认留空；title 除非明确要求否则留空。
 18. 需要时先 lookup_compound / check_smiles 确认，然后调用一次终端工具提交，不要做别的。回复用纯文本。"""
 
 LOCAL_SYSTEM = """你是 ChemChat，直接把用户需求转换成 ChemDraw 工具调用，一次做对：
@@ -1632,6 +1633,7 @@ def _find_tool_validation_errors(name: str, args: dict) -> list[str]:
         errs.extend(_find_mechanism_species_smiles_errors(args))
         if not errs:
             errs.extend(_find_mechanism_curved_arrow_errors(args))
+            errs.extend(_find_mechanism_integrity_errors(args))
         return errs
     if name == "edit_canvas":
         return _find_edit_canvas_smiles_errors(args)
@@ -1658,6 +1660,12 @@ def _find_mechanism_curved_arrow_errors(args: dict) -> list[str]:
     errs: list[str] = []
     for st in mir.stages:
         if not st.curved_arrows:
+            continue
+        if st.kind == "ts":
+            errs.append(
+                f"过渡态 stage (id={st.id!r}, kind='ts') 方括号内严禁绘制弯箭头 (curved_arrows)；"
+                "弯箭头仅允许画在基态反应物或碳正离子等中间体 stage 上，请将 curved_arrows 移至对应反应物/中间体 stage。"
+            )
             continue
         mols: list = []
         for sp in st.species:
@@ -1723,6 +1731,249 @@ def _find_mechanism_curved_arrow_errors(args: dict) -> list[str]:
                     f"共振阶段 {st.id!r} 包含带负电荷原子与共轭 π 键，仅画了 1 条弯箭头不完整；"
                     "请协同画出 2 条双电子弯箭头（例如 ① 从负电荷原子 O- 指向 C-O 单键成双键，② 从 C=C π 键指向末端碳原子）并指定 species_index=0"
                 )
+    return errs
+
+
+_HALIDE_SYMBOLS: dict[int, str] = {9: "F", 17: "Cl", 35: "Br", 53: "I"}
+_HOMOLYSIS_OR_RAD_ARROW_RE = re.compile(
+    r"(?:h\s*[νv]|Δ|heat|aibn|peroxide|光解|均裂|自由基|\bSET\b|[+-]\s*e[-−⁻])",
+    re.IGNORECASE,
+)
+_DEPROTONATION_OR_BASE_RE = re.compile(
+    r"(?:[-−]\s*H\s*[+⁺]|H3O\s*[+⁺]|OH3\s*[+⁺]|deproton|去质子|脱质子|"
+    r"(?:^|[\s,;，；+])(?:OH-|HO-|OH⁻|HO⁻|NaOH|KOH|Et3N|NEt3|pyridine|Py|DBU|K2CO3|NaHCO3|Na2CO3|t-?BuOK|NaOMe|NaOEt|base|碱)(?:[\s,;，；]|$))",
+    re.IGNORECASE,
+)
+_HYDROXIDE_NAME_RE = re.compile(
+    r"(?:^|[\s,;，；+])(?:OH[-−⁻]|HO[-−⁻]|hydroxide|氢氧根)(?:[\s,;，；]|$)",
+    re.IGNORECASE,
+)
+
+
+def _find_mechanism_integrity_errors(args: dict) -> list[str]:
+    """对 draw_mechanism 执行闭壳层 TS 化学完整性（亲核试剂丢 H / 虚假卤素自由基）与步级质量/电荷守恒预提交拦截。"""
+    raw_stages = args.get("stages")
+    if not isinstance(raw_stages, list) or not raw_stages:
+        return []
+    try:
+        from collections import Counter
+        from rdkit import Chem
+        from .ir import MechanismIR
+        from .mechanism import _parse_arrow_charge_delta, _parse_bracket_charge_int
+    except Exception:
+        return []
+    try:
+        mir = MechanismIR.from_dict(args)
+    except Exception:
+        return []
+
+    errs: list[str] = []
+    stage_by_id = {st.id: st for st in mir.stages}
+    in_arrows: dict[str, list] = {st.id: [] for st in mir.stages}
+    out_arrows: dict[str, list] = {st.id: [] for st in mir.stages}
+    for ar in mir.arrows:
+        if ar.from_stage in stage_by_id and ar.to_stage in stage_by_id:
+            in_arrows[ar.to_stage].append(ar)
+            out_arrows[ar.from_stage].append(ar)
+
+    def _stage_has_hydroxide(st) -> bool:
+        for sp in st.species:
+            if _HYDROXIDE_NAME_RE.search(sp.name or "") or _HYDROXIDE_NAME_RE.search(sp.label or ""):
+                return True
+            smi = (sp.smiles or "").strip()
+            if not smi:
+                continue
+            for seg in smi.split("."):
+                seg = seg.strip()
+                if not seg:
+                    continue
+                m = Chem.MolFromSmiles(seg)
+                if m is not None and m.GetNumAtoms() == 1:
+                    a = m.GetAtomWithIdx(0)
+                    if a.GetAtomicNum() == 8 and a.GetFormalCharge() == -1 and a.GetTotalNumHs() == 1:
+                        return True
+        return False
+
+    def _stage_stats(st) -> dict | None:
+        if st.kind == "resonance" or not st.species or st.coord_template:
+            return None
+        if any(sp.placeholder or sp.coord_template or not (sp.smiles or "").strip() for sp in st.species):
+            return None
+        heavy: Counter[int] = Counter()
+        h_total = 0
+        chg_sum = 0
+        has_rad = False
+        if st.kind == "ts" or st.partial_bonds:
+            merged = ".".join((sp.smiles or "").strip() for sp in st.species)
+            raw = Chem.MolFromSmiles(merged, sanitize=False)
+            if raw is None:
+                return None
+            try:
+                raw.UpdatePropertyCache(strict=False)
+            except Exception:
+                pass
+            for a in raw.GetAtoms():
+                z = a.GetAtomicNum()
+                if z > 1:
+                    heavy[z] += 1
+                    h_total += a.GetTotalNumHs()
+                elif z == 1:
+                    h_total += 1
+                chg_sum += a.GetFormalCharge()
+        else:
+            for sp in st.species:
+                m = Chem.MolFromSmiles((sp.smiles or "").strip())
+                if m is None:
+                    return None
+                for a in m.GetAtoms():
+                    z = a.GetAtomicNum()
+                    if z > 1:
+                        heavy[z] += 1
+                        h_total += a.GetTotalNumHs()
+                    elif z == 1:
+                        h_total += 1
+                    chg_sum += a.GetFormalCharge()
+                    if a.GetNumRadicalElectrons() > 0:
+                        has_rad = True
+        return {"heavy": heavy, "h": h_total, "charge": chg_sum, "has_radical": has_rad}
+
+    stats_by_id = {st.id: _stage_stats(st) for st in mir.stages}
+
+    # 1. 闭壳层 SN2 过渡态 SMILES 化学完整性护栏（亲核试剂 O 丢 H / 中性孤立卤素引发虚假自由基）
+    for st in mir.stages:
+        if st.kind != "ts" or not st.partial_bonds:
+            continue
+        non_ph_smis = [(sp.smiles or "").strip() for sp in st.species if not sp.placeholder and (sp.smiles or "").strip()]
+        if not non_ph_smis:
+            continue
+        raw_ts = Chem.MolFromSmiles(".".join(non_ph_smis), sanitize=False)
+        if raw_ts is None:
+            continue
+        try:
+            raw_ts.UpdatePropertyCache(strict=False)
+        except Exception:
+            pass
+        amap = {a.GetAtomMapNum(): a for a in raw_ts.GetAtoms() if a.GetAtomMapNum() > 0}
+        forming_maps = {pb.a_map for pb in st.partial_bonds if pb.kind in ("forming", "partial")} | {
+            pb.b_map for pb in st.partial_bonds if pb.kind in ("forming", "partial")
+        }
+        all_pb_maps = {pb.a_map for pb in st.partial_bonds} | {pb.b_map for pb in st.partial_bonds}
+
+        in_stages = [stage_by_id[ar.from_stage] for ar in in_arrows.get(st.id, ())]
+        out_stages = [stage_by_id[ar.to_stage] for ar in out_arrows.get(st.id, ())]
+        in_arrow_txt = " ".join(
+            " ".join(ar.reagents_above + ar.conditions_below) for ar in in_arrows.get(st.id, ())
+        )
+        is_homolysis_ts = bool(_HOMOLYSIS_OR_RAD_ARROW_RE.search(in_arrow_txt))
+        has_oh_reactant = any(_stage_has_hydroxide(rs) for rs in in_stages)
+
+        if has_oh_reactant:
+            for mk in sorted(forming_maps):
+                a = amap.get(mk)
+                if a is not None and a.GetAtomicNum() == 8 and a.GetDegree() == 0 and a.GetTotalNumHs() == 0:
+                    errs.append(
+                        "SN2 过渡态中亲核试剂 O 丢失了 H 原子（不能写 [O-] 或 [O]，请使用 [OH-:1].[CH3:2][Br:3]）"
+                    )
+                    break
+
+        is_ionic_sn2_ts = (
+            not is_homolysis_ts
+            and (
+                len(st.partial_bonds) >= 2
+                or bool(st.bracket_charge)
+                or any(an.symbol in ("delta_plus", "delta_minus") for an in st.annotations)
+                or any((stats_by_id.get(s.id) or {}).get("charge", 0) != 0 for s in in_stages + out_stages)
+            )
+        )
+        if is_ionic_sn2_ts:
+            for mk in sorted(all_pb_maps):
+                a = amap.get(mk)
+                if (
+                    a is not None
+                    and a.GetAtomicNum() in _HALIDE_SYMBOLS
+                    and a.GetDegree() == 0
+                    and a.GetFormalCharge() == 0
+                    and a.GetTotalNumHs() == 0
+                ):
+                    sym = _HALIDE_SYMBOLS[a.GetAtomicNum()]
+                    errs.append(
+                        f"SN2 过渡态中离去基团 [{sym}:{mk}] 为无共价键的中性原子，会引入虚假自由基电子；"
+                        '请保持与底物碳共价连接或标明离子形式（如 [OH-:1].[CH3:2][Br:3] 并设置 bracket_charge="-"）'
+                    )
+                    break
+
+    # 2. 步级质量与电荷守恒预提交护栏
+    eff_charge: dict[str, int] = {}
+    for st in mir.stages:
+        stt = stats_by_id.get(st.id)
+        if stt is None:
+            continue
+        q = int(stt["charge"])
+        if q == 0 and st.kind == "ts":
+            bc_q = _parse_bracket_charge_int((st.bracket_charge or "").strip().replace("-", "\u2212"))
+            if bc_q is not None and bc_q != 0:
+                q = bc_q
+            else:
+                for ar in in_arrows.get(st.id, ()):
+                    if ar.from_stage in eff_charge:
+                        q = eff_charge[ar.from_stage] + _parse_arrow_charge_delta(
+                            ar.reagents_above, ar.conditions_below
+                        )
+                        if q != 0:
+                            break
+        eff_charge[st.id] = q
+
+    for ar in mir.arrows:
+        from_st = stage_by_id.get(ar.from_stage)
+        to_st = stage_by_id.get(ar.to_stage)
+        if from_st is None or to_st is None:
+            continue
+        f_stat = stats_by_id.get(from_st.id)
+        t_stat = stats_by_id.get(to_st.id)
+        if f_stat is None or t_stat is None:
+            continue
+
+        arrow_txt = " , ".join(list(ar.reagents_above or ()) + list(ar.conditions_below or ()))
+        if (
+            any(ca.electrons == 1 for ca in from_st.curved_arrows)
+            or f_stat["has_radical"]
+            or t_stat["has_radical"]
+            or _HOMOLYSIS_OR_RAD_ARROW_RE.search(arrow_txt)
+        ):
+            continue
+
+        q_from = eff_charge.get(from_st.id, f_stat["charge"])
+        q_to = eff_charge.get(to_st.id, t_stat["charge"])
+        arrow_q_delta = _parse_arrow_charge_delta(ar.reagents_above, ar.conditions_below)
+
+        # (a) 丢失卤素离去基团（如 t-BuBr -> t-Bu+ 既未写 '- Br-' 也未在产物中列出 [Br-]）
+        halide_missing = False
+        if q_to > 0 and q_to > q_from:
+            for hz, hsym in _HALIDE_SYMBOLS.items():
+                if f_stat["heavy"][hz] > t_stat["heavy"][hz]:
+                    halide_mentioned = bool(
+                        re.search(
+                            rf"(?:^|[\s,;，；+−-])(?:H?{hsym})(?:[-−⁻]|[\s,;，；]|$)",
+                            arrow_txt,
+                        )
+                    )
+                    if not halide_mentioned:
+                        errs.append(
+                            f"步骤 {ar.from_stage} -> {ar.to_stage} 缺少离去基团 {hsym}⁻"
+                            f"（请在箭头条件写 '- {hsym}-' 或在产物加入 [{hsym}-] 以保证质量与电荷守恒）。"
+                        )
+                        halide_missing = True
+                        break
+
+        # (b) 正电荷/质子凭空消失（如 TS2(+1) / t-BuOH2+ -> t-BuOH 既未写 '- H+' 也未在产物补全 [OH3+]）
+        if not halide_missing and q_from > 0:
+            expected_q = q_from + arrow_q_delta
+            if q_to < expected_q and not _DEPROTONATION_OR_BASE_RE.search(arrow_txt):
+                errs.append(
+                    f"步骤 {ar.from_stage} -> {ar.to_stage} 电荷/质子不守恒"
+                    "（正电荷或质子凭空消失，请补全质子化中间体或在箭头条件标注 '- H+' / 产物补全 [OH3+]）。"
+                )
+
     return errs
 
 

@@ -12,7 +12,8 @@ from __future__ import annotations
 import itertools
 from xml.sax.saxutils import escape
 
-from .labels import compute_labels, explicit_single_carbon_labels, needs_label
+from .geom.metrics import FACE_FORMULA, measure_run_width
+from .labels import H_FIRST_WHEN_ISOLATED, compute_labels, explicit_single_carbon_labels, isolated_atom_formula, needs_label
 from .layout import Layout, arrange
 from .model import BOND_LEN, Atom2D, Bond2D, Mol2D, bond_display_attr, bond_xml_order_display  # noqa: F401
 from .richtext import Run, rich_runs, runs_to_cdxml
@@ -235,6 +236,7 @@ def _fragment(mol: Mol2D, dx: float, dy: float, ids, size: float, native_labels:
     for b in mol.bonds:
         first_nbr.setdefault(b.a, b.b)
         first_nbr.setdefault(b.b, b.a)
+    frag_graphics: list[str] = []
     half = size * 0.36
     for i, a in enumerate(mol.atoms):
         atom_id[i] = next(ids)
@@ -283,13 +285,43 @@ def _fragment(mol: Mol2D, dx: float, dy: float, ids, size: float, native_labels:
                 f'Justification="{just}" LabelJustification="{just}" LabelAlignment="{just}">{runs}</t></n>'
             )
             continue
-        if native_labels:                               # 只写化学属性，标签交给 ChemDraw（单碳分子显式标 CH3+Right/Left）
+        if native_labels:                               # 只写化学属性，标签交给 ChemDraw（单碳分子显式标 CH3+Right/Left；孤立 H-first 杂原子锁定 H3O+/H2O/HO-/HCl 等方向）
             if i in single_c:
                 text, just, _ = single_c[i]
                 emit_text = _cdxml_atom_label_text(text, just)
                 t_pdx = half if just == "Right" else (0.0 if just == "Center" else -half)
                 attrs += f' NumHydrogens="{a.h}"'
                 runs = f'<s font="{FONT_ID}" size="{size}" face="96">{escape(emit_text)}</s>'
+                parts.append(
+                    f'<n {attrs}><t id="{next(ids)}" p="{_fmt(ax+t_pdx)} {_fmt(ay+size*0.36)}" '
+                    f'Justification="{just}" LabelJustification="{just}" LabelAlignment="{just}">{runs}</t></n>'
+                )
+                continue
+            if not has_nbrs[i] and a.h >= 1 and a.z in H_FIRST_WHEN_ISOLATED:
+                iso_text = isolated_atom_formula(a.z, a.symbol, a.h)
+                just = "Left"
+                t_pdx = -half
+                if a.charge != 0 and 'IgnoreWarnings="yes"' not in attrs:
+                    attrs += ' IgnoreWarnings="yes"'
+                attrs += f' NumHydrogens="{a.h}"'
+                runs = f'<s font="{FONT_ID}" size="{size}" face="96">{escape(iso_text)}</s>'
+                if abs(a.charge) == 1:
+                    scale = size / 10.0
+                    lbl_w = max(size * 0.65, measure_run_width(iso_text, font_name="Arial", font_size=size, face=FACE_FORMULA))
+                    lbl_right = ax - half + lbl_w + size * 0.06
+                    lbl_top = ay - size * 0.95 * 0.55
+                    ox = lbl_right + 2.0 * scale
+                    oy = lbl_top + 1.4 * scale
+                    sym_r = 4.5 * scale
+                    stype = "Plus" if a.charge > 0 else "Minus"
+                    frag_graphics.append(
+                        f'<graphic id="{next(ids)}" BoundingBox="{_fmt(ox)} {_fmt(oy)} {_fmt(ox - sym_r)} {_fmt(oy)}" '
+                        f'IgnoreWarnings="yes" GraphicType="Symbol" SymbolType="{stype}">'
+                        f'<represent attribute="Charge" object="{atom_id[i]}"/></graphic>'
+                    )
+                elif a.charge:
+                    sign = (str(abs(a.charge)) if abs(a.charge) > 1 else "") + ("+" if a.charge > 0 else "\u2212")
+                    runs += f'<s font="{FONT_ID}" size="{size}" face="64">{sign}</s>'
                 parts.append(
                     f'<n {attrs}><t id="{next(ids)}" p="{_fmt(ax+t_pdx)} {_fmt(ay+size*0.36)}" '
                     f'Justification="{just}" LabelJustification="{just}" LabelAlignment="{just}">{runs}</t></n>'
@@ -330,6 +362,7 @@ def _fragment(mol: Mol2D, dx: float, dy: float, ids, size: float, native_labels:
             parts.append(
                 f'<b id="{next(ids)}" B="{atom_id[b.a]}" E="{atom_id[b.b]}" Order="{ord_val}"{disp}{col_attr}/>'
             )
+    parts.extend(frag_graphics)
     parts.append("</fragment>")
     return "".join(parts)
 

@@ -14,6 +14,7 @@ from collections import deque
 from dataclasses import dataclass, field
 import itertools
 import math
+import re
 from typing import Any
 from xml.sax.saxutils import escape
 
@@ -43,7 +44,7 @@ from .ir import (
     normalize_mech_layout,
     normalize_mech_stage_kind,
 )
-from .labels import compute_labels, needs_label
+from .labels import H_FIRST_WHEN_ISOLATED, compute_labels, isolated_atom_formula, needs_label
 from .model import Atom2D, Bond2D, Mol2D, Rect, bond_display_attr, bond_xml_order_display
 from .prepare import Unit
 from .reactions import (
@@ -289,8 +290,8 @@ def _atom_label_box(
     add_sup = bool(abs(q) >= 2)
     chg_w = (fs * 0.42 * len(_charge_sign_str(q))) if add_sup else 0.0
     if native_labels and not has_nbr and not force_label:
-        # 孤立多字符原子（如 OH-、NH2-、Br-、CH3•）按左对齐横向展开
-        txt = f"{sym}H{a.h}" if a.h > 1 else (f"{sym}H" if a.h == 1 else sym)
+        # 孤立多字符原子（如 H3O+、H2O、HO-、NH2-、Br-、CH3•）按左对齐横向展开，O/S/卤素恒为 H 在前
+        txt = isolated_atom_formula(a.z, sym, a.h)
         w = max(fs * 0.65, _formula_text_width(txt, fs)) + chg_w
         sub_drop = fs * 0.16 if any(ch.isdigit() for ch in txt) else 0.0
         return Rect(ax - half, ay - h * 0.55, ax - half + w + pad_r, ay + h * 0.45 + sub_drop)
@@ -298,7 +299,7 @@ def _atom_label_box(
     if label_info is not None:
         text, just, _ = label_info
     else:
-        text = f"{sym}H{a.h}" if a.h > 1 else (f"{sym}H" if a.h == 1 else sym)
+        text = isolated_atom_formula(a.z, sym, a.h) if not has_nbr else (f"{sym}H{a.h}" if a.h > 1 else (f"{sym}H" if a.h == 1 else sym))
         just = "Left"
 
     # 无任何 XML <b> 键的孤立原子按 Left 对齐渲染
@@ -932,12 +933,13 @@ def _collect_atom_overlays(
     *,
     species_index: int,
     is_ts: bool = False,
+    is_closed_shell_ts: bool = False,
     has_bracket_charge: bool = False,
     show_formal_charges: bool,
     show_radicals: bool,
     extra_annotations: list[MechAnnotationSpec],
     charge_style: str = "superscript",
-) -> tuple[dict[int, list[tuple[str, str]]], list[MechAnnotationSpec], set[int]]:
+) -> tuple[dict[int, list[tuple[str, str]]], list[MechAnnotationSpec], set[int], set[int]]:
     """汇总某物种每个原子上的原语标注 [(symbol_kind, pos_hint), ...]，严格遵守全局电荷样式与 IUPAC GR5-01。"""
     map_to_idx: dict[int, int] = {}
     for idx, a in enumerate(mol.atoms):
@@ -958,7 +960,17 @@ def _collect_atom_overlays(
 
     partial_atom_idxs = {idx for b in mol.bonds if b.partial for idx in (b.a, b.b)}
     suppressed_charge_atoms: set[int] = set()
+    suppressed_radical_atoms: set[int] = set()
     if is_ts:
+        ts_has_delta = any(
+            sym in ("delta_plus", "delta_minus")
+            for ovs in per_atom.values()
+            for sym, _ in ovs
+        )
+        ts_has_ionic = has_bracket_charge or any(a.charge != 0 for a in mol.atoms)
+        if is_closed_shell_ts or ts_has_delta or ts_has_ionic:
+            # 闭壳层/离子型过渡态部分键端点严禁自动发射虚假自由基电子点（<graphic SymbolType="Electron"> / Radical）
+            suppressed_radical_atoms.update(partial_atom_idxs)
         for idx in range(len(mol.atoms)):
             has_delta = any(sym in ("delta_plus", "delta_minus") for sym, _ in per_atom.get(idx, ()))
             if idx in partial_atom_idxs or has_bracket_charge or has_delta:
@@ -1004,11 +1016,11 @@ def _collect_atom_overlays(
                 # 多电荷裸碳离子（|q|>=2）：裸上标文本（GR5-01 严禁圆圈）
                 if "multi_charge" not in existing:
                     per_atom.setdefault(idx, []).append(("multi_charge", "auto"))
-        if show_radicals and a.radical > 0:
+        if show_radicals and a.radical > 0 and idx not in suppressed_radical_atoms:
             if "radical" not in existing:
                 per_atom.setdefault(idx, []).append(("radical", "auto"))
 
-    return per_atom, unmapped, suppressed_charge_atoms
+    return per_atom, unmapped, suppressed_charge_atoms, suppressed_radical_atoms
 
 
 def _scale_pt(pt: tuple[float, float], ox: float, oy: float, scale: float) -> tuple[float, float]:
@@ -1172,14 +1184,13 @@ class _AtomNodeScene:
                 runs_xml += f'<s font="{FONT_ID}" size="{self.fs}" face="64">{sign}</s>'
             half = self.fs * 0.36
             t_pdx = half if eff_just == "Right" else (0.0 if eff_just == "Center" else -half)
-            just_extra = f' Justification="{eff_just}"' if eff_just != "Left" else ""
             nick_frag = ""
             if self.use_nickname_wrapper:
                 nb_x, nb_y = self.nick_nbr_xy if self.nick_nbr_xy is not None else (self.x + 14.4, self.y)
                 nick_frag = _nickname_inner_fragment_xml(ids, self.x, self.y, nb_x, nb_y)
             return (
                 f'<n {t_attrs}>{nick_frag}<t id="{next(ids)}" p="{_fmt(self.x + t_pdx)} {_fmt(self.y + self.fs * 0.36)}" '
-                f'LabelJustification="{eff_just}"{just_extra} LabelAlignment="{eff_just}">{runs_xml}</t>{node_tags}</n>'
+                f'Justification="{eff_just}" LabelJustification="{eff_just}" LabelAlignment="{eff_just}">{runs_xml}</t>{node_tags}</n>'
             )
 
         if self.include_num_hydrogens:
@@ -1568,6 +1579,7 @@ def _build_fragment_scene(
     *,
     species_index: int = 0,
     is_ts: bool = False,
+    is_closed_shell_ts: bool = False,
     has_bracket_charge: bool = False,
     show_formal_charges: bool = True,
     show_radicals: bool = True,
@@ -1617,10 +1629,11 @@ def _build_fragment_scene(
         if not b.partial:
             has_cov_nbrs[b.a] = has_cov_nbrs[b.b] = True
 
-    per_atom, unmapped, suppressed_charge_atoms = _collect_atom_overlays(
+    per_atom, unmapped, suppressed_charge_atoms, suppressed_radical_atoms = _collect_atom_overlays(
         work_mol,
         species_index=species_index,
         is_ts=is_ts,
+        is_closed_shell_ts=is_closed_shell_ts,
         has_bracket_charge=has_bracket_charge,
         show_formal_charges=show_formal_charges,
         show_radicals=show_radicals,
@@ -1717,7 +1730,7 @@ def _build_fragment_scene(
     frag_tag_value: str | None = None
     if is_ts or has_partial:
         frag_tag_value = "ts_fragment"
-    elif any(a.radical > 0 for a in work_mol.atoms) and n == 1:
+    elif any((a.radical > 0 and idx_r not in suppressed_radical_atoms) for idx_r, a in enumerate(work_mol.atoms)) and n == 1:
         frag_tag_value = "radical_fragment"
 
     atom_nodes: list[_AtomNodeScene] = []
@@ -1741,6 +1754,7 @@ def _build_fragment_scene(
 
         overlays_i = per_atom.get(i, ())
         eff_charge = 0 if i in suppressed_charge_atoms else a.charge
+        eff_radical = 0 if i in suppressed_radical_atoms else a.radical
         custom_lbl = (getattr(a, "label", "") or "").strip()
         has_circled_charge = any(sym in ("plus_circle", "minus_circle") for sym, _ in overlays_i)
         has_bare_charge_ov = any(sym in ("plus_bare", "minus_bare", "multi_charge") for sym, _ in overlays_i)
@@ -1751,6 +1765,7 @@ def _build_fragment_scene(
         )
 
         is_isolated_carbon = (a.z == 6 and not has_nbrs[i])
+        is_isolated_h_first = (not has_nbrs[i] and a.h >= 1 and a.z in H_FIRST_WHEN_ISOLATED)
         is_ho_left_nuc = bool(prefer_ho_left and a.z == 8 and a.h == 1 and a.charge == -1 and not has_nbrs[i])
         if is_ho_left_nuc:
             ho_left_atoms.add(i)
@@ -1772,13 +1787,14 @@ def _build_fragment_scene(
             or bare_carbon_charged
             or is_explicit_carbon
             or bool(custom_lbl)
+            or (is_isolated_h_first and eff_charge != 0)
             or (eff_charge != 0 and (has_circled_charge or has_bare_charge_ov))
         )
         node_tag_values: list[str] = []
         if bare_carbon_charged and (has_circled_charge or has_bare_charge_ov):
             node_tag_values.append(f"charge_host:{eff_charge:+d}")
         if has_radical_ov:
-            node_tag_values.append(f"radical_atom:{max(1, a.radical)}")
+            node_tag_values.append(f"radical_atom:{max(1, eff_radical)}")
 
         exp_text: str | None = None
         exp_just = "Left"
@@ -1799,6 +1815,10 @@ def _build_fragment_scene(
                 exp_text, exp_just, _ = explicit_c_labels[i]
             elif is_ho_left_nuc:
                 exp_text, exp_just = "HO", "Left"
+            elif is_isolated_h_first:
+                sym = a.symbol or (_SYMBOLS[a.z - 1] if 1 <= a.z <= len(_SYMBOLS) else "X")
+                exp_text = isolated_atom_formula(a.z, sym, a.h)
+                exp_just = "Left"
             elif need_superscript_label:
                 if i in labels and has_nbrs[i]:
                     exp_text, exp_just, _ = labels[i]
@@ -1806,12 +1826,12 @@ def _build_fragment_scene(
                         exp_just = "Left"
                 else:
                     sym = a.symbol or (_SYMBOLS[a.z - 1] if 1 <= a.z <= len(_SYMBOLS) else "X")
-                    exp_text = f"{sym}H{a.h}" if a.h > 1 else (f"{sym}H" if a.h == 1 else sym)
+                    exp_text = isolated_atom_formula(a.z, sym, a.h) if not has_nbrs[i] else (f"{sym}H{a.h}" if a.h > 1 else (f"{sym}H" if a.h == 1 else sym))
                     exp_just = "Left"
             elif is_isolated_carbon or is_ts_hetero_with_h:
                 if is_isolated_carbon:
                     sym = a.symbol or "C"
-                    exp_text = f"{sym}H{a.h}" if a.h > 1 else (f"{sym}H" if a.h == 1 else sym)
+                    exp_text = isolated_atom_formula(a.z, sym, a.h)
                     exp_just = "Left"
                 elif i in labels:
                     exp_text, exp_just, _ = labels[i]
@@ -1851,7 +1871,7 @@ def _build_fragment_scene(
                 y=ay,
                 z=a.z,
                 h=a.h,
-                radical=a.radical,
+                radical=eff_radical,
                 atom_map=a.atom_map,
                 eff_charge=eff_charge,
                 include_element=include_element,
@@ -2576,6 +2596,7 @@ def _pick_curved_arrow_arc(
     extra_obstacle_boxes: list[Rect],
     existing_arcs: list[_PlacedArcInfo],
     eff_bl: float = 14.4,
+    preset: StylePreset | None = None,
 ) -> _ArcCandidate | None:
     is_charge_atom_to_bond = (
         src.kind == "atom"
@@ -2655,8 +2676,8 @@ def _pick_curved_arrow_arc(
     else:
         k_cands = [0.24, 0.29, 0.34, 0.42, 0.52]
 
-    pad_tail_lbl = 2.6
-    pad_head_lbl = 3.2
+    pad_tail_lbl = (preset.ratio("curved_arrow_tail_pad_bl", 0.14) if preset is not None else 0.14) * eff_bl
+    pad_head_lbl = (preset.ratio("curved_arrow_head_pad_bl", 0.17) if preset is not None else 0.17) * eff_bl
     bare_tail = 2.4
     bare_head = 2.8
     bond_off = max(2.4, 0.19 * eff_bl)
@@ -3010,6 +3031,7 @@ def _build_stage_curved_arrows(
                 extra_obstacle_boxes=extra_obstacle_boxes,
                 existing_arcs=existing_arcs,
                 eff_bl=eff_bl,
+                preset=preset,
             )
         if arc is None:
             warnings.append("弯箭头起止坐标过近，无法构造有效圆弧，已跳过。")
@@ -3248,27 +3270,87 @@ def _parse_bracket_charge_int(bc: str) -> int | None:
     return None
 
 
+def _format_bracket_charge(net_chg: int) -> str:
+    if net_chg == 0:
+        return ""
+    if net_chg == -1:
+        return "\u2212"
+    if net_chg == 1:
+        return "+"
+    if net_chg < -1:
+        return f"{abs(net_chg)}\u2212"
+    return f"{net_chg}+"
+
+
+_ARROW_ION_TOKEN_RE = re.compile(
+    r"^(?P<op>[+-])?\s*(?P<ion>(?:H3O|OH2|OH|HO|NH4|NH2|CH3O|MeO|EtO|t-?BuO|CN|OAc|AcO|OTf|OTs|OMs|"
+    r"BF4|PF6|NO3|HSO4|HCO3|CO3|SO4|PO4|ClO4|RCOO|ArO|PhO|RS|HS|SH|H|F|Cl|Br|I|e|"
+    r"Na|K|Li|Mg|Ca|Zn|Fe|Cu|Ag|Pd|Ni|Ir|Ru|Pt|Au))(?P<mag>\d*)(?P<sgn>[+-])$"
+)
+_ARROW_SUP_SUB_TRANS = str.maketrans({
+    "\u2212": "-",
+    "\u2013": "-",
+    "\u2014": "-",
+    "\u207a": "+",
+    "\u207b": "-",
+    "\u2070": "0",
+    "\u00b9": "1",
+    "\u00b2": "2",
+    "\u00b3": "3",
+    "\u2074": "4",
+    "\u2075": "5",
+    "\u2076": "6",
+    "\u2077": "7",
+    "\u2078": "8",
+    "\u2079": "9",
+    "\u2080": "0",
+    "\u2081": "1",
+    "\u2082": "2",
+    "\u2083": "3",
+    "\u2084": "4",
+    "\u2085": "5",
+    "\u2086": "6",
+    "\u2087": "7",
+    "\u2088": "8",
+    "\u2089": "9",
+})
+
+
+def _parse_arrow_charge_delta(reagents: list[str], conditions: list[str]) -> int:
+    """解析反应箭头条件中显式增减的离子电荷净变化（如 '- Br-' -> +1、'- H+' -> -1、'+ OH-' -> -1、'+ H+' -> +1）。"""
+    delta = 0
+    for raw in list(reagents or ()) + list(conditions or ()):
+        norm = str(raw or "").translate(_ARROW_SUP_SUB_TRANS).strip()
+        if not norm:
+            continue
+        for seg in re.split(r"[,;，；]", norm):
+            tok = seg.strip()
+            if not tok:
+                continue
+            m = _ARROW_ION_TOKEN_RE.fullmatch(tok)
+            if not m:
+                continue
+            mag = int(m.group("mag")) if m.group("mag") else 1
+            q = mag if m.group("sgn") == "+" else -mag
+            if m.group("op") == "-":
+                delta -= q
+            else:
+                delta += q
+    return delta
+
+
 def _effective_bracket_charge(stage: MechStageSpec) -> str:
     kind = normalize_mech_stage_kind(stage.kind)
     bc = _normalize_bracket_charge(stage.bracket_charge)
     if not bc:
         if kind == "ts":
-            has_delta = any(an.symbol in ("delta_plus", "delta_minus") for an in stage.annotations)
-            if not has_delta:
-                net_chg = sum(
-                    a.charge
-                    for u in stage.units
-                    if not u.is_placeholder and u.mol.atoms
-                    for a in u.mol.atoms
-                )
-                if net_chg == -1:
-                    return "\u2212"
-                if net_chg == 1:
-                    return "+"
-                if net_chg < -1:
-                    return f"{abs(net_chg)}\u2212"
-                if net_chg > 1:
-                    return f"{net_chg}+"
+            net_chg = sum(
+                a.charge
+                for u in stage.units
+                if not u.is_placeholder and u.mol.atoms
+                for a in u.mol.atoms
+            )
+            return _format_bracket_charge(net_chg)
         return ""
     if kind == "resonance" and stage.show_formal_charges:
         target_chg = _parse_bracket_charge_int(bc)
@@ -3279,6 +3361,345 @@ def _effective_bracket_charge(stage: MechStageSpec) -> str:
         ):
             return ""
     return bc
+
+
+def _stage_net_charge(stage: MechStageSpec) -> int | None:
+    """计算阶段已知净电荷（无非占位符原子时返回 None；优先原子形式电荷和，若为 0 且有 bracket_charge 则取括号电荷）。"""
+    non_ph = [u for u in stage.units if not u.is_placeholder and u.mol.atoms]
+    if not non_ph:
+        bc = _normalize_bracket_charge(stage.bracket_charge)
+        return _parse_bracket_charge_int(bc) if bc else None
+    if normalize_mech_stage_kind(stage.kind) == "resonance":
+        non_ph = [non_ph[0]]
+    atom_sum = sum(a.charge for u in non_ph for a in u.mol.atoms)
+    if atom_sum != 0:
+        return atom_sum
+    bc = _normalize_bracket_charge(stage.bracket_charge)
+    if bc:
+        parsed = _parse_bracket_charge_int(bc)
+        if parsed is not None:
+            return parsed
+    return 0
+
+
+def _infer_ts_conserved_charges(
+    ordered_stages: list[MechStageSpec],
+    arrows: list[MechArrowSpec],
+) -> list[MechStageSpec]:
+    """为缺失显式 bracket_charge 的过渡态 stage 自动推算守恒净电荷（先取自身形式电荷和，为 0 时按前后步骤箭头电荷守恒反推并交叉校验）。"""
+    by_id = {st.id: st for st in ordered_stages}
+    in_arrows: dict[str, list[MechArrowSpec]] = {st.id: [] for st in ordered_stages}
+    out_arrows: dict[str, list[MechArrowSpec]] = {st.id: [] for st in ordered_stages}
+    for ar in arrows:
+        if ar.from_stage in by_id and ar.to_stage in by_id:
+            in_arrows[ar.to_stage].append(ar)
+            out_arrows[ar.from_stage].append(ar)
+
+    out: list[MechStageSpec] = []
+    for st in ordered_stages:
+        if normalize_mech_stage_kind(st.kind) != "ts" or _normalize_bracket_charge(st.bracket_charge):
+            out.append(st)
+            continue
+        atom_sum = sum(
+            a.charge
+            for u in st.units
+            if not u.is_placeholder and u.mol.atoms
+            for a in u.mol.atoms
+        )
+        inferred_q = atom_sum
+        if inferred_q == 0:
+            q_from_cands: list[int] = []
+            for ar in in_arrows.get(st.id, ()):
+                src_q = _stage_net_charge(by_id[ar.from_stage])
+                if src_q is not None:
+                    q_from_cands.append(src_q + _parse_arrow_charge_delta(ar.reagents_above, ar.conditions_below))
+            q_to_cands: list[int] = []
+            for ar in out_arrows.get(st.id, ()):
+                dst_q = _stage_net_charge(by_id[ar.to_stage])
+                if dst_q is not None:
+                    q_to_cands.append(dst_q - _parse_arrow_charge_delta(ar.reagents_above, ar.conditions_below))
+
+            q_from = q_from_cands[0] if q_from_cands else None
+            q_to = q_to_cands[0] if q_to_cands else None
+            if q_from is not None:
+                inferred_q = q_from
+            elif q_to is not None:
+                inferred_q = q_to
+
+        bc_str = _format_bracket_charge(inferred_q)
+        if bc_str:
+            out.append(
+                MechStageSpec(
+                    id=st.id,
+                    kind=st.kind,
+                    units=st.units,
+                    label=st.label,
+                    sublabel=st.sublabel,
+                    annotations=st.annotations,
+                    curved_arrows=st.curved_arrows,
+                    bracket_charge=bc_str,
+                    show_formal_charges=st.show_formal_charges,
+                    show_radicals=st.show_radicals,
+                    coord_template=st.coord_template,
+                    template_params=st.template_params,
+                )
+            )
+        else:
+            out.append(st)
+    return out
+
+
+def _detect_closed_shell_ts_ids(
+    ordered_stages: list[MechStageSpec],
+    arrows: list[MechArrowSpec],
+) -> set[str]:
+    """识别闭壳层/离子型过渡态 stage（含 δ±、括号电荷、形式电荷，或相连的反应物/产物阶段无自由基）。"""
+    by_id = {st.id: st for st in ordered_stages}
+    nbr_ids: dict[str, set[str]] = {st.id: set() for st in ordered_stages}
+    for ar in arrows:
+        if ar.from_stage in by_id and ar.to_stage in by_id:
+            nbr_ids[ar.from_stage].add(ar.to_stage)
+            nbr_ids[ar.to_stage].add(ar.from_stage)
+
+    def _stage_has_radical(s: MechStageSpec) -> bool:
+        return any(
+            (not u.is_placeholder) and any(a.radical > 0 for a in u.mol.atoms)
+            for u in s.units
+        )
+
+    closed: set[str] = set()
+    for st in ordered_stages:
+        if normalize_mech_stage_kind(st.kind) != "ts":
+            continue
+        has_delta = any(an.symbol in ("delta_plus", "delta_minus") for an in st.annotations)
+        has_bchg = bool(_effective_bracket_charge(st))
+        has_formal = any(
+            (not u.is_placeholder) and any(a.charge != 0 for a in u.mol.atoms)
+            for u in st.units
+        )
+        connected = [
+            by_id[nid] for nid in nbr_ids.get(st.id, ())
+            if any(not u.is_placeholder and u.mol.atoms for u in by_id[nid].units)
+        ]
+        connected_non_radical = bool(connected) and all(not _stage_has_radical(nb) for nb in connected)
+        if has_delta or has_bchg or has_formal or connected_non_radical:
+            closed.add(st.id)
+    return closed
+
+
+def _mirror_unit_horizontal(u: Unit) -> Unit:
+    """无副作用地沿质心水平镜像单个 Unit 的 2D 坐标（用于 SN2 背面进攻 Walden 构型翻转产物 HO—CH3）。"""
+    if u.is_placeholder or not u.mol.atoms:
+        return u
+    xs = [a.x for a in u.mol.atoms]
+    cx = 0.5 * (min(xs) + max(xs))
+    new_atoms = [
+        Atom2D(
+            z=a.z,
+            symbol=a.symbol,
+            x=2.0 * cx - a.x,
+            y=a.y,
+            h=a.h,
+            charge=a.charge,
+            radical=a.radical,
+            atom_map=a.atom_map,
+            isotope=getattr(a, "isotope", 0),
+            color=getattr(a, "color", None),
+            label=getattr(a, "label", ""),
+            ignore_warnings=getattr(a, "ignore_warnings", False),
+        )
+        for a in u.mol.atoms
+    ]
+    new_bonds = [
+        Bond2D(
+            a=b.a,
+            b=b.b,
+            order=b.order,
+            stereo=b.stereo,
+            partial=b.partial,
+            display=getattr(b, "display", ""),
+            color=getattr(b, "color", None),
+        )
+        for b in u.mol.bonds
+    ]
+    new_extra = [
+        (2.0 * cx - lx, ly, lt, lf, lr)
+        for lx, ly, lt, lf, lr in (getattr(u.mol, "extra_labels", []) or [])
+    ]
+    new_mol = Mol2D(
+        new_atoms,
+        new_bonds,
+        name=u.mol.name,
+        sub=u.mol.sub,
+        formula=u.mol.formula,
+        coord_tag=getattr(u.mol, "coord_tag", ""),
+        extra_labels=new_extra,
+        bracket_charge=getattr(u.mol, "bracket_charge", ""),
+    )
+    return Unit(
+        mol=new_mol,
+        smiles=u.smiles,
+        source=u.source,
+        formula=u.formula,
+        mw=u.mw,
+        warnings=list(u.warnings),
+        is_placeholder=u.is_placeholder,
+        query=u.query,
+    )
+
+
+def _apply_sn2_walden_inversion(
+    ordered_stages: list[MechStageSpec],
+    arrows: list[MechArrowSpec],
+) -> list[MechStageSpec]:
+    """检测从左侧背面进攻甲基底物（CH3—X）的 SN2 路径，并将下游 2 重原子取代产物水平镜像为 Nu—CH3（如 HO—CH3）。"""
+    if len(ordered_stages) < 2:
+        return ordered_stages
+
+    by_id = {st.id: st for st in ordered_stages}
+    out_adj: dict[str, list[str]] = {st.id: [] for st in ordered_stages}
+    for ar in arrows:
+        if ar.from_stage in by_id and ar.to_stage in by_id:
+            out_adj[ar.from_stage].append(ar.to_stage)
+
+    # 收集左侧亲核进攻特征：(src_stage_id, nuc_map, nuc_z, c_map, lg_z)
+    left_attacks: list[tuple[str, int, int, int, int]] = []
+    for st in ordered_stages:
+        kind = normalize_mech_stage_kind(st.kind)
+        if kind == "ts":
+            for u in st.units:
+                if u.is_placeholder or len(u.mol.atoms) < 3:
+                    continue
+                atoms = u.mol.atoms
+                pb_nbrs: dict[int, list[int]] = {}
+                cov_nbrs: dict[int, list[int]] = {}
+                for b in u.mol.bonds:
+                    if b.partial:
+                        pb_nbrs.setdefault(b.a, []).append(b.b)
+                        pb_nbrs.setdefault(b.b, []).append(b.a)
+                    else:
+                        cov_nbrs.setdefault(b.a, []).append(b.b)
+                        cov_nbrs.setdefault(b.b, []).append(b.a)
+                for c_idx, pn in pb_nbrs.items():
+                    if len(pn) != 2 or atoms[c_idx].z != 6:
+                        continue
+                    c_cov = cov_nbrs.get(c_idx, [])
+                    heavy_cov = [j for j in c_cov if atoms[j].z > 1]
+                    h_total = atoms[c_idx].h + sum(1 for j in c_cov if atoms[j].z == 1)
+                    if heavy_cov or h_total != 3:
+                        continue
+                    i1, i2 = pn[0], pn[1]
+                    left_i, right_i = (i1, i2) if atoms[i1].x <= atoms[i2].x else (i2, i1)
+                    if atoms[left_i].x < atoms[c_idx].x - 1.0 and atoms[right_i].x > atoms[c_idx].x + 1.0:
+                        left_attacks.append(
+                            (st.id, atoms[left_i].atom_map, atoms[left_i].z, atoms[c_idx].atom_map, atoms[right_i].z)
+                        )
+        elif kind == "species" and len(st.units) >= 2:
+            u0, u1 = st.units[0], st.units[1]
+            if u0.is_placeholder or u1.is_placeholder or not u0.mol.atoms or not u1.mol.atoms:
+                continue
+            h0 = [i for i, a in enumerate(u0.mol.atoms) if a.z > 1]
+            h1 = [i for i, a in enumerate(u1.mol.atoms) if a.z > 1]
+            if len(h0) == 1 and len(h1) == 2:
+                nuc_a = u0.mol.atoms[h0[0]]
+                a1_0, a1_1 = u1.mol.atoms[h1[0]], u1.mol.atoms[h1[1]]
+                if a1_0.z == 6 and a1_0.h == 3 and a1_1.z != 6:
+                    c_a, lg_a = a1_0, a1_1
+                elif a1_1.z == 6 and a1_1.h == 3 and a1_0.z != 6:
+                    c_a, lg_a = a1_1, a1_0
+                else:
+                    continue
+                if nuc_a.z != 6 or nuc_a.charge < 0:
+                    left_attacks.append((st.id, nuc_a.atom_map, nuc_a.z, c_a.atom_map, lg_a.z))
+
+    if not left_attacks:
+        return ordered_stages
+
+    # 找每个攻击源下游可达的物种阶段
+    stage_idx = {st.id: idx for idx, st in enumerate(ordered_stages)}
+    target_attacks: dict[str, list[tuple[int, int, int, int]]] = {}
+    for src_id, nuc_map, nuc_z, c_map, lg_z in left_attacks:
+        reachable: set[str] = set()
+        if any(out_adj.values()):
+            q: deque[str] = deque(out_adj.get(src_id, ()))
+            while q:
+                cur = q.popleft()
+                if cur in reachable:
+                    continue
+                reachable.add(cur)
+                for nxt in out_adj.get(cur, ()):
+                    if nxt not in reachable:
+                        q.append(nxt)
+        else:
+            s_pos = stage_idx[src_id]
+            for st in ordered_stages[s_pos + 1 :]:
+                reachable.add(st.id)
+        for rid in reachable:
+            target_attacks.setdefault(rid, []).append((nuc_map, nuc_z, c_map, lg_z))
+
+    out: list[MechStageSpec] = []
+    for st in ordered_stages:
+        attacks = target_attacks.get(st.id)
+        if not attacks or normalize_mech_stage_kind(st.kind) != "species":
+            out.append(st)
+            continue
+        new_units: list[Unit] = []
+        changed = False
+        for u in st.units:
+            if u.is_placeholder or not u.mol.atoms:
+                new_units.append(u)
+                continue
+            heavy = [i for i, a in enumerate(u.mol.atoms) if a.z > 1]
+            if len(heavy) != 2 or not any(not b.partial for b in u.mol.bonds):
+                new_units.append(u)
+                continue
+            i0, i1 = heavy[0], heavy[1]
+            a0, a1 = u.mol.atoms[i0], u.mol.atoms[i1]
+            if a0.z == 6 and a0.h == 3 and a1.z != 6:
+                c_a, nu_a = a0, a1
+            elif a1.z == 6 and a1.h == 3 and a0.z != 6:
+                c_a, nu_a = a1, a0
+            else:
+                new_units.append(u)
+                continue
+            should_invert = False
+            if c_a.x < nu_a.x - 0.5:
+                for nuc_map, nuc_z, c_map, lg_z in attacks:
+                    if nu_a.z != nuc_z:
+                        continue
+                    if nuc_map > 0 and nu_a.atom_map > 0 and nu_a.atom_map != nuc_map:
+                        continue
+                    if c_map > 0 and c_a.atom_map > 0 and c_a.atom_map != c_map:
+                        continue
+                    if nu_a.z == lg_z and not (nuc_map > 0 and nu_a.atom_map == nuc_map):
+                        continue
+                    should_invert = True
+                    break
+            if should_invert:
+                new_units.append(_mirror_unit_horizontal(u))
+                changed = True
+            else:
+                new_units.append(u)
+        if changed:
+            out.append(
+                MechStageSpec(
+                    id=st.id,
+                    kind=st.kind,
+                    units=new_units,
+                    label=st.label,
+                    sublabel=st.sublabel,
+                    annotations=st.annotations,
+                    curved_arrows=st.curved_arrows,
+                    bracket_charge=st.bracket_charge,
+                    show_formal_charges=st.show_formal_charges,
+                    show_radicals=st.show_radicals,
+                    coord_template=st.coord_template,
+                    template_params=st.template_params,
+                )
+            )
+        else:
+            out.append(st)
+    return out
 
 
 def _route_stage_annotations(stage: MechStageSpec, *, is_ts: bool) -> dict[int, list[MechAnnotationSpec]]:
@@ -3384,7 +3805,7 @@ def _extract_stage_arrow_occupied_dirs(
 ) -> dict[int, dict[int, list[tuple[float, float]]]]:
     """根据阶段内弯箭头端点与走向提示，预先生成每个原子被弯箭头占用的发射/落点象限向量（供叠加原语联合避让）。"""
     out: dict[int, dict[int, list[tuple[float, float]]]] = {}
-    if not stage.curved_arrows:
+    if not stage.curved_arrows or normalize_mech_stage_kind(stage.kind) == "ts":
         return out
     side_vec_map = {
         "up": (0.0, -1.0),
@@ -3439,6 +3860,7 @@ def _build_stage_scene(
     res_arrow_len: float = 36.0,
     res_gap_override: float | None = None,
     charge_style: str = "superscript",
+    is_closed_shell_ts: bool = False,
 ) -> _StageScene:
     """单阶段纯几何 SceneGraph 构建器（一次建图完成测量、弯箭头避障与方括号包裹，零 dummy XML）。"""
     eff_cs = normalize_charge_style(charge_style) or "superscript"
@@ -3475,6 +3897,7 @@ def _build_stage_scene(
                 eff_bl,
                 species_index=sp_idx,
                 is_ts=is_ts,
+                is_closed_shell_ts=is_closed_shell_ts,
                 has_bracket_charge=bool(eff_bchg),
                 show_formal_charges=stage.show_formal_charges,
                 show_radicals=stage.show_radicals,
@@ -3593,7 +4016,7 @@ def _build_stage_scene(
             else:
                 cur_x += item_gap
 
-    if stage.curved_arrows:
+    if stage.curved_arrows and not is_ts:
         ca_items, ca_bbox, ca_warns = _build_stage_curved_arrows(
             stage.curved_arrows,
             placed_geoms,
@@ -4379,6 +4802,10 @@ def plan_mechanism_layout(
         else:
             ordered_stages.append(st)
 
+    ordered_stages = _infer_ts_conserved_charges(ordered_stages, scheme.arrows)
+    ordered_stages = _apply_sn2_walden_inversion(ordered_stages, scheme.arrows)
+    closed_shell_ts_ids = _detect_closed_shell_ts_ids(ordered_stages, scheme.arrows)
+
     drawn_units: list[Unit] = [
         u for st in ordered_stages for u in st.units if not u.is_placeholder and u.mol.atoms
     ]
@@ -4437,6 +4864,7 @@ def plan_mechanism_layout(
                 res_arrow_len=res_arrow_len,
                 res_gap_override=res_gap_override,
                 charge_style=eff_charge_style,
+                is_closed_shell_ts=(st.id in closed_shell_ts_ids),
             )
             stage_scenes[st.id] = sc
             local_warnings.extend(sc.warnings)
@@ -4648,7 +5076,7 @@ def plan_mechanism_layout(
                 and all(not (0.0 in ls and (-1.0 in ls or 1.0 in ls)) for ls in col_lanes.values())
             )
             if can_compact_2way_fork:
-                fork_vgap = 16.0
+                fork_vgap = max(16.0, 68.0 - (lane_bot[-1.0] + lane_top[1.0]))
                 y_up = origin_y + title_h + lane_top[-1.0]
                 y_dn = y_up + lane_bot[-1.0] + fork_vgap + lane_top[1.0]
                 y_mid = 0.5 * (y_up + y_dn)
