@@ -26,7 +26,12 @@ from .bridge_norm import (
 )
 from .dual_bridge import _bridge_effective_spec, _plan_dual_bridges
 from .emit import _emit_dual_bridges, _emit_solved_loop
-from .geom_helpers import _units_row_size
+from .geom_helpers import (
+    _arc_sample_points,
+    _rect_clears_polylines,
+    _rects_overlap,
+    _units_row_size,
+)
 from .loop_solver import _solve_single_loop
 from .model import (
     CatalyticCycleScheme,
@@ -143,6 +148,68 @@ def _relax_cycle_text_overlaps(
             if fbb is not None:
                 frag_boxes.append(Rect(min(fbb[0], fbb[2]), min(fbb[1], fbb[3]), max(fbb[0], fbb[2]), max(fbb[1], fbb[3])))
 
+    arrow_polylines: list[list[tuple[float, float]]] = []
+    for ar_el in root.iter("arrow"):
+        tail_pt = _parse_f(ar_el.get("Tail3D"), 2)
+        head_pt = _parse_f(ar_el.get("Head3D"), 2)
+        if tail_pt is None or head_pt is None:
+            continue
+        raw_ang = ar_el.get("AngularSize")
+        sampled: list[tuple[float, float]] = []
+        if raw_ang is not None:
+            try:
+                ang_deg = float(raw_ang)
+            except ValueError:
+                ang_deg = 0.0
+            if abs(ang_deg) > 1e-3:
+                cen_pt = _parse_f(ar_el.get("Center3D"), 2)
+                if cen_pt is not None:
+                    rad_ar = math.hypot(tail_pt[0] - cen_pt[0], tail_pt[1] - cen_pt[1])
+                    if rad_ar > 1e-4:
+                        a0 = math.atan2(tail_pt[1] - cen_pt[1], tail_pt[0] - cen_pt[0])
+                        mag = math.radians(abs(ang_deg))
+                        p_pos = (cen_pt[0] + rad_ar * math.cos(a0 + mag), cen_pt[1] + rad_ar * math.sin(a0 + mag))
+                        p_neg = (cen_pt[0] + rad_ar * math.cos(a0 - mag), cen_pt[1] + rad_ar * math.sin(a0 - mag))
+                        d_pos = math.hypot(p_pos[0] - head_pt[0], p_pos[1] - head_pt[1])
+                        d_neg = math.hypot(p_neg[0] - head_pt[0], p_neg[1] - head_pt[1])
+                        sweep = (mag if d_pos < d_neg else -mag) if abs(d_pos - d_neg) > 1e-3 else -math.radians(ang_deg)
+                        steps = max(24, int(math.ceil(abs(ang_deg) / 3.0)))
+                        sampled = _arc_sample_points(cen_pt[0], cen_pt[1], rad_ar, a0, sweep, steps=steps)
+        if not sampled and math.hypot(head_pt[0] - tail_pt[0], head_pt[1] - tail_pt[1]) >= 1e-4:
+            sampled = [(tail_pt[0], tail_pt[1]), (head_pt[0], head_pt[1])]
+        if sampled:
+            arrow_polylines.append(sampled)
+
+    def _clears_arrows(bb: Rect, pad: float = 2.2) -> bool:
+        return (not arrow_polylines) or _rect_clears_polylines(bb, arrow_polylines, pad=pad)
+
+    def _clears_other_boxes(bb: Rect, ignore_idx: int, pad: float = 0.6) -> bool:
+        if any(_rects_overlap(bb, fb, pad=pad) for fb in frag_boxes):
+            return False
+        for k, other in enumerate(t_nodes):
+            if k != ignore_idx and _rects_overlap(bb, other["bb"], pad=pad):
+                return False
+        return True
+
+    def _pick_arrow_safe_shift(
+        idx: int,
+        base_bb: Rect,
+        cands: list[tuple[float, float]],
+        *,
+        arrow_pad: float = 2.2,
+    ) -> tuple[float, float]:
+        best_c: tuple[float, float] | None = None
+        best_rank: tuple[int, int, float] = (9, 9, float("inf"))
+        for ddx, ddy in cands:
+            nb = base_bb.moved(ddx, ddy)
+            arr_bad = 0 if _clears_arrows(nb, pad=arrow_pad) else 1
+            box_bad = 0 if _clears_other_boxes(nb, idx, pad=0.2) else 1
+            rank = (arr_bad, box_bad, math.hypot(ddx, ddy))
+            if rank < best_rank:
+                best_rank = rank
+                best_c = (ddx, ddy)
+        return best_c if best_c is not None else cands[0]
+
     t_nodes: list[dict] = []
     for t_el in root.iter("t"):
         if _is_inside_node(t_el):
@@ -159,7 +226,7 @@ def _relax_cycle_text_overlaps(
     moved_any = False
     for _ in range(max_iters):
         step_moved = False
-        # 1. <t> vs <t> 成对零重叠松弛
+        # 1. <t> vs <t> 成对零重叠松弛（推动方向同步校验不压主弧/支路弧线）
         for i in range(len(t_nodes)):
             for j in range(i + 1, len(t_nodes)):
                 a = t_nodes[i]
@@ -171,29 +238,47 @@ def _relax_cycle_text_overlaps(
                 if ox > 0.0 and oy > 0.0:
                     need_x = ox + min_gap
                     need_y = oy + min_gap
-                    # 选择最小分离轴，优先沿径向外侧推离最近环心
+                    sgn_y = -1.0 if ba.cy <= bb.cy else 1.0
+                    sgn_x = -1.0 if ba.cx <= bb.cx else 1.0
                     if need_y <= need_x * 1.15:
-                        sgn = -1.0 if ba.cy <= bb.cy else 1.0
-                        dx_v, dy_v = 0.0, sgn * need_y
+                        dx_v, dy_v = 0.0, sgn_y * need_y
+                        alt_a = [(0.0, sgn_y * need_y), (sgn_x * need_x, 0.0), (0.0, -sgn_y * (ba.height + bb.height - oy + min_gap)), (-sgn_x * (ba.width + bb.width - ox + min_gap), 0.0)]
+                        alt_b = [(0.0, -sgn_y * need_y), (-sgn_x * need_x, 0.0), (0.0, sgn_y * (ba.height + bb.height - oy + min_gap)), (sgn_x * (ba.width + bb.width - ox + min_gap), 0.0)]
                     else:
-                        sgn = -1.0 if ba.cx <= bb.cx else 1.0
-                        dx_v, dy_v = sgn * need_x, 0.0
+                        dx_v, dy_v = sgn_x * need_x, 0.0
+                        alt_a = [(sgn_x * need_x, 0.0), (0.0, sgn_y * need_y), (-sgn_x * (ba.width + bb.width - ox + min_gap), 0.0), (0.0, -sgn_y * (ba.height + bb.height - oy + min_gap))]
+                        alt_b = [(-sgn_x * need_x, 0.0), (0.0, -sgn_y * need_y), (sgn_x * (ba.width + bb.width - ox + min_gap), 0.0), (0.0, sgn_y * (ba.height + bb.height - oy + min_gap))]
                     if a["prio"] > b["prio"]:
-                        _shift_t(b["el"], -dx_v, -dy_v)
-                        b["bb"] = bb.moved(-dx_v, -dy_v)
+                        sdx, sdy = _pick_arrow_safe_shift(j, bb, alt_b)
+                        _shift_t(b["el"], sdx, sdy)
+                        b["bb"] = bb.moved(sdx, sdy)
                     elif b["prio"] > a["prio"]:
-                        _shift_t(a["el"], dx_v, dy_v)
-                        a["bb"] = ba.moved(dx_v, dy_v)
+                        sdx, sdy = _pick_arrow_safe_shift(i, ba, alt_a)
+                        _shift_t(a["el"], sdx, sdy)
+                        a["bb"] = ba.moved(sdx, sdy)
                     else:
-                        _shift_t(a["el"], 0.5 * dx_v, 0.5 * dy_v)
-                        _shift_t(b["el"], -0.5 * dx_v, -0.5 * dy_v)
-                        a["bb"] = ba.moved(0.5 * dx_v, 0.5 * dy_v)
-                        b["bb"] = bb.moved(-0.5 * dx_v, -0.5 * dy_v)
+                        na_half = ba.moved(0.5 * dx_v, 0.5 * dy_v)
+                        nb_half = bb.moved(-0.5 * dx_v, -0.5 * dy_v)
+                        if _clears_arrows(na_half) and _clears_arrows(nb_half):
+                            _shift_t(a["el"], 0.5 * dx_v, 0.5 * dy_v)
+                            _shift_t(b["el"], -0.5 * dx_v, -0.5 * dy_v)
+                            a["bb"] = na_half
+                            b["bb"] = nb_half
+                        elif _clears_arrows(bb.moved(-dx_v, -dy_v)):
+                            _shift_t(b["el"], -dx_v, -dy_v)
+                            b["bb"] = bb.moved(-dx_v, -dy_v)
+                        elif _clears_arrows(ba.moved(dx_v, dy_v)):
+                            _shift_t(a["el"], dx_v, dy_v)
+                            a["bb"] = ba.moved(dx_v, dy_v)
+                        else:
+                            sdx, sdy = _pick_arrow_safe_shift(j, bb, alt_b)
+                            _shift_t(b["el"], sdx, sdy)
+                            b["bb"] = bb.moved(sdx, sdy)
                     step_moved = True
                     moved_any = True
 
-        # 2. <t> vs <fragment> 防碰撞推离
-        for a in t_nodes:
+        # 2. <t> vs <fragment> 防碰撞推离（严禁把标签推到主弧或支路弧线上）
+        for idx_a, a in enumerate(t_nodes):
             ba = a["bb"]
             for fb in frag_boxes:
                 ox = min(ba.right, fb.right) - max(ba.left, fb.left)
@@ -201,15 +286,50 @@ def _relax_cycle_text_overlaps(
                 if ox > 0.0 and oy > 0.0:
                     need_x = ox + min_gap
                     need_y = oy + min_gap
-                    if need_y <= need_x:
-                        dy_v = -(need_y) if ba.cy <= fb.cy else need_y
-                        _shift_t(a["el"], 0.0, dy_v)
-                        ba = ba.moved(0.0, dy_v)
-                    else:
-                        dx_v = -(need_x) if ba.cx <= fb.cx else need_x
-                        _shift_t(a["el"], dx_v, 0.0)
-                        ba = ba.moved(dx_v, 0.0)
+                    sgn_y = -1.0 if ba.cy <= fb.cy else 1.0
+                    sgn_x = -1.0 if ba.cx <= fb.cx else 1.0
+                    opp_y = -sgn_y * (ba.height + fb.height - oy + min_gap)
+                    opp_x = -sgn_x * (ba.width + fb.width - ox + min_gap)
+                    cands_f = (
+                        [(0.0, sgn_y * need_y), (sgn_x * need_x, 0.0), (0.0, opp_y), (opp_x, 0.0)]
+                        if need_y <= need_x
+                        else [(sgn_x * need_x, 0.0), (0.0, sgn_y * need_y), (opp_x, 0.0), (0.0, opp_y)]
+                    )
+                    sdx, sdy = _pick_arrow_safe_shift(idx_a, ba, cands_f)
+                    _shift_t(a["el"], sdx, sdy)
+                    ba = ba.moved(sdx, sdy)
                     a["bb"] = ba
+                    step_moved = True
+                    moved_any = True
+
+        # 3. 弧线压线自救：若任意可移动次级标注仍压在主弧/支路弧/桥接箭头上，沿多方向寻优脱线
+        if arrow_polylines:
+            for idx_a, a in enumerate(t_nodes):
+                if a["prio"] > 0:
+                    continue
+                ba = a["bb"]
+                if _clears_arrows(ba, pad=1.8):
+                    continue
+                best_escape: tuple[float, float] | None = None
+                for req_arr_pad, req_box_pad in ((2.5, min_gap), (1.8, 0.4)):
+                    best_d = float("inf")
+                    for step_r in (2.5, 5.0, 8.0, 12.0, 16.0, 22.0, 28.0, 36.0):
+                        for k_dir in range(16):
+                            ang_d = k_dir * (2.0 * math.pi / 16.0)
+                            ddx = step_r * math.cos(ang_d)
+                            ddy = step_r * math.sin(ang_d)
+                            cand_bb = ba.moved(ddx, ddy)
+                            if _clears_arrows(cand_bb, pad=req_arr_pad) and _clears_other_boxes(cand_bb, idx_a, pad=req_box_pad):
+                                if step_r < best_d:
+                                    best_d = step_r
+                                    best_escape = (ddx, ddy)
+                        if best_escape is not None:
+                            break
+                    if best_escape is not None:
+                        break
+                if best_escape is not None:
+                    _shift_t(a["el"], best_escape[0], best_escape[1])
+                    a["bb"] = ba.moved(best_escape[0], best_escape[1])
                     step_moved = True
                     moved_any = True
 
@@ -714,11 +834,14 @@ def plan_catalytic_cycle(
                 bridge_channel += 4.0 if tight else 8.0
 
             min_cross_clear = max(0.35 * bl, 14.0)
-            bounds_gap = (
-                min_cross_clear
-                if (tight and not any_center_box and len(work_bridges) <= 1 and (has_ge_only or squeeze))
-                else max(min_cross_clear, bridge_channel)
-            )
+            if tight and not any_center_box and len(work_bridges) <= 1:
+                if has_ge_only or squeeze:
+                    bounds_gap = min_cross_clear
+                else:
+                    # sep_arcs 已为中央单桥预留 arc_gap_floor；bounds_gap 仅保障两环外延支路间留白，避免非同高支路过度推宽整图
+                    bounds_gap = max(min_cross_clear, min(bridge_channel, 24.0))
+            else:
+                bounds_gap = max(min_cross_clear, bridge_channel)
             sep_bounds = sls[0].local_bounds.right - sls[1].local_bounds.left + bounds_gap
             sep_arcs = (sls[0].radius + sls[1].radius + arc_gap_floor) if arc_gap_floor > 0.0 else 0.0
             sep = max(sep_bounds, sep_arcs)

@@ -518,8 +518,8 @@ class TestFix4StepLevelMassAndChargeConservationGuard(unittest.TestCase):
         }
         self.assertEqual(agent._find_tool_validation_errors("draw_mechanism", valid_sn1_e1), [])
 
-        # 4. Homolysis 1e shorthand Br2 --(hν)--> Br• passes cleanly
-        valid_homolysis = {
+        # 4. Homolysis mass conservation: Br2 --(hν)--> Br• (single radical) is rejected; Br2 -> Br• + Br• passes cleanly
+        unbalanced_homolysis = {
             "stages": [
                 {
                     "id": "br2",
@@ -531,6 +531,20 @@ class TestFix4StepLevelMassAndChargeConservationGuard(unittest.TestCase):
                     ],
                 },
                 {"id": "rad", "kind": "species", "species": [{"name": "Br.", "smiles": "[Br]"}]},
+            ],
+            "arrows": [{"from_stage": "br2", "to_stage": "rad", "reagents_above": ["hν"]}],
+        }
+        errs_hom = agent._find_tool_validation_errors("draw_mechanism", unbalanced_homolysis)
+        self.assertTrue(any("质量不守恒" in e for e in errs_hom), errs_hom)
+
+        valid_homolysis = {
+            "stages": [
+                unbalanced_homolysis["stages"][0],
+                {
+                    "id": "rad",
+                    "kind": "species",
+                    "species": [{"name": "Br.", "smiles": "[Br]"}, {"name": "Br.", "smiles": "[Br]"}],
+                },
             ],
             "arrows": [{"from_stage": "br2", "to_stage": "rad", "reagents_above": ["hν"]}],
         }
@@ -599,7 +613,8 @@ class TestFix5DotSmilesPlusSplitAndPreservedFields(unittest.TestCase):
 
 class TestFix6SN2WaldenInversionTBPProportionsAndSchemaBudget(unittest.TestCase):
     def test_gf05_walden_backside_inversion_renders_ho_ch3_plus_br_and_clean_tbp_angles(self):
-        cdxml = gb._make_gf05_cdxml()
+        # 2D 简写 Walden 翻转模式（expand_walden_3d=False）：产物 HO—CH3（O 在左，C 在右带左对齐 CH3）
+        cdxml = gb._make_gf05_cdxml(expand_walden_3d=False)
         root = ga.parse_cdxml_root(cdxml)
         frags = list(root.iter("fragment"))
         self.assertEqual(len(frags), 5)
@@ -640,14 +655,15 @@ class TestFix6SN2WaldenInversionTBPProportionsAndSchemaBudget(unittest.TestCase)
         self.assertAlmostEqual(h_angles[2], 122.0, delta=1.5)
 
         # Quality audits: visible bonds >= 10.0, bracket sym <= 1.35, WidthPages=1, 0 overlaps, 0 lint, monochrome
-        self.assertTrue(ga.audit_visible_bond_lengths(cdxml, min_visible_pt=10.0).passed)
-        self.assertTrue(ga.audit_bracket_arrow_symmetry(cdxml, max_ratio=1.35).passed)
-        pb = ga.audit_page_and_bounds(cdxml, max_width_pt=504.0, min_left_pt=36.0)
-        self.assertTrue(pb.passed, pb)
-        self.assertEqual(pb.width_pages, 1)
-        self.assertTrue(ga.audit_pairwise_text_overlaps(cdxml, min_area_pt2=0.0).passed)
-        self.assertEqual(lint_cdxml(cdxml).issues, [])
-        _assert_monochrome(self, cdxml, "GF-05 Walden inversion")
+        for label, xml_cand in (("GF-05 condensed Walden", cdxml), ("GF-05 3D Walden", gb._make_gf05_cdxml())):
+            self.assertTrue(ga.audit_visible_bond_lengths(xml_cand, min_visible_pt=10.0).passed, label)
+            self.assertTrue(ga.audit_bracket_arrow_symmetry(xml_cand, max_ratio=1.35).passed, label)
+            pb = ga.audit_page_and_bounds(xml_cand, max_width_pt=504.0, min_left_pt=36.0)
+            self.assertTrue(pb.passed, (label, pb))
+            self.assertEqual(pb.width_pages, 1, label)
+            self.assertTrue(ga.audit_pairwise_text_overlaps(xml_cand, min_area_pt2=0.0).passed, label)
+            self.assertEqual(lint_cdxml(xml_cand).issues, [], label)
+            _assert_monochrome(self, xml_cand, label)
 
     def test_curved_arrow_pad_ratios_and_agent_system_budget(self):
         acs = get_style("ACS 1996")

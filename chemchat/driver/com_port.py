@@ -299,6 +299,7 @@ def _coord_paste_ref_bond_length(clean_cdxml: str, doc_bl: float = 14.4) -> floa
     cov_lens: list[float] = []
     all_lens: list[float] = []
     has_labeled_bond = False
+    has_dash_bond = False
     for frag in root.iter("fragment"):
         pos: dict[str, tuple[float, float]] = {}
         labeled_nids: set[str] = set()
@@ -313,8 +314,9 @@ def _coord_paste_ref_bond_length(clean_cdxml: str, doc_bl: float = 14.4) -> floa
                 if n.get("Element") or n.get("NumHydrogens") or n.find("t") is not None:
                     labeled_nids.add(nid)
         for b in frag.findall("b"):
-            if (b.get("Display") or "").strip().lower() == "dash":
-                continue
+            is_dash = (b.get("Display") or "").strip().lower() == "dash"
+            if is_dash:
+                has_dash_bond = True
             bid_a = b.get("B") or ""
             bid_b = b.get("E") or ""
             pa = pos.get(bid_a)
@@ -323,18 +325,19 @@ def _coord_paste_ref_bond_length(clean_cdxml: str, doc_bl: float = 14.4) -> floa
                 d = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
                 if d > 0.1:
                     all_lens.append(d)
-                    if (b.get("Order") or "1").strip().lower() != "dative":
+                    if not is_dash and (b.get("Order") or "1").strip().lower() != "dative":
                         cov_lens.append(d)
                     if bid_a in labeled_nids or bid_b in labeled_nids:
                         has_labeled_bond = True
-    if not is_coord and not has_labeled_bond:
+    if not is_coord and not has_labeled_bond and not has_dash_bond:
         return None
-    lens = cov_lens or all_lens
-    if not lens:
+    if not all_lens:
         return None
     base = float(doc_bl) if doc_bl and doc_bl > 0.5 else 14.4
-    med = float(statistics.median(lens))
-    if med <= 1.15 * base:
+    med = float(statistics.median(all_lens))
+    if is_coord and cov_lens:
+        med = max(med, float(statistics.median(cov_lens)))
+    if med <= 1.08 * base:
         return None
     return min(48.0, max(base, med))
 
@@ -350,7 +353,7 @@ def _put_cdxml_preserving_coord_bonds(doc, mime: str, payload: str, clean_cdxml:
             cur_bl = 0.0
         if cur_bl > 0.5:
             ref_bl = _coord_paste_ref_bond_length(clean_cdxml, cur_bl)
-            if ref_bl is not None and ref_bl > cur_bl * 1.15:
+            if ref_bl is not None and ref_bl > cur_bl * 1.08:
                 try:
                     settings.BondLength = ref_bl
                     orig_bl = cur_bl

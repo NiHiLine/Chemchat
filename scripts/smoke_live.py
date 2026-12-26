@@ -25,6 +25,7 @@ import argparse
 import datetime
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import time
@@ -210,9 +211,38 @@ def _build_gf01_scheme() -> ReactionPathwayScheme:
             ReactionStepSpec(
                 [_u_smi("CC(=O)Oc1ccccc1C(=O)O", "Aspirin")],
                 [_u_smi("CC(=O)Oc1ccccc1C(=O)Cl", "Acyl chloride")],
+                reagents_above=["SOCl2", "cat. DMF"],
+                conditions_below=["reflux, 2 h"],
+                arrow_type="normal",
+            ),
+            ReactionStepSpec(
+                [_u_smi("CC(=O)Oc1ccccc1C(=O)Cl", "Acyl chloride")],
+                [_u_smi("CC(=O)Oc1ccccc1C(=O)NC", "Amide")],
+                reagents_above=["MeNH2"],
+                conditions_below=["DCM, 0 °C"],
+                yield_text="85%",
+            ),
+        ]
+    )
+
+
+def _build_gf08_scheme() -> ReactionPathwayScheme:
+    """GF-08 专用含可逆双箭 `⇌` 的多步反应，用于样式切换可逆双箭回归验证。"""
+    return ReactionPathwayScheme(
+        steps=[
+            ReactionStepSpec(
+                [_u_smi("O=C(O)c1ccccc1O", "Salicylic acid")],
+                [_u_smi("CC(=O)Oc1ccccc1C(=O)O", "Aspirin")],
+                reagents_above=["Ac2O", "H2SO4"],
+                conditions_below=["60 °C, 1 h"],
+                yield_text="92%",
+            ),
+            ReactionStepSpec(
+                [_u_smi("CC(=O)Oc1ccccc1C(=O)O", "Aspirin")],
+                [_u_smi("CC(=O)Oc1ccccc1C(=O)Cl", "Acyl chloride")],
                 reagents_above=["SOCl2"],
                 conditions_below=["reflux, 2 h"],
-                arrow_type="equilibrium",
+                arrow_type="reversible",
             ),
             ReactionStepSpec(
                 [_u_smi("CC(=O)Oc1ccccc1C(=O)Cl", "Acyl chloride")],
@@ -239,14 +269,26 @@ def _build_gf02_units() -> list[Unit]:
 def _build_gf03_scheme() -> MechanismScheme:
     return MechanismScheme(
         stages=[
-            MechStageSpec("s0", "species", [_u_smi("CC(C)(C)Br", "叔丁基溴")], label="SN1 / E1 起始底物"),
-            MechStageSpec("cat", "species", [_u_smi("C[C+](C)C", "碳正离子")], label="SN1 碳正离子中间体"),
+            MechStageSpec(
+                "s0",
+                "species",
+                [_u_smi("C[C:1](C)(C)[Br:2]", "叔丁基溴")],
+                label="SN1 / E1 起始底物",
+                curved_arrows=[
+                    MechCurvedArrowSpec(
+                        MechCurvedArrowEndpoint(kind="bond", bond_maps=(1, 2)),
+                        MechCurvedArrowEndpoint(kind="atom", atom_map=2),
+                        electrons=2,
+                    ),
+                ],
+            ),
+            MechStageSpec("cat", "species", [_u_smi("C[C+](C)C", "碳正离子")], label="碳正离子中间体"),
             MechStageSpec("p_sn1", "species", [_u_smi("CC(C)(C)O", "叔丁醇")], label="SN1 产物 (H2O)"),
             MechStageSpec("p_e1", "species", [_u_smi("CC(=C)C", "异丁烯")], label="E1 消除产物"),
         ],
         arrows=[
             MechArrowSpec("s0", "cat", reagents_above=["- Br-"], conditions_below=["慢 (RDS)"]),
-            MechArrowSpec("cat", "p_sn1", reagents_above=["H2O"], conditions_below=["SN1 路径"], branch="SN1"),
+            MechArrowSpec("cat", "p_sn1", reagents_above=["H2O", "- H+"], conditions_below=["SN1 路径"], branch="SN1"),
             MechArrowSpec("cat", "p_e1", reagents_above=["- H+"], conditions_below=["E1 路径"], branch="E1"),
         ],
         layout="branched",
@@ -254,8 +296,10 @@ def _build_gf03_scheme() -> MechanismScheme:
 
 
 def _build_gf04a_scheme() -> MechanismScheme:
-    rad_u = _u_smi("[Br:1]", "Br radical")
-    rad_u.mol.atoms[0].radical = 1
+    rad_u1 = _u_smi("[Br:1]", "Br radical")
+    rad_u1.mol.atoms[0].radical = 1
+    rad_u2 = _u_smi("[Br:2]", "Br radical")
+    rad_u2.mol.atoms[0].radical = 1
     return MechanismScheme(
         stages=[
             MechStageSpec(
@@ -278,7 +322,7 @@ def _build_gf04a_scheme() -> MechanismScheme:
                     ),
                 ],
             ),
-            MechStageSpec("rad", "species", [rad_u], label="溴自由基"),
+            MechStageSpec("rad", "species", [rad_u1, rad_u2], label="溴自由基"),
         ],
         arrows=[MechArrowSpec("br2", "rad", reagents_above=["hν"])],
         layout="linear",
@@ -359,6 +403,7 @@ def _build_gf05_scheme() -> MechanismScheme:
         ],
         arrows=[MechArrowSpec("s1", "ts", reagents_above=["H2O"]), MechArrowSpec("ts", "s2")],
         layout="linear",
+        expand_walden_3d=True,
     )
 
 
@@ -371,7 +416,11 @@ def _build_gf06_scheme() -> CatalyticCycleScheme:
         ],
         edges=[
             CycleEdgeSpec(label="氧化加成", entering=[CycleBranchSpec("in", text="Ar-Br")]),
-            CycleEdgeSpec(label="转金属", entering=[CycleBranchSpec("in", text="R-B(OH)2")]),
+            CycleEdgeSpec(
+                label="转金属",
+                entering=[CycleBranchSpec("in", text="R-B(OH)2, Base")],
+                leaving=[CycleBranchSpec("out", text="B(OH)2Br")],
+            ),
             CycleEdgeSpec(label="还原消除", leaving=[CycleBranchSpec("out", text="Ar-R")]),
         ],
         center_label="Suzuki 偶联",
@@ -396,8 +445,8 @@ def _build_gf07_scheme() -> CatalyticCycleScheme:
                     CycleEdgeSpec(label="光激发", reagents=["hν"]),
                     CycleEdgeSpec(
                         label="还原猝灭",
-                        entering=[CycleBranchSpec("in", text="R-BF3K")],
-                        leaving=[CycleBranchSpec("out", text="R•")],
+                        entering=[CycleBranchSpec("in", text="Me-BF3K")],
+                        leaving=[CycleBranchSpec("out", text="Me•")],
                     ),
                     CycleEdgeSpec(label="SET 再生"),
                 ],
@@ -406,18 +455,18 @@ def _build_gf07_scheme() -> CatalyticCycleScheme:
                 id="ni",
                 direction="cw",
                 center_label="镍催化循环",
-                center_sublabel="Ni(0)/Ni(II)/Ni(III)",
+                center_sublabel="Ni(0)/Ni(I)/Ni(II)/Ni(III)",
                 nodes=[
                     CycleNodeSpec(_u_ph("Ni(0)L2")),
-                    CycleNodeSpec(_u_ph("Ar-Ni(II)(Br)L2")),
-                    CycleNodeSpec(_u_ph("Ar-Ni(III)(R)(Br)L2")),
-                    CycleNodeSpec(_u_ph("Ni(I)(Br)L2")),
+                    CycleNodeSpec(_u_ph("Ph-Ni(II)(I)L2")),
+                    CycleNodeSpec(_u_ph("Ph-Ni(III)(Me)(I)L2")),
+                    CycleNodeSpec(_u_ph("Ni(I)(I)L2")),
                 ],
                 edges=[
                     CycleEdgeSpec(label="氧化加成", entering=[CycleBranchSpec("in", [_u_smi("Ic1ccccc1", "碘苯")])]),
-                    CycleEdgeSpec(label="自由基捕获", entering=[CycleBranchSpec("in", text="R•")]),
+                    CycleEdgeSpec(label="自由基捕获", entering=[CycleBranchSpec("in", text="Me•")]),
                     CycleEdgeSpec(label="还原消除", leaving=[CycleBranchSpec("out", [_u_smi("Cc1ccccc1", "甲苯")])]),
-                    CycleEdgeSpec(label="SET 还原", leaving=[CycleBranchSpec("out", text="- Br-")]),
+                    CycleEdgeSpec(label="SET 还原", leaving=[CycleBranchSpec("out", text="I-")]),
                 ],
             ),
         ],
@@ -495,6 +544,14 @@ def _audit_generated_cdxml(case_id: str, generated_cdxml: str) -> tuple[dict[str
             if not mcs.passed:
                 errors.append(f"generated mcs_orientation pair {idx}->{idx + 1}: delta={mcs.delta_deg}° > 2.0°")
         summary["mcs_deltas_deg"] = deltas
+        cap = ga.audit_caption_row_baseline(generated_cdxml, max_baseline_diff_pt=1.5, max_gap_bl=2.2)
+        summary["caption_row_baseline"] = {
+            "passed": cap.passed,
+            "max_spread_pt": cap.max_baseline_spread_pt,
+            "max_gap_pt": cap.max_gap_pt,
+        }
+        if not cap.passed:
+            errors.append(f"generated caption_row_baseline: {[v.detail for v in cap.violations]}")
 
     elif case_id == "GF-02":
         frags = list(ga.parse_cdxml_root(generated_cdxml).iter("fragment"))
@@ -505,6 +562,19 @@ def _audit_generated_cdxml(case_id: str, generated_cdxml: str) -> tuple[dict[str
             if not mcs.passed:
                 errors.append(f"generated scope core drift #{idx}: delta={mcs.delta_deg}° > 1.0°")
         summary["scope_mcs_deltas_deg"] = deltas
+        ca = ga.audit_scope_row_core_alignment(generated_cdxml, max_y_diff_pt=1.0)
+        summary["scope_core_alignment"] = {"passed": ca.passed, "max_y_spread_pt": ca.max_y_spread_pt}
+        if not ca.passed:
+            errors.append(f"generated scope_core_alignment: max_y_spread={ca.max_y_spread_pt} pt > 1.0 pt")
+        st = ga.audit_stoich_and_cycle_consistency(
+            generated_cdxml,
+            expected_fragment_count=6,
+            max_element_counts={"F": 1},
+            required_tokens=("CF3",),
+        )
+        summary["stoich_consistency"] = {"passed": st.passed, "violations": st.violations}
+        if not st.passed:
+            errors.append(f"generated stoich_consistency: {'; '.join(st.violations)}")
 
     elif case_id == "GF-03":
         qc = ga.audit_quaternary_carbon_min_angle(generated_cdxml, min_angle_deg=85.0)
@@ -517,36 +587,156 @@ def _audit_generated_cdxml(case_id: str, generated_cdxml: str) -> tuple[dict[str
             errors.append(
                 f"generated quat_carbon: passed={qc.passed}, checked={qc.quaternary_carbons_checked}, min={qc.min_observed_angle_deg}°"
             )
+        chg = ga.audit_charge_symbols_and_occlusion(generated_cdxml)
+        summary["charge_symbols"] = {"passed": chg.passed, "checked": chg.charged_nodes_checked}
+        if not chg.passed:
+            errors.append(f"generated charge_symbols: {[v.detail for v in chg.violations]}")
+        st = ga.audit_stoich_and_cycle_consistency(
+            generated_cdxml,
+            required_tokens=("碳正离子中间体", "H2O"),
+            forbidden_tokens=("SN1 碳正离子中间体",),
+        )
+        if not st.passed:
+            errors.append(f"generated stoich_consistency: {'; '.join(st.violations)}")
 
     elif case_id == "GF-04a":
         rad = ga.audit_radical_dedup(generated_cdxml, radius_pt=15.0)
         vis = ga.audit_visible_bond_lengths(generated_cdxml, min_visible_pt=10.0)
+        plus = ga.audit_plus_sign_alignment(generated_cdxml)
+        st = ga.audit_stoich_and_cycle_consistency(
+            generated_cdxml,
+            expected_fragment_count=3,
+            expected_element_counts={"Br": 4},
+            min_radical_fragments=2,
+        )
         summary["radical_dedup"] = {
             "passed": rad.passed,
             "native_radicals": rad.native_radicals,
             "standalone_dots": rad.standalone_dots,
         }
         summary["visible_bonds"] = {"passed": vis.passed, "min_visible_pt": vis.min_visible_pt}
+        summary["plus_alignment"] = {"passed": plus.passed, "checked": plus.plus_signs_checked}
+        summary["stoich_consistency"] = {"passed": st.passed, "violations": st.violations}
         if not rad.passed or rad.standalone_dots != 0:
             errors.append(f"generated radical_dedup: passed={rad.passed}, standalone_dots={rad.standalone_dots}")
         if not vis.passed:
             errors.append(f"generated visible_bonds: min={vis.min_visible_pt} pt < 10.0 pt")
+        if not plus.passed or plus.plus_signs_checked < 1:
+            errors.append(f"generated plus_alignment: {[v.detail for v in plus.violations]}")
+        if not st.passed:
+            errors.append(f"generated stoich_consistency: {'; '.join(st.violations)}")
+
+    elif case_id == "GF-04b":
+        chg = ga.audit_charge_symbols_and_occlusion(generated_cdxml)
+        summary["charge_symbols"] = {"passed": chg.passed, "checked": chg.charged_nodes_checked}
+        if not chg.passed or chg.charged_nodes_checked < 2:
+            errors.append(f"generated charge_symbols: {[v.detail for v in chg.violations]}")
 
     elif case_id == "GF-05":
         vis = ga.audit_visible_bond_lengths(generated_cdxml, min_visible_pt=10.0)
         bsym = ga.audit_bracket_arrow_symmetry(generated_cdxml, max_ratio=1.35)
+        chg = ga.audit_charge_symbols_and_occlusion(generated_cdxml)
+        plus = ga.audit_plus_sign_alignment(generated_cdxml)
+        dlt = ga.audit_delta_clearance(generated_cdxml, min_clearance_pt=2.5)
+        st = ga.audit_stoich_and_cycle_consistency(generated_cdxml, min_wedge_bonds=2, min_hash_bonds=2)
         summary["visible_bonds"] = {"passed": vis.passed, "min_visible_pt": vis.min_visible_pt}
         summary["bracket_symmetry"] = {"passed": bsym.passed, "max_ratio": bsym.max_ratio}
+        summary["charge_symbols"] = {"passed": chg.passed, "checked": chg.charged_nodes_checked}
+        summary["plus_alignment"] = {"passed": plus.passed, "checked": plus.plus_signs_checked}
+        summary["delta_clearance"] = {"passed": dlt.passed, "min_clearance_pt": dlt.min_clearance_pt}
+        summary["stoich_consistency"] = {"passed": st.passed, "wedge": st.wedge_bond_count, "hash": st.hash_bond_count}
         if not vis.passed:
             errors.append(f"generated visible_bonds: min={vis.min_visible_pt} pt < 10.0 pt")
         if not bsym.passed:
             errors.append(f"generated bracket_symmetry: ratio={bsym.max_ratio} > 1.35")
+        if not chg.passed or chg.charged_nodes_checked < 2:
+            errors.append(f"generated charge_symbols: {[v.detail for v in chg.violations]}")
+        if not plus.passed or plus.plus_signs_checked < 2:
+            errors.append(f"generated plus_alignment: {[v.detail for v in plus.violations]}")
+        if not dlt.passed or dlt.deltas_checked < 3:
+            errors.append(f"generated delta_clearance: min={dlt.min_clearance_pt} pt < 2.5 pt")
+        if not st.passed:
+            errors.append(f"generated stoich_consistency: {'; '.join(st.violations)}")
+
+    elif case_id == "GF-06":
+        st = ga.audit_stoich_and_cycle_consistency(
+            generated_cdxml,
+            required_tokens=("R-B(OH)2", "Base", "B(OH)2Br"),
+        )
+        tac = ga.audit_text_arrow_clearance(generated_cdxml, pad=1.5)
+        summary["stoich_consistency"] = {"passed": st.passed, "violations": st.violations}
+        summary["text_arrow_clearance"] = {
+            "passed": tac.passed,
+            "min_clearance_pt": tac.min_clearance_pt,
+            "violations": [f"{v.text} vs arrow {v.arrow_id} ({v.clearance_pt} pt)" for v in tac.violations],
+        }
+        if not st.passed:
+            errors.append(f"generated stoich_consistency: {'; '.join(st.violations)}")
+        if not tac.passed:
+            errors.append(
+                f"generated text_arrow_clearance: min={tac.min_clearance_pt} pt < 1.5 pt ({summary['text_arrow_clearance']['violations']})"
+            )
 
     elif case_id == "GF-07":
         tilt = ga.audit_straight_arrow_tilt(generated_cdxml, max_tilt_deg=0.5)
+        st = ga.audit_stoich_and_cycle_consistency(
+            generated_cdxml,
+            required_tokens=(
+                "Ph-Ni(II)(I)L2",
+                "Ph-Ni(III)(Me)(I)L2",
+                "Ni(I)(I)L2",
+                "Ni(0)/Ni(I)/Ni(II)/Ni(III)",
+                "I−",
+                "碘苯",
+                "甲苯",
+            ),
+            forbidden_tokens=("Br", "Iodobenzene", "- I-", "− I−", "− I", "- Br-", "− Br−"),
+        )
+        tac = ga.audit_text_arrow_clearance(generated_cdxml, pad=1.5)
         summary["arrow_tilt"] = {"passed": tilt.passed, "max_tilt_deg": tilt.max_tilt_deg, "arrows": len(tilt.arrows)}
+        summary["stoich_consistency"] = {"passed": st.passed, "violations": st.violations}
+        summary["text_arrow_clearance"] = {
+            "passed": tac.passed,
+            "min_clearance_pt": tac.min_clearance_pt,
+            "violations": [f"{v.text} vs arrow {v.arrow_id} ({v.clearance_pt} pt)" for v in tac.violations],
+        }
         if not tilt.passed or len(tilt.arrows) < 1:
             errors.append(f"generated arrow_tilt: passed={tilt.passed}, max={tilt.max_tilt_deg}°")
+        if not st.passed:
+            errors.append(f"generated stoich_consistency: {'; '.join(st.violations)}")
+        if not tac.passed:
+            errors.append(
+                f"generated text_arrow_clearance: min={tac.min_clearance_pt} pt < 1.5 pt ({summary['text_arrow_clearance']['violations']})"
+            )
+
+    elif case_id == "GF-08_style_switch":
+        cap = ga.audit_caption_row_baseline(generated_cdxml, max_baseline_diff_pt=1.5, max_gap_bl=2.2)
+        summary["caption_row_baseline"] = {
+            "passed": cap.passed,
+            "max_spread_pt": cap.max_baseline_spread_pt,
+            "max_gap_pt": cap.max_gap_pt,
+        }
+        if not cap.passed or cap.rows_checked < 1:
+            errors.append(f"generated caption_row_baseline: {[v.detail for v in cap.violations]}")
+        r08 = ga.parse_cdxml_root(generated_cdxml)
+        half_ars = [
+            a for a in r08.iter("arrow")
+            if (a.get("ArrowheadHead") or "") in ("HalfLeft", "HalfRight")
+            and a.get("AngularSize") is None
+        ]
+        if len(half_ars) != 2:
+            errors.append(f"generated GF-08 expected 2 reversible half-arrows, got {len(half_ars)}")
+        else:
+            spans = []
+            for ha in half_ars:
+                hp = [float(v) for v in (ha.get("Head3D") or "0 0").split()[:2]]
+                tp = [float(v) for v in (ha.get("Tail3D") or "0 0").split()[:2]]
+                spans.append((min(hp[0], tp[0]), max(hp[0], tp[0])))
+            min_w = min(spans[0][1] - spans[0][0], spans[1][1] - spans[1][0])
+            ov_r = ((min(spans[0][1], spans[1][1]) - max(spans[0][0], spans[1][0])) / min_w) if min_w > 0 else 0.0
+            summary["reversible_arrow_overlap"] = round(ov_r, 4)
+            if ov_r < 0.99:
+                errors.append(f"generated GF-08 reversible arrow overlap={ov_r:.4f} < 0.99")
 
     summary["ok"] = len(errors) == 0
     return summary, errors
@@ -656,12 +846,13 @@ def _audit_live_cdxml(
 
     frag_cnt = count_fragments(live_cdxml)
     all_txt = _extract_all_texts(live_cdxml)
+    all_txt_compact = re.sub(r"\s+", "", all_txt)
 
     min_frags_map = {
         "GF-01": 4,
         "GF-02": 6,
         "GF-03": 4,
-        "GF-04a": 2,
+        "GF-04a": 3,
         "GF-04b": 2,
         "GF-05": 5,
         "GF-06": 0,
@@ -675,22 +866,27 @@ def _audit_live_cdxml(
 
     required_texts_map: dict[str, tuple[str, ...]] = {
         "GF-01": ("Salicylic acid", "Aspirin", "Acyl chloride", "Amide", "92%", "85%"),
-        "GF-02": ("3a", "3f", "91%", "79%"),
+        "GF-02": ("3a", "3f", "91%", "79%", "CF3"),
         "GF-03": ("起始底物", "碳正离子中间体", "产物", "消除产物", "慢 (RDS)", "路径"),
         "GF-04a": ("均裂起始", "溴自由基"),
         "GF-04b": ("烯醇负离子共振",),
         "GF-05": ("过渡态", "δ"),
-        "GF-06": ("Suzuki", "氧化加成", "转金属", "还原消除"),
-        "GF-07": ("碘苯", "甲苯", "SET", "光氧化还原循环", "镍催化循环"),
+        "GF-06": ("Suzuki", "氧化加成", "转金属", "还原消除", "Base", "B(OH)2Br"),
+        "GF-07": ("碘苯", "甲苯", "SET", "光氧化还原循环", "镍催化循环", "Ni(0)/Ni(I)/Ni(II)/Ni(III)"),
         "GF-08_style_switch": ("Salicylic acid", "Aspirin", "Acyl chloride", "Amide"),
         "LIVE-09_local_edit": ("80 °C, 3 h", "96%", "Salicylic acid", "Aspirin", "Acyl chloride", "Amide"),
     }
     forbidden_texts_map: dict[str, tuple[str, ...]] = {
-        "GF-07": ("Iodobenzene",),
+        "GF-03": ("SN1 碳正离子中间体",),
+        "GF-07": ("Iodobenzene", "Br"),
         "LIVE-09_local_edit": ("reflux, 2 h", "92%"),
     }
 
-    missing_texts = [tok for tok in required_texts_map.get(case_id, ()) if tok not in all_txt]
+    missing_texts = [
+        tok
+        for tok in required_texts_map.get(case_id, ())
+        if tok not in all_txt and re.sub(r"\s+", "", tok) not in all_txt_compact
+    ]
     if missing_texts:
         errors.append(f"live_cdxml 缺少关键文本: {missing_texts}")
 
@@ -785,7 +981,7 @@ def _execute_case(case_id: str, session: DrawSession, proxy: _RecordingPortProxy
         session.draw_cycle(_build_gf07_scheme(), opts_acs)
         gen = proxy.last_inserted_cdxml
     elif case_id == "GF-08_style_switch":
-        session.draw_reaction(_build_gf01_scheme(), opts_acs)
+        session.draw_reaction(_build_gf08_scheme(), opts_acs)
         preset = resolve_style("nature")
         rep = session.apply_style(StyleFormatIR(style="nature", scope="all"), preset)
         gen = str(rep.meta.get("styled_cdxml") or proxy.last_restored_cdxml)

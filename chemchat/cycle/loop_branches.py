@@ -649,7 +649,13 @@ def _place_branch_species(
     return ax, ay, just, box
 
 
-def _edge_label_clear(ctx: _LoopBranchCtx, r_cand: Rect, *, pad: float = 4.0) -> bool:
+def _edge_label_clear(
+    ctx: _LoopBranchCtx,
+    r_cand: Rect,
+    *,
+    pad: float = 4.0,
+    arc_pad: float | None = None,
+) -> bool:
     center_rect = ctx.center_rect
     core_boxes = ctx.core_boxes
     node_outer_rects = ctx.node_outer_rects
@@ -657,6 +663,7 @@ def _edge_label_clear(ctx: _LoopBranchCtx, r_cand: Rect, *, pad: float = 4.0) ->
     placed_edge_label_rects = ctx.placed_edge_label_rects
     main_arc_pts_list = ctx.main_arc_pts_list
     branch_arc_pts_list = ctx.branch_arc_pts_list
+    eff_arc_pad = max(3.5, pad - 0.5) if arc_pad is None else max(2.5, arc_pad)
     if center_rect is not None and _rects_overlap(r_cand, center_rect, pad=pad):
         return False
     if any(_rects_overlap(r_cand, cb, pad=pad) for cb in core_boxes):
@@ -667,9 +674,18 @@ def _edge_label_clear(ctx: _LoopBranchCtx, r_cand: Rect, *, pad: float = 4.0) ->
         return False
     if any(_rects_overlap(r_cand, er, pad=pad) for er in placed_edge_label_rects):
         return False
-    if not _rect_clears_polylines(r_cand, main_arc_pts_list, pad=max(3.5, pad - 0.5)):
+    if not _rect_clears_polylines(r_cand, main_arc_pts_list, pad=eff_arc_pad):
         return False
-    if branch_arc_pts_list and not _rect_clears_polylines(r_cand, branch_arc_pts_list, pad=max(3.5, pad - 0.5)):
+    if branch_arc_pts_list and not _rect_clears_polylines(r_cand, branch_arc_pts_list, pad=eff_arc_pad):
+        return False
+    return True
+
+
+def _edge_label_arrows_clear(ctx: _LoopBranchCtx, r_cand: Rect, *, arc_pad: float = 2.5) -> bool:
+    """硬门槛校验：边标签文本框（带 >= 2.5 pt 缓冲）与任意主环弧线和支路弧线严格零相交。"""
+    if not _rect_clears_polylines(r_cand, ctx.main_arc_pts_list, pad=arc_pad):
+        return False
+    if ctx.branch_arc_pts_list and not _rect_clears_polylines(r_cand, ctx.branch_arc_pts_list, pad=arc_pad):
         return False
     return True
 
@@ -684,7 +700,8 @@ def _place_edge_label_exterior_first(
     has_in: bool,
     has_out: bool,
 ) -> tuple[float, float, str, Rect]:
-    """默认将基元步骤名称排在主弧外侧；仅当外侧空间不足且环内弦宽满足 1.25*(L+R+0.8*BL) 且零碰撞时允许内侧回退。"""
+    """默认将基元步骤名称排在主弧外侧；硬要求文本框（含 >=2.5 pt 缓冲）与主/支路弧线零相交。
+    外侧被支路弧或支路物种占据时，自动选择清晰的弧内侧或远离支路弧的切向安全位。"""
     coupled_edges = ctx.coupled_edges
     cfs = ctx.cfs
     s_dir = ctx.s_dir
@@ -801,40 +818,125 @@ def _place_edge_label_exterior_first(
     if best_ext is not None:
         return best_ext
 
-    # 备选：严格检查环内弦宽 >= 1.25 * (left_label_w + right_label_w + 0.8 * BL) 且与 center_rect / 节点 / 弧线零碰撞
-    opp_w = max_lw
+    # 备选 1：搜索弧内侧（与 center_rect / 节点 / 已放标签 / 主弧 / 支路弧均严格零碰撞且 >=2.5 pt 弧线净空）
+    opp_inside_w = 0.0
     for oi, o_lines in enumerate(edge_lines_list):
         if oi != edge_idx and o_lines:
             o_ang = angles[oi] + s_dir * (0.5 * step_angle)
             if math.cos(o_ang) * ux < -0.25 and math.sin(o_ang) * uy >= -0.25:
-                opp_w = max((text_width(ln, cfs) for ln in o_lines), default=max_lw)
+                # 若对侧边已定位且位于环外，则无需按双侧同驻环内预留弦宽
+                opp_is_outside = oi < len(ctx.placed_edge_label_rects) and (
+                    math.hypot(ctx.placed_edge_label_rects[oi].cx, ctx.placed_edge_label_rects[oi].cy) > radius
+                )
+                if not opp_is_outside:
+                    opp_inside_w = max((text_width(ln, cfs) for ln in o_lines), default=max_lw)
                 break
-    min_req_chord = 1.25 * (max_lw + opp_w + 0.8 * bond_length)
+    min_req_chord = 1.25 * (max_lw + opp_inside_w + 0.8 * bond_length)
 
-    in_lr = max(18.0 if compact_dual else 24.0, radius - (10.0 if compact_dual else 14.0))
-    if ux > 0.35:
-        in_just = "Right"
-        in_lx, in_ly = in_lr * ux, in_lr * uy
-    elif ux < -0.35:
-        in_just = "Left"
-        in_lx, in_ly = in_lr * ux, in_lr * uy
-    else:
-        in_just = "Center"
-        in_lx = in_lr * ux
-        in_ly = in_lr * uy - math.copysign(0.5 * lh + 5.0, uy if abs(uy) > 0.1 else 1.0)
-    in_rect = _multiline_rect(in_lx, in_ly, elines, cfs, in_just)
-    chord_at_y = 2.0 * math.sqrt(max(0.0, radius * radius - in_rect.cy * in_rect.cy))
-    if chord_at_y >= min_req_chord and _edge_label_clear(ctx, in_rect, pad=4.0):
-        return in_lx, in_ly, in_just, in_rect
+    def _search_interior(*, check_chord: bool) -> tuple[float, float, str, Rect] | None:
+        best_in: tuple[float, float, str, Rect] | None = None
+        best_in_sc = float("inf")
+        for pad_try, arc_pad_try in ((4.0, 3.5), (3.0, 2.8), (2.5, 2.5)):
+            for af in (0.0, -0.14, 0.14, -0.24, 0.24, -0.34, 0.34):
+                cand_ang = theta_m + s_dir * af * abs_sw
+                cux, cuy = math.cos(cand_ang), math.sin(cand_ang)
+                if cux > 0.35:
+                    in_just = "Right"
+                elif cux < -0.35:
+                    in_just = "Left"
+                else:
+                    in_just = "Center"
+                for r_off in (8.5, 10.5, 13.5, 17.0, 21.0):
+                    in_lr = max(14.0 if compact_dual else 20.0, radius - r_off)
+                    in_lx = in_lr * cux
+                    in_ly = in_lr * cuy
+                    if in_just == "Center":
+                        in_ly -= math.copysign(0.5 * lh + 4.0, cuy if abs(cuy) > 0.1 else 1.0)
+                    r_cand = _multiline_rect(in_lx, in_ly, elines, cfs, in_just)
+                    if check_chord:
+                        chord_at_y = 2.0 * math.sqrt(max(0.0, radius * radius - r_cand.cy * r_cand.cy))
+                        if chord_at_y < min_req_chord:
+                            continue
+                    if not _edge_label_clear(ctx, r_cand, pad=pad_try, arc_pad=arc_pad_try):
+                        continue
+                    sc = r_off + 18.0 * abs(af)
+                    if sc < best_in_sc:
+                        best_in_sc = sc
+                        best_in = (in_lx, in_ly, in_just, r_cand)
+                    break
+            if best_in is not None:
+                return best_in
+        return None
 
-    # 最终外侧安全外推兜底（确保严格位于弧外侧且零重叠）
+    in_hit = _search_interior(check_chord=True)
+    if in_hit is not None:
+        return in_hit
+
+    # 备选 2：近弧外侧切向/径向安全外推（限制 r_off <= 34 pt 以防标签飘离弧段，且严格满足弧线 >= 2.5 pt 硬净空）
     c_just = "Center" if abs(ux) < 0.32 else ("Left" if ux > 0 else "Right")
-    for r_off in (12.0, 18.0, 25.0, 34.0, 44.0, 56.0, 70.0):
-        lx = (radius + r_off) * ux
-        ly = (radius + r_off) * uy
-        r_cand = _multiline_rect(lx, ly, elines, cfs, c_just)
-        if _edge_label_clear(ctx, r_cand, pad=3.5):
-            return lx, ly, c_just, r_cand
+    for pad_try, arc_pad_try in ((3.5, 3.0), (2.5, 2.5)):
+        for deg_off in (0.0, -14.0, 14.0, -26.0, 26.0, -38.0, 38.0):
+            cand_ang = theta_m + math.radians(deg_off)
+            cux, cuy = math.cos(cand_ang), math.sin(cand_ang)
+            cand_just = "Center" if abs(cux) < 0.32 else ("Left" if cux > 0 else "Right")
+            for r_off in (12.0, 18.0, 25.0, 34.0):
+                lx = (radius + r_off) * cux
+                ly = (radius + r_off) * cuy
+                r_cand = _multiline_rect(lx, ly, elines, cfs, cand_just)
+                if _edge_label_clear(ctx, r_cand, pad=pad_try, arc_pad=arc_pad_try):
+                    return lx, ly, cand_just, r_cand
+
+    # 备选 3：近弧外侧彻底被支路占满时，优先采纳零重叠且严格远离所有弧线的干净环内位置
+    in_relaxed = _search_interior(check_chord=False)
+    if in_relaxed is not None:
+        return in_relaxed
+
+    # 备选 4：远外侧安全外推（仅当近弧外侧与环内均无空位时启用）
+    for pad_try, arc_pad_try in ((3.5, 3.0), (2.5, 2.5)):
+        for deg_off in (0.0, -14.0, 14.0, -26.0, 26.0, -38.0, 38.0):
+            cand_ang = theta_m + math.radians(deg_off)
+            cux, cuy = math.cos(cand_ang), math.sin(cand_ang)
+            cand_just = "Center" if abs(cux) < 0.32 else ("Left" if cux > 0 else "Right")
+            for r_off in (44.0, 56.0, 70.0):
+                lx = (radius + r_off) * cux
+                ly = (radius + r_off) * cuy
+                r_cand = _multiline_rect(lx, ly, elines, cfs, cand_just)
+                if _edge_label_clear(ctx, r_cand, pad=pad_try, arc_pad=arc_pad_try):
+                    return lx, ly, cand_just, r_cand
+
+    # 最终兜底：即使在极端拥挤下也绝不允许压线，搜索满足 _edge_label_arrows_clear(..., arc_pad=2.5) 的最近安全位
+    best_safe: tuple[float, float, str, Rect] | None = None
+    best_safe_key: tuple[int, float] = (999, float("inf"))
+    all_obstacles = (
+        ([ctx.center_rect] if ctx.center_rect is not None else [])
+        + list(ctx.core_boxes)
+        + list(ctx.node_outer_rects)
+        + list(ctx.placed_branch_boxes)
+        + list(ctx.placed_edge_label_rects)
+    )
+    for deg_off in (0.0, -18.0, 18.0, -36.0, 36.0, -54.0, 54.0):
+        cand_ang = theta_m + math.radians(deg_off)
+        cux, cuy = math.cos(cand_ang), math.sin(cand_ang)
+        for side_in, r_offs in ((True, (9.0, 13.0, 18.0, 24.0)), (False, (14.0, 22.0, 32.0, 44.0, 58.0, 74.0))):
+            for r_off in r_offs:
+                lr = max(12.0, radius - r_off) if side_in else (radius + r_off)
+                cand_just = (
+                    ("Right" if cux > 0.35 else ("Left" if cux < -0.35 else "Center"))
+                    if side_in
+                    else ("Center" if abs(cux) < 0.32 else ("Left" if cux > 0 else "Right"))
+                )
+                lx, ly = lr * cux, lr * cuy
+                r_cand = _multiline_rect(lx, ly, elines, cfs, cand_just)
+                if not _edge_label_arrows_clear(ctx, r_cand, arc_pad=2.5):
+                    continue
+                hits = sum(1 for ob in all_obstacles if _rects_overlap(r_cand, ob, pad=1.0))
+                key = (hits, r_off + 0.5 * abs(deg_off))
+                if key < best_safe_key:
+                    best_safe_key = key
+                    best_safe = (lx, ly, cand_just, r_cand)
+    if best_safe is not None:
+        return best_safe
+
     lx = (radius + 22.0) * ux
     ly = (radius + 22.0) * uy
     return lx, ly, c_just, _multiline_rect(lx, ly, elines, cfs, c_just)

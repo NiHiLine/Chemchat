@@ -17,6 +17,7 @@ from .cdxml import CJK_FONT_ID, FONT_ID, GREEK_FONT_ID, _fmt, _fragment, _text_e
 from .chem2d import _align_aromatic_six_rings_pointy_top, _depict, _mean_bond_len, _orient, depict_mol
 from .compounds import is_raw_smiles_label
 from .ir import IRValidationError
+from .model import Bond2D
 from .options import RenderOptions
 from .placement import Plan, choose_cols, pack_grid, plan_grid
 from .prepare import Unit, _verify_rendered_cip
@@ -623,6 +624,88 @@ def _attach_substituents(core: ParsedCore, assignment: dict[str, str]) -> Chem.M
     return cur_mol
 
 
+def _condense_terminal_cf3(
+    m2d,
+    sub_atoms: tuple[int, ...],
+    first_sub_atoms: tuple[int, ...],
+    core_indices: list[int],
+) -> tuple[tuple[int, ...], tuple[int, ...], list[int]]:
+    """将挂载的末端单价 C(F)(F)F 取代基缩合为紧凑标签 `CF3`，同步重映射键与索引。"""
+    if not first_sub_atoms or not m2d.atoms:
+        return sub_atoms, first_sub_atoms, core_indices
+    adj: dict[int, list[tuple[int, Bond2D]]] = {}
+    for b in m2d.bonds:
+        adj.setdefault(b.a, []).append((b.b, b))
+        adj.setdefault(b.b, []).append((b.a, b))
+
+    sub_set = set(sub_atoms)
+    cf3_roots: list[int] = []
+    drop_atoms: set[int] = set()
+    for c_idx in first_sub_atoms:
+        if not (0 <= c_idx < len(m2d.atoms)):
+            continue
+        ca = m2d.atoms[c_idx]
+        if ca.z != 6 or ca.charge != 0 or ca.radical != 0 or ca.isotope != 0 or (ca.label or "").strip():
+            continue
+        nbrs = adj.get(c_idx, [])
+        if len(nbrs) != 4:
+            continue
+        if any(b.order != 1 or b.stereo or b.partial for _, b in nbrs):
+            continue
+        core_nbrs = [nb for nb, _ in nbrs if nb not in sub_set]
+        sub_nbrs = [nb for nb, _ in nbrs if nb in sub_set]
+        if len(core_nbrs) != 1 or len(sub_nbrs) != 3:
+            continue
+        if all(
+            0 <= fi < len(m2d.atoms)
+            and m2d.atoms[fi].z == 9
+            and m2d.atoms[fi].charge == 0
+            and m2d.atoms[fi].radical == 0
+            and m2d.atoms[fi].isotope == 0
+            and len(adj.get(fi, [])) == 1
+            for fi in sub_nbrs
+        ):
+            cf3_roots.append(c_idx)
+            drop_atoms.update(sub_nbrs)
+
+    if not cf3_roots:
+        return sub_atoms, first_sub_atoms, core_indices
+
+    for c_idx in cf3_roots:
+        ca = m2d.atoms[c_idx]
+        ca.label = "CF3"
+        ca.h = 0
+        ca.charge = 0
+
+    old_to_new: dict[int, int] = {}
+    new_atoms = []
+    for old_i, atom in enumerate(m2d.atoms):
+        if old_i in drop_atoms:
+            continue
+        old_to_new[old_i] = len(new_atoms)
+        new_atoms.append(atom)
+
+    new_bonds = [
+        Bond2D(
+            old_to_new[b.a],
+            old_to_new[b.b],
+            order=b.order,
+            stereo=b.stereo,
+            partial=b.partial,
+            color=b.color,
+            display=b.display,
+        )
+        for b in m2d.bonds
+        if b.a in old_to_new and b.b in old_to_new
+    ]
+    m2d.atoms = new_atoms
+    m2d.bonds = new_bonds
+    new_sub = tuple(old_to_new[i] for i in sub_atoms if i in old_to_new)
+    new_first = tuple(old_to_new[i] for i in first_sub_atoms if i in old_to_new)
+    new_core = [old_to_new[i] for i in core_indices if i in old_to_new]
+    return new_sub, new_first, new_core
+
+
 def build_product(
     core: ParsedCore,
     assignment: dict[str, str],
@@ -686,6 +769,18 @@ def build_product(
 
     sub_atoms = tuple(a.GetIdx() for a in prod_mol.GetAtoms() if not a.HasProp("_core_idx"))
     first_sub_atoms = tuple(a.GetIdx() for a in prod_mol.GetAtoms() if a.HasProp("_site_rgp"))
+    core_indices = [a.GetIdx() for a in prod_mol.GetAtoms() if a.HasProp("_core_idx")]
+    if not core_indices:
+        sub_set = set(sub_atoms)
+        core_indices = [i for i in range(len(m2d.atoms)) if i not in sub_set]
+
+    sub_atoms, first_sub_atoms, core_indices = _condense_terminal_cf3(
+        m2d, sub_atoms, first_sub_atoms, core_indices
+    )
+    valid_core = [i for i in core_indices if 0 <= i < len(m2d.atoms)]
+    if valid_core:
+        core_anchor_y = sum(m2d.atoms[i].y for i in valid_core) / len(valid_core)
+        setattr(m2d, "_scope_core_anchor_y", float(core_anchor_y))
 
     unit = Unit(
         mol=m2d,
@@ -982,6 +1077,7 @@ def _choose_scope_cols(
     font_size: float,
     gap_x: float,
     gap_y: float,
+    anchor_ys: list[float | None] | None = None,
 ) -> int:
     """底物拓展表列数优选：默认优先 (4, 3) 列（n=6 优先 3 列、n=8 优先 4 列、n<=3 用 n），均超宽时回退 choose_cols。"""
     n = len(mols)
@@ -1000,6 +1096,7 @@ def _choose_scope_cols(
             gap_y=gap_y,
             uniform_rows=True,
             uniform_cols=True,
+            anchor_ys=anchor_ys,
         )
 
     if n <= 3:
@@ -1132,6 +1229,9 @@ def build_scope_cdxml(
     else:
         grid_origin_y = cur_top_y
 
+    raw_anchors = [getattr(m, "_scope_core_anchor_y", None) for m in mols]
+    anchor_ys = raw_anchors if sum(1 for a in raw_anchors if a is not None) > len(mols) // 2 else None
+
     eff_cols = (
         cols
         if cols is not None
@@ -1144,6 +1244,7 @@ def build_scope_cdxml(
             font_size=font_size,
             gap_x=gap_x,
             gap_y=gap_y,
+            anchor_ys=anchor_ys,
         )
     )
     plan = plan_grid(
@@ -1158,6 +1259,7 @@ def build_scope_cdxml(
         gap_y=gap_y,
         uniform_rows=True,
         uniform_cols=True,
+        anchor_ys=anchor_ys,
     )
     if hdr_rect is not None:
         plan.content = plan.content.union(hdr_rect)

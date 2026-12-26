@@ -4,6 +4,19 @@ from __future__ import annotations
 import re
 
 _MARKUSH_CORE_TOKEN_RE = re.compile(r"\[(?:R\d*|R'+|X|Ar|FG|\*(?::\d+)?)\]")
+_METAL_OX_RE = re.compile(
+    r"\b(Ni|Pd|Ir|Ru|Rh|Cu|Fe|Co|Mn|Cr|Au|Ag|Pt|Os|Re|Ti|Zr|Mo|W)\s*\(\s*(0|I{1,3}|IV|V|VI)\s*\)"
+)
+_ENTERING_HALIDE_TEXT_RE = re.compile(
+    r"(?:^|[\s,;，；(/-])(?:Ar|Ph|R|Me|Et|Vinyl|Allyl|Alk)?-(Cl|Br|I)(?:$|[\s,;，；)])"
+)
+_NODE_HALIDE_LIGAND_RE = re.compile(r"(?:\(\s*(Cl|Br|I)\s*\)|-(Cl|Br|I)(?![A-Za-z]))")
+_LEAVING_HALIDE_ION_RE = re.compile(r"(?<![A-Za-z])(Cl|Br|I)\s*[-−⁻](?![A-Za-z0-9])")
+_LEADING_MINUS_LEAVING_RE = re.compile(r"^[-−]\s+\S")
+_HOMOLYSIS_LEAVING_RE = re.compile(r"(?:(?:^|[\s,;，；])[-−]\s*[A-Za-z0-9]|loss|脱|离去)", re.IGNORECASE)
+_ATOM_SYM_MAP: dict[int, str] = {
+    5: "B", 6: "C", 7: "N", 8: "O", 9: "F", 14: "Si", 15: "P", 16: "S", 17: "Cl", 35: "Br", 53: "I",
+}
 
 
 def _is_rescuable_name(name: str, label: str) -> bool:
@@ -110,6 +123,121 @@ def _collect_cycle_species(args: dict) -> list[dict]:
     return species
 
 
+def _check_cycle_loop_consistency(loop: dict, ctx: str) -> list[str]:
+    """检查单个催化循环内部的卤素一致性、中心氧化态完整性与 leaving 支路前导负号冗余。"""
+    errs: list[str] = []
+    edges = loop.get("edges") if isinstance(loop.get("edges"), list) else []
+    nodes = loop.get("nodes") if isinstance(loop.get("nodes"), list) else []
+
+    def _branch_items(raw) -> list[dict]:
+        if isinstance(raw, dict):
+            return [raw]
+        if isinstance(raw, list):
+            return [x for x in raw if isinstance(x, dict)]
+        return []
+
+    def _smiles_halogens(smi: str) -> set[str]:
+        s = (smi or "").strip()
+        if not s:
+            return set()
+        try:
+            from rdkit import Chem
+            m = Chem.MolFromSmiles(s)
+            if m is not None:
+                return {a.GetSymbol() for a in m.GetAtoms() if a.GetAtomicNum() in (17, 35, 53)}
+        except Exception:
+            pass
+        return set(re.findall(r"Cl|Br|(?<![A-Za-z])I(?![a-z])", s))
+
+    # 1. 收集进料卤素（来自 entering 物种 SMILES / 文本，以及试剂中的卤素）
+    entering_halogens: set[str] = set()
+    for ed in edges:
+        if not isinstance(ed, dict):
+            continue
+        for br in _branch_items(ed.get("entering")):
+            sps = br.get("species")
+            if isinstance(sps, dict):
+                sps = [sps]
+            if isinstance(sps, list):
+                for sp in sps:
+                    if isinstance(sp, dict) and sp.get("smiles"):
+                        entering_halogens.update(_smiles_halogens(str(sp["smiles"])))
+            if br.get("smiles"):
+                entering_halogens.update(_smiles_halogens(str(br["smiles"])))
+            btxt = str(br.get("text") or "").strip()
+            if btxt:
+                for m in _ENTERING_HALIDE_TEXT_RE.finditer(btxt):
+                    entering_halogens.add(m.group(1))
+        for r_tok in (ed.get("reagents") or []):
+            for m in _ENTERING_HALIDE_TEXT_RE.finditer(str(r_tok or "")):
+                entering_halogens.add(m.group(1))
+
+    # 检查 leaving 支路前导冗余 "- " / "− " 及卤素离去离子
+    leaving_halogens: set[str] = set()
+    for ed in edges:
+        if not isinstance(ed, dict):
+            continue
+        for br in _branch_items(ed.get("leaving")):
+            ltxt = str(br.get("text") or "").strip()
+            if not ltxt:
+                continue
+            if _LEADING_MINUS_LEAVING_RE.match(ltxt):
+                cleaned = re.sub(r"^[-−]\s+", "", ltxt)
+                errs.append(
+                    f"{ctx}leaving 支路文本 {ltxt!r} 不应以冗余的 '- '/'− ' 开头"
+                    f"（离去箭头本身已表示脱除，请直接写为 {cleaned!r}）"
+                )
+            for m in _LEAVING_HALIDE_ION_RE.finditer(ltxt):
+                leaving_halogens.add(m.group(1))
+
+    if len(entering_halogens) == 1:
+        exp_hal = next(iter(entering_halogens))
+        mismatched_hals: set[str] = set()
+        for nd in nodes:
+            if not isinstance(nd, dict):
+                continue
+            ntxt = f"{nd.get('name', '')} {nd.get('label', '')}"
+            cleaned_n = _METAL_OX_RE.sub(r"\1", ntxt)
+            for m in _NODE_HALIDE_LIGAND_RE.finditer(cleaned_n):
+                h = m.group(1) or m.group(2)
+                if h and h != exp_hal:
+                    mismatched_hals.add(h)
+        for lh in leaving_halogens:
+            if lh != exp_hal:
+                mismatched_hals.add(lh)
+        if mismatched_hals:
+            errs.append(
+                f"{ctx}跨节点卤素不一致：进料含 {exp_hal}，但环节点配体或离去卤离子出现了 "
+                f"{', '.join(sorted(mismatched_hals))}，请统一卤素类型"
+            )
+
+    # 2. 中心副标题氧化态序列完整性（如 center_sublabel 写了 Ni(0)/Ni(II)/Ni(III) 但环节点出现 Ni(I)）
+    csub = str(loop.get("center_sublabel") or "").strip()
+    if csub:
+        sub_ox_by_metal: dict[str, set[str]] = {}
+        for metal, ox in _METAL_OX_RE.findall(csub):
+            sub_ox_by_metal.setdefault(metal, set()).add(ox)
+        for metal, sub_oxs in sub_ox_by_metal.items():
+            if len(sub_oxs) < 2:
+                continue
+            node_oxs: set[str] = set()
+            for nd in nodes:
+                if not isinstance(nd, dict):
+                    continue
+                ntxt = f"{nd.get('name', '')} {nd.get('label', '')}"
+                for nm, nox in _METAL_OX_RE.findall(ntxt):
+                    if nm == metal:
+                        node_oxs.add(nox)
+            missing_oxs = node_oxs - sub_oxs
+            if missing_oxs:
+                miss_str = ", ".join(f"{metal}({ox})" for ox in sorted(missing_oxs))
+                errs.append(
+                    f"{ctx}center_sublabel ({csub!r}) 遗漏了环节点中存在的氧化态 {miss_str}，请补全中心氧化态标题"
+                )
+
+    return errs
+
+
 def _find_cycle_structure_errors(args: dict) -> list[str]:
     """对 draw_catalytic_cycle 做结构预校验（节点数、空循环、重复/缺失子环 ID、桥接越界）。"""
     errs: list[str] = []
@@ -172,6 +300,7 @@ def _find_cycle_structure_errors(args: dict) -> list[str]:
             clbl = str(cyc.get("center_label") or "").strip()
             if clbl:
                 id_map.setdefault(clbl.lower(), idx)
+            errs.extend(_check_cycle_loop_consistency(cyc, f"cycles[{idx}] "))
 
         if len(raw_cycles) == 2 and any(explicit_id_flags) and not all(explicit_id_flags):
             errs.append("双循环存在缺失的子环 id，请为两个子环均提供唯一 id 或全部使用整数索引")
@@ -259,6 +388,8 @@ def _find_cycle_structure_errors(args: dict) -> list[str]:
         errs.append(f"单催化循环至少需要 3 个节点，当前仅 {cnt} 个")
     elif isinstance(raw_edges, list) and raw_edges and len(raw_edges) != len(raw_nodes):
         errs.append(f"催化循环边数 ({len(raw_edges)}) 必须与节点数 ({len(raw_nodes)}) 一致")
+    else:
+        errs.extend(_check_cycle_loop_consistency(args, "催化循环 "))
     return errs
 
 
@@ -735,12 +866,40 @@ def _find_mechanism_integrity_errors(args: dict) -> list[str]:
             continue
 
         arrow_txt = " , ".join(list(ar.reagents_above or ()) + list(ar.conditions_below or ()))
-        if (
+        is_rad_step = (
             any(ca.electrons == 1 for ca in from_st.curved_arrows)
             or f_stat["has_radical"]
             or t_stat["has_radical"]
-            or _HOMOLYSIS_OR_RAD_ARROW_RE.search(arrow_txt)
-        ):
+            or bool(_HOMOLYSIS_OR_RAD_ARROW_RE.search(arrow_txt))
+        )
+        if is_rad_step:
+            # 纯单步均裂质量守恒防呆（如 Br2 --(hν)--> Br• 缺少另一半自由基且箭头无离去标注）
+            if (
+                from_st.kind == "species"
+                and to_st.kind == "species"
+                and (any(ca.electrons == 1 for ca in from_st.curved_arrows) or t_stat["has_radical"])
+                and not f_stat["has_radical"]
+                and not _HOMOLYSIS_LEAVING_RE.search(arrow_txt)
+            ):
+                f_heavy = f_stat["heavy"]
+                t_heavy = t_stat["heavy"]
+                f_total = sum(f_heavy.values())
+                t_total = sum(t_heavy.values())
+                if (
+                    f_total >= 2
+                    and 0 < t_total < f_total
+                    and all(t_heavy[z] <= f_heavy[z] for z in t_heavy)
+                ):
+                    missing_parts = [
+                        f"{_ATOM_SYM_MAP.get(z, f'Z{z}')}×{f_heavy[z] - t_heavy[z]}"
+                        for z in sorted(f_heavy)
+                        if f_heavy[z] > t_heavy[z]
+                    ]
+                    errs.append(
+                        f"均裂步骤 {ar.from_stage} -> {ar.to_stage} 重原子质量不守恒"
+                        f"（产物缺少 {', '.join(missing_parts)}；例如 Br2 均裂应列出两个独立自由基 [Br] + [Br]，"
+                        "或在箭头条件标注离去副产物）。"
+                    )
             continue
 
         q_from = eff_charge.get(from_st.id, f_stat["charge"])

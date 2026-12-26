@@ -456,6 +456,16 @@ def _formula_text_el(
 
 # ------------------------------------------------------------ 文本折行与几何辅助
 
+_OXIDATION_SLASH_CHAIN_RE = re.compile(
+    r"^[A-Za-z0-9()\[\]+\-\u2212\u2022]+(?:/[A-Za-z0-9()\[\]+\-\u2212\u2022]+){2,}$"
+)
+
+
+def _is_oxidation_slash_chain(text: str) -> bool:
+    """判断是否为紧凑的斜杠串联氧化态副标题（如 Ni(0)/Ni(I)/Ni(II)/Ni(III)）。"""
+    return bool(_OXIDATION_SLASH_CHAIN_RE.match((text or "").strip()))
+
+
 def _wrap_cycle_text(text: str, fs: float, max_w: float) -> list[str]:
     """将较长的步骤机理或中心标签按中英分界、单词边界与斜杠边界智能折行。"""
     s = (text or "").strip()

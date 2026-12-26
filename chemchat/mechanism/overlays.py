@@ -451,6 +451,9 @@ def _open_direction(mol: Mol2D, atom_idx: int, pos_hint: str = "auto") -> tuple[
         gaps = _angular_gap_bisectors(nbr_dirs)
         return (gaps[0][1], gaps[0][2]) if gaps else (0.0, -1.0)
     ux, uy = vx / norm, vy / norm
+    # 端基裸碳负离子（如烯醇负离子末端 CH2−）：若外推偏向下方则改置右肩/外上肩，避免远离顶点下漂
+    if len(nbrs) == 1 and a.z == 6 and a.charge < 0 and uy > 0.15:
+        return (0.82 if ux >= 0.0 else -0.82, -0.57)
     # 若仅有一个水平向左/右邻居，微向上抬 22° 使电荷/自由基更符合教科书视觉重心
     if len(nbrs) == 1 and abs(uy) < 0.25:
         uy = -0.38

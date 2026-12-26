@@ -35,6 +35,7 @@ from .off_cycle import (
 from .richtext_ext import (
     _canonical_coupling_label,
     _clean_cycle_meta_label,
+    _is_oxidation_slash_chain,
     _line_height,
     _node_core_size,
     _node_display_and_outer,
@@ -103,8 +104,14 @@ def _solve_single_loop(
     edge_wrap_w = (58.0 if tight_dual else 72.0) if compact_dual else (76.0 if compact_single else 96.0)
     clean_center_lbl = _clean_cycle_meta_label(loop.center_label)
     clean_center_sub = _clean_cycle_meta_label(loop.center_sublabel)
+    norm_center_sub = _normalize_cycle_text(clean_center_sub) if clean_center_sub else ""
+    center_sub_wrap_w = (
+        max(center_wrap_w, 84.0)
+        if (compact_dual and not squeeze_branches and _is_oxidation_slash_chain(norm_center_sub))
+        else center_wrap_w
+    )
     center_lines = _wrap_cycle_text(_normalize_cycle_text(clean_center_lbl), fs, center_wrap_w) if clean_center_lbl else []
-    center_sub_lines = _wrap_cycle_text(_normalize_cycle_text(clean_center_sub), cfs, center_wrap_w) if clean_center_sub else []
+    center_sub_lines = _wrap_cycle_text(norm_center_sub, cfs, center_sub_wrap_w) if norm_center_sub else []
     center_rect: Rect | None = None
     if center_lines or center_sub_lines:
         cw = max(

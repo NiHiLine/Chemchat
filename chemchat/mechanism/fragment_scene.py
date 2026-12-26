@@ -454,7 +454,7 @@ def _build_fragment_scene(
                     ur_clear = all(nx * 0.78 + ny * (-0.62) < 0.55 for nx, ny in all_nbr_dirs)
                     ul_clear = all(nx * (-0.78) + ny * (-0.62) < 0.55 for nx, ny in all_nbr_dirs)
                     if not has_nbrs[idx] or ur_clear:
-                        ox = lbl_box.right + (2.0 if not has_nbrs[idx] else 1.8) * scale
+                        ox = lbl_box.right + (2.2 if not has_nbrs[idx] else 1.8) * scale
                         oy = lbl_box.top + 1.4 * scale
                         step_x, step_y = 0.9 * scale, 0.0
                     elif ul_clear:
@@ -475,7 +475,10 @@ def _build_fragment_scene(
                         oy += step_y
                 else:
                     if lbl_box is None:
-                        dist = (5.8 if stype in ("Plus", "Minus") else 6.2) * scale
+                        if stype == "Minus" and a.z == 6 and eff_charge < 0 and len(all_nbr_dirs) == 1:
+                            dist = 4.5 * scale
+                        else:
+                            dist = (5.8 if stype in ("Plus", "Minus") else 6.2) * scale
                     elif is_single_char_lbl:
                         dist = 6.0 * scale
                     else:
@@ -508,7 +511,7 @@ def _build_fragment_scene(
                     )
                 )
                 charge_sym_centers[idx] = (ox, oy)
-                placed_r = (2.4 if stype in ("Plus", "Minus") else 4.2) * scale
+                placed_r = (1.6 if stype in ("Plus", "Minus") else 4.2) * scale
                 placed_box = Rect(ox - placed_r, oy - placed_r, ox + placed_r, oy + placed_r)
                 placed_atom_boxes.append(placed_box)
                 placed_frag_boxes.append(placed_box)
@@ -548,8 +551,12 @@ def _build_fragment_scene(
                 rad_fs = round(fs + 4.0, 1) if is_wide_iso_rad else round(fs + 1.5, 1)
                 dot_half = (2.4 if is_iso_rad else 1.7) * scale
                 if is_iso_rad:
-                    cx_dot = lbl_box.right + 2.4 * scale
-                    cy_dot = lbl_box.top + 0.4 * scale
+                    if is_wide_iso_rad:
+                        cx_dot = lbl_box.right + 2.2 * scale
+                        cy_dot = lbl_box.top + 0.4 * scale
+                    else:
+                        cx_dot = lbl_box.right + 1.0 * scale
+                        cy_dot = lbl_box.top + 0.8 * scale
                     for _ in range(12):
                         dbox = Rect(cx_dot - dot_half, cy_dot - dot_half, cx_dot + dot_half, cy_dot + dot_half)
                         if not any(_boxes_overlap(dbox, pb, pad=1.2) for pb in placed_atom_boxes):
@@ -629,7 +636,17 @@ def _build_fragment_scene(
                     push_x, push_y = 0.0, 1.0
                 elif pos_hint == "auto" and len(ovs) == 1 and bot_v_open:
                     ox = ax
+                    bot_h_bots = [
+                        max(
+                            atom_label_boxes[oi].bottom if atom_label_boxes.get(oi) is not None else (work_mol.atoms[oi].y + dy + 0.45 * fs),
+                            work_mol.atoms[oi].y + dy + 0.475 * fs,
+                        )
+                        for oi, oa in enumerate(work_mol.atoms)
+                        if oi != idx and oa.z == 1 and (oa.y - a.y) > 2.0
+                    ]
                     oy = ay + max(19.5 * scale, eff_bl * 1.35)
+                    if bot_h_bots:
+                        oy = max(oy, max(bot_h_bots) + 4.4 * scale + 0.80 * ov_fs)
                     push_x, push_y = 0.0, 1.0
                 else:
                     dist = max(13.5, fs * 1.35)

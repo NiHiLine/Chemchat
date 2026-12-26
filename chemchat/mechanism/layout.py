@@ -466,6 +466,30 @@ def plan_mechanism_layout(
             lane_gap = 20.0
             lane_yc: dict[float, float] = {}
 
+            # 识别分叉列并统计分支斜箭标签实际宽度，兼顾目标半角 ∈ [27°, 36°]（总张角 54°–72° ⊂ [50°, 80°]）与 >= 12pt 右侧净空
+            fork_out_by_parent: dict[str, list[MechArrowSpec]] = {}
+            for ar in scheme.arrows:
+                if ar.from_stage in stage_scenes and ar.to_stage in stage_scenes:
+                    fork_out_by_parent.setdefault(ar.from_stage, []).append(ar)
+
+            tail_sep_half = 1.6
+            fork_lbl_dx_by_col: dict[int, float] = {}
+            lbl_scale = min(1.0, fork_dx_min / 62.0)
+            for parent_id, outs in fork_out_by_parent.items():
+                if len(outs) < 2:
+                    continue
+                pc = col_map.get(parent_id, 0)
+                next_col_outs = [ar for ar in outs if col_map.get(ar.to_stage, 0) == pc + 1]
+                if len(next_col_outs) >= 2:
+                    max_lw = 0.0
+                    for ar in next_col_outs:
+                        aspec = arrow_specs_map[(ar.from_stage, ar.to_stage)][1]
+                        for ln_txt in list(aspec.above_lines) + list(aspec.below_lines):
+                            max_lw = max(max_lw, text_width(ln_txt, cfs))
+                    if max_lw > 0.0:
+                        req_dx = max(fork_dx_min, (max_lw * 1.45 + 22.0) * lbl_scale)
+                        fork_lbl_dx_by_col[pc] = max(fork_lbl_dx_by_col.get(pc, 0.0), req_dx)
+
             # 分支无共享中心泳道时（如 GF-03：col 0/1 在 lane 0，col 2 仅在 lane -1/+1），去除空 lane 0 垂直占高并居中对齐
             col_lanes: dict[int, set[float]] = {}
             for st in work_stages:
@@ -475,7 +499,11 @@ def plan_mechanism_layout(
                 and all(not (0.0 in ls and (-1.0 in ls or 1.0 in ls)) for ls in col_lanes.values())
             )
             if can_compact_2way_fork:
-                fork_vgap = max(16.0, 68.0 - (lane_bot[-1.0] + lane_top[1.0]))
+                max_fork_lbl_dx = max(fork_lbl_dx_by_col.values(), default=fork_dx_min)
+                min_span_for_angle = 2.0 * (
+                    max_fork_lbl_dx * math.tan(math.radians(min(29.5, fork_half_angle_deg))) + tail_sep_half
+                )
+                fork_vgap = max(16.0, max(68.0, min_span_for_angle) - (lane_bot[-1.0] + lane_top[1.0]))
                 y_up = origin_y + title_h + lane_top[-1.0]
                 y_dn = y_up + lane_bot[-1.0] + fork_vgap + lane_top[1.0]
                 y_mid = 0.5 * (y_up + y_dn)
@@ -496,12 +524,6 @@ def plan_mechanism_layout(
                         prev_ln = distinct_lanes[i - 1]
                         lane_yc[ln] = lane_yc[prev_ln] + lane_bot[prev_ln] + lane_gap + lane_top[ln]
 
-            # 识别分叉列并按目标半角 ∈ [27°, 36°]（总张角 54°–72° ⊂ [50°, 80°]）调优列间距
-            fork_out_by_parent: dict[str, list[MechArrowSpec]] = {}
-            for ar in scheme.arrows:
-                if ar.from_stage in stage_scenes and ar.to_stage in stage_scenes:
-                    fork_out_by_parent.setdefault(ar.from_stage, []).append(ar)
-
             inter_gaps: dict[int, float] = {}
             for c in range(max_col):
                 max_ar = min(base_ar_len, 54.0)
@@ -510,7 +532,6 @@ def plan_mechanism_layout(
                         max_ar = max(max_ar, aspec.eff_arrow_len)
                 inter_gaps[c] = max_ar + 2.0 * arrow_pad
 
-            tail_sep_half = 1.6
             for parent_id, outs in fork_out_by_parent.items():
                 if len(outs) < 2:
                     continue
@@ -523,9 +544,11 @@ def plan_mechanism_layout(
                         max(1.0, abs(lane_yc[lane_map[tid]] - py) - tail_sep_half)
                         for tid in next_col_targets
                     )
-                    # 半角 ~31°（压缩时可放宽至 38°–39°）-> 总张角严格落于 [50°, 80°]
+                    # 半角 ~30°（压缩时可放宽至 38°–39°）-> 总张角严格落于 [50°, 80°]
                     dx_min = max_dy / math.tan(math.radians(min(40.0, fork_half_angle_deg + 5.0)))
-                    dx_target = max(fork_dx_min, max_dy / math.tan(math.radians(fork_half_angle_deg)))
+                    dx_angle_max = max_dy / math.tan(math.radians(26.0))
+                    dx_lbl = min(fork_lbl_dx_by_col.get(pc, fork_dx_min), dx_angle_max)
+                    dx_target = max(fork_dx_min, dx_lbl, max_dy / math.tan(math.radians(fork_half_angle_deg)))
                     cur_dx = inter_gaps[pc] - 2.0 * arrow_pad
                     desired_dx = max(cur_dx, dx_target) if cur_dx < dx_target else max(cur_dx, dx_min)
                     inter_gaps[pc] = desired_dx + 2.0 * arrow_pad
@@ -573,7 +596,8 @@ def plan_mechanism_layout(
             if ar.from_stage in stage_scenes and ar.to_stage in stage_scenes:
                 outgoing_by_src.setdefault(ar.from_stage, []).append(ar)
 
-        stage_obs_rects = [sc.bbox for sc in stage_scenes.values()]
+        stage_only_rects = [sc.bbox for sc in stage_scenes.values()]
+        stage_obs_rects = list(stage_only_rects)
         inter_stage_items: list = []
         for ar in ([] if mode == "gallery" else scheme.arrows):
             if ar.from_stage not in stage_scenes or ar.to_stage not in stage_scenes:
@@ -587,6 +611,7 @@ def plan_mechanism_layout(
             _, aspec = arrow_specs_map[(ar.from_stage, ar.to_stage)]
             r_pad = _stage_right_pad(ar.from_stage)
             l_pad = _stage_left_pad(ar.to_stage)
+            fork_mid_y: float | None = None
 
             if mode == "linear" and (sy_to > sy_from + 4.0 or b_to.left < b_from.right):
                 to_left_edge = sc_to.bracket_rect.left if sc_to.bracket_rect is not None else b_to.left
@@ -602,14 +627,23 @@ def plan_mechanism_layout(
                 ay1 = sy_to
                 sib_outs = outgoing_by_src.get(ar.from_stage, ())
                 if len(sib_outs) >= 2 and abs(sy_to - sy_from) > 4.0:
-                    # 上支上移 -1.6pt、下支下移 +1.6pt -> 尾间距 3.2pt >= 2.0pt
+                    # 上支上移 -1.6pt、下支下移 +1.6pt -> 尾间距 3.2pt >= 2.0pt，并记录分支中线隔离标签归属
                     ay0 = sy_from + (-1.6 if sy_to < sy_from else 1.6)
+                    fork_mid_y = sy_from
 
-            ar_items, ar_rect = _build_arrow_with_conditions_scene(
-                ax0, ay0, ax1, ay1, aspec, cfs, obstacle_rects=stage_obs_rects
+            ar_items, ar_rect, ar_lbl_boxes = _build_arrow_with_conditions_scene(
+                ax0,
+                ay0,
+                ax1,
+                ay1,
+                aspec,
+                cfs,
+                obstacle_rects=stage_obs_rects,
+                stage_rects=stage_only_rects,
+                fork_mid_y=fork_mid_y,
             )
             inter_stage_items.extend(ar_items)
-            stage_obs_rects.append(ar_rect)
+            stage_obs_rects.extend(ar_lbl_boxes)
             overall_rect = ar_rect if overall_rect is None else overall_rect.union(ar_rect)
 
         assert overall_rect is not None
@@ -645,7 +679,7 @@ def plan_mechanism_layout(
     base_ar_len = min(scheme.arrow_len, 50.0) if mode == "branched" else scheme.arrow_len
     ar_margin = 16.0 if mode == "branched" else 20.0
     doc_scene, warnings = _solve_document_scene(
-        sep_pad=8.0,
+        sep_pad=10.0,
         arrow_pad=8.0,
         min_ar_len=46.0,
         base_ar_len=base_ar_len,
@@ -689,29 +723,35 @@ def plan_mechanism_layout(
             _post_scale_overflow = True
 
     if _need_compact_try:
-        compact_scene, compact_warns = _solve_document_scene(
-            sep_pad=6.0,
-            arrow_pad=6.0,
-            min_ar_len=34.0,
-            base_ar_len=min(base_ar_len, 38.0),
-            ar_margin=10.0,
-            res_arrow_len=30.0,
-            res_gap_override=8.0,
+        compact_profiles = (
+            (8.5, 7.5, 44.0, min(base_ar_len, 48.0), 16.0, 34.0, None),
+            (6.0, 6.0, 34.0, min(base_ar_len, 38.0), 10.0, 30.0, 8.0),
         )
-        compact_rows = _scene_row_count(compact_scene)
-        if (
-            (_wrapped_short_linear and compact_rows < orig_rows and compact_scene.overall_rect.width <= usable_w + 0.5)
-            or (
-                compact_rows <= orig_rows
-                and compact_scene.overall_rect.width < doc_scene.overall_rect.width
-                and (
-                    compact_scene.overall_rect.width <= _single_col_target_w
-                    or _post_scale_overflow
-                    or doc_scene.overall_rect.width > usable_w
-                )
+        for c_sep, c_apad, c_min_ar, c_base_ar, c_amarg, c_res_ar, c_res_gap in compact_profiles:
+            compact_scene, compact_warns = _solve_document_scene(
+                sep_pad=c_sep,
+                arrow_pad=c_apad,
+                min_ar_len=c_min_ar,
+                base_ar_len=c_base_ar,
+                ar_margin=c_amarg,
+                res_arrow_len=c_res_ar,
+                res_gap_override=c_res_gap,
             )
-        ):
-            doc_scene, warnings = compact_scene, compact_warns
+            compact_rows = _scene_row_count(compact_scene)
+            if (
+                (_wrapped_short_linear and compact_rows < orig_rows and compact_scene.overall_rect.width <= usable_w + 0.5)
+                or (
+                    compact_rows <= orig_rows
+                    and compact_scene.overall_rect.width < doc_scene.overall_rect.width
+                    and (
+                        compact_scene.overall_rect.width <= _single_col_target_w
+                        or _post_scale_overflow
+                        or doc_scene.overall_rect.width > usable_w
+                    )
+                )
+            ):
+                doc_scene, warnings = compact_scene, compact_warns
+                break
 
     # 4–5 列宽分支或线性机理渐进水平压缩（优先收入 <= 504pt 单页，同时保证 0.0 pt² 文本重叠）
     single_page_max_w = min(504.0, page_w - 36.0) if page_w >= 300.0 else max(200.0, page_w - 36.0)

@@ -107,16 +107,24 @@ class Mol2D:
         avg_dx = (sum(dxs) / len(dxs)) if dxs else 0.0
 
         if lbl:
+            nb_ids = nbrs.get(idx, ())
+            vertical_up_c = False
+            if len(nb_ids) == 1 and len(lbl) >= 2 and lbl.startswith("C") and any(ch.isdigit() for ch in lbl):
+                nb_a = self.atoms[nb_ids[0]]
+                dx_n, dy_n = nb_a.x - a.x, nb_a.y - a.y
+                blen_n = (dx_n * dx_n + dy_n * dy_n) ** 0.5
+                if blen_n > 1e-6 and abs(dx_n) < 0.25 * blen_n and dy_n > 0.0:
+                    vertical_up_c = True
             disp_lbl = _LEFT_FLIP.get(lbl, lbl) if avg_dx > 1.5 else lbl
             w_fwd = measure_run_width(lbl, font_name="Arial", font_size=font_size, face=FACE_FORMULA)
             w_disp = measure_run_width(disp_lbl, font_name="Arial", font_size=font_size, face=FACE_FORMULA)
             w = max(font_size * 0.65, w_fwd, w_disp)
-            if avg_dx > 1.5:
-                al = a.x + half - w - margin_w
-                ar = a.x + half + margin_w
-            elif avg_dx < -1.5:
+            if vertical_up_c or avg_dx < -1.5:
                 al = a.x - half - margin_w
                 ar = a.x - half + w + margin_w
+            elif avg_dx > 1.5:
+                al = a.x + half - w - margin_w
+                ar = a.x + half + margin_w
             else:
                 al = a.x - 0.5 * w - margin_w
                 ar = a.x + 0.5 * w + margin_w

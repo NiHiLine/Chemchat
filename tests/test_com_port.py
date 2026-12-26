@@ -725,6 +725,66 @@ class TestWave3DefectsComPort(unittest.TestCase):
         self.assertEqual(app.docs[0].NumPagesWide, 1)
         p.close()
 
+    def test_sn2_dash_partial_bonds_median_2304_temporarily_matches_doc_bond_length_and_restores(self):
+        from chemchat.driver.com_port import _coord_paste_ref_bond_length
+
+        # 复现 GF-05 含 3 条 14.4pt C-H + 2 条 23.04pt Dash 轴向虚键 + 27.9/30.4pt 端键（全部 7 条键中位数 23.04pt）
+        sn2_dash_xml = (
+            '<CDXML BondLength="14.4"><fonttable><font id="3" name="Arial"/></fonttable>'
+            '<page id="1" BoundingBox="0 0 523.20 769.80" WidthPages="1" HeightPages="1" DrawingSpace="poster">'
+            '<group id="459">'
+            '<fragment id="406">'
+            '<n id="407" p="108.64 67.50" Element="6" NumHydrogens="3"/>'
+            '<n id="409" p="136.54 67.50" Element="35" NumHydrogens="0"/>'
+            '<b id="410" B="407" E="409" Order="1"/>'
+            '</fragment>'
+            '<fragment id="417">'
+            '<n id="418" p="238.54 68.60" Element="8" NumHydrogens="1"/>'
+            '<n id="420" p="261.58 68.60"/>'
+            '<n id="421" p="284.62 68.60" Element="35" NumHydrogens="0"/>'
+            '<n id="422" p="261.58 54.20" Element="1" NumHydrogens="0"/>'
+            '<n id="423" p="253.95 80.81" Element="1" NumHydrogens="0"/>'
+            '<n id="424" p="269.21 80.81" Element="1" NumHydrogens="0"/>'
+            '<b id="425" B="420" E="422" Order="1"/>'
+            '<b id="426" B="420" E="423" Order="1" Display="WedgeBegin"/>'
+            '<b id="427" B="420" E="424" Order="1" Display="WedgedHashBegin"/>'
+            '<b id="429" B="420" E="421" Order="1" Display="Dash"/>'
+            '<b id="431" B="418" E="420" Order="1" Display="Dash"/>'
+            '</fragment>'
+            '<fragment id="445">'
+            '<n id="446" p="419.56 67.50" Element="6" NumHydrogens="3"/>'
+            '<n id="448" p="389.16 67.50" Element="8" NumHydrogens="1"/>'
+            '<b id="449" B="446" E="448" Order="1"/>'
+            '</fragment>'
+            '</group></page></CDXML>'
+        )
+        ref_bl = _coord_paste_ref_bond_length(sn2_dash_xml, 14.4)
+        self.assertIsNotNone(ref_bl)
+        self.assertAlmostEqual(ref_bl, 23.04, delta=0.05)
+
+        app = FakeApp(page=(523.2, 769.8), drawing_space=0)
+        doc = app.docs[0]
+
+        class _MockSettings:
+            def __init__(self) -> None:
+                self.BondLength = 14.4
+
+        doc.Settings = _MockSettings()
+        seen_bl: list[float] = []
+        orig_put = doc.Objects._put
+
+        def _spy_put(mime, data):
+            seen_bl.append(float(doc.Settings.BondLength))
+            return orig_put(mime, data)
+
+        doc.Objects._put = _spy_put
+        p = port(app)
+        p.insert(sn2_dash_xml, "text/xml")
+        self.assertEqual(len(seen_bl), 1)
+        self.assertAlmostEqual(seen_bl[0], 23.04, delta=0.05)
+        self.assertAlmostEqual(doc.Settings.BondLength, 14.4, places=3)
+        p.close()
+
 
 if __name__ == "__main__":
     unittest.main()

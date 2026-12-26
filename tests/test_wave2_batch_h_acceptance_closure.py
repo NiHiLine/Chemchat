@@ -667,6 +667,63 @@ class TestDeliverable3DualIrNiCycle(unittest.TestCase):
         self.assertTrue(any("非氧化还原步骤" in e for e in errs), errs)
         self.assertTrue(any("Ni(I)" in e for e in errs), errs)
 
+        # Cross-node halogen mismatch, incomplete center_sublabel oxidation states, and redundant leading "- " in leaving
+        bad_consist_args = {
+            "cycles": [
+                {
+                    "id": "ir",
+                    "nodes": [{"name": "Ir(III)"}, {"name": "*Ir(III)"}, {"name": "Ir(II)"}],
+                    "edges": [{"label": "光激发"}, {"label": "还原猝灭"}, {"label": "SET 再生"}],
+                },
+                {
+                    "id": "ni",
+                    "center_sublabel": "Ni(0)/Ni(II)/Ni(III)",
+                    "nodes": [
+                        {"name": "Ni(0)L2"},
+                        {"name": "Ar-Ni(II)(Br)L2"},
+                        {"name": "Ar-Ni(III)(R)(Br)L2"},
+                        {"name": "Ni(I)(Br)L2"},
+                    ],
+                    "edges": [
+                        {"label": "氧化加成", "entering": [{"species": [{"name": "碘苯", "smiles": "Ic1ccccc1"}]}]},
+                        {"label": "自由基捕获", "entering": [{"text": "Me•"}]},
+                        {"label": "还原消除", "leaving": [{"species": [{"name": "甲苯", "smiles": "Cc1ccccc1"}]}]},
+                        {"label": "SET 还原", "leaving": [{"text": "- Br-"}]},
+                    ],
+                },
+            ],
+            "bridges": [{"from_cycle": 0, "from_edge": 2, "to_cycle": 1, "to_edge": 3, "label": "SET"}],
+        }
+        c_errs = agent._find_tool_validation_errors("draw_catalytic_cycle", bad_consist_args)
+        self.assertTrue(any("卤素不一致" in e for e in c_errs), c_errs)
+        self.assertTrue(any("氧化态" in e and "Ni(I)" in e for e in c_errs), c_errs)
+        self.assertTrue(any("leaving" in e and "开头" in e for e in c_errs), c_errs)
+
+        # Fully unified Ir/Ni cycle passes cleanly
+        good_consist_args = {
+            "cycles": [
+                bad_consist_args["cycles"][0],
+                {
+                    "id": "ni",
+                    "center_sublabel": "Ni(0)/Ni(I)/Ni(II)/Ni(III)",
+                    "nodes": [
+                        {"name": "Ni(0)L2"},
+                        {"name": "Ph-Ni(II)(I)L2"},
+                        {"name": "Ph-Ni(III)(Me)(I)L2"},
+                        {"name": "Ni(I)(I)L2"},
+                    ],
+                    "edges": [
+                        {"label": "氧化加成", "entering": [{"species": [{"name": "碘苯", "smiles": "Ic1ccccc1"}]}]},
+                        {"label": "自由基捕获", "entering": [{"text": "Me•"}]},
+                        {"label": "还原消除", "leaving": [{"species": [{"name": "甲苯", "smiles": "Cc1ccccc1"}]}]},
+                        {"label": "SET 还原", "leaving": [{"text": "I-"}]},
+                    ],
+                },
+            ],
+            "bridges": [{"from_cycle": 0, "from_edge": 2, "to_cycle": 1, "to_edge": 3, "label": "SET"}],
+        }
+        self.assertEqual(agent._find_tool_validation_errors("draw_catalytic_cycle", good_consist_args), [])
+
     def test_leaving_toluene_tight_tip_alignment(self) -> None:
         sc = CatalyticCycleScheme(
             cycles=[
@@ -862,9 +919,9 @@ class TestDeliverable4MicroPolishesAndEval(unittest.TestCase):
         self.assertAlmostEqual(abs(bb[0] - bb[2]), 9.5, delta=0.05)
         br_rad_n = next(n for n in root.iter("n") if n.get("Radical") == "Doublet")
         br_nx = float((br_rad_n.get("p") or "0 0").split()[0])
-        # Tucked ~40% closer to 'r' shoulder (cx_dot = lbl_box.right + 2.4*scale ~= br_nx + 9.6)
-        self.assertGreaterEqual(bb[0] - br_nx, 8.5)
-        self.assertLessEqual(bb[0] - br_nx, 10.5)
+        # Tightened to 'r' shoulder (cx_dot = lbl_box.right + 1.0*scale == br_nx + 8.0, ~1.34 pt off live 'r' right edge)
+        self.assertGreaterEqual(bb[0] - br_nx, 7.5)
+        self.assertLessEqual(bb[0] - br_nx, 8.8)
         self.assertEqual(lint_cdxml(res.cdxml).issues, [])
         _assert_monochrome(self, res.cdxml, "Br• tucked dot")
 

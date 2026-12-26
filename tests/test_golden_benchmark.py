@@ -148,9 +148,40 @@ def _make_gf01_cdxml() -> str:
             ReactionStepSpec(
                 [_u_smi("CC(=O)Oc1ccccc1C(=O)O", "Aspirin")],
                 [_u_smi("CC(=O)Oc1ccccc1C(=O)Cl", "Acyl chloride")],
+                reagents_above=["SOCl2", "cat. DMF"],
+                conditions_below=["reflux, 2 h"],
+                arrow_type="normal",
+            ),
+            ReactionStepSpec(
+                [_u_smi("CC(=O)Oc1ccccc1C(=O)Cl", "Acyl chloride")],
+                [_u_smi("CC(=O)Oc1ccccc1C(=O)NC", "Amide")],
+                reagents_above=["MeNH2"],
+                conditions_below=["DCM, 0 °C"],
+                yield_text="85%",
+            ),
+        ]
+    )
+    _, full_cdxml, _ = plan_reaction_layout(rxn, page_w=540.0, style="ACS 1996")
+    return full_cdxml
+
+
+def _make_gf08_reversible_cdxml() -> str:
+    """GF-08 专用含可逆双箭 `⇌` 的多步反应（与 GF-01 解耦，严守可逆双箭样式切换回归）。"""
+    rxn = ReactionPathwayScheme(
+        steps=[
+            ReactionStepSpec(
+                [_u_smi("O=C(O)c1ccccc1O", "Salicylic acid")],
+                [_u_smi("CC(=O)Oc1ccccc1C(=O)O", "Aspirin")],
+                reagents_above=["Ac2O", "H2SO4"],
+                conditions_below=["60 °C, 1 h"],
+                yield_text="92%",
+            ),
+            ReactionStepSpec(
+                [_u_smi("CC(=O)Oc1ccccc1C(=O)O", "Aspirin")],
+                [_u_smi("CC(=O)Oc1ccccc1C(=O)Cl", "Acyl chloride")],
                 reagents_above=["SOCl2"],
                 conditions_below=["reflux, 2 h"],
-                arrow_type="equilibrium",
+                arrow_type="reversible",
             ),
             ReactionStepSpec(
                 [_u_smi("CC(=O)Oc1ccccc1C(=O)Cl", "Acyl chloride")],
@@ -179,14 +210,26 @@ def _make_gf02_cdxml():
 def _make_gf03_cdxml() -> str:
     sc = MechanismScheme(
         stages=[
-            MechStageSpec("s0", "species", [_u_smi("CC(C)(C)Br", "叔丁基溴")], label="SN1 / E1 起始底物"),
-            MechStageSpec("cat", "species", [_u_smi("C[C+](C)C", "碳正离子")], label="SN1 碳正离子中间体"),
+            MechStageSpec(
+                "s0",
+                "species",
+                [_u_smi("C[C:1](C)(C)[Br:2]", "叔丁基溴")],
+                label="SN1 / E1 起始底物",
+                curved_arrows=[
+                    MechCurvedArrowSpec(
+                        MechCurvedArrowEndpoint(kind="bond", bond_maps=(1, 2)),
+                        MechCurvedArrowEndpoint(kind="atom", atom_map=2),
+                        electrons=2,
+                    ),
+                ],
+            ),
+            MechStageSpec("cat", "species", [_u_smi("C[C+](C)C", "碳正离子")], label="碳正离子中间体"),
             MechStageSpec("p_sn1", "species", [_u_smi("CC(C)(C)O", "叔丁醇")], label="SN1 产物 (H2O)"),
             MechStageSpec("p_e1", "species", [_u_smi("CC(=C)C", "异丁烯")], label="E1 消除产物"),
         ],
         arrows=[
             MechArrowSpec("s0", "cat", reagents_above=["- Br-"], conditions_below=["慢 (RDS)"]),
-            MechArrowSpec("cat", "p_sn1", reagents_above=["H2O"], conditions_below=["SN1 路径"], branch="SN1"),
+            MechArrowSpec("cat", "p_sn1", reagents_above=["H2O", "- H+"], conditions_below=["SN1 路径"], branch="SN1"),
             MechArrowSpec("cat", "p_e1", reagents_above=["- H+"], conditions_below=["E1 路径"], branch="E1"),
         ],
         layout="branched",
@@ -195,8 +238,10 @@ def _make_gf03_cdxml() -> str:
 
 
 def _make_gf04_homolysis_cdxml() -> str:
-    rad_u = _u_smi("[Br:1]", "Br radical")
-    rad_u.mol.atoms[0].radical = 1
+    rad_u1 = _u_smi("[Br:1]", "Br radical")
+    rad_u1.mol.atoms[0].radical = 1
+    rad_u2 = _u_smi("[Br:2]", "Br radical")
+    rad_u2.mol.atoms[0].radical = 1
     sc = MechanismScheme(
         stages=[
             MechStageSpec(
@@ -219,7 +264,7 @@ def _make_gf04_homolysis_cdxml() -> str:
                     ),
                 ],
             ),
-            MechStageSpec("rad", "species", [rad_u], label="溴自由基"),
+            MechStageSpec("rad", "species", [rad_u1, rad_u2], label="溴自由基"),
         ],
         arrows=[MechArrowSpec("br2", "rad", reagents_above=["hν"])],
         layout="linear",
@@ -254,7 +299,7 @@ def _make_gf04_resonance_cdxml() -> str:
     return plan_mechanism_layout(sc, page_w=540.0, style="ACS 1996").cdxml
 
 
-def _make_gf05_cdxml() -> str:
+def _make_gf05_cdxml(*, expand_walden_3d: bool = True) -> str:
     sc = MechanismScheme(
         stages=[
             MechStageSpec(
@@ -302,6 +347,7 @@ def _make_gf05_cdxml() -> str:
         ],
         arrows=[MechArrowSpec("s1", "ts", reagents_above=["H2O"]), MechArrowSpec("ts", "s2")],
         layout="linear",
+        expand_walden_3d=expand_walden_3d,
     )
     return plan_mechanism_layout(sc, page_w=540.0, style="ACS 1996").cdxml
 
@@ -315,7 +361,11 @@ def _make_gf06_cdxml() -> str:
         ],
         edges=[
             CycleEdgeSpec(label="氧化加成", entering=[CycleBranchSpec("in", text="Ar-Br")]),
-            CycleEdgeSpec(label="转金属", entering=[CycleBranchSpec("in", text="R-B(OH)2")]),
+            CycleEdgeSpec(
+                label="转金属",
+                entering=[CycleBranchSpec("in", text="R-B(OH)2, Base")],
+                leaving=[CycleBranchSpec("out", text="B(OH)2Br")],
+            ),
             CycleEdgeSpec(label="还原消除", leaving=[CycleBranchSpec("out", text="Ar-R")]),
         ],
         center_label="Suzuki 偶联",
@@ -341,8 +391,8 @@ def _make_gf07_cdxml() -> str:
                     CycleEdgeSpec(label="光激发", reagents=["hν"]),
                     CycleEdgeSpec(
                         label="还原猝灭",
-                        entering=[CycleBranchSpec("in", text="R-BF3K")],
-                        leaving=[CycleBranchSpec("out", text="R•")],
+                        entering=[CycleBranchSpec("in", text="Me-BF3K")],
+                        leaving=[CycleBranchSpec("out", text="Me•")],
                     ),
                     CycleEdgeSpec(label="SET 再生"),
                 ],
@@ -351,18 +401,18 @@ def _make_gf07_cdxml() -> str:
                 id="ni",
                 direction="cw",
                 center_label="镍催化循环",
-                center_sublabel="Ni(0)/Ni(II)/Ni(III)",
+                center_sublabel="Ni(0)/Ni(I)/Ni(II)/Ni(III)",
                 nodes=[
                     CycleNodeSpec(_u_ph("Ni(0)L2")),
-                    CycleNodeSpec(_u_ph("Ar-Ni(II)(Br)L2")),
-                    CycleNodeSpec(_u_ph("Ar-Ni(III)(R)(Br)L2")),
-                    CycleNodeSpec(_u_ph("Ni(I)(Br)L2")),
+                    CycleNodeSpec(_u_ph("Ph-Ni(II)(I)L2")),
+                    CycleNodeSpec(_u_ph("Ph-Ni(III)(Me)(I)L2")),
+                    CycleNodeSpec(_u_ph("Ni(I)(I)L2")),
                 ],
                 edges=[
                     CycleEdgeSpec(label="氧化加成", entering=[CycleBranchSpec("in", [_u_smi("Ic1ccccc1", "碘苯")])]),
-                    CycleEdgeSpec(label="自由基捕获", entering=[CycleBranchSpec("in", text="R•")]),
+                    CycleEdgeSpec(label="自由基捕获", entering=[CycleBranchSpec("in", text="Me•")]),
                     CycleEdgeSpec(label="还原消除", leaving=[CycleBranchSpec("out", [_u_smi("Cc1ccccc1", "甲苯")])]),
-                    CycleEdgeSpec(label="SET 还原", leaving=[CycleBranchSpec("out", text="- Br-")]),
+                    CycleEdgeSpec(label="SET 还原", leaving=[CycleBranchSpec("out", text="I-")]),
                 ],
             ),
         ],
@@ -624,6 +674,134 @@ class TestAntiFalseGreenSeenRed(unittest.TestCase):
         self.assertTrue(any("BondLength" in m for m in ra.mismatches), ra.mismatches)
         self.assertTrue(any("BondSpacing" in m for m in ra.mismatches), ra.mismatches)
 
+    def test_wave3_six_new_auditors_seen_red_on_exact_defects(self) -> None:
+        # 1. Charge symbol occluded inside HO label + missing charge symbol
+        bad_chg = _wrap_minimal_cdxml(
+            '<fragment id="1">'
+            '<n id="10" p="80.00 80.00" Element="8" NumHydrogens="1" Charge="-1">'
+            '<t id="11" p="76.40 83.60" Justification="Left"><s font="3" size="10" face="96">HO</s></t></n>'
+            '<graphic id="12" BoundingBox="80.00 79.00 75.50 79.00" GraphicType="Symbol" SymbolType="Minus">'
+            '<represent attribute="Charge" object="10"/></graphic>'
+            '</fragment>'
+            '<fragment id="2"><n id="20" p="140.00 80.00" Element="35" Charge="-1"/></fragment>'
+        )
+        rep_chg = ga.audit_charge_symbols_and_occlusion(bad_chg)
+        self.assertFalse(rep_chg.passed)
+        self.assertEqual(len(rep_chg.violations), 2)
+
+        # 2. Asymmetric / colliding '+' sign between two fragments
+        bad_plus = _wrap_minimal_cdxml(
+            '<fragment id="1"><n id="10" p="80.00 80.00" Element="8" NumHydrogens="1"/></fragment>'
+            '<t id="15" p="92.00 83.60" Justification="Center"><s font="3" size="10">+</s></t>'
+            '<fragment id="2"><n id="20" p="140.00 80.00" Element="35"/></fragment>'
+        )
+        rep_plus = ga.audit_plus_sign_alignment(bad_plus)
+        self.assertFalse(rep_plus.passed, rep_plus)
+
+        # 3. Delta label overlapping / too close to explicit H atom
+        bad_delta = _wrap_minimal_cdxml(
+            '<fragment id="1"><n id="10" p="120.00 80.00" Element="1" NumHydrogens="0"/></fragment>'
+            '<t id="15" p="120.00 86.00" Justification="Center"><s font="3" size="9">δ+</s>'
+            '<objecttag id="16" Name="ChemChat_Mech" Value="delta:delta_plus"/></t>'
+        )
+        rep_delta = ga.audit_delta_clearance(bad_delta, min_clearance_pt=2.5)
+        self.assertFalse(rep_delta.passed, rep_delta)
+
+        # 4. Misaligned caption row baselines (3.5 pt spread) & huge 35 pt gap
+        bad_cap = _wrap_minimal_cdxml(
+            '<fragment id="1"><n id="10" p="80.00 80.00"/><n id="11" p="94.40 80.00"/><b id="12" B="10" E="11" Order="1"/></fragment>'
+            '<fragment id="2"><n id="20" p="200.00 80.00"/><n id="21" p="214.40 80.00"/><b id="22" B="20" E="21" Order="1"/></fragment>'
+            '<t id="30" p="87.20 132.00" Justification="Center"><s font="3" size="10">Species A</s></t>'
+            '<t id="31" p="207.20 128.50" Justification="Center"><s font="3" size="10">Species B</s></t>'
+        )
+        rep_cap = ga.audit_caption_row_baseline(bad_cap, max_baseline_diff_pt=1.5, max_gap_bl=2.2)
+        self.assertFalse(rep_cap.passed, rep_cap)
+
+        # 5. Drifted 6-membered ring cores on same scope row (4.0 pt vertical drift)
+        def _hex(fid: int, base_id: int, ox: float, oy: float) -> str:
+            pts = [
+                (ox, oy - 14.4), (ox + 12.47, oy - 7.2), (ox + 12.47, oy + 7.2),
+                (ox, oy + 14.4), (ox - 12.47, oy + 7.2), (ox - 12.47, oy - 7.2),
+            ]
+            ns = "".join(f'<n id="{base_id + k}" p="{x:.2f} {y:.2f}"/>' for k, (x, y) in enumerate(pts))
+            bs = "".join(
+                f'<b id="{base_id + 10 + k}" B="{base_id + k}" E="{base_id + ((k + 1) % 6)}" Order="{2 if k % 2 == 0 else 1}"/>'
+                for k in range(6)
+            )
+            return f'<fragment id="{fid}">{ns}{bs}</fragment>'
+
+        bad_scope = _wrap_minimal_cdxml(_hex(1, 10, 100.0, 100.0) + _hex(2, 40, 220.0, 104.0))
+        rep_scope = ga.audit_scope_row_core_alignment(bad_scope, max_y_diff_pt=1.0)
+        self.assertFalse(rep_scope.passed, rep_scope)
+        self.assertAlmostEqual(rep_scope.max_y_spread_pt or 0.0, 4.0, delta=0.1)
+
+        # 6. Stoichiometry & cycle consistency violations (wrong element count, forbidden token, missing wedge)
+        bad_stoich = _wrap_minimal_cdxml(
+            '<fragment id="1"><n id="10" p="80.00 80.00" Element="35"/></fragment>'
+            '<t id="20" p="80.00 100.00"><s font="3" size="10">− Br−</s></t>'
+        )
+        rep_st = ga.audit_stoich_and_cycle_consistency(
+            bad_stoich,
+            expected_element_counts={"Br": 4},
+            forbidden_tokens=("Br",),
+            required_tokens=("I−",),
+            min_wedge_bonds=2,
+        )
+        self.assertFalse(rep_st.passed)
+        self.assertGreaterEqual(len(rep_st.violations), 4)
+
+    def test_wave3_text_arrow_clearance_seen_red_and_multiline_token_compat(self) -> None:
+        # Seen-Red 1: exact GF-07 smoke_w3_r3 regression where '还原消除' sits directly on the leaving arc to 甲苯
+        bad_arc_cross = _wrap_minimal_cdxml(
+            '<arrow id="471" BoundingBox="301.62 182.40 332.11 195.33" FillType="None" '
+            'ArrowheadType="Solid" ArrowheadHead="Full" HeadSize="1000" ArrowheadWidth="250" '
+            'AngularSize="84.0" Head3D="305.62 190.15 0.0" Tail3D="328.11 191.33 0.0" '
+            'Center3D="316.21 203.23 0.0" MajorAxisEnd3D="333.04 203.23 0.0" MinorAxisEnd3D="316.21 220.06 0.0"/>'
+            '<t id="489" p="313.62 189.43" Justification="Right">'
+            '<s font="5" size="8.0" face="0">还原消除</s></t>'
+        )
+        rep_bad = ga.audit_text_arrow_clearance(bad_arc_cross, pad=1.5)
+        self.assertFalse(rep_bad.passed, "Must catch 还原消除 crossing leaving curved arrow!")
+        self.assertEqual(rep_bad.min_clearance_pt, 0.0)
+        self.assertEqual(len(rep_bad.violations), 1)
+        self.assertEqual(rep_bad.violations[0].text_id, "489")
+        self.assertEqual(rep_bad.violations[0].arrow_id, "471")
+        self.assertEqual(rep_bad.violations[0].arrow_kind, "curved")
+
+        # Seen-Red 2: straight arrow crossing standalone label
+        bad_straight_cross = _wrap_minimal_cdxml(
+            '<arrow id="50" Tail3D="100.00 100.00 0.0" Head3D="220.00 100.00 0.0" ArrowheadHead="Full"/>'
+            '<t id="51" p="160.00 102.00" Justification="Center"><s font="3" size="8.0">SET (e−)</s></t>'
+        )
+        rep_str = ga.audit_text_arrow_clearance(bad_straight_cross, pad=1.5)
+        self.assertFalse(rep_str.passed)
+        self.assertEqual(rep_str.min_clearance_pt, 0.0)
+
+        # Clean case: well-separated label passes
+        good_clear = _wrap_minimal_cdxml(
+            '<arrow id="60" Tail3D="100.00 100.00 0.0" Head3D="220.00 100.00 0.0" ArrowheadHead="Full"/>'
+            '<t id="61" p="160.00 88.00" Justification="Center"><s font="3" size="8.0">SET (e−)</s></t>'
+        )
+        rep_good = ga.audit_text_arrow_clearance(good_clear, pad=1.5)
+        self.assertTrue(rep_good.passed, rep_good)
+        self.assertGreater(rep_good.min_clearance_pt or 0.0, 5.0)
+
+        # Multi-line wrapped token compatibility in audit_stoich_and_cycle_consistency
+        wrapped_sub = _wrap_minimal_cdxml(
+            '<t id="70" p="200.00 100.00" Justification="Center"><s font="3" size="8.0">Ni(0)/Ni(I)/</s></t>'
+            '<t id="71" p="200.00 113.00" Justification="Center"><s font="3" size="8.0">Ni(II)/Ni(III)</s></t>'
+        )
+        rep_wrap_ok = ga.audit_stoich_and_cycle_consistency(
+            wrapped_sub,
+            required_tokens=("Ni(0)/Ni(I)/Ni(II)/Ni(III)",),
+        )
+        self.assertTrue(rep_wrap_ok.passed, rep_wrap_ok)
+        rep_wrap_miss = ga.audit_stoich_and_cycle_consistency(
+            wrapped_sub,
+            required_tokens=("Pd(0)/Pd(II)",),
+        )
+        self.assertFalse(rep_wrap_miss.passed)
+
 
 # ================================================================== Part 2: Live Golden Benchmark (GF-01 ~ GF-08)
 
@@ -652,6 +830,12 @@ class TestGoldenBenchmarkFixtures(unittest.TestCase):
         self.assertEqual(sch.step_count, 3)
         self.assertTrue(ga.audit_chemical_notation(cdxml).passed)
         self.assertEqual(lint_cdxml(cdxml).issues, [])
+        cap01 = ga.audit_caption_row_baseline(cdxml, max_baseline_diff_pt=1.5, max_gap_bl=2.2)
+        self.assertTrue(cap01.passed, cap01)
+        st01 = ga.audit_stoich_and_cycle_consistency(cdxml, required_tokens=("SOCl2", "cat. DMF"))
+        self.assertTrue(st01.passed, st01)
+        # Step 2 (SOCl2) is now a single unidirectional arrow (total 3 straight reaction arrows, not 4)
+        self.assertEqual(sch.reaction_arrow_count, 3)
 
         # All consecutive shared-core fragment pairs keep orientation delta <= 2.0°
         root = ga.parse_cdxml_root(cdxml)
@@ -745,6 +929,18 @@ class TestGoldenBenchmarkFixtures(unittest.TestCase):
             self.assertLess(max(ny) - min(ny), 0.01, f"Row {r_idx} name_y drift")
             self.assertLess(max(sy) - min(sy), 0.01, f"Row {r_idx} sub_y drift")
 
+        # Same-row shared core y-alignment <= 1.0 pt & condensed CF3 (only 1 Element="9" across all 6 substrates)
+        core_align = ga.audit_scope_row_core_alignment(cdxml, max_y_diff_pt=1.0)
+        self.assertTrue(core_align.passed, core_align)
+        self.assertEqual(core_align.rows_checked, 2)
+        st02 = ga.audit_stoich_and_cycle_consistency(
+            cdxml,
+            expected_fragment_count=6,
+            max_element_counts={"F": 1},
+            required_tokens=("CF3",),
+        )
+        self.assertTrue(st02.passed, st02)
+
         self.assertEqual(lint_cdxml(cdxml).issues, [])
 
     def test_gf03_branched_sn1_e1_cjk_mechanism(self) -> None:
@@ -762,6 +958,14 @@ class TestGoldenBenchmarkFixtures(unittest.TestCase):
         pb = ga.audit_page_and_bounds(cdxml, max_width_pt=504.0, min_left_pt=36.0)
         self.assertTrue(pb.passed, pb)
         self.assertEqual(lint_cdxml(cdxml).issues, [])
+        chg03 = ga.audit_charge_symbols_and_occlusion(cdxml)
+        self.assertTrue(chg03.passed, chg03)
+        st03 = ga.audit_stoich_and_cycle_consistency(
+            cdxml,
+            required_tokens=("碳正离子中间体", "H2O"),
+            forbidden_tokens=("SN1 碳正离子中间体",),
+        )
+        self.assertTrue(st03.passed, st03)
 
         # Acyclic quaternary carbon min bond angle >= 85.0° (>= 2 checked)
         qc = ga.audit_quaternary_carbon_min_angle(cdxml, min_angle_deg=85.0)
@@ -820,11 +1024,29 @@ class TestGoldenBenchmarkFixtures(unittest.TestCase):
                     rad = ga.audit_radical_dedup(cdxml, radius_pt=15.0)
                     self.assertTrue(rad.passed, rad)
                     self.assertEqual(rad.standalone_dots, 0)
-                    self.assertGreaterEqual(rad.native_radicals, 1)
-                    self.assertGreaterEqual(rad.electron_graphics, 1)
+                    self.assertEqual(rad.native_radicals, 2)
+                    self.assertEqual(rad.electron_graphics, 2)
 
                     vis = ga.audit_visible_bond_lengths(cdxml, min_visible_pt=10.0)
                     self.assertTrue(vis.passed, vis)
+
+                    plus04 = ga.audit_plus_sign_alignment(cdxml)
+                    self.assertTrue(plus04.passed, plus04)
+                    self.assertEqual(plus04.plus_signs_checked, 1)
+
+                    st04 = ga.audit_stoich_and_cycle_consistency(
+                        cdxml,
+                        expected_fragment_count=3,
+                        expected_element_counts={"Br": 4},
+                        min_radical_fragments=2,
+                    )
+                    self.assertTrue(st04.passed, st04)
+                else:
+                    chg04b = ga.audit_charge_symbols_and_occlusion(cdxml)
+                    self.assertTrue(chg04b.passed, chg04b)
+                    self.assertGreaterEqual(chg04b.charged_nodes_checked, 2)
+
+                if label == "homolysis":
 
                     # Mirror-symmetric homolysis fishhooks
                     root = ga.parse_cdxml_root(cdxml)
@@ -882,6 +1104,18 @@ class TestGoldenBenchmarkFixtures(unittest.TestCase):
         bsym = ga.audit_bracket_arrow_symmetry(cdxml, max_ratio=1.35)
         self.assertTrue(bsym.passed, bsym)
         self.assertEqual(lint_cdxml(cdxml).issues, [])
+
+        chg05 = ga.audit_charge_symbols_and_occlusion(cdxml)
+        self.assertTrue(chg05.passed, chg05)
+        self.assertEqual(chg05.charged_nodes_checked, 2)
+        plus05 = ga.audit_plus_sign_alignment(cdxml)
+        self.assertTrue(plus05.passed, plus05)
+        self.assertEqual(plus05.plus_signs_checked, 2)
+        delta05 = ga.audit_delta_clearance(cdxml, min_clearance_pt=2.5)
+        self.assertTrue(delta05.passed, delta05)
+        self.assertEqual(delta05.deltas_checked, 3)
+        st05 = ga.audit_stoich_and_cycle_consistency(cdxml, min_wedge_bonds=2, min_hash_bonds=2)
+        self.assertTrue(st05.passed, st05)
 
         # Native <b Display="Dash"> partial bonds (at least 2, collinear 175°–185°), zero Warning attrs on TS nodes
         root = ga.parse_cdxml_root(cdxml)
@@ -963,6 +1197,13 @@ class TestGoldenBenchmarkFixtures(unittest.TestCase):
         ov = ga.audit_pairwise_text_overlaps(cdxml, min_area_pt2=0.0)
         self.assertTrue(ov.passed, ov.overlaps)
         self.assertEqual(lint_cdxml(cdxml).issues, [])
+        st06 = ga.audit_stoich_and_cycle_consistency(
+            cdxml,
+            required_tokens=("R-B(OH)2", "Base", "B(OH)2Br"),
+        )
+        self.assertTrue(st06.passed, st06)
+        tac06 = ga.audit_text_arrow_clearance(cdxml, pad=1.5)
+        self.assertTrue(tac06.passed, tac06)
 
         # Font floor >= 8.0 pt on all runs in compact single cycle
         root = ga.parse_cdxml_root(cdxml)
@@ -1013,11 +1254,87 @@ class TestGoldenBenchmarkFixtures(unittest.TestCase):
         rendered_text = "\n".join("".join(t.itertext()) for t in root.iter("t"))
         self.assertIn("碘苯", rendered_text)
         self.assertNotIn("Iodobenzene", rendered_text)
+        st07 = ga.audit_stoich_and_cycle_consistency(
+            cdxml,
+            required_tokens=(
+                "Ph-Ni(II)(I)L2",
+                "Ph-Ni(III)(Me)(I)L2",
+                "Ni(I)(I)L2",
+                "Ni(0)/Ni(I)/Ni(II)/Ni(III)",
+                "Me-BF3K",
+                "Me•",
+                "I−",
+                "碘苯",
+                "甲苯",
+            ),
+            forbidden_tokens=("Br", "Iodobenzene", "- I-", "− I−", "− I", "- Br-", "− Br−"),
+        )
+        self.assertTrue(st07.passed, st07)
+        tac07 = ga.audit_text_arrow_clearance(cdxml, pad=1.5)
+        self.assertTrue(tac07.passed, tac07)
+
+        # Live ChemDraw blank A4/Letter canvas (page_w=523.20, tight_dual=True):
+        # Ni(0)/Ni(I)/Ni(II)/Ni(III) must stay single-line centered and zero labels may cross any arrow.
+        sc_live = CatalyticCycleScheme(
+            cycles=[
+                CycleSubLoopSpec(
+                    id="ir",
+                    direction="ccw",
+                    center_label="光氧化还原循环",
+                    center_sublabel="[Ir(ppy)2(dtbbpy)]+",
+                    nodes=[
+                        CycleNodeSpec(_u_ph("Ir(III)")),
+                        CycleNodeSpec(_u_ph("*Ir(III)")),
+                        CycleNodeSpec(_u_ph("Ir(II)")),
+                    ],
+                    edges=[
+                        CycleEdgeSpec(label="光激发", reagents=["hν"]),
+                        CycleEdgeSpec(
+                            label="还原猝灭",
+                            entering=[CycleBranchSpec("in", text="Me-BF3K")],
+                            leaving=[CycleBranchSpec("out", text="Me•")],
+                        ),
+                        CycleEdgeSpec(label="SET 再生"),
+                    ],
+                ),
+                CycleSubLoopSpec(
+                    id="ni",
+                    direction="cw",
+                    center_label="镍催化循环",
+                    center_sublabel="Ni(0)/Ni(I)/Ni(II)/Ni(III)",
+                    nodes=[
+                        CycleNodeSpec(_u_ph("Ni(0)L2")),
+                        CycleNodeSpec(_u_ph("Ph-Ni(II)(I)L2")),
+                        CycleNodeSpec(_u_ph("Ph-Ni(III)(Me)(I)L2")),
+                        CycleNodeSpec(_u_ph("Ni(I)(I)L2")),
+                    ],
+                    edges=[
+                        CycleEdgeSpec(label="氧化加成", entering=[CycleBranchSpec("in", [_u_smi("Ic1ccccc1", "碘苯")])]),
+                        CycleEdgeSpec(label="自由基捕获", entering=[CycleBranchSpec("in", text="Me•")]),
+                        CycleEdgeSpec(label="还原消除", leaving=[CycleBranchSpec("out", [_u_smi("Cc1ccccc1", "甲苯")])]),
+                        CycleEdgeSpec(label="SET 还原", leaving=[CycleBranchSpec("out", text="I-")]),
+                    ],
+                ),
+            ],
+            bridges=[CycleBridgeSpec(from_cycle=0, from_edge=2, to_cycle=1, to_edge=3, label="SET (e-)")],
+        )
+        cdxml_523 = plan_catalytic_cycle(sc_live, page_w=523.20, page_h=769.80, style="ACS 1996").cdxml
+        root_523 = ga.parse_cdxml_root(cdxml_523)
+        single_t_texts = ["".join(t.itertext()).strip() for t in root_523.iter("t")]
+        self.assertIn("Ni(0)/Ni(I)/Ni(II)/Ni(III)", single_t_texts)
+        self.assertTrue(ga.audit_pairwise_text_overlaps(cdxml_523, min_area_pt2=0.0).passed)
+        self.assertTrue(ga.audit_straight_arrow_tilt(cdxml_523, max_tilt_deg=0.5).passed)
+        pb_523 = ga.audit_page_and_bounds(cdxml_523, max_width_pt=504.0, min_left_pt=36.0)
+        self.assertTrue(pb_523.passed, pb_523)
+        self.assertEqual(pb_523.width_pages, 1)
+        tac_523 = ga.audit_text_arrow_clearance(cdxml_523, pad=1.5)
+        self.assertTrue(tac_523.passed, tac_523)
 
     def test_gf08_five_journal_matrix_selection_isolation_and_write_cdxml_fidelity(self) -> None:
         journals = ("acs", "rsc", "wiley", "nature", "adv_synth_catal")
         base_docs = {
             "GF-01": _make_gf01_cdxml(),
+            "GF-08_rev": _make_gf08_reversible_cdxml(),
             "GF-05": _make_gf05_cdxml(),
             "GF-06": _make_gf06_cdxml(),
         }
@@ -1032,6 +1349,29 @@ class TestGoldenBenchmarkFixtures(unittest.TestCase):
                         self.assertEqual(ra.observed["CaptionFont"][1], "Times New Roman")
                     lrep = lint_cdxml(styled.cdxml)
                     self.assertEqual(lrep.error_count, 0, f"{doc_name}/{jid} lint errors: {lrep.issues}")
+                    if doc_name == "GF-08_rev" and jid in ("nature", "wiley", "acs"):
+                        cap08 = ga.audit_caption_row_baseline(styled.cdxml, max_baseline_diff_pt=1.5, max_gap_bl=2.2)
+                        self.assertTrue(cap08.passed, f"{doc_name}/{jid} caption baseline: {cap08}")
+                        self.assertGreaterEqual(cap08.rows_checked, 1)
+                        pb08 = ga.audit_page_and_bounds(styled.cdxml, max_width_pt=540.0, min_left_pt=36.0)
+                        self.assertEqual(pb08.width_pages, 1, f"{doc_name}/{jid}: {pb08}")
+                        # Verify reversible double-arrow horizontal overlap >= 0.99
+                        r08 = ga.parse_cdxml_root(styled.cdxml)
+                        half_ars = [
+                            a for a in r08.iter("arrow")
+                            if (a.get("ArrowheadHead") or "") in ("HalfLeft", "HalfRight")
+                            and a.get("AngularSize") is None
+                        ]
+                        self.assertEqual(len(half_ars), 2, f"{doc_name}/{jid} expected 2 reversible half-arrows")
+                        spans = []
+                        for ha in half_ars:
+                            hp = [float(v) for v in ha.get("Head3D").split()[:2]]
+                            tp = [float(v) for v in ha.get("Tail3D").split()[:2]]
+                            spans.append((min(hp[0], tp[0]), max(hp[0], tp[0])))
+                        ov_r = (min(spans[0][1], spans[1][1]) - max(spans[0][0], spans[1][0])) / min(
+                            spans[0][1] - spans[0][0], spans[1][1] - spans[1][0]
+                        )
+                        self.assertGreaterEqual(ov_r, 0.99, f"{doc_name}/{jid} eq overlap={ov_r}")
 
         # Selection isolation: root attributes byte-for-byte untouched & non-selected fragments unmoved
         gf02_xml, _ = _make_gf02_cdxml()
@@ -1099,14 +1439,20 @@ class TestWave2ReadinessDiagnostics(unittest.TestCase):
             self.assertGreaterEqual(rad04.electron_graphics, 1)
             self.assertTrue(rad04.passed, rad04)
 
-            # 4. GF-05 H3C-OH / H3C-Br visible bond >= 10.0 pt & bracket-to-arrow symmetry <= 1.35
+            # 4. GF-05 3D Walden SN2 & condensed H3C-OH / H3C-Br visible bond >= 10.0 pt & bracket symmetry <= 1.35
             gf05 = _make_gf05_cdxml()
             vis05 = ga.audit_visible_bond_lengths(gf05, min_visible_pt=10.0)
             bsym05 = ga.audit_bracket_arrow_symmetry(gf05, max_ratio=1.35)
-            self.assertGreaterEqual(vis05.labeled_bonds_checked, 2)
             self.assertTrue(vis05.passed, vis05)
             self.assertGreaterEqual(len(bsym05.brackets), 1)
             self.assertTrue(bsym05.passed, bsym05)
+            gf05_root = ga.parse_cdxml_root(gf05)
+            self.assertEqual(sum(1 for b in gf05_root.iter("b") if b.get("Display") == "WedgeBegin"), 3)
+            self.assertEqual(sum(1 for b in gf05_root.iter("b") if b.get("Display") == "WedgedHashBegin"), 3)
+            gf05_cond = _make_gf05_cdxml(expand_walden_3d=False)
+            vis05_c = ga.audit_visible_bond_lengths(gf05_cond, min_visible_pt=10.0)
+            self.assertGreaterEqual(vis05_c.labeled_bonds_checked, 2)
+            self.assertTrue(vis05_c.passed, vis05_c)
 
             # 5. GF-07 Dual-cycle SET bridge arrow straightness <= 0.5° & zero text overlap
             gf07 = _make_gf07_cdxml()

@@ -10,6 +10,7 @@
     此时同一节点同时有 NumHydrogens 和手写文本，ChemDraw 里个别环内 NH 的 H 会被排到环附近。"""
 from __future__ import annotations
 import itertools
+import math
 from xml.sax.saxutils import escape
 
 from .geom.metrics import FACE_FORMULA, measure_run_width
@@ -196,16 +197,29 @@ def _nickname_inner_fragment_xml(ids, ax: float, ay: float, nbr_x: float, nbr_y:
 
 def _custom_label_just(mol: Mol2D, idx: int) -> str:
     """根据配体/自定义标签原子的邻接方向推断对齐方式。"""
-    ax = mol.atoms[idx].x
-    dxs = []
+    ax, ay = mol.atoms[idx].x, mol.atoms[idx].y
+    vecs: list[tuple[float, float]] = []
     for b in mol.bonds:
         if b.a == idx:
-            dxs.append(mol.atoms[b.b].x - ax)
+            vecs.append((mol.atoms[b.b].x - ax, mol.atoms[b.b].y - ay))
         elif b.b == idx:
-            dxs.append(mol.atoms[b.a].x - ax)
-    if not dxs:
+            vecs.append((mol.atoms[b.a].x - ax, mol.atoms[b.a].y - ay))
+    if not vecs:
         return "Center"
-    avg_dx = sum(dxs) / len(dxs)
+    if len(vecs) == 1:
+        dx, dy = vecs[0]
+        blen = math.hypot(dx, dy)
+        text = (getattr(mol.atoms[idx], "label", "") or "").strip()
+        if (
+            blen > 1e-6
+            and abs(dx) < 0.25 * blen
+            and dy > 0.0
+            and len(text) >= 2
+            and text.startswith("C")
+            and any(ch.isdigit() for ch in text)
+        ):
+            return "Left"
+    avg_dx = sum(dx for dx, _ in vecs) / len(vecs)
     if avg_dx > 1.5:
         return "Right"
     if avg_dx < -1.5:

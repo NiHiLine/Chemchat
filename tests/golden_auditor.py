@@ -27,7 +27,12 @@ from chemchat.geom.metrics import (
     measure_text_block,
     text_bbox_from_baseline,
 )
-from chemchat.geom.primitives import BBox
+from chemchat.geom.primitives import (
+    BBox,
+    arc_points,
+    point_to_segment_dist,
+    segment_intersects_rect,
+)
 from chemchat.styles import StylePreset, get_style, resolve_style
 
 # ------------------------------------------------------------------ Constants
@@ -1404,5 +1409,1124 @@ def audit_bracket_arrow_symmetry(
         max_ratio=round(worst_ratio, 3) if (worst_ratio is not None and math.isfinite(worst_ratio)) else worst_ratio,
         threshold_ratio=max_ratio,
         brackets=findings,
+        violations=violations,
+    )
+
+
+# ------------------------------------------------------------------ Shared Helpers for Auditors 13-18
+
+_CHARGE_SYMBOL_TYPES = frozenset({
+    "Plus", "Minus", "CirclePlus", "CircleMinus", "MultiplePlus", "MultipleMinus",
+})
+
+
+def _top_level_fragments(root: ET.Element, pmap: dict[ET.Element, ET.Element]) -> list[ET.Element]:
+    return [f for f in root.iter("fragment") if not _has_ancestor_tag(f, pmap, ("n", "objecttag"))]
+
+
+def _node_label_bbox_in_frag(
+    n: ET.Element,
+    frag: ET.Element,
+    pos_map: dict[str, tuple[float, float]],
+    adj_map: dict[str, list[str]],
+    fmap: dict[str, str],
+    label_font: str,
+    label_size: float,
+    *,
+    exclude_superscripts: bool = False,
+) -> tuple[str, BBox] | None:
+    """Compute real-font glyph bbox of an atom `<n>` using exact CDXML baseline conventions."""
+    p = _parse_floats(n.get("p"), 2)
+    if p is None:
+        return None
+    nx, ny = p[0], p[1]
+    t = n.find("t")
+    if t is not None:
+        if exclude_superscripts:
+            s_els = t.findall("s")
+            tp = _parse_floats(t.get("p"), 2)
+            if s_els and tp is not None:
+                run_specs = []
+                max_sz = 0.0
+                kept_txt = []
+                for s in s_els:
+                    stxt = s.text or ""
+                    if not stxt:
+                        continue
+                    try:
+                        face = int(s.get("face") or "96")
+                    except ValueError:
+                        face = FACE_FORMULA
+                    if (face & FACE_FORMULA) == FACE_SUPERSCRIPT:
+                        continue
+                    try:
+                        sz = float(s.get("size") or label_size)
+                    except ValueError:
+                        sz = label_size
+                    max_sz = max(max_sz, sz)
+                    fname = fmap.get(str(s.get("font") or ""))
+                    run_specs.append((stxt, face, fname or None, sz))
+                    kept_txt.append(stxt)
+                if run_specs:
+                    eff_sz = max_sz if max_sz > 0.0 else label_size
+                    w, _ = measure_runs(run_specs, default_font=label_font, font_size=eff_sz)
+                    just = (t.get("Justification") or t.get("LabelJustification") or "Left").strip()
+                    l, top, r, bot = text_bbox_from_baseline(tp[0], tp[1], max(2.0, w), eff_sz, justification=just)
+                    return "".join(kept_txt), BBox(l, top, r, bot)
+        tb = measure_text_element_bbox(t, fmap, default_font=label_font, default_size=label_size)
+        if tb is not None:
+            return "".join(t.itertext()).strip(), tb
+
+    # In ChemDraw (ShowTerminalCarbonLabels="no"), a bonded carbon without explicit <t> is a skeletal vertex (no text glyph).
+    try:
+        z_atom = int(n.get("Element") or "6")
+    except ValueError:
+        z_atom = 6
+    nid = n.get("id") or ""
+    nbrs = adj_map.get(nid, [])
+    if z_atom == 6 and nbrs:
+        return None
+
+    info = _node_label_info(n, fmap, label_font, label_size)
+    if info is None:
+        return None
+    txt, w, _ = info
+    base_y = ny + 0.36 * label_size
+    top = base_y - 0.80 * label_size
+    bot = base_y + 0.25 * label_size
+    half = 0.36 * label_size
+    if not nbrs:
+        left = nx - half
+        right = left + w
+    else:
+        avg_dx = sum(pos_map[nb][0] - nx for nb in nbrs if nb in pos_map) / max(1, len(nbrs))
+        if avg_dx > 1.5:
+            right = nx + half
+            left = right - w
+        elif avg_dx < -1.5:
+            left = nx - half
+            right = left + w
+        else:
+            left = nx - 0.5 * w
+            right = nx + 0.5 * w
+    return txt, BBox(left, top, right, bot)
+
+
+def _fragment_visual_bbox(
+    frag: ET.Element,
+    fmap: dict[str, str],
+    label_font: str,
+    label_size: float,
+) -> BBox | None:
+    """Real visual AABB of a `<fragment>` including nodes, atom labels, and charge/radical symbols."""
+    pos_map: dict[str, tuple[float, float]] = {}
+    for n in frag.findall("n"):
+        nid = n.get("id")
+        p = _parse_floats(n.get("p"), 2)
+        if nid and p is not None:
+            pos_map[nid] = (p[0], p[1])
+    adj_map: dict[str, list[str]] = {nid: [] for nid in pos_map}
+    for b in frag.findall("b"):
+        a_id, b_id = b.get("B") or "", b.get("E") or ""
+        if a_id in adj_map and b_id in adj_map and a_id != b_id:
+            adj_map[a_id].append(b_id)
+            adj_map[b_id].append(a_id)
+
+    boxes: list[BBox] = []
+    for n in frag.findall("n"):
+        p = _parse_floats(n.get("p"), 2)
+        if p is not None:
+            boxes.append(BBox(p[0], p[1], p[0], p[1]))
+        linfo = _node_label_bbox_in_frag(n, frag, pos_map, adj_map, fmap, label_font, label_size)
+        if linfo is not None:
+            boxes.append(linfo[1])
+    for g in frag.findall("graphic"):
+        bb = _parse_floats(g.get("BoundingBox"), 4)
+        if bb is None:
+            continue
+        if (g.get("GraphicType") or "").strip() == "Symbol":
+            ox, oy = bb[0], bb[1]
+            boxes.append(BBox(ox - 2.0, oy - 2.0, ox + 2.0, oy + 2.0))
+        else:
+            boxes.append(BBox.from_coords(*bb))
+    if not boxes:
+        fb = _parse_floats(frag.get("BoundingBox"), 4)
+        return BBox.from_coords(*fb) if fb is not None else None
+    out = boxes[0]
+    for b in boxes[1:]:
+        out = out.union(b)
+    return out
+
+
+def _bbox_distance(a: BBox, b: BBox) -> float:
+    dx = max(a.left - b.right, b.left - a.right, 0.0)
+    dy = max(a.top - b.bottom, b.top - a.bottom, 0.0)
+    return math.hypot(dx, dy)
+
+
+def _has_mech_tag_val(el: ET.Element, prefix: str = "") -> bool:
+    for ot in el.findall("objecttag"):
+        if ot.get("Name") == "ChemChat_Mech":
+            val = (ot.get("Value") or "").strip()
+            if not prefix or val.startswith(prefix):
+                return True
+    return False
+
+
+# ------------------------------------------------------------------ 13. Charge Symbols & Occlusion
+
+@dataclass(frozen=True)
+class ChargeSymbolFinding:
+    node_id: str
+    charge: int
+    symbol_kind: str
+    distance_pt: float | None
+    occluded: bool
+    detail: str
+
+
+@dataclass(frozen=True)
+class ChargeSymbolReport:
+    passed: bool
+    charged_nodes_checked: int
+    findings: list[ChargeSymbolFinding] = field(default_factory=list)
+    violations: list[ChargeSymbolFinding] = field(default_factory=list)
+
+
+def audit_charge_symbols_and_occlusion(
+    cdxml: str,
+    *,
+    max_distance_pt: float = 22.0,
+) -> ChargeSymbolReport:
+    """Verify every charged `<n>` has a visible charge symbol not occluded inside its host glyph box."""
+    root = parse_cdxml_root(cdxml)
+    fmap = _font_table(root)
+    pmap = _parent_map(root)
+    label_font = fmap.get(str(root.get("LabelFont") or "3"), "Arial") or "Arial"
+    try:
+        label_size = float(root.get("LabelSize") or 10.0)
+    except ValueError:
+        label_size = 10.0
+
+    # Map node_id -> list of (gid, sym_type, ox, oy) from <graphic GraphicType="Symbol"><represent attribute="Charge"/>
+    rep_symbols: dict[str, list[tuple[str, str, float, float]]] = {}
+    for g in root.iter("graphic"):
+        if (g.get("GraphicType") or "").strip() != "Symbol":
+            continue
+        stype = (g.get("SymbolType") or "").strip()
+        if stype not in _CHARGE_SYMBOL_TYPES:
+            continue
+        rep = g.find("represent")
+        if rep is None or (rep.get("attribute") or "").strip() != "Charge":
+            continue
+        oid = (rep.get("object") or "").strip()
+        bb = _parse_floats(g.get("BoundingBox"), 4)
+        if oid and bb is not None:
+            rep_symbols.setdefault(oid, []).append((g.get("id") or "?", stype, bb[0], bb[1]))
+
+    # Standalone mech charge <t> texts
+    mech_charge_texts: list[tuple[str, BBox, float, float]] = []
+    for t in root.iter("t"):
+        if _has_ancestor_tag(t, pmap, ("n", "objecttag")):
+            continue
+        if _has_mech_tag_val(t, "charge_atom:"):
+            tb = measure_text_element_bbox(t, fmap, default_font=label_font, default_size=label_size)
+            if tb is not None:
+                mech_charge_texts.append((t.get("id") or "?", tb, tb.cx, tb.cy))
+
+    findings: list[ChargeSymbolFinding] = []
+    violations: list[ChargeSymbolFinding] = []
+
+    for frag in _top_level_fragments(root, pmap):
+        pos_map: dict[str, tuple[float, float]] = {}
+        for n in frag.findall("n"):
+            nid = n.get("id")
+            p = _parse_floats(n.get("p"), 2)
+            if nid and p is not None:
+                pos_map[nid] = (p[0], p[1])
+        adj_map: dict[str, list[str]] = {nid: [] for nid in pos_map}
+        for b in frag.findall("b"):
+            a_id, b_id = b.get("B") or "", b.get("E") or ""
+            if a_id in adj_map and b_id in adj_map and a_id != b_id:
+                adj_map[a_id].append(b_id)
+                adj_map[b_id].append(a_id)
+
+        for n in frag.findall("n"):
+            raw_chg = n.get("Charge")
+            if not raw_chg:
+                continue
+            try:
+                chg = int(raw_chg)
+            except ValueError:
+                continue
+            if chg == 0:
+                continue
+            nid = n.get("id") or "?"
+            p = pos_map.get(nid)
+            if p is None:
+                continue
+            nx, ny = p
+            host_info = _node_label_bbox_in_frag(
+                n, frag, pos_map, adj_map, fmap, label_font, label_size, exclude_superscripts=True
+            )
+            host_bb = host_info[1] if host_info is not None else None
+
+            # Check inline superscript inside <n><t>
+            has_inline_sup = False
+            t_child = n.find("t")
+            if t_child is not None:
+                for s in t_child.findall("s"):
+                    try:
+                        face = int(s.get("face") or "0")
+                    except ValueError:
+                        face = 0
+                    stxt = (s.text or "").strip()
+                    if (face & FACE_FORMULA) == FACE_SUPERSCRIPT and any(c in stxt for c in ("+", "-", "\u2212")):
+                        has_inline_sup = True
+                        break
+
+            syms = rep_symbols.get(nid, [])
+            if syms:
+                for gid, stype, ox, oy in syms:
+                    dist = math.hypot(ox - nx, oy - ny)
+                    occluded = False
+                    if host_bb is not None:
+                        if (host_bb.left <= ox <= host_bb.right) and (host_bb.top <= oy <= host_bb.bottom):
+                            occluded = True
+                    bad_dist = dist > max_distance_pt
+                    detail = ""
+                    if occluded:
+                        detail = f"symbol {gid}({stype}) at ({ox:.2f},{oy:.2f}) falls inside host box {host_bb}"
+                    elif bad_dist:
+                        detail = f"symbol {gid}({stype}) distance {dist:.2f} pt > {max_distance_pt} pt"
+                    fnd = ChargeSymbolFinding(nid, chg, f"graphic:{stype}", round(dist, 2), occluded, detail)
+                    findings.append(fnd)
+                    if occluded or bad_dist:
+                        violations.append(fnd)
+            elif has_inline_sup:
+                findings.append(ChargeSymbolFinding(nid, chg, "inline_superscript", 0.0, False, ""))
+            else:
+                near_txt = [
+                    (math.hypot(cx - nx, cy - ny), tid, tb)
+                    for tid, tb, cx, cy in mech_charge_texts
+                    if math.hypot(cx - nx, cy - ny) <= max_distance_pt
+                ]
+                if near_txt:
+                    dist, tid, tb = min(near_txt, key=lambda x: x[0])
+                    occluded = bool(
+                        host_bb is not None
+                        and min(host_bb.right, tb.right) > max(host_bb.left, tb.left)
+                        and min(host_bb.bottom, tb.bottom) > max(host_bb.top, tb.top)
+                    )
+                    detail = f"charge text {tid} overlaps host box" if occluded else ""
+                    fnd = ChargeSymbolFinding(nid, chg, "mech_text", round(dist, 2), occluded, detail)
+                    findings.append(fnd)
+                    if occluded:
+                        violations.append(fnd)
+                else:
+                    fnd = ChargeSymbolFinding(
+                        nid, chg, "missing", None, False, f"charged node id={nid} (Charge={chg}) has no charge symbol"
+                    )
+                    findings.append(fnd)
+                    violations.append(fnd)
+
+    return ChargeSymbolReport(
+        passed=(len(violations) == 0),
+        charged_nodes_checked=len(findings),
+        findings=findings,
+        violations=violations,
+    )
+
+
+# ------------------------------------------------------------------ 14. Plus Sign Alignment
+
+@dataclass(frozen=True)
+class PlusSignFinding:
+    text_id: str
+    gap_left_pt: float | None
+    gap_right_pt: float | None
+    asymmetry_pt: float | None
+    vertical_offset_pt: float | None
+    overlaps_structure: bool
+    detail: str
+
+
+@dataclass(frozen=True)
+class PlusAlignmentReport:
+    passed: bool
+    plus_signs_checked: int
+    findings: list[PlusSignFinding] = field(default_factory=list)
+    violations: list[PlusSignFinding] = field(default_factory=list)
+
+
+def audit_plus_sign_alignment(
+    cdxml: str,
+    *,
+    min_clearance_pt: float = 5.0,
+    max_asymmetry_pt: float = 3.0,
+    max_vertical_offset_pt: float = 6.0,
+) -> PlusAlignmentReport:
+    """Verify standalone `+` signs are horizontally symmetric, vertically aligned, and collision-free."""
+    root = parse_cdxml_root(cdxml)
+    fmap = _font_table(root)
+    pmap = _parent_map(root)
+    default_font = fmap.get(str(root.get("CaptionFont") or "3"), "Arial") or "Arial"
+    label_font = fmap.get(str(root.get("LabelFont") or "3"), "Arial") or "Arial"
+    try:
+        default_size = float(root.get("CaptionSize") or 10.0)
+    except ValueError:
+        default_size = 10.0
+    try:
+        label_size = float(root.get("LabelSize") or 10.0)
+    except ValueError:
+        label_size = 10.0
+
+    frag_boxes: list[tuple[str, BBox]] = []
+    atom_text_boxes: list[BBox] = []
+    for frag in _top_level_fragments(root, pmap):
+        fb = _fragment_visual_bbox(frag, fmap, label_font, label_size)
+        if fb is not None:
+            frag_boxes.append((frag.get("id") or "?", fb))
+        for n in frag.findall("n"):
+            nt = n.find("t")
+            if nt is not None:
+                ntb = measure_text_element_bbox(nt, fmap, default_font=label_font, default_size=label_size)
+                if ntb is not None:
+                    atom_text_boxes.append(ntb)
+
+    findings: list[PlusSignFinding] = []
+    violations: list[PlusSignFinding] = []
+
+    for t in root.iter("t"):
+        if _has_ancestor_tag(t, pmap, ("n", "objecttag")):
+            continue
+        if _has_mech_tag_val(t, "bracket_charge") or _has_mech_tag_val(t, "charge_atom:"):
+            continue
+        if "".join(t.itertext()).strip() != "+":
+            continue
+        tid = t.get("id") or "?"
+        pb = measure_text_element_bbox(t, fmap, default_font=default_font, default_size=default_size)
+        if pb is None:
+            continue
+
+        overlaps = any(
+            min(pb.right, b.right) > max(pb.left, b.left) and min(pb.bottom, b.bottom) > max(pb.top, b.top)
+            for _, b in frag_boxes
+        ) or any(
+            min(pb.right, b.right) > max(pb.left, b.left) and min(pb.bottom, b.bottom) > max(pb.top, b.top)
+            for b in atom_text_boxes
+        )
+
+        # Find nearest same-row fragments strictly to the left and right of '+'
+        left_cands = [
+            (pb.left - fb.right, fb)
+            for _, fb in frag_boxes
+            if fb.cx < pb.cx and abs(fb.cy - pb.cy) <= max(30.0, 0.75 * fb.height + 12.0)
+        ]
+        right_cands = [
+            (fb.left - pb.right, fb)
+            for _, fb in frag_boxes
+            if fb.cx > pb.cx and abs(fb.cy - pb.cy) <= max(30.0, 0.75 * fb.height + 12.0)
+        ]
+
+        gap_l: float | None = None
+        gap_r: float | None = None
+        asym: float | None = None
+        v_off: float | None = None
+        issues: list[str] = []
+        if overlaps:
+            issues.append("overlaps fragment/atom label")
+        if left_cands and right_cands:
+            gap_l, lfb = min(left_cands, key=lambda x: abs(x[0]))
+            gap_r, rfb = min(right_cands, key=lambda x: abs(x[0]))
+            asym = abs(gap_l - gap_r)
+            v_off = abs(pb.cy - 0.5 * (lfb.cy + rfb.cy))
+            if min(gap_l, gap_r) < min_clearance_pt:
+                issues.append(f"min_gap={min(gap_l, gap_r):.2f} pt < {min_clearance_pt} pt")
+            if asym > max_asymmetry_pt:
+                issues.append(f"asymmetry={asym:.2f} pt > {max_asymmetry_pt} pt")
+            if v_off > max_vertical_offset_pt:
+                issues.append(f"vertical_offset={v_off:.2f} pt > {max_vertical_offset_pt} pt")
+
+        fnd = PlusSignFinding(
+            text_id=tid,
+            gap_left_pt=round(gap_l, 2) if gap_l is not None else None,
+            gap_right_pt=round(gap_r, 2) if gap_r is not None else None,
+            asymmetry_pt=round(asym, 2) if asym is not None else None,
+            vertical_offset_pt=round(v_off, 2) if v_off is not None else None,
+            overlaps_structure=overlaps,
+            detail="; ".join(issues),
+        )
+        findings.append(fnd)
+        if issues:
+            violations.append(fnd)
+
+    return PlusAlignmentReport(
+        passed=(len(violations) == 0),
+        plus_signs_checked=len(findings),
+        findings=findings,
+        violations=violations,
+    )
+
+
+# ------------------------------------------------------------------ 15. Delta Clearance
+
+@dataclass(frozen=True)
+class DeltaClearanceFinding:
+    text_id: str
+    delta_text: str
+    nearest_atom_label: str
+    clearance_pt: float
+
+
+@dataclass(frozen=True)
+class DeltaClearanceReport:
+    passed: bool
+    deltas_checked: int
+    min_clearance_pt: float | None
+    threshold_pt: float
+    findings: list[DeltaClearanceFinding] = field(default_factory=list)
+    violations: list[DeltaClearanceFinding] = field(default_factory=list)
+
+
+def audit_delta_clearance(
+    cdxml: str,
+    *,
+    min_clearance_pt: float = 2.5,
+) -> DeltaClearanceReport:
+    """Verify `ChemChat_Mech='delta:*'` labels do not collide with any atom label (`clearance >= 2.5 pt`)."""
+    root = parse_cdxml_root(cdxml)
+    fmap = _font_table(root)
+    pmap = _parent_map(root)
+    label_font = fmap.get(str(root.get("LabelFont") or "3"), "Arial") or "Arial"
+    try:
+        label_size = float(root.get("LabelSize") or 10.0)
+    except ValueError:
+        label_size = 10.0
+
+    atom_boxes: list[tuple[str, BBox]] = []
+    for frag in _top_level_fragments(root, pmap):
+        pos_map: dict[str, tuple[float, float]] = {}
+        for n in frag.findall("n"):
+            nid = n.get("id")
+            p = _parse_floats(n.get("p"), 2)
+            if nid and p is not None:
+                pos_map[nid] = (p[0], p[1])
+        adj_map: dict[str, list[str]] = {nid: [] for nid in pos_map}
+        for b in frag.findall("b"):
+            a_id, b_id = b.get("B") or "", b.get("E") or ""
+            if a_id in adj_map and b_id in adj_map and a_id != b_id:
+                adj_map[a_id].append(b_id)
+                adj_map[b_id].append(a_id)
+        for n in frag.findall("n"):
+            info = _node_label_bbox_in_frag(n, frag, pos_map, adj_map, fmap, label_font, label_size)
+            if info is not None:
+                atom_boxes.append(info)
+
+    findings: list[DeltaClearanceFinding] = []
+    violations: list[DeltaClearanceFinding] = []
+    min_obs: float | None = None
+
+    for t in root.iter("t"):
+        if _has_ancestor_tag(t, pmap, ("n", "objecttag")):
+            continue
+        txt = "".join(t.itertext()).strip()
+        is_delta = _has_mech_tag_val(t, "delta:") or bool(re.match(r"^\u03b4[+\-\u2212\u207a\u207b]$", txt))
+        if not is_delta:
+            continue
+        db = measure_text_element_bbox(t, fmap, default_font=label_font, default_size=label_size)
+        if db is None or not atom_boxes:
+            continue
+        best_dist, best_lbl = min((_bbox_distance(db, ab), albl) for albl, ab in atom_boxes)
+        fnd = DeltaClearanceFinding(
+            text_id=t.get("id") or "?",
+            delta_text=txt,
+            nearest_atom_label=best_lbl,
+            clearance_pt=round(best_dist, 2),
+        )
+        findings.append(fnd)
+        if min_obs is None or best_dist < min_obs:
+            min_obs = best_dist
+        if best_dist < min_clearance_pt:
+            violations.append(fnd)
+
+    return DeltaClearanceReport(
+        passed=(len(violations) == 0),
+        deltas_checked=len(findings),
+        min_clearance_pt=round(min_obs, 2) if min_obs is not None else None,
+        threshold_pt=min_clearance_pt,
+        findings=findings,
+        violations=violations,
+    )
+
+
+# ------------------------------------------------------------------ 16. Caption Row Baseline & Gap
+
+@dataclass(frozen=True)
+class CaptionRowFinding:
+    row_index: int
+    captions: tuple[str, ...]
+    baseline_ys: tuple[float, ...]
+    baseline_spread_pt: float
+    row_struct_bottom_pt: float
+    min_caption_top_pt: float
+    gap_pt: float
+    max_gap_pt: float
+    detail: str
+
+
+@dataclass(frozen=True)
+class CaptionRowBaselineReport:
+    passed: bool
+    rows_checked: int
+    max_baseline_spread_pt: float | None
+    max_gap_pt: float | None
+    rows: list[CaptionRowFinding] = field(default_factory=list)
+    violations: list[CaptionRowFinding] = field(default_factory=list)
+
+
+def audit_caption_row_baseline(
+    cdxml: str,
+    *,
+    max_baseline_diff_pt: float = 1.5,
+    max_gap_bl: float = 2.2,
+) -> CaptionRowBaselineReport:
+    """Verify same-row species captions share one baseline (`spread <= 1.5 pt`) with compact gap (`<= 2.2 * BL`)."""
+    root = parse_cdxml_root(cdxml)
+    fmap = _font_table(root)
+    pmap = _parent_map(root)
+    default_font = fmap.get(str(root.get("CaptionFont") or "3"), "Arial") or "Arial"
+    label_font = fmap.get(str(root.get("LabelFont") or "3"), "Arial") or "Arial"
+    try:
+        bond_len = float(root.get("BondLength") or 14.4)
+    except ValueError:
+        bond_len = 14.4
+    try:
+        default_size = float(root.get("CaptionSize") or 10.0)
+    except ValueError:
+        default_size = 10.0
+    try:
+        label_size = float(root.get("LabelSize") or 10.0)
+    except ValueError:
+        label_size = 10.0
+
+    # Collect horizontal reaction arrow boxes to exclude arrow-attached reagent structures & condition texts
+    arrow_boxes: list[BBox] = []
+    for ar in root.iter("arrow"):
+        if not _is_reaction_arrow(ar):
+            continue
+        t_pt = _parse_floats(ar.get("Tail3D"), 2)
+        h_pt = _parse_floats(ar.get("Head3D"), 2)
+        if t_pt and h_pt:
+            arrow_boxes.append(BBox.from_points([t_pt, h_pt]))
+
+    frags_info: list[tuple[ET.Element, BBox]] = []
+    for frag in _top_level_fragments(root, pmap):
+        fb = _fragment_visual_bbox(frag, fmap, label_font, label_size)
+        if fb is None:
+            continue
+        # Exclude reagent fragments strictly above/below a reaction arrow
+        is_arrow_reag = any(
+            (ab.left - 12.0) <= fb.cx <= (ab.right + 12.0)
+            and ((ab.cy - 55.0 <= fb.bottom <= ab.cy - 2.0) or (ab.cy + 2.0 <= fb.top <= ab.cy + 55.0))
+            for ab in arrow_boxes
+        )
+        if not is_arrow_reag:
+            frags_info.append((frag, fb))
+
+    if len(frags_info) < 2:
+        return CaptionRowBaselineReport(True, 0, None, None, [], [])
+
+    # Collect candidate species caption <t> elements
+    cand_texts: list[tuple[ET.Element, str, float, float, BBox]] = []
+    for t in root.iter("t"):
+        if _has_ancestor_tag(t, pmap, ("n", "objecttag")):
+            continue
+        if _has_mech_tag_val(t):
+            continue
+        txt = "".join(t.itertext()).strip()
+        if not txt or txt == "+":
+            continue
+        tp = _parse_floats(t.get("p"), 2)
+        tb = measure_text_element_bbox(t, fmap, default_font=default_font, default_size=default_size)
+        if tp is None or tb is None:
+            continue
+        cand_texts.append((t, txt, tp[0], tp[1], tb))
+
+    # Group fragments into horizontal rows
+    tol_y = max(25.0, 2.0 * bond_len)
+    frags_info.sort(key=lambda item: item[1].cy)
+    frag_rows: list[list[tuple[ET.Element, BBox]]] = []
+    for item in frags_info:
+        if not frag_rows or abs(item[1].cy - frag_rows[-1][0][1].cy) > tol_y:
+            frag_rows.append([item])
+        else:
+            frag_rows[-1].append(item)
+
+    max_gap_pt = max_gap_bl * bond_len
+    row_findings: list[CaptionRowFinding] = []
+    violations: list[CaptionRowFinding] = []
+    worst_spread: float | None = None
+    worst_gap: float | None = None
+
+    for r_idx, frow in enumerate(frag_rows):
+        if len(frow) < 2:
+            continue
+        frow.sort(key=lambda item: item[1].left)
+        # Match each fragment in the row to its primary caption directly below
+        row_caps: list[tuple[str, float, BBox]] = []
+        used_t: set[int] = set()
+        for _, fb in frow:
+            cands = []
+            for t_el, txt, tx, ty, tb in cand_texts:
+                if id(t_el) in used_t:
+                    continue
+                if (fb.left - 24.0) <= tx <= (fb.right + 24.0) and (fb.bottom - 2.0) <= ty <= (fb.bottom + 80.0):
+                    # Ensure not closer to a neighboring fragment horizontally
+                    if all(abs(tx - fb.cx) <= abs(tx - ofb.cx) + 1.0 for _, ofb in frow):
+                        cands.append((ty, abs(tx - fb.cx), t_el, txt, tb))
+            if cands:
+                cands.sort(key=lambda x: (x[0], x[1]))
+                ty, _, t_el, txt, tb = cands[0]
+                used_t.add(id(t_el))
+                row_caps.append((txt, ty, tb))
+
+        if len(row_caps) < 2:
+            continue
+
+        ys = [c[1] for c in row_caps]
+        spread = max(ys) - min(ys)
+        row_bot = max(fb.bottom for _, fb in frow)
+        min_cap_top = min(c[2].top for c in row_caps)
+        gap = min_cap_top - row_bot
+
+        issues: list[str] = []
+        if spread > max_baseline_diff_pt:
+            issues.append(f"baseline_spread={spread:.2f} pt > {max_baseline_diff_pt} pt")
+        if gap < 1.5:
+            issues.append(f"caption_gap={gap:.2f} pt < 1.5 pt (too close/overlapping)")
+        if gap > max_gap_pt:
+            issues.append(f"caption_gap={gap:.2f} pt > {max_gap_pt:.2f} pt ({max_gap_bl}*BL)")
+
+        fnd = CaptionRowFinding(
+            row_index=r_idx,
+            captions=tuple(c[0] for c in row_caps),
+            baseline_ys=tuple(round(y, 2) for y in ys),
+            baseline_spread_pt=round(spread, 2),
+            row_struct_bottom_pt=round(row_bot, 2),
+            min_caption_top_pt=round(min_cap_top, 2),
+            gap_pt=round(gap, 2),
+            max_gap_pt=round(max_gap_pt, 2),
+            detail="; ".join(issues),
+        )
+        row_findings.append(fnd)
+        if worst_spread is None or spread > worst_spread:
+            worst_spread = spread
+        if worst_gap is None or gap > worst_gap:
+            worst_gap = gap
+        if issues:
+            violations.append(fnd)
+
+    return CaptionRowBaselineReport(
+        passed=(len(violations) == 0),
+        rows_checked=len(row_findings),
+        max_baseline_spread_pt=round(worst_spread, 2) if worst_spread is not None else None,
+        max_gap_pt=round(worst_gap, 2) if worst_gap is not None else None,
+        rows=row_findings,
+        violations=violations,
+    )
+
+
+# ------------------------------------------------------------------ 17. Scope Same-Row Shared Core Alignment
+
+@dataclass(frozen=True)
+class ScopeCoreRowFinding:
+    row_index: int
+    fragment_ids: tuple[str, ...]
+    core_ys: tuple[float, ...]
+    y_spread_pt: float
+
+
+@dataclass(frozen=True)
+class ScopeCoreAlignmentReport:
+    passed: bool
+    rows_checked: int
+    max_y_spread_pt: float | None
+    threshold_pt: float
+    rows: list[ScopeCoreRowFinding] = field(default_factory=list)
+    violations: list[ScopeCoreRowFinding] = field(default_factory=list)
+
+
+def _fragment_six_ring_center_y(frag: ET.Element) -> float | None:
+    """Return centroid y of the dominant 6-membered ring in `<fragment>`, or None if absent."""
+    pos: dict[str, tuple[float, float]] = {}
+    for n in frag.findall("n"):
+        nid = n.get("id")
+        p = _parse_floats(n.get("p"), 2)
+        if nid and p is not None:
+            pos[nid] = (p[0], p[1])
+    adj: dict[str, dict[str, str]] = {nid: {} for nid in pos}
+    for b in frag.findall("b"):
+        u, v = b.get("B") or "", b.get("E") or ""
+        if u in adj and v in adj and u != v:
+            order = (b.get("Order") or "1").strip()
+            adj[u][v] = order
+            adj[v][u] = order
+
+    cycles6: set[tuple[str, ...]] = set()
+
+    def _dfs6(start: str, cur: str, path: list[str]) -> None:
+        if len(path) == 6:
+            if start in adj[cur]:
+                cycles6.add(tuple(sorted(path)))
+            return
+        for nb in adj[cur]:
+            if nb not in path and nb >= start:
+                _dfs6(start, nb, path + [nb])
+
+    for sid in sorted(pos):
+        _dfs6(sid, sid, [sid])
+    if not cycles6:
+        return None
+
+    best_ring = None
+    best_score = None
+    for cyc in sorted(cycles6):
+        cset = set(cyc)
+        orders = [adj[u][v] for u in cyc for v in adj[u] if v in cset and u < v]
+        is_aro = 1 if (orders.count("2") >= 2 or orders.count("1.5") == 6) else 0
+        cy = sum(pos[u][1] for u in cyc) / 6.0
+        score = (-is_aro, round(cy, 3))
+        if best_score is None or score < best_score:
+            best_score = score
+            best_ring = cyc
+    assert best_ring is not None
+    return sum(pos[u][1] for u in best_ring) / 6.0
+
+
+def audit_scope_row_core_alignment(
+    cdxml: str,
+    *,
+    max_y_diff_pt: float = 1.0,
+) -> ScopeCoreAlignmentReport:
+    """Verify same-row substrate scope `<fragment>`s align their shared core y-centroid (`<= 1.0 pt`)."""
+    root = parse_cdxml_root(cdxml)
+    pmap = _parent_map(root)
+    try:
+        bond_len = float(root.get("BondLength") or 14.4)
+    except ValueError:
+        bond_len = 14.4
+
+    frags = _top_level_fragments(root, pmap)
+    if len(frags) < 2:
+        return ScopeCoreAlignmentReport(True, 0, None, max_y_diff_pt, [], [])
+
+    core_items: list[tuple[str, float, float]] = []
+    ring_ys = [_fragment_six_ring_center_y(f) for f in frags]
+    if all(y is not None for y in ring_ys):
+        for f, ry in zip(frags, ring_ys):
+            xs = [p[0] for n in f.findall("n") if (p := _parse_floats(n.get("p"), 2)) is not None]
+            cx = (sum(xs) / len(xs)) if xs else 0.0
+            core_items.append((f.get("id") or "?", cx, float(ry)))
+    else:
+        # Fallback: RDKit MCS across all fragments
+        from rdkit import Chem
+        from rdkit.Chem import rdFMCS
+
+        parsed = [_fragment_to_rdmol_and_coords(f) for f in frags]
+        res = rdFMCS.FindMCS(
+            [m for m, _ in parsed],
+            timeout=2,
+            ringMatchesRingOnly=True,
+            completeRingsOnly=True,
+            atomCompare=rdFMCS.AtomCompare.CompareElements,
+        )
+        if res.numAtoms < 2 or not res.smartsString:
+            return ScopeCoreAlignmentReport(True, 0, None, max_y_diff_pt, [], [])
+        q = Chem.MolFromSmarts(res.smartsString)
+        for f, (m, coords) in zip(frags, parsed):
+            match = m.GetSubstructMatch(q)
+            if not match:
+                continue
+            cx = sum(coords[i][0] for i in match) / len(match)
+            cy = sum(coords[i][1] for i in match) / len(match)
+            core_items.append((f.get("id") or "?", cx, cy))
+
+    tol_y = max(35.0, 2.5 * bond_len)
+    core_items.sort(key=lambda item: item[2])
+    rows_grouped: list[list[tuple[str, float, float]]] = []
+    for item in core_items:
+        if not rows_grouped or abs(item[2] - rows_grouped[-1][0][2]) > tol_y:
+            rows_grouped.append([item])
+        else:
+            rows_grouped[-1].append(item)
+
+    row_findings: list[ScopeCoreRowFinding] = []
+    violations: list[ScopeCoreRowFinding] = []
+    worst: float | None = None
+
+    for r_idx, grp in enumerate(rows_grouped):
+        if len(grp) < 2:
+            continue
+        grp.sort(key=lambda x: x[1])
+        ys = [x[2] for x in grp]
+        spread = max(ys) - min(ys)
+        fnd = ScopeCoreRowFinding(
+            row_index=r_idx,
+            fragment_ids=tuple(x[0] for x in grp),
+            core_ys=tuple(round(y, 3) for y in ys),
+            y_spread_pt=round(spread, 3),
+        )
+        row_findings.append(fnd)
+        if worst is None or spread > worst:
+            worst = spread
+        if spread > max_y_diff_pt:
+            violations.append(fnd)
+
+    return ScopeCoreAlignmentReport(
+        passed=(len(violations) == 0),
+        rows_checked=len(row_findings),
+        max_y_spread_pt=round(worst, 3) if worst is not None else None,
+        threshold_pt=max_y_diff_pt,
+        rows=row_findings,
+        violations=violations,
+    )
+
+
+# ------------------------------------------------------------------ 18. Stoichiometry & Cycle Consistency
+
+@dataclass(frozen=True)
+class StoichCycleConsistencyReport:
+    passed: bool
+    fragment_count: int
+    radical_fragment_count: int
+    wedge_bond_count: int
+    hash_bond_count: int
+    element_counts: dict[str, int] = field(default_factory=dict)
+    violations: list[str] = field(default_factory=list)
+
+
+def audit_stoich_and_cycle_consistency(
+    cdxml: str,
+    *,
+    expected_element_counts: dict[str, int] | None = None,
+    max_element_counts: dict[str, int] | None = None,
+    expected_fragment_count: int | None = None,
+    min_radical_fragments: int = 0,
+    forbidden_tokens: Sequence[str] | None = None,
+    required_tokens: Sequence[str] | None = None,
+    min_wedge_bonds: int = 0,
+    min_hash_bonds: int = 0,
+) -> StoichCycleConsistencyReport:
+    """Audit element counts, radical fragments, 3D stereo wedge/hash counts, and required/forbidden tokens."""
+    root = parse_cdxml_root(cdxml)
+    pmap = _parent_map(root)
+    frags = _top_level_fragments(root, pmap)
+
+    elem_counts: dict[str, int] = {}
+    rad_frags = 0
+    wedge_cnt = 0
+    hash_cnt = 0
+    for frag in frags:
+        has_rad = False
+        for n in frag.findall("n"):
+            try:
+                z = int(n.get("Element") or "6")
+            except ValueError:
+                z = 6
+            sym = _elem_symbol(z)
+            elem_counts[sym] = elem_counts.get(sym, 0) + 1
+            if (n.get("Radical") or "").strip():
+                has_rad = True
+        if has_rad:
+            rad_frags += 1
+        for b in frag.findall("b"):
+            disp = (b.get("Display") or "").strip()
+            if disp == "WedgeBegin":
+                wedge_cnt += 1
+            elif disp == "WedgedHashBegin":
+                hash_cnt += 1
+
+    all_texts = ["".join(t.itertext()) for t in root.iter("t") if not _has_ancestor_tag(t, pmap, ("objecttag",))]
+    joined_text = "\n".join(all_texts)
+    compact_text = re.sub(r"\s+", "", "".join(all_texts))
+
+    violations: list[str] = []
+    if expected_fragment_count is not None and len(frags) != expected_fragment_count:
+        violations.append(f"fragment_count={len(frags)} != expected {expected_fragment_count}")
+    if rad_frags < min_radical_fragments:
+        violations.append(f"radical_fragment_count={rad_frags} < min {min_radical_fragments}")
+    if wedge_cnt < min_wedge_bonds:
+        violations.append(f"wedge_bond_count={wedge_cnt} < min {min_wedge_bonds}")
+    if hash_cnt < min_hash_bonds:
+        violations.append(f"hash_bond_count={hash_cnt} < min {min_hash_bonds}")
+    if expected_element_counts:
+        for sym, exp_c in expected_element_counts.items():
+            got_c = elem_counts.get(sym, 0)
+            if got_c != exp_c:
+                violations.append(f"element {sym} count={got_c} != expected {exp_c}")
+    if max_element_counts:
+        for sym, max_c in max_element_counts.items():
+            got_c = elem_counts.get(sym, 0)
+            if got_c > max_c:
+                violations.append(f"element {sym} count={got_c} > max {max_c}")
+    if forbidden_tokens:
+        for tok in forbidden_tokens:
+            if tok and tok in joined_text:
+                violations.append(f"forbidden token found in CDXML text: {tok!r}")
+    if required_tokens:
+        for tok in required_tokens:
+            if not tok:
+                continue
+            tok_compact = re.sub(r"\s+", "", tok)
+            if tok not in joined_text and (not tok_compact or tok_compact not in compact_text):
+                violations.append(f"required token missing from CDXML text: {tok!r}")
+
+    return StoichCycleConsistencyReport(
+        passed=(len(violations) == 0),
+        fragment_count=len(frags),
+        radical_fragment_count=rad_frags,
+        wedge_bond_count=wedge_cnt,
+        hash_bond_count=hash_cnt,
+        element_counts=elem_counts,
+        violations=violations,
+    )
+
+
+# ------------------------------------------------------------------ 19. Text-Arrow Clearance
+
+@dataclass(frozen=True)
+class TextArrowClearanceFinding:
+    text_id: str
+    text: str
+    arrow_id: str
+    arrow_kind: str
+    clearance_pt: float
+
+
+@dataclass(frozen=True)
+class TextArrowClearanceReport:
+    passed: bool
+    texts_checked: int
+    arrows_checked: int
+    min_clearance_pt: float | None
+    threshold_pt: float
+    violations: list[TextArrowClearanceFinding] = field(default_factory=list)
+
+
+def _sample_arrow_polyline_xml(ar: ET.Element) -> tuple[str, list[tuple[float, float]]]:
+    """Pure-XML sampling of straight `<arrow>` and curved `<arrow AngularSize=...>` polylines."""
+    tail = _parse_floats(ar.get("Tail3D"), 2)
+    head = _parse_floats(ar.get("Head3D"), 2)
+    if tail is None or head is None:
+        return "straight", []
+    if _is_curved_or_fishhook_arrow(ar):
+        cen = _parse_floats(ar.get("Center3D"), 2)
+        try:
+            ang_deg = float(ar.get("AngularSize") or "0")
+        except ValueError:
+            ang_deg = 0.0
+        if cen is not None and abs(ang_deg) > 1e-3:
+            rad = math.hypot(tail[0] - cen[0], tail[1] - cen[1])
+            if rad > 1e-4:
+                a0 = math.atan2(tail[1] - cen[1], tail[0] - cen[0])
+                mag = math.radians(abs(ang_deg))
+                p_pos = (cen[0] + rad * math.cos(a0 + mag), cen[1] + rad * math.sin(a0 + mag))
+                p_neg = (cen[0] + rad * math.cos(a0 - mag), cen[1] + rad * math.sin(a0 - mag))
+                d_pos = math.hypot(p_pos[0] - head[0], p_pos[1] - head[1])
+                d_neg = math.hypot(p_neg[0] - head[0], p_neg[1] - head[1])
+                sweep = (mag if d_pos < d_neg else -mag) if abs(d_pos - d_neg) > 1e-3 else -math.radians(ang_deg)
+                steps = max(24, int(math.ceil(abs(ang_deg) / 3.0)))
+                pts = [(p.x, p.y) for p in arc_points(cen, rad, a0, sweep, steps=steps)]
+                return "curved", pts
+    if math.hypot(head[0] - tail[0], head[1] - tail[1]) < 1e-4:
+        return "straight", []
+    return "straight", [(tail[0], tail[1]), (head[0], head[1])]
+
+
+def _segment_to_bbox_distance(p0: tuple[float, float], p1: tuple[float, float], box: BBox) -> float:
+    """Exact minimum Euclidean distance from segment [p0, p1] to axis-aligned BBox (0.0 if intersecting)."""
+    if segment_intersects_rect(p0, p1, box, pad=0.0):
+        return 0.0
+    dx0 = max(box.left - p0[0], 0.0, p0[0] - box.right)
+    dy0 = max(box.top - p0[1], 0.0, p0[1] - box.bottom)
+    dx1 = max(box.left - p1[0], 0.0, p1[0] - box.right)
+    dy1 = max(box.top - p1[1], 0.0, p1[1] - box.bottom)
+    corners = (
+        (box.left, box.top),
+        (box.right, box.top),
+        (box.right, box.bottom),
+        (box.left, box.bottom),
+    )
+    return min(
+        math.hypot(dx0, dy0),
+        math.hypot(dx1, dy1),
+        min(point_to_segment_dist(c, p0, p1) for c in corners),
+    )
+
+
+def audit_text_arrow_clearance(
+    cdxml: str,
+    *,
+    pad: float = 1.5,
+) -> TextArrowClearanceReport:
+    """Verify standalone `<t>` label boxes do not intersect or crowd straight/curved `<arrow>` polylines."""
+    root = parse_cdxml_root(cdxml)
+    fmap = _font_table(root)
+    pmap = _parent_map(root)
+    default_font = fmap.get(str(root.get("CaptionFont") or "3"), "Arial") or "Arial"
+    try:
+        default_size = float(root.get("CaptionSize") or 10.0)
+    except ValueError:
+        default_size = 10.0
+
+    arrows: list[tuple[str, str, list[tuple[float, float]]]] = []
+    for ar in root.iter("arrow"):
+        akind, pts = _sample_arrow_polyline_xml(ar)
+        if len(pts) >= 2:
+            arrows.append((ar.get("id") or "?", akind, pts))
+
+    texts: list[tuple[str, str, BBox]] = []
+    for t in root.iter("t"):
+        if _has_ancestor_tag(t, pmap, ("n", "objecttag")):
+            continue
+        raw = "".join(t.itertext()).strip()
+        if not raw:
+            continue
+        bb = measure_text_element_bbox(t, fmap, default_font=default_font, default_size=default_size)
+        if bb is not None:
+            texts.append((t.get("id") or "?", raw, bb))
+
+    violations: list[TextArrowClearanceFinding] = []
+    min_obs: float | None = None
+
+    for tid, txt, bb in texts:
+        for aid, akind, pts in arrows:
+            best_d = float("inf")
+            for k in range(len(pts) - 1):
+                d = _segment_to_bbox_distance(pts[k], pts[k + 1], bb)
+                if d < best_d:
+                    best_d = d
+                    if best_d == 0.0:
+                        break
+            if min_obs is None or best_d < min_obs:
+                min_obs = best_d
+            if best_d < pad:
+                violations.append(
+                    TextArrowClearanceFinding(
+                        text_id=tid,
+                        text=txt,
+                        arrow_id=aid,
+                        arrow_kind=akind,
+                        clearance_pt=round(best_d, 3),
+                    )
+                )
+
+    return TextArrowClearanceReport(
+        passed=(len(violations) == 0),
+        texts_checked=len(texts),
+        arrows_checked=len(arrows),
+        min_clearance_pt=round(min_obs, 3) if min_obs is not None else None,
+        threshold_pt=pad,
         violations=violations,
     )

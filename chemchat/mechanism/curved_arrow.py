@@ -390,8 +390,16 @@ def _pick_curved_arrow_arc(
         is_tail: bool,
     ) -> tuple[float, float]:
         if is_tail and is_charge_atom_to_bond and ep.charge_center is not None:
-            r_chg = 3.5
-            return (ep.charge_center[0] + dep_dir[0] * r_chg, ep.charge_center[1] + dep_dir[1] * r_chg)
+            r_chg = 2.1 * (eff_bl / 14.4)
+            # 沿面向目标键的弧切线自然方向从负电荷紧邻外缘起笔，严禁向远离键的空白侧退开
+            lx_d = 0.55 * dep_dir[0] + 0.45 * ux
+            ly_d = 0.55 * dep_dir[1] + 0.45 * uy
+            ln = math.hypot(lx_d, ly_d)
+            if ln > 1e-4:
+                lx_d, ly_d = lx_d / ln, ly_d / ln
+            else:
+                lx_d, ly_d = ux, uy
+            return (ep.charge_center[0] + lx_d * r_chg, ep.charge_center[1] + ly_d * r_chg)
         if ep.kind == "bond":
             off = bond_off if is_tail else (bond_off * 0.72)
             if is_tail and shared_src_arcs and electrons == 1:
@@ -473,6 +481,18 @@ def _pick_curved_arrow_arc(
                     cand_pt = best_head[1]
         return cand_pt
 
+    # 若从电荷符号指向相邻键（如烯醇负离子 C⁻ → C=C），圆弧必须留在电荷所在的同一键侧，严禁跨键/切过碳顶点
+    charge_bond_side_n: tuple[float, float] | None = None
+    if is_charge_atom_to_bond and src.charge_center is not None and dst.bond_endpoints is not None:
+        bp1, bp2 = dst.bond_endpoints
+        bdx_c, bdy_c = bp2[0] - bp1[0], bp2[1] - bp1[1]
+        bl_c = math.hypot(bdx_c, bdy_c)
+        if bl_c > 1e-4:
+            bn1 = (-bdy_c / bl_c, bdx_c / bl_c)
+            sd = (src.charge_center[0] - bp1[0]) * bn1[0] + (src.charge_center[1] - bp1[1]) * bn1[1]
+            if abs(sd) > 1.0:
+                charge_bond_side_n = bn1 if sd > 0.0 else (-bn1[0], -bn1[1])
+
     best: _ArcCandidate | None = None
     for normal in (n_left, n_right):
         is_wrong_locked_side = pref_normal is not None and (normal != pref_normal)
@@ -502,6 +522,10 @@ def _pick_curved_arrow_arc(
             soft_pen = 0.0
             if is_wrong_locked_side:
                 hard_pen += 5000.0
+            if charge_bond_side_n is not None and (
+                normal[0] * charge_bond_side_n[0] + normal[1] * charge_bond_side_n[1] < 0.0
+            ):
+                hard_pen += 600.0
 
             # 1. 检测穿透原子标签框
             for lb, owner in label_boxes:

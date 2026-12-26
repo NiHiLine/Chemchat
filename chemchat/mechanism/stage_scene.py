@@ -181,7 +181,7 @@ def _build_stage_scene(
     preset: StylePreset,
     eff_bl: float,
     *,
-    sep_pad: float = 8.0,
+    sep_pad: float = 10.0,
     res_arrow_len: float = 36.0,
     res_gap_override: float | None = None,
     charge_style: str = "superscript",
@@ -201,8 +201,9 @@ def _build_stage_scene(
         or any((not u.is_placeholder) and any(a.charge or a.radical for a in u.mol.atoms) for u in stage.units)
     )
     res_gap = res_gap_override if res_gap_override is not None else (12.0 if has_overlays else 10.0)
-    plus_w = 7.0
+    plus_w = max(7.0, text_width("+", fs + 0.5))
     plus_slot = 2.0 * sep_pad + plus_w
+    plus_y = preset.ratio("plus_baseline_factor_fs", 0.36) * fs
     item_gap = 12.0
 
     # 1. 为每个物种单次构建纯几何片段（局部坐标原点），零重复建图
@@ -322,22 +323,24 @@ def _build_stage_scene(
                 extra_ca_obstacles.append(abox)
                 cur_x = ax1 + res_gap
             elif kind == "species":
-                plus_cx = cur_x + sep_pad + plus_w / 2.0
+                left_vis_right = cur_x
+                right_vis_left = left_vis_right + plus_slot
+                plus_cx = 0.5 * (left_vis_right + right_vis_left)
                 items.append(
                     _RichTextSceneItem(
                         kind="plain",
                         x=plus_cx,
-                        y=3.0,
+                        y=plus_y,
                         text="+",
                         fs=fs + 0.5,
                         just="Center",
                         base_face=0,
                     )
                 )
-                pbox = Rect(plus_cx - plus_w / 2.0, -5.0, plus_cx + plus_w / 2.0, 5.0)
+                pbox = Rect(plus_cx - plus_w / 2.0, plus_y - (fs + 0.5) * 0.80, plus_cx + plus_w / 2.0, plus_y + 1.5)
                 inner_bbox = pbox if inner_bbox is None else inner_bbox.union(pbox)
                 extra_ca_obstacles.append(pbox)
-                cur_x += plus_slot
+                cur_x = right_vis_left
             else:
                 cur_x += item_gap
 
@@ -367,7 +370,7 @@ def _build_stage_scene(
             else preset.ratio("ts_bracket_pad_x_bl", 0.56) * eff_bl
         )
         pad_y = (
-            preset.ratio("res_bracket_pad_y_bl", 0.25) * eff_bl
+            max(preset.ratio("res_bracket_pad_y_bl", 0.25), 0.38) * eff_bl
             if kind == "resonance"
             else preset.ratio("ts_bracket_pad_y_bl", 0.38) * eff_bl
         )
@@ -490,12 +493,15 @@ def _build_arrow_with_conditions_scene(
     cfs: float,
     *,
     obstacle_rects: list[Rect] | None = None,
-) -> tuple[list, Rect]:
-    """在纯几何空间构建阶段间反应箭头与上下条件文本 SceneGraph 节点（斜箭头自动避开相邻阶段标题框）。"""
+    stage_rects: list[Rect] | None = None,
+    fork_mid_y: float | None = None,
+) -> tuple[list, Rect, list[Rect]]:
+    """在纯几何空间构建阶段间反应箭头与上下条件文本 SceneGraph 节点（斜箭头自动避开相邻阶段标题框并保持分支归属隔离）。"""
     items: list = [_StraightArrowSceneItem(p0=(x0, y0), p1=(x1, y1), arrow_type=aspec.arrow_type)]
     rect = Rect(min(x0, x1), min(y0, y1) - 4.0, max(x0, x1), max(y0, y1) + 4.0)
     mx = (x0 + x1) / 2.0
     my = (y0 + y1) / 2.0
+    label_boxes_out: list[Rect] = []
 
     if abs(y1 - y0) <= 2.0:
         if aspec.above_lines:
@@ -505,30 +511,33 @@ def _build_arrow_with_conditions_scene(
                 ly = base_ab - (n_ab - 1 - li) * aspec.line_h
                 items.append(_RichTextSceneItem(kind="condition", x=mx, y=ly, text=line_txt, fs=cfs, just="Center"))
                 lw = text_width(line_txt, cfs)
-                rect = rect.union(Rect(mx - lw / 2.0, ly - cfs, mx + lw / 2.0, ly + 2.0))
+                tb = Rect(mx - lw / 2.0, ly - cfs, mx + lw / 2.0, ly + 2.0)
+                label_boxes_out.append(tb)
+                rect = rect.union(tb)
         if aspec.below_lines:
             base_bl = my + (aspec.shaft_pad + 11.5)
             for li, line_txt in enumerate(aspec.below_lines):
                 ly = base_bl + li * aspec.line_h
                 items.append(_RichTextSceneItem(kind="condition", x=mx, y=ly, text=line_txt, fs=cfs, just="Center"))
                 lw = text_width(line_txt, cfs)
-                rect = rect.union(Rect(mx - lw / 2.0, ly - cfs, mx + lw / 2.0, ly + 2.0))
-        return items, rect
+                tb = Rect(mx - lw / 2.0, ly - cfs, mx + lw / 2.0, ly + 2.0)
+                label_boxes_out.append(tb)
+                rect = rect.union(tb)
+        return items, rect, label_boxes_out
 
     dx, dy = x1 - x0, y1 - y0
     length = max(1.0, math.hypot(dx, dy))
     nx, ny = dy / length, -dx / length
     if ny > 0:
         nx, ny = -nx, -ny
-    gap_perp = aspec.shaft_pad + 6.0
     obs_list = list(obstacle_rects or ())
+    st_list = list(stage_rects) if stage_rects is not None else obs_list
     placed_boxes: list[Rect] = []
 
     def _box_hits_shaft(tb: Rect, pad: float = 1.6) -> bool:
         ex = Rect(tb.left - pad, tb.top - pad, tb.right + pad, tb.bottom + pad)
-        # 采样检查箭杆与外扩文本框是否相交或过近
-        for k in range(11):
-            t_s = k / 10.0
+        for k in range(15):
+            t_s = k / 14.0
             sx_p = x0 + t_s * dx
             sy_p = y0 + t_s * dy
             if ex.left <= sx_p <= ex.right and ex.top <= sy_p <= ex.bottom:
@@ -538,6 +547,9 @@ def _build_arrow_with_conditions_scene(
     def _place_diag_line(line_txt: str, sx: float, sy: float, is_above: bool, stack_idx: int) -> None:
         nonlocal rect
         lw = max(8.0, text_width(line_txt, cfs))
+        is_inner = (dy < 0.0 and not is_above) or (dy > 0.0 and is_above)
+        base_gap = (aspec.shaft_pad + 2.8) if is_inner else (aspec.shaft_pad + 6.0)
+        t_pref = 0.44 if is_inner else 0.50
         if sx < -0.15:
             pref_just = "Right"
         elif sx > 0.15:
@@ -548,12 +560,12 @@ def _build_arrow_with_conditions_scene(
         def _make_cand(t_frac: float, extra_p: float, just_c: str) -> tuple[float, float, Rect]:
             ax_t = x0 + t_frac * dx
             ay_t = y0 + t_frac * dy
-            base_g = gap_perp + extra_p
+            base_g = base_gap + extra_p
             eff_gap = (base_g + (lw / 2.0) * abs(sx)) if just_c == "Center" else base_g
             lx = ax_t + sx * eff_gap
             ay_n = ay_t + sy * eff_gap
             if is_above:
-                ly = ay_n - 2.0 - stack_idx * aspec.line_h
+                ly = ay_n - (1.5 if is_inner else 2.0) - stack_idx * aspec.line_h
             else:
                 ly = ay_n + cfs + stack_idx * aspec.line_h
             if just_c == "Right":
@@ -564,35 +576,52 @@ def _build_arrow_with_conditions_scene(
                 tb = Rect(lx - lw / 2.0, ly - cfs, lx + lw / 2.0, ly + 2.0)
             return lx, ly, tb
 
-        def _cand_cost(t_frac: float, extra_p: float, just_c: str, tb: Rect) -> tuple[int, int, float, float, float]:
-            hit_shaft = 1 if _box_hits_shaft(tb, pad=1.5) else 0
+        def _cand_cost(
+            t_frac: float, extra_p: float, just_c: str, tb: Rect
+        ) -> tuple[int, int, float, float, float, float]:
+            hit_shaft = 1 if _box_hits_shaft(tb, pad=1.8) else 0
             ov_area = 0.0
-            soft_ov = 0.0
+            stage_clr_pen = 0.0
             for ob in obs_list:
                 pad_ob = Rect(ob.left - 2.0, ob.top - 2.0, ob.right + 2.0, ob.bottom + 2.0)
                 ov_area += tb.overlap_area(pad_ob)
-                if not is_above and dy > 0.0:
-                    soft_ob = Rect(ob.left - 12.0, ob.top - 4.0, ob.right + 12.0, ob.bottom + 4.0)
-                    soft_ov += tb.overlap_area(soft_ob)
+            for sr in st_list:
+                # 若与上游/下游阶段框在纵向上临近，强制要求水平净空 >= 12.0 pt，杜绝分支标签贴字
+                if tb.bottom > sr.top - 6.0 and tb.top < sr.bottom + 6.0:
+                    h_gap = max(sr.left - tb.right, tb.left - sr.right)
+                    if h_gap < 12.0:
+                        stage_clr_pen += (12.0 - max(0.0, h_gap)) * 20.0
             for pb in placed_boxes:
                 pad_pb = Rect(pb.left - 1.5, pb.top - 1.5, pb.right + 1.5, pb.bottom + 1.5)
                 ov_area += tb.overlap_area(pad_pb)
+            mid_viol = 0.0
+            if fork_mid_y is not None and is_inner:
+                if dy < 0.0:
+                    mid_viol = max(0.0, tb.bottom - (fork_mid_y - 1.5))
+                else:
+                    mid_viol = max(0.0, (fork_mid_y + 1.5) - tb.top)
             hard_ov = 1 if ov_area > 0.0 else 0
-            dist_pen = abs(t_frac - 0.5) * 40.0 + extra_p * 1.5 + (0.0 if just_c == pref_just else 6.0)
-            return (hit_shaft, hard_ov, round(ov_area, 2), round(soft_ov, 2), round(dist_pen, 2))
+            dist_pen = abs(t_frac - t_pref) * 32.0 + extra_p * 1.5 + (0.0 if just_c == pref_just else 6.0)
+            return (
+                hit_shaft,
+                hard_ov,
+                round(ov_area, 2),
+                round(mid_viol, 2),
+                round(stage_clr_pen, 2),
+                round(dist_pen, 2),
+            )
 
-        best_choice: tuple[tuple[int, int, float, float, float], float, float, str, Rect] | None = None
-        lx0, ly0, tb0 = _make_cand(0.5, 0.0, pref_just)
-        c0 = _cand_cost(0.5, 0.0, pref_just, tb0)
+        lx0, ly0, tb0 = _make_cand(t_pref, 0.0, pref_just)
+        c0 = _cand_cost(t_pref, 0.0, pref_just, tb0)
         best_choice = (c0, lx0, ly0, pref_just, tb0)
-        if c0[0] > 0 or c0[1] > 0 or c0[3] > 0.0:
+        if c0[0] > 0 or c0[1] > 0 or c0[3] > 0.0 or c0[4] > 0.0:
             just_pool = (
                 [pref_just]
-                if (c0[0] == 0 and c0[1] == 0)
+                if (c0[0] == 0 and c0[1] == 0 and c0[3] == 0.0 and c0[4] == 0.0)
                 else [pref_just] + [j for j in ("Center", "Left", "Right") if j != pref_just]
             )
-            for t_f in (0.50, 0.40, 0.60, 0.30, 0.70, 0.22, 0.78):
-                for ep in (0.0, 4.0, 8.0, 12.0, 16.0, 22.0):
+            for t_f in (0.48, 0.44, 0.40, 0.36, 0.32, 0.52, 0.56, 0.62, 0.26, 0.68, 0.22, 0.74):
+                for ep in (0.0, 2.0, 4.5, 8.0, 12.0, 16.0, 22.0):
                     for jc in just_pool:
                         lx, ly, tb = _make_cand(t_f, ep, jc)
                         sc = _cand_cost(t_f, ep, jc, tb)
@@ -601,6 +630,7 @@ def _build_arrow_with_conditions_scene(
         _, fx, fy, fjust, ftb = best_choice
         items.append(_RichTextSceneItem(kind="condition", x=fx, y=fy, text=line_txt, fs=cfs, just=fjust))
         placed_boxes.append(ftb)
+        label_boxes_out.append(ftb)
         rect = rect.union(ftb)
 
     if aspec.above_lines:
@@ -610,4 +640,4 @@ def _build_arrow_with_conditions_scene(
     if aspec.below_lines:
         for li, line_txt in enumerate(aspec.below_lines):
             _place_diag_line(line_txt, -nx, -ny, False, li)
-    return items, rect
+    return items, rect, label_boxes_out

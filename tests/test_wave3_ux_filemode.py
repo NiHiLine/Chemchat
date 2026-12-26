@@ -388,6 +388,130 @@ class TestFollowupChipsAndPanelIntegration(unittest.TestCase):
         c_legacy.pump()
         self.assertEqual(lv.msgs[-1][1], "warn")
 
+    def test_panel_preserves_multiline_linter_report_without_truncation(self):
+        tk, saved = faketk.install()
+        try:
+            sys.modules.pop("chemchat.ui.panel", None)
+            mod = importlib.import_module("chemchat.ui.panel")
+            panel = mod.Panel()
+            self.assertFalse(panel.expanded)
+
+            report = "\n".join([
+                "已自动修复 1 项安全问题（全画布）：",
+                "  ✓ 已修正标签 #11 → COOH",
+                "Error（1 项）：",
+                "  1. 原子 #5 价态超限（总价态 5 > 4），请人工核查 @ (100.0, 100.0) [需人工确认]",
+                "Warning（1 项）：",
+                "  1. 疑似未闭合环：端点 #10 与 #15 相距 14.4 pt [需人工确认]",
+            ])
+            panel.show_message(report, "warn")
+            self.assertTrue(panel.msg.packed)
+            self.assertEqual(panel.msg.cfg["fg"], mod.LEVEL_COLOR["warn"])
+            lines = panel.msg.text.splitlines()
+            self.assertEqual(len(lines), 6)
+            self.assertIn("原子 #5 价态超限", panel.msg.text)
+            self.assertIn("疑似未闭合环", panel.msg.text)
+
+            # 英文括号变体同样不被截断
+            report_en = "\n".join([
+                "已自动修复 1 项安全问题（全画布）：",
+                "  ✓ 已删除孤立残点 #9",
+                "Error (1 项):",
+                "  1. 原子 #5 价态超限（总价态 5 > 4）",
+            ])
+            panel.show_message(report_en, "warn")
+            self.assertEqual(len(panel.msg.text.splitlines()), 4)
+            self.assertIn("原子 #5 价态超限", panel.msg.text)
+        finally:
+            sys.modules.pop("chemchat.ui.panel", None)
+            faketk.uninstall(saved)
+
+    def test_panel_scrollable_text_widget_auto_scrollbar_and_height_cap(self):
+        tk, saved = faketk.install()
+        try:
+            class FakeText(faketk.Widget):
+                def __init__(self, master=None, **kw):
+                    super().__init__(master, **kw)
+                    self.content = ""
+                    self.scrolled = []
+                    self.moveto_calls = []
+
+                def insert(self, idx, s):
+                    self.content += str(s)
+
+                def delete(self, a, b=None):
+                    self.content = ""
+
+                def yview(self, *args):
+                    self.scrolled.append(("yview", args))
+
+                def yview_scroll(self, n, what):
+                    self.scrolled.append((n, what))
+
+                def yview_moveto(self, frac):
+                    self.moveto_calls.append(frac)
+
+            class FakeScrollbar(faketk.Widget):
+                def set(self, *args):
+                    self.last_range = args
+
+            tk.Text = FakeText
+            tk.Scrollbar = FakeScrollbar
+
+            sys.modules.pop("chemchat.ui.panel", None)
+            mod = importlib.import_module("chemchat.ui.panel")
+            panel = mod.Panel()
+            # 模拟 720p 屏幕且窗口靠下（y=360），可用剩余空间较小
+            panel.root.winfo_screenheight = lambda: 720
+            panel.root.winfo_y = lambda: 360
+            panel.root.winfo_reqheight = lambda: 420
+
+            # 1) 6 行 Linter 报告（<= max_visible_lines）：不截断、按需撑高、无需滚动条
+            short_report = "\n".join([
+                "已自动修复 1 项安全问题（全画布）：",
+                "  ✓ 已修正标签 #11 → COOH",
+                "Error（1 项）：",
+                "  1. 原子 #5 价态超限（总价态 5 > 4）",
+                "Warning（1 项）：",
+                "  1. 疑似未闭合环",
+            ])
+            panel.show_message(short_report, "warn")
+            self.assertTrue(panel.msg._use_text)
+            self.assertEqual(panel.msg.text, short_report)
+            self.assertEqual(panel.msg._text_widget.content, short_report)
+            self.assertEqual(panel.msg._text_widget.cfg["state"], "disabled")
+            # max_lines = max(4, min(14, (720 - 360 - 160) // 18)) = max(4, 11) = 11
+            self.assertEqual(panel.msg.max_lines, 11)
+            self.assertFalse(panel.msg.scrollbar_visible)
+            self.assertFalse(panel.msg._scrollbar.packed)
+            # _adjust_height 应对超过屏幕剩余高度的 reqheight 封顶：max_h = 720 - 360 - 48 = 312
+            self.assertEqual(panel.root.geom, f"{mod.W}x312+0+360")
+
+            # 2) 超长 20 行结构化报告：封顶为 max_lines (11) 并自动显示右侧滚动条，滚轮可滚动
+            long_report = "Error（20 项）：\n" + "\n".join(
+                f"  {i}. 碳原子 #{i} 价态超限（总价态 5 > 4），请人工核查" for i in range(1, 21)
+            )
+            panel.show_message(long_report, "warn")
+            self.assertEqual(panel.msg.text, long_report)
+            self.assertEqual(panel.msg.visible_lines, 11)
+            self.assertEqual(panel.msg._text_widget.cfg["height"], 11)
+            self.assertTrue(panel.msg.scrollbar_visible)
+            self.assertTrue(panel.msg._scrollbar.packed)
+
+            # 触发滚轮事件
+            evt = type("E", (), {"delta": -120})()
+            res_mw = panel.msg._text_widget.bindings["<MouseWheel>"](evt)
+            self.assertEqual(res_mw, "break")
+            self.assertEqual(panel.msg._text_widget.scrolled[-1], (1, "units"))
+
+            # 3) 切回短消息后自动隐藏滚动条
+            panel.show_message("设置已保存。", "info")
+            self.assertFalse(panel.msg.scrollbar_visible)
+            self.assertFalse(panel.msg._scrollbar.packed)
+        finally:
+            sys.modules.pop("chemchat.ui.panel", None)
+            faketk.uninstall(saved)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,6 +22,7 @@ DOM 局部修改严格遵循三红线：
 from __future__ import annotations
 
 from collections import Counter, deque
+import copy
 from dataclasses import dataclass, field
 import math
 import re
@@ -620,6 +621,177 @@ def _bfs_shortest_path(adj: dict[str, list[str]], start: str, goal: str, max_dep
     return None
 
 
+@dataclass
+class _FragTopoInfo:
+    node_by_id: dict[str, ET.Element]
+    z_by_id: dict[str, int]
+    adj: dict[str, set[str]]
+    cov_bonds: dict[str, dict[str, float]]
+    partial_nodes: set[str]
+    ring_nodes: set[str]
+
+
+def _build_frag_topo_info(frag: ET.Element) -> _FragTopoInfo:
+    node_by_id: dict[str, ET.Element] = {}
+    z_by_id: dict[str, int] = {}
+    for n in frag.findall("n"):
+        nid = n.get("id")
+        if not nid:
+            continue
+        node_by_id[nid] = n
+        try:
+            z_by_id[nid] = int(n.get("Element") or "6")
+        except ValueError:
+            z_by_id[nid] = 6
+
+    adj: dict[str, set[str]] = {nid: set() for nid in node_by_id}
+    cov_bonds: dict[str, dict[str, float]] = {nid: {} for nid in node_by_id}
+    partial_nodes: set[str] = set()
+    for b in frag.findall("b"):
+        a_id = b.get("B") or ""
+        b_id = b.get("E") or ""
+        if a_id not in node_by_id or b_id not in node_by_id or a_id == b_id:
+            continue
+        adj[a_id].add(b_id)
+        adj[b_id].add(a_id)
+        if _is_mech_partial_bond(b):
+            partial_nodes.add(a_id)
+            partial_nodes.add(b_id)
+            continue
+        if z_by_id[a_id] in _ALL_METALS or z_by_id[b_id] in _ALL_METALS:
+            continue
+        order = _parse_bond_order(b)
+        if order > 0.0:
+            cov_bonds[a_id][b_id] = cov_bonds[a_id].get(b_id, 0.0) + order
+            cov_bonds[b_id][a_id] = cov_bonds[b_id].get(a_id, 0.0) + order
+
+    ring_nodes: set[str] = set()
+    seen_undirected: set[frozenset[str]] = set()
+    for u, nbrs in adj.items():
+        if len(nbrs) < 2:
+            continue
+        for v in nbrs:
+            if len(adj.get(v, ())) < 2:
+                continue
+            ek = frozenset((u, v))
+            if ek in seen_undirected:
+                continue
+            seen_undirected.add(ek)
+            if _edge_in_cycle(adj, u, v):
+                ring_nodes.add(u)
+                ring_nodes.add(v)
+
+    return _FragTopoInfo(
+        node_by_id=node_by_id,
+        z_by_id=z_by_id,
+        adj=adj,
+        cov_bonds=cov_bonds,
+        partial_nodes=partial_nodes,
+        ring_nodes=ring_nodes,
+    )
+
+
+def _evaluate_endpoint_merge_safety(
+    frag_a: ET.Element,
+    na: ET.Element,
+    frag_b: ET.Element,
+    nb: ET.Element,
+    *,
+    parent_map: dict[ET.Element, ET.Element] | None = None,
+    topo_cache: dict[int, _FragTopoInfo] | None = None,
+) -> tuple[bool, str]:
+    """评估两个极近节点是否可安全合并：联合校验元素价态上限、显式氢、闭环拓扑与端点配位。"""
+    id_a = na.get("id") or ""
+    id_b = nb.get("id") or ""
+    if not id_a or not id_b or id_a == id_b:
+        return False, "节点标识无效"
+    if frag_a.tag != "fragment" or frag_b.tag != "fragment":
+        return False, "非结构片段节点"
+    if (
+        _in_mech_ts_scope(frag_a, parent_map)
+        or _in_coord_scope(frag_a, parent_map)
+        or _in_mech_ts_scope(frag_b, parent_map)
+        or _in_coord_scope(frag_b, parent_map)
+    ):
+        return False, "处于机理或配位保护作用域"
+    if _has_mech_tag(na) or _has_mech_tag(nb):
+        return False, "带有机理保护标签"
+    if not _is_standard_element_node(na) or not _is_standard_element_node(nb):
+        return False, "非标准原子节点"
+    if na.get("Radical") or nb.get("Radical"):
+        return False, "自由基节点不可自动合并"
+
+    try:
+        z_a = int(na.get("Element") or "6")
+        charge_a = int(na.get("Charge") or "0")
+        nh_a = max(0, int(na.get("NumHydrogens") or "0"))
+        z_b = int(nb.get("Element") or "6")
+        charge_b = int(nb.get("Charge") or "0")
+        nh_b = max(0, int(nb.get("NumHydrogens") or "0"))
+    except ValueError:
+        return False, "原子价态属性非法"
+
+    if z_a != z_b or charge_a != charge_b:
+        return False, "元素类型或形式电荷不一致"
+    if z_a in _ALL_METALS:
+        return False, "金属原子禁止自动合并"
+    max_val = _MAX_VALENCE.get((z_a, charge_a))
+    if max_val is None:
+        return False, "未知最大常规价态"
+
+    def _get_info(f: ET.Element) -> _FragTopoInfo:
+        if topo_cache is None:
+            return _build_frag_topo_info(f)
+        key = id(f)
+        cached = topo_cache.get(key)
+        if cached is None:
+            cached = _build_frag_topo_info(f)
+            topo_cache[key] = cached
+        return cached
+
+    info_a = _get_info(frag_a)
+    info_b = _get_info(frag_b)
+    if id_a in info_a.partial_nodes or id_b in info_b.partial_nodes:
+        return False, "连接机理部分键"
+
+    same_frag = frag_a is frag_b
+    if same_frag and id_b in info_a.adj.get(id_a, ()):
+        return False, "两原子已直接成键"
+
+    deg_a = len(info_a.adj.get(id_a, ()))
+    deg_b = len(info_b.adj.get(id_b, ()))
+    cov_a = info_a.cov_bonds.get(id_a, {})
+    cov_b = info_b.cov_bonds.get(id_b, {})
+
+    all_nbrs = (set(cov_a) | set(cov_b)) - {id_a, id_b}
+    merged_bo = 0.0
+    for nbr in all_nbrs:
+        if nbr in cov_a and nbr in cov_b:
+            merged_bo += max(cov_a[nbr], cov_b[nbr])
+        else:
+            merged_bo += cov_a.get(nbr, cov_b.get(nbr, 0.0))
+    merged_nh = nh_a + nh_b
+    if merged_bo + merged_nh > max_val + 1e-6:
+        return False, f"合并后价态超限（{merged_bo + merged_nh:g} > {max_val:g}）"
+
+    in_ring_a = id_a in info_a.ring_nodes
+    in_ring_b = id_b in info_b.ring_nodes
+    if in_ring_a and in_ring_b:
+        return False, "两端均处于闭环内"
+
+    if deg_a >= 2 and deg_b >= 2:
+        if not same_frag:
+            return False, "跨片段双非末端原子"
+        if in_ring_a or in_ring_b:
+            return False, "含闭环高配位原子"
+        adj_lists = {k: list(v) for k, v in info_a.adj.items()}
+        path_len = _bfs_shortest_path(adj_lists, id_a, id_b, max_depth=8)
+        if path_len is None or path_len < 3:
+            return False, "非同片段有效环缺口"
+
+    return True, ""
+
+
 def _check_topology(
     frags: list[ET.Element],
     targets: set[ET.Element],
@@ -627,15 +799,15 @@ def _check_topology(
     issues: list[LintIssue],
     parent_map: dict[ET.Element, ET.Element] | None = None,
 ) -> None:
-    unlabeled_c_endpoints: list[tuple[str, str, ET.Element, tuple[float, float], int]] = []
+    unlabeled_c_endpoints: list[tuple[ET.Element, str, ET.Element, tuple[float, float], int]] = []
     bonded_pairs: set[frozenset[str]] = set()
     close_pair_ids: set[frozenset[str]] = set()
     exempt_topo_nodes: set[str] = set()
+    frag_topo_cache: dict[int, _FragTopoInfo] = {}
 
     for frag in frags:
         if frag not in targets or _in_mech_ts_scope(frag, parent_map) or _in_coord_scope(frag, parent_map):
             continue
-        frag_id = frag.get("id") or ""
         nodes = frag.findall("n")
         node_by_id = {n.get("id"): n for n in nodes if n.get("id")}
         for nid, n in node_by_id.items():
@@ -708,7 +880,7 @@ def _check_topology(
                     )
                 )
             elif deg >= 1 and pos is not None and _is_unlabeled_neutral_carbon(n) and nid not in exempt_topo_nodes:
-                unlabeled_c_endpoints.append((frag_id, nid, n, pos, deg))
+                unlabeled_c_endpoints.append((frag, nid, n, pos, deg))
 
         # 同片段内未闭合环检测（两端点 degree == 1，距离在 0.8~1.2 倍中位键长，图上路径 4~6）
         med_len = statistics.median(bond_lengths) if bond_lengths else 14.4
@@ -747,23 +919,34 @@ def _check_topology(
                             )
                         )
 
-    # 极近未连接端点检测（支持同 fragment 与跨 fragment 的未标注中性碳端点，贪心最近配对）
-    candidates: list[tuple[float, str, str, tuple[float, float], tuple[float, float]]] = []
+    # 极近未连接端点检测（支持同 fragment 与跨 fragment 的未标注中性碳端点，安全可合并配对优先）
+    safe_candidates: list[tuple[float, str, str, tuple[float, float], tuple[float, float]]] = []
+    unsafe_candidates: list[tuple[float, str, str, tuple[float, float], tuple[float, float], str]] = []
     for i in range(len(unlabeled_c_endpoints)):
-        _, id_a, _, pa, deg_a = unlabeled_c_endpoints[i]
+        frag_a, id_a, na, pa, _ = unlabeled_c_endpoints[i]
         for j in range(i + 1, len(unlabeled_c_endpoints)):
-            _, id_b, _, pb, deg_b = unlabeled_c_endpoints[j]
+            frag_b, id_b, nb, pb, _ = unlabeled_c_endpoints[j]
             if frozenset((id_a, id_b)) in bonded_pairs:
                 continue
-            if deg_a + deg_b > 4:
-                continue
             dist = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
-            if dist < close_tol:
-                candidates.append((dist, id_a, id_b, pa, pb))
+            if dist >= close_tol:
+                continue
+            ok_merge, reason = _evaluate_endpoint_merge_safety(
+                frag_a,
+                na,
+                frag_b,
+                nb,
+                parent_map=parent_map,
+                topo_cache=frag_topo_cache,
+            )
+            if ok_merge:
+                safe_candidates.append((dist, id_a, id_b, pa, pb))
+            else:
+                unsafe_candidates.append((dist, id_a, id_b, pa, pb, reason))
 
-    candidates.sort(key=lambda item: item[0])
+    safe_candidates.sort(key=lambda item: item[0])
     used_ids: set[str] = set()
-    for dist, id_a, id_b, pa, pb in candidates:
+    for dist, id_a, id_b, pa, pb in safe_candidates:
         if id_a in used_ids or id_b in used_ids:
             continue
         used_ids.add(id_a)
@@ -779,6 +962,25 @@ def _check_topology(
                 pos=_mid_pos(pa, pb),
                 fixable=True,
                 fix_data={"keep_id": id_a, "drop_id": id_b},
+            )
+        )
+
+    unsafe_candidates.sort(key=lambda item: item[0])
+    for dist, id_a, id_b, pa, pb, reason in unsafe_candidates:
+        if id_a in used_ids or id_b in used_ids:
+            continue
+        used_ids.add(id_a)
+        used_ids.add(id_b)
+        close_pair_ids.add(frozenset((id_a, id_b)))
+        issues.append(
+            LintIssue(
+                rule="topology",
+                code="close_endpoints",
+                severity="warning",
+                message=f"极近未连接原子 #{id_a} 与 #{id_b}（距离 {dist:.2f} pt < {close_tol:g} pt）疑似重叠，因{reason}不可自动合并",
+                element_ids=[id_a, id_b],
+                pos=_mid_pos(pa, pb),
+                fixable=False,
             )
         )
 
@@ -4535,6 +4737,12 @@ def _merge_close_endpoints(root: ET.Element, keep_id: str, drop_id: str) -> bool
     if frag_keep is None or frag_drop is None or frag_keep.tag != "fragment" or frag_drop.tag != "fragment":
         return False
 
+    ok_merge, _ = _evaluate_endpoint_merge_safety(
+        frag_keep, keep_n, frag_drop, drop_n, parent_map=parent_map
+    )
+    if not ok_merge:
+        return False
+
     pk = _node_pos(keep_n)
     pd = _node_pos(drop_n)
     if pk and pd:
@@ -4794,6 +5002,15 @@ def _fix_circled_multicharge_text(t: ET.Element, default_fid: str, default_size:
     return True
 
 
+def _count_valence_errors(root: ET.Element) -> int:
+    frags = top_fragments(root)
+    all_targets = set(root.iter())
+    pmap = {child: parent for parent in root.iter() for child in parent}
+    val_issues: list[LintIssue] = []
+    _check_valence(frags, all_targets, val_issues, parent_map=pmap)
+    return sum(1 for i in val_issues if i.severity == "error")
+
+
 def apply_safe_fixes(
     cdxml: str,
     report: LintReport | None = None,
@@ -4851,15 +5068,25 @@ def apply_safe_fixes(
                 fixed_details.append(f"已修正标签 #{nid} → {corrected}")
                 break
 
-    # 2. 合并极近端点（经典）
-    for iss in fixables:
-        if iss.code != "close_endpoints":
-            continue
-        keep_id = iss.fix_data.get("keep_id")
-        drop_id = iss.fix_data.get("drop_id")
-        if keep_id and drop_id and _merge_close_endpoints(root, keep_id, drop_id):
-            fixed_count += 1
-            fixed_details.append(f"已合并极近端点 #{keep_id} 与 #{drop_id}")
+    # 2. 合并极近端点（经典，合并前沙盒预检回滚，严禁引入新价态 Error）
+    close_fixables = [iss for iss in fixables if iss.code == "close_endpoints"]
+    if close_fixables:
+        before_val_errs = _count_valence_errors(root)
+        for iss in close_fixables:
+            keep_id = iss.fix_data.get("keep_id")
+            drop_id = iss.fix_data.get("drop_id")
+            if not keep_id or not drop_id:
+                continue
+            trial_root = copy.deepcopy(root)
+            if not _merge_close_endpoints(trial_root, keep_id, drop_id):
+                continue
+            after_val_errs = _count_valence_errors(trial_root)
+            if after_val_errs > before_val_errs:
+                continue
+            if _merge_close_endpoints(root, keep_id, drop_id):
+                before_val_errs = after_val_errs
+                fixed_count += 1
+                fixed_details.append(f"已合并极近端点 #{keep_id} 与 #{drop_id}")
 
     # 3. 删除悬空键（经典）
     dangling_ids = {iss.fix_data.get("bond_id") for iss in fixables if iss.code == "dangling_bond"}
@@ -5294,7 +5521,10 @@ def apply_safe_fixes(
             fixed_count += 1
             fixed_details.append(f"[MECH-02] 已修复方括号 #{bid or '?'} 内边距/左右箭距对称性")
 
-    out_xml = serialize_cdxml(root, header=header, ensure_header=ensure_header)
+    if fixed_count == 0:
+        out_xml = cdxml
+    else:
+        out_xml = serialize_cdxml(root, header=header, ensure_header=ensure_header)
     recheck = lint_cdxml(
         out_xml,
         selection_cdxml=selection_cdxml,

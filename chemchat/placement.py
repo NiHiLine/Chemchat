@@ -48,7 +48,7 @@ def _col_row_layout(sizes_w: list[float], cols: int, gap_x: float, uniform_cols:
 def pack_grid(mols: list[Mol2D], cols: int, *, page_w: float, page_h: float, margin: float = 36,
               origin_y: float | None = None, font_size: float = 10, gap_x: float = 30, gap_y: float = 26,
               name_gap: float = 12, uniform_rows: bool = True, uniform_cols: bool = False,
-              center: bool = True) -> Plan:
+              center: bool = True, anchor_ys: list[float | None] | None = None) -> Plan:
     if not mols:
         raise ValueError("no molecules")
     n = len(mols)
@@ -69,6 +69,23 @@ def pack_grid(mols: list[Mol2D], cols: int, *, page_w: float, page_h: float, mar
     extra = extra_name + step * ((1 if any_sub else 0) + (1 if any_formula else 0))
     all_band = max(sh)
 
+    use_anchors = (
+        anchor_ys is not None
+        and len(anchor_ys) == n
+        and any(a is not None for a in anchor_ys)
+    )
+    eff_ay: list[float] = []
+    up: list[float] = []
+    down: list[float] = []
+    if use_anchors:
+        for i in range(n):
+            ay = anchor_ys[i] if anchor_ys[i] is not None else 0.5 * (boxes[i][1] + boxes[i][3])
+            eff_ay.append(float(ay))
+            up.append(float(ay) - boxes[i][1])
+            down.append(boxes[i][3] - float(ay))
+        max_up = max(up)
+        max_down = max(down)
+
     col_w, content_w = _col_row_layout(uw, cols, gap_x, uniform_cols=uniform_cols)
     avail_w = page_w - 2 * margin
     single_row_cap = min(504.0, page_w - margin) if page_w >= 300.0 else avail_w
@@ -85,9 +102,16 @@ def pack_grid(mols: list[Mol2D], cols: int, *, page_w: float, page_h: float, mar
         col_w, content_w = _col_row_layout(uw, cols, gap_x, uniform_cols=uniform_cols)
 
     band = []
+    row_up: list[float] = []
     for r in range(rows):
         idx = range(r * cols, min((r + 1) * cols, n))
-        band.append(all_band if uniform_rows else max(sh[i] for i in idx))
+        if use_anchors:
+            ru = max_up if uniform_rows else max(up[i] for i in idx)
+            rd = max_down if uniform_rows else max(down[i] for i in idx)
+            row_up.append(ru)
+            band.append(ru + rd)
+        else:
+            band.append(all_band if uniform_rows else max(sh[i] for i in idx))
     row_h = [b + name_gap + fs + extra + 3 for b in band]
     content_h = sum(row_h) + gap_y * (rows - 1)
 
@@ -107,7 +131,11 @@ def pack_grid(mols: list[Mol2D], cols: int, *, page_w: float, page_h: float, mar
             name_y = top + band[r] + name_gap + fs
             sub_y = name_y + extra_name + step
             formula_y = name_y + extra_name + step * (1 + (1 if any_sub else 0))
-            dx, dy = cx - (bx0 + bx1) / 2, top + band[r] / 2 - (by0 + by1) / 2
+            dx = cx - (bx0 + bx1) / 2
+            if use_anchors:
+                dy = (top + row_up[r]) - eff_ay[i]
+            else:
+                dy = top + band[r] / 2 - (by0 + by1) / 2
             box = (bx0 + dx, by0 + dy, bx1 + dx, by1 + dy)
             last_base = name_y + extra
             rect = Rect(cx - uw[i] / 2, box[1], cx + uw[i] / 2, last_base + 3)
