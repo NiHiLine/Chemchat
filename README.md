@@ -46,12 +46,12 @@
 - **一键撤销与多步历史控制（Multi-Step Undo / Redo）**：支持在 `···` 菜单、输入框为空时按 `Ctrl+Z` / `Ctrl+Y`（或 `Ctrl+Shift+Z`）、输入 `/undo [N]` / `/redo [N]`，以及直接用自然语言（如 `撤销两步`、`重做 2 步`、`回到刚才修改之前`）连续撤销或逐级重做最近 20 步画布操作；支持通过 `查看历史`、`/history`、`Ctrl+H` 或 `···` 菜单查看操作历史，失败请求或反问确认不会破坏已有撤销历史。
 - **底物拓展表批量生成（Substrate Scope）**：
   - 支持基于 ChemDraw 当前选区母核或指定 SMILES，批量替换 `R`、`R1`、`R2`、`X`、`Ar`、`*` 位点或指定卤素端基（如 `Br`、`Cl`、`I`、`F`）。
-  - 内置常见取代基缩写库（`H`、`Me`、`Et`、`t-Bu`、`Ph`、`2-Naph`、`OMe`、`CF3`、`NO2`、`CO2Et`、`NMe2`、`Boc`、`OTs`、`OTBS`、`Bpin` 等）并支持任意 SMILES 挂载；自动固定母核朝向与手性中心构型。
-  - 采用 `(4, 3)` 列优选等距防重叠网格与左边界安全保护，支持自动编号（`3a–3z` 续 `3aa…`、或 `1–20`）、精简取代基与收率/ee 标注（含化学式下标）、可选顶部通式反应 Header、可选克制单色取代基高亮（默认纯黑白）、多位点组合方式确认，以及连续单页画布与离线 `.cdxml` 降级。
+  - 内置常见取代基缩写库（`H`、`Me`、`Et`、`t-Bu`、`Ph`、`2-Naph`、`OMe`、`CF3`、`NO2`、`CO2Et`、`NMe2`、`Boc`、`OTs`、`OTBS`、`Bpin` 等）并支持任意 SMILES 挂载；自动固定母核朝向、手性中心构型与末端 `CF₃` 紧凑缩合标签。
+  - 采用 `(4, 3)` 列优选等距防重叠网格、**同行共享母核水平对齐**与左边界安全保护，支持自动编号（`3a–3z` 续 `3aa…`、或 `1–20`）、精简取代基与收率/ee 标注（含化学式下标）、可选顶部通式反应 Header、可选克制单色取代基高亮（默认纯黑白）、多位点组合方式确认，以及连续单页画布与离线 `.cdxml` 降级。
 - **云端、本地与保密大模型**：支持一键预设 **DeepSeek / Google AI Studio (Gemini)** 云端服务以及本机 **Ollama / vLLM / LM Studio**，提供 `/v1/models` 模型自动探测、`<think>...</think>` 推理块自动剥离与非严格 `tools` 协议 JSON 兜底；支持「云端模型 ↔ 本地模型（保密）」多 Profile 切换与 `confidential_mode` 全局出网硬拦截（详情见下方 [保密科研与离线私有化部署](#保密科研与离线私有化部署)）。
 - **期刊排版风格预设与一键样式规范化**：
   - 内置 `ACS 1996`（默认）、`RSC (1 Column)`、`RSC (2 Column)`、`Wiley`、`Nature Research`（含 17 色出版调色板）、`Adv. Synth. Catal.`（Arial 原子标签 + Times New Roman 标题双字体）与 `SYNTHESIS / SYNLETT` 共 7 套与 ChemDraw 23.1.1 原生样式表校准的期刊预设（`chemchat/presets/styles.json` Schema v2.0，向下兼容 `%APPDATA%\ChemChat\styles.json` 自定义扩展）。
-  - 支持一句话对当前选区或全画布执行**原地期刊样式规范化**：统一键长、线宽、粗键宽、双键间距、链角、字体与字号（完整保留混合颜色与局部粗体，自动按字符级中英脚本分片避免宋体回退），自动对化学式下标、`S_N1`/`S_N2`/`E1`/`E2` 机理记号、斜体 $h\nu$、真排版减号 `−`、离子电荷上标及 ACS 1996 构型/位次前缀排版，并在放大字号时自动展开箭头堆叠条件行与避让相邻标题，整次格式化支持单步 `Undo` 完全还原。
+  - 支持一句话对当前选区或全画布执行**原地期刊样式规范化**：统一键长、线宽、粗键宽、双键间距、链角、字体与字号（完整保留混合颜色与局部粗体，自动按字符级中英脚本分片避免宋体回退），自动对化学式下标、`S_N1`/`S_N2`/`E1`/`E2` 机理记号、斜体 $h\nu$、真排版减号 `−`、离子电荷上标及 ACS 1996 构型/位次前缀排版；保持可逆双箭 `⇌` 整体重合居中、同行物种底标基线齐平与单页宽度归一，放大字号时自动展开箭头堆叠条件行并避让相邻标题，整次格式化支持单步 `Undo` 完全还原。
 - **规范化单步与多步化学反应式**：
   - 支持自然语言生成单步或连续多步反应路线：自动识别中英文化学名/简写分子式/SMILES 并遵循提示词语言（中文指令自动保留清晰非粗体中文标签与斜体定位符如 *N*-甲基）、全路线 MCS 骨架朝向锁定与芳环竖边对齐、非环季碳与多字符可见键保护、串联去重相邻步骤中间体、发射原生 `<scheme><step>`、支持箭上/箭下 2D 试剂结构与 6 种反应箭头（单向 `single`、可逆 `equilibrium`、共振 `resonance`、虚线 `dashed`、逆合成 `retrosynthesis`、失败 `failed`）；3 步 4 分子路线优先单行紧凑排布或严格 2×2 列对齐，实时不可用时自动降级为反应式 `.cdxml` 文件。
 - **选区感知与对话式原地局部微调（Conversational Iterative Editing）**：
@@ -62,7 +62,7 @@
   - 支持多轮对话基于最近生成的反应路线或催化循环执行 IR 级增量微调（如修改单步条件、更换催化金属与顺逆时针方向），自动补全未改动参数并在原位原子替换重排，且与 20 步 Undo/Redo 栈同步回滚/重做。
 - **化学合理性自检、IUPAC 出版商体检与一键修复（Chemistry Linter & Quick Fix）**：
   - 在原有价键异常、拓扑残留、标签拼写与视觉重叠 4 大基础规则组之上，扩展 **6 大 IUPAC 2008 与出版商规则组（35 条可执行规则）**，覆盖字号/线宽/栏宽底线、色盲安全色检出、键长/双键间距/可见键/季碳键角、共线碳/中文字体/机理记号下标、五价硝基与有机金属配合物总电荷体检、多电荷加圈/混用电荷风格，以及过渡态括号与弯箭头电子源/碰撞校验。
-  - **只读步级守恒与安全修复**：支持步级质量、同位素与净电荷守恒检查（只报告缺失副产物或电荷差，绝不静默补画）；要求修复时仅自动修正确定性安全项并支持单步 `Undo` 完整还原。
+  - **只读步级守恒、价态安全修复与一键后续芯片**：支持步级质量、同位素与净电荷守恒检查（只报告缺失副产物或电荷差，绝不静默补画）；端点自动合并内置价态与闭环拓扑双端守卫及修复前沙盒预检回滚，绝不误焊满价环碳；检查发现可安全修复项或局部编辑命中多候选歧义时，面板结果区直接展示轻量一键操作芯片（如「一键修复」「确认 1. …」）并支持自适应高度可滚动查看完整多行报告，画布修改支持单步 `Undo` 完整还原。
 - **SI 理化性质一键标注（SI Property Annotator）**：
   - 支持对当前选区或全画布自动计算并标注 Hill System 分子式（含规范上下标）、分子量（MW）、精确质量（Exact Mass）、HRMS 加合离子（`[M+H]+`、`[M+Na]+`、`[M+K]+`、`[M+NH4]+`、`[M-H]-`、`[M+Cl]-` 等，严格计入电子质量修正）及可选 IUPAC 名称；重复标注自动原地更新防重复，含 `R`/`Ar` 或聚合物括号结构优雅跳过，同步导出 Word/LaTeX 兼容的 Markdown 汇总表（支持在 `···` 菜单一键复制），画布修改支持单步 `Undo` 还原。
 - **多源化学格式双向打通（Import & Export Bridge）**：
@@ -77,9 +77,8 @@
 - **化学缩写本地词典、离线简写分子式解析与持久化缓存**：
   - 内置常见有机配体、保护基（含 `BocHN`/`CbzHN`/`OCF3`/`B(OH)2` 等反转缩写与 InChI 往返核对）、催化剂、试剂与溶剂词典，并新增纯 Python **离线简写分子式解析器**（无需联网即可直接解析 `PhB(OH)2`、`Et3N`、`Me3SiCl`、`PhCH2Br` 等常见有机试剂），搭配 `%APPDATA%\ChemChat\pubchem_cache.json` 持久化缓存大幅降低断网与弱网依赖。
 - **实时走不通会降级**：没有 pywin32、没装 ChemDraw、或 ChemDraw 不接受任何插入格式时，
-  退回"生成整页 .cdxml 再用 ChemDraw 打开"，并在面板里明确告诉你实际用了哪种方式。
-- **ChemDraw 卡住**（比如停在文字编辑状态或对话框）：超时后会先替你按一下 Esc，
-  还不行才报"ChemDraw 没有响应"，不会让面板一直停在 Thinking。
+  退回"生成整页 .cdxml 再用 ChemDraw 打开"，并在面板与结果元数据中明确标明离线草稿状态（未经过 ChemDraw 原生渲染）。
+- **桌面连接自愈与只读不抢焦点**：只读检查、导出与选区读取不会强行抢占你当前使用的其他应用窗口；ChemDraw 意外关闭或断开后自动探活重连；卡在文字编辑或对话框时超时自动按 Esc 脱困并支持分层超时与连接重置，不会让面板一直停在 Thinking。
 
 ## 保密科研与离线私有化部署
 
@@ -163,41 +162,43 @@ chemchat/
     styles.json   内置 7 套 ChemDraw 23.1.1 校准期刊预设（Schema v2.0）与 Okabe–Ito 色板
   geom/           统一真实字体度量（Windows GDI + 兜底查表）与线段/矩形/圆弧几何原语
   xml_emit/       统一 CDXML 文档头、字体/色表与样式驱动箭头发射器
-  agent.py        云端/本地 LLM 规划（工具调用、<think> 剥离、本地紧凑协议与 JSON 兜底）
+  agent/          云端/本地 LLM 规划子包（Schema、提示词、参数归一化、工具守卫与客户端）
   config.py       多 Profile 配置（schema_version: 2、DPAPI 加密）与 confidential_mode 出网网关
   probe.py        Ollama / vLLM / LM Studio 本地预设与 /v1/models 模型探测
-  ir.py           纯 Python 中间表示与参数校验
+  ir/             纯 Python 中间表示与参数校验子包（反应式、催化循环、机理与工具 IR）
   memory.py       会话化学实体账本、口头缩写离线解析与 IR 增量回填/原地替换
   compounds.py    名称 → SMILES 解析（本地词典 + 离线简写分子式解析 + PubChem 缓存 + 内置兜底 + 手性校验）
   formula_parser.py 纯 Python 洁净室简写分子式解析器（如 PhB(OH)2、Et3N、Me3SiCl、PhCH2Br）
   coord_templates.py 立体配位与构象模板引擎（平面四方、双齿螯合八面体、四面体、三角双锥、椅式构象、金属卟啉）
   prepare.py      清单 → 待画单元（含 2D 立体构型回检）
-  placement.py    页面感知的网格排版、版面检查、位置修正量（纯几何）
+  placement.py    页面感知的网格排版（含共享母核水平对齐）、版面检查、位置修正量（纯几何）
   driver/
     port.py       与 ChemDraw 对话的最小接口
-    com_port.py   COM 适配器（唯一直接碰 ChemDraw 的一层，很薄）
-    worker.py     COM 专用线程：超时、按 Esc、卡死检测与恢复
-    session.py    "画图并修正 / 原地样式写回"的完整流程（只依赖 port）
+    com_port.py   COM 适配器（死代理探活自愈、分层超时、UTF-8 写入、只读不抢焦点与隔离文档导出）
+    pngutil.py    零依赖 PNG 编解码、非空像素校验与 300 dpi 多通道导出
+    worker.py     COM 专用 STA 线程：分层超时、按 Esc 脱困、操作耗时追踪与卡死恢复
+    session.py    统一整块原子事务（含串组自愈与防覆盖备份）与原地样式/修复写回
     payload.py    把单元写成可插入的数据
-    winutil.py    找 ChemDraw 窗口、发 Esc、前置（ctypes）
+    winutil.py    按 CSWFrame 匹配窗口、发 Esc、稳定前置与进程探活（ctypes）
   styles.py       JSON 驱动期刊样式加载器（支持 %APPDATA%\ChemChat\styles.json 扩展）
-  richtext.py     统一富文本引擎（化学式下标/上标、ACS 1996 构型与位次斜体、预留机理符号）
-  style_apply.py  CDXML DOM 样式规范化引擎（选区/全画布、键长缩放、上下标、斜体、行对齐）
-  linter.py       化学合理性自检与确定性安全修复（价键/拓扑/标签/重叠 + 白名单）
+  richtext.py     统一富文本引擎（化学式下标/上标、ACS 1996 构型与位次斜体、机理符号）
+  style_apply.py  CDXML DOM 样式规范化引擎（选区/全画布、可逆箭整体对齐、底标基线齐平与单页归一）
+  linter.py       化学合理性自检与确定性安全修复（35 条规则 + 端点合并价态/闭环守卫与沙盒预检）
   properties.py   SI 理化性质一键标注（Hill 分子式、MW/Exact Mass/HRMS、防重标注与 Markdown 汇总表）
   io_bridge.py    多源化学格式双向打通（SMILES/InChI/CSV/TSV 批量导入、实验段落条件补全、多格式与 3D 导出）
   reactions.py    单步与多步化学反应方程式排版
-  mechanism.py    机理出版级原语（过渡态括号/虚键/共振/电荷/偶极/自由基）与线性/分支基元步排版引擎
-  cycle.py        催化循环 v2（单/双循环协同拓扑、跨环耦合、环外失活/静息态、节点级 Trim Angle 与富文本排版）
-  scope.py        底物拓展表批量生成（母核位点解析、取代基挂载、等距网格与编号）
+  mechanism/      机理出版级原语子包（过渡态括号/虚键/3D Walden 翻转/弯箭头与分支基元步排版）
+  cycle/          催化循环 v3 子包（单/双循环协同拓扑、正交桥接、全弧线避障与富文本排版）
+  scope.py        底物拓展表批量生成（母核位点解析、CF3 缩合、同行母核对齐网格与编号）
   selection.py    ChemDraw 富选区与画布对象采集（ID/类型/bbox/SMILES/文本/箭头）
-  patcher.py      CDXML 差量 DOM Patch 引擎（质心锚定替换、文本上下标、箭头缩放与多候选确认）
-  runner.py       一句话 → 结果；失败与降级；一键撤销与选区反向读取
-  filemode.py     兜底：生成文件再打开
+  patcher.py      CDXML 差量 DOM Patch 引擎（MCS 朝向保真替换、文本上下标、箭头缩放与多候选确认）
+  runner/         业务编排子包（核心编排 + 反应/循环/机理/画布工具处理器；降级与多步撤销）
+  filemode.py     离线文件模式降级（含结构化 unrendered_draft 草稿标记）
   selfcheck.py    把 CDXML 读回成分子，与 SMILES 比对
-  ui/controller.py  面板逻辑（纯 Python，含 UndoEntry 多步 Undo/Redo、自然语言历史控制、会话记忆同步与输入历史）；ui/panel.py  Tk 视图
-  diagnose.py     真实 ChemDraw 行为诊断
-tests/            无头自动化单元测试套件；fakecom.py 是假 ChemDraw
+  ui/controller.py  面板逻辑（多步 Undo/Redo、自然语言历史控制、记忆同步与后续操作芯片）；ui/panel.py  Tk 视图（可滚动多行结果与一键芯片）
+  diagnose.py     真实 ChemDraw 行为诊断（含 UTF-8 写入、Graphics 清理与只读不抢焦点探测）
+scripts/          门禁预检（check_gate.py）、实机 300 dpi 视觉冒烟画廊（smoke_live.py）与打包脚本
+tests/            无头自动化单元测试套件与 Gate 6 客观黄金几何门禁；fakecom.py 是假 ChemDraw
 ```
 
 ## 测试
