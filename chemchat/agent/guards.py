@@ -507,8 +507,39 @@ def _find_tool_validation_errors(name: str, args: dict) -> list[str]:
     if name == "draw_mechanism":
         errs: list[str] = []
         raw_stages = args.get("stages")
+        raw_tpl = str(args.get("template") or "").strip()
+        if raw_tpl and not (isinstance(raw_stages, list) and raw_stages):
+            try:
+                from ..ir.common import IRValidationError
+                from ..mechanism_templates import expand_mechanism_template
+
+                expanded = expand_mechanism_template(
+                    raw_tpl,
+                    args.get("substituents"),
+                    title=str(args.get("title") or ""),
+                    style=str(args.get("style") or ""),
+                    charge_style=str(args.get("charge_style") or ""),
+                    expand_walden_3d=args.get("expand_walden_3d"),
+                )
+            except IRValidationError as e:
+                return [str(e)]
+            if expanded.kind == "cycle":
+                errs = _find_cycle_structure_errors(expanded.payload)
+                errs.extend(
+                    _validate_species_smiles(
+                        _collect_cycle_species(expanded.payload),
+                        allow_rescue=False,
+                        ctx_prefix="催化循环物种 ",
+                    )
+                )
+                return errs
+            errs.extend(_find_mechanism_species_smiles_errors(expanded.payload))
+            if not errs:
+                errs.extend(_find_mechanism_curved_arrow_errors(expanded.payload))
+                errs.extend(_find_mechanism_integrity_errors(expanded.payload))
+            return errs
         if (not isinstance(raw_stages, list) or not raw_stages) and not args.get("revision_of"):
-            errs.append("draw_mechanism 的 stages 不能为空（除非基于已有快照传入 revision_of）")
+            errs.append("draw_mechanism 的 stages 不能为空（可传 template 展开经典机理模板，或传 revision_of 修改已有快照）")
             return errs
         errs.extend(_find_mechanism_species_smiles_errors(args))
         if not errs:

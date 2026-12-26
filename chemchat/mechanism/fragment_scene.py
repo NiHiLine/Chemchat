@@ -26,7 +26,10 @@ from .overlays import (
     _dist_to_rect,
     _expand_partial_bond_spans,
     _explicit_carbon_labels,
+    _formula_text_width,
+    _open_direction,
     _overlay_directions,
+    _rotate_vec,
     _symbol_box,
 )
 from .scene_items import (
@@ -39,6 +42,177 @@ from .scene_items import (
     _RichTextSceneItem,
     _SymbolGraphicScene,
 )
+
+
+def _point_to_seg_dist(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
+    dx_s, dy_s = x2 - x1, y2 - y1
+    l2 = dx_s * dx_s + dy_s * dy_s
+    if l2 <= 1e-9:
+        return math.hypot(px - x1, py - y1)
+    t = max(0.0, min(1.0, ((px - x1) * dx_s + (py - y1) * dy_s) / l2))
+    return math.hypot(px - (x1 + t * dx_s), py - (y1 + t * dy_s))
+
+
+def _native_vertical_h_stack_dir(
+    work_mol: Mol2D,
+    idx: int,
+    nbrs: list[int],
+    eff_q: int,
+    native_labels: bool,
+) -> int:
+    """估算 ChemDraw 原生标签对内部带电含氢杂原子（degree>=2, h>=1, charge!=0）的竖直堆叠 H 方向。
+    返回 +1 表示 H 堆在原子正下方（邻键偏上, duy>0.25），-1 表示 H 堆在正上方（duy<-0.25），0 表示无竖直堆叠。
+    """
+    a = work_mol.atoms[idx]
+    if not native_labels or eff_q == 0 or a.z == 6 or a.h < 1 or len(nbrs) < 2:
+        return 0
+    if (getattr(a, "label", "") or "").strip():
+        return 0
+    vx = sum(a.x - work_mol.atoms[nb].x for nb in nbrs)
+    vy = sum(a.y - work_mol.atoms[nb].y for nb in nbrs)
+    norm = math.hypot(vx, vy)
+    if norm > 1e-4:
+        duy = vy / norm
+    else:
+        _, duy = _open_direction(work_mol, idx, "auto")
+    if duy > 0.25:
+        return 1
+    if duy < -0.25:
+        return -1
+    return 0
+
+
+def _place_stacked_h_charge(
+    work_mol: Mol2D,
+    idx: int,
+    dx: float,
+    dy: float,
+    lbl_box: Rect,
+    fs: float,
+    scale: float,
+    stype: str,
+    v_stack: int,
+    atom_label_boxes: dict[int, Rect | None],
+    placed_atom_boxes: list[Rect],
+    placed_frag_boxes: list[Rect],
+    occ_dirs: tuple[tuple[float, float], ...] | list[tuple[float, float]] = (),
+) -> tuple[float, float]:
+    """为内部竖直堆叠 H 的带电杂原子（如 [OH+]、[NH+]、[NH2+]）选择避开堆叠 H 与所有邻键的侧肩位。"""
+    a = work_mol.atoms[idx]
+    ax, ay = a.x + dx, a.y + dy
+    sym = a.symbol or (_SYMBOLS[a.z - 1] if 1 <= a.z <= len(_SYMBOLS) else "X")
+    h_txt = "H" if a.h == 1 else f"H{a.h}"
+    sym_w = max(fs * 0.65, _formula_text_width(sym, fs))
+    full_w = max(fs * 0.65, _formula_text_width(f"{sym}{h_txt}", fs))
+    half_s = max(fs * 0.39, sym_w * 0.5)
+    is_circled = stype in ("CirclePlus", "CircleMinus")
+    s_half = (3.6 if is_circled else 2.0) * scale
+    pad_host = (0.6 if is_circled else 0.35) * scale
+    min_bond_clear = (5.0 if is_circled else 3.8) * scale
+    min_atom_clear = (6.5 if is_circled else 5.2) * scale
+
+    ga_gen_box = Rect(
+        ax - 0.5 * full_w - 0.25 * scale,
+        ay - 0.44 * fs - 0.25 * scale,
+        ax + 0.5 * full_w + 0.25 * scale,
+        ay + 0.61 * fs + 0.25 * scale,
+    )
+    ga_live_box = Rect(
+        ax - 0.42 * fs - 0.25 * scale,
+        ay - 0.45 * fs - 0.25 * scale,
+        ax - 0.42 * fs + full_w + 0.25 * scale,
+        ay + 0.65 * fs + 0.25 * scale,
+    )
+
+    bond_segs = [
+        (
+            work_mol.atoms[b.a].x + dx,
+            work_mol.atoms[b.a].y + dy,
+            work_mol.atoms[b.b].x + dx,
+            work_mol.atoms[b.b].y + dy,
+        )
+        for b in work_mol.bonds
+    ]
+    other_pts = [(oa.x + dx, oa.y + dy) for oi, oa in enumerate(work_mol.atoms) if oi != idx]
+    other_lbls = [ob for oi, ob in atom_label_boxes.items() if oi != idx and ob is not None]
+    all_placed = list(placed_atom_boxes) + list(placed_frag_boxes)
+
+    def _in_rect(px: float, py: float, r: Rect) -> bool:
+        return r.left <= px <= r.right and r.top <= py <= r.bottom
+
+    def _min_bond_d(cx: float, cy: float) -> float:
+        return min((_point_to_seg_dist(cx, cy, x1, y1, x2, y2) for x1, y1, x2, y2 in bond_segs), default=99.0)
+
+    def _is_clear(cx: float, cy: float, *, check_occ: bool = True) -> bool:
+        if math.hypot(cx - ax, cy - ay) > 18.5 * scale:
+            return False
+        sbox = Rect(cx - s_half, cy - s_half, cx + s_half, cy + s_half)
+        if _boxes_overlap(sbox, lbl_box, pad=pad_host):
+            return False
+        if _in_rect(cx, cy, ga_gen_box) or _in_rect(cx, cy, ga_live_box):
+            return False
+        if _min_bond_d(cx, cy) < min_bond_clear:
+            return False
+        if any(_boxes_overlap(sbox, olb, pad=1.2 * scale) for olb in other_lbls):
+            return False
+        if any(_boxes_overlap(sbox, pb, pad=1.2 * scale) for pb in all_placed):
+            return False
+        if any(math.hypot(cx - ox_a, cy - oy_a) < min_atom_clear for ox_a, oy_a in other_pts):
+            return False
+        if check_occ and occ_dirs:
+            d_c = math.hypot(cx - ax, cy - ay)
+            if d_c > 1e-4:
+                ux_c, uy_c = (cx - ax) / d_c, (cy - ay) / d_c
+                if any(ux_c * oux + uy_c * ouy > 0.85 for oux, ouy in occ_dirs):
+                    return False
+        return True
+
+    x_r = max(
+        ax + (8.2 if is_circled else 6.5) * scale,
+        ax + half_s + s_half + pad_host + 0.15 * scale,
+        lbl_box.right + s_half + pad_host + 0.15 * scale,
+    )
+    x_l = min(
+        ax - (8.2 if is_circled else 6.5) * scale,
+        lbl_box.left - s_half - pad_host - 0.15 * scale,
+    )
+    y_up = ay - (6.4 if is_circled else 5.4) * scale
+    y_dn = ay + (7.6 if is_circled else 6.8) * scale
+
+    primary_cands = [
+        (x_r, y_up),
+        (x_l, y_up),
+        (x_r, y_dn),
+        (x_l, y_dn),
+    ]
+    fallback_cands: list[tuple[float, float]] = [
+        (x_r + 1.8 * scale, y_up - 1.2 * scale),
+        (x_l - 1.8 * scale, y_up - 1.2 * scale),
+        (x_r + 1.8 * scale, y_dn + 1.2 * scale),
+        (x_l - 1.8 * scale, y_dn + 1.2 * scale),
+    ]
+    base_ux, base_uy = 0.0, float(v_stack)
+    for deg in (45.0, -45.0, 65.0, -65.0, 90.0, -90.0, 125.0, -125.0, 150.0, -150.0, 180.0):
+        rx_u, ry_u = _rotate_vec(base_ux, base_uy, deg)
+        for mult in (8.0, 9.5, 11.5, 13.5):
+            fallback_cands.append((ax + rx_u * mult * scale, ay + ry_u * mult * scale))
+
+    for pool in (primary_cands, fallback_cands):
+        for chk_occ in (True, False):
+            for cx, cy in pool:
+                if _is_clear(cx, cy, check_occ=chk_occ):
+                    return (cx, cy)
+
+    safe_pool = [
+        (cx, cy)
+        for cx, cy in (primary_cands + fallback_cands)
+        if not _boxes_overlap(Rect(cx - s_half, cy - s_half, cx + s_half, cy + s_half), lbl_box, pad=pad_host)
+        and not _in_rect(cx, cy, ga_gen_box)
+        and not _in_rect(cx, cy, ga_live_box)
+    ]
+    if safe_pool:
+        return max(safe_pool, key=lambda pt: (_min_bond_d(pt[0], pt[1]), -math.hypot(pt[0] - ax, pt[1] - ay)))
+    return (x_r, y_dn if v_stack > 0 else y_up)
 
 
 def _build_fragment_scene(
@@ -97,8 +271,11 @@ def _build_fragment_scene(
 
     has_nbrs = [False] * n
     has_cov_nbrs = [False] * n
+    nbr_lists: list[list[int]] = [[] for _ in range(n)]
     for b in work_mol.bonds:
         has_nbrs[b.a] = has_nbrs[b.b] = True
+        nbr_lists[b.a].append(b.b)
+        nbr_lists[b.b].append(b.a)
         if not b.partial:
             has_cov_nbrs[b.a] = has_cov_nbrs[b.b] = True
 
@@ -126,6 +303,7 @@ def _build_fragment_scene(
     labels = compute_labels(work_mol, fs)
     explicit_c_labels = _explicit_carbon_labels(work_mol, fs)
     atom_label_boxes: dict[int, Rect | None] = {}
+    v_stack_dirs: dict[int, int] = {}
     for i, a in enumerate(work_mol.atoms):
         ax, ay = a.x + dx, a.y + dy
         eff_q = 0 if i in suppressed_charge_atoms else a.charge
@@ -161,9 +339,31 @@ def _build_fragment_scene(
             )
         else:
             lbl_info = labels.get(i)
-            # 当单原子非氢带电杂原子在 superscript 模式以 Left 输出（如 O−）时，框对齐与输出保持一致
-            if lbl_info is not None and eff_q and eff_cs == "superscript" and a.h == 0 and lbl_info[1] == "Right":
+            overlays_i_pre = per_atom.get(i, ())
+            use_native_q_pre = (abs(eff_q) == 1) and (
+                (eff_q > 0 and any(sym in ("plus_circle", "plus_bare") for sym, _ in overlays_i_pre))
+                or (eff_q < 0 and any(sym in ("minus_circle", "minus_bare") for sym, _ in overlays_i_pre))
+            )
+            will_emit_inline_sup = bool(show_formal_charges and eff_q != 0 and a.z != 6 and not use_native_q_pre)
+            v_stack_i = (
+                _native_vertical_h_stack_dir(work_mol, i, nbr_lists[i], eff_q, native_labels)
+                if not will_emit_inline_sup
+                else 0
+            )
+            if v_stack_i:
+                v_stack_dirs[i] = v_stack_i
+            if lbl_info is not None and eff_q and eff_cs == "superscript" and a.h == 0 and will_emit_inline_sup and lbl_info[1] == "Right":
                 lbl_info = (lbl_info[0], "Left", lbl_info[2])
+            elif (
+                lbl_info is not None
+                and native_labels
+                and has_nbrs[i]
+                and a.h == 0
+                and not will_emit_inline_sup
+            ):
+                avg_dx = sum(work_mol.atoms[nb].x - a.x for nb in nbr_lists[i]) / max(1, len(nbr_lists[i]))
+                nat_just = "Right" if avg_dx > 1.5 else ("Left" if avg_dx < -1.5 else "Center")
+                lbl_info = (lbl_info[0], nat_just, lbl_info[2])
             lb = _atom_label_box(
                 ax,
                 ay,
@@ -175,6 +375,7 @@ def _build_fragment_scene(
                 has_cov_nbr=has_nbrs[i],
                 charge_style=eff_cs,
                 eff_charge=eff_q,
+                vertical_h_stack=v_stack_i,
             )
         atom_label_boxes[i] = lb
 
@@ -194,7 +395,10 @@ def _build_fragment_scene(
     for i, a in enumerate(work_mol.atoms):
         ax, ay = a.x + dx, a.y + dy
         lb = atom_label_boxes[i]
-        atom_rect = lb if lb is not None else Rect(ax - 1.5, ay - 1.5, ax + 1.5, ay + 1.5)
+        if lb is not None:
+            atom_rect = lb.union(Rect(ax, ay, ax, ay))
+        else:
+            atom_rect = Rect(ax - 1.5, ay - 1.5, ax + 1.5, ay + 1.5)
         frag_bbox = atom_rect if frag_bbox is None else frag_bbox.union(atom_rect)
     if frag_bbox is None:
         frag_bbox = Rect(dx - 1.5, dy - 1.5, dx + 1.5, dy + 1.5)
@@ -439,7 +643,24 @@ def _build_fragment_scene(
                 is_single_char_lbl = lbl_box is not None and lbl_box.width <= fs * 0.92
                 sym_half = 3.4 * scale
                 step = 0.5 * scale
-                if not has_nbrs[idx] and lbl_box is not None and stype in ("CirclePlus", "CircleMinus"):
+                v_stack = v_stack_dirs.get(idx, 0)
+                if v_stack != 0 and lbl_box is not None:
+                    ox, oy = _place_stacked_h_charge(
+                        work_mol,
+                        idx,
+                        dx,
+                        dy,
+                        lbl_box,
+                        fs,
+                        scale,
+                        stype,
+                        v_stack,
+                        atom_label_boxes,
+                        placed_atom_boxes,
+                        placed_frag_boxes,
+                        occ_i,
+                    )
+                elif not has_nbrs[idx] and lbl_box is not None and stype in ("CirclePlus", "CircleMinus"):
                     # 孤立离子统一相对标签顶缘高度，保证同行离子（OH-/Br-）电荷高度差 <= 0.5pt 且与标签外框净空充足
                     ox = lbl_box.right + 5.0 * scale
                     oy = lbl_box.top - 2.6 * scale
@@ -462,14 +683,23 @@ def _build_fragment_scene(
                         oy = lbl_box.top + 1.4 * scale
                         step_x, step_y = -0.9 * scale, 0.0
                     else:
-                        dist = (5.6 if is_single_char_lbl else max(8.2 * scale, fs * 0.82))
+                        dist = (7.4 * scale if is_single_char_lbl else max(8.2 * scale, fs * 0.82))
                         ox = ax + dux * dist
                         oy = ay + duy * dist
+                        if duy > 0.35:
+                            min_oy = ay + 0.61 * fs + 1.4 * scale
+                            if oy < min_oy:
+                                oy = min_oy
                         step_x, step_y = dux * step, duy * step
                     for _ in range(24):
                         sbox = Rect(ox - 2.2 * scale, oy - 2.2 * scale, ox + 2.2 * scale, oy + 2.2 * scale)
                         hit_prev = any(_boxes_overlap(sbox, pb, pad=1.2) for pb in placed_atom_boxes)
-                        if not hit_prev:
+                        hit_host_box = (
+                            not (not has_nbrs[idx] or ur_clear or ul_clear)
+                            and (lbl_box.left <= ox <= lbl_box.right)
+                            and (lbl_box.top <= oy <= max(lbl_box.bottom, ay + 0.61 * fs))
+                        )
+                        if not hit_prev and not hit_host_box:
                             break
                         ox += step_x
                         oy += step_y

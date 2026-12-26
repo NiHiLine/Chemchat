@@ -2046,6 +2046,9 @@ def _check_style_pub(
         for idx_el, el in enumerate(root.iter(tag_name)):
             if el not in targets or el.get("LineWidth") is None:
                 continue
+            if (el.get("SupersededBy") or "").strip():
+                # ChemDraw 导出的旧版兼容影子元素（如 <graphic SupersededBy="<arrow_id>">），已被新元素取代并由同一循环审计
+                continue
             try:
                 lw = float(el.get("LineWidth") or preset.line_width)
             except ValueError:

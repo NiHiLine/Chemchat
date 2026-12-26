@@ -5,7 +5,7 @@ import math
 
 from ..chem2d import match_mechanism_endpoint
 from ..ir import normalize_charge_style, normalize_curved_arrow_side, normalize_mech_stage_kind
-from ..model import Mol2D, Rect
+from ..model import Atom2D, Mol2D, Rect
 from ..prepare import Unit
 from ..reactions import _ArrowSpec, _format_chem_label
 from ..styles import StylePreset
@@ -174,6 +174,220 @@ def _extract_stage_arrow_occupied_dirs(
     return out
 
 
+def _align_exocyclic_curved_arrow_bonds(stage: MechStageSpec, eff_bl: float) -> list[Unit]:
+    """当弯箭头从非手性 4 度环碳的外环键 (a,b) 指向同顶点环键 (a,c) 且被另一外环支链 (a,d) 阻隔时，
+    沿两环键的内角平分线无畸变镜像反射外环支链，使源键与目标环键直接相邻（杜绝拓扑穿越 MECH-01）。"""
+    units = list(stage.units)
+    if not stage.curved_arrows or normalize_mech_stage_kind(stage.kind) == "ts":
+        return units
+
+    for sp_idx, u in enumerate(units):
+        if u.is_placeholder or len(u.mol.atoms) < 5 or not u.mol.bonds:
+            continue
+        pairs: list[tuple[int, int, int]] = []
+        for ca in stage.curved_arrows:
+            if ca.from_ep.species_index is not None and ca.from_ep.species_index != sp_idx:
+                continue
+            if ca.to_ep.species_index is not None and ca.to_ep.species_index != sp_idx:
+                continue
+            m_from = match_mechanism_endpoint(
+                u.mol,
+                kind=ca.from_ep.kind,
+                atom_map=ca.from_ep.atom_map,
+                bond_maps=ca.from_ep.bond_maps,
+                smarts=ca.from_ep.smarts,
+                smarts_index=ca.from_ep.smarts_index,
+                smarts_index2=ca.from_ep.smarts_index2,
+                site=ca.from_ep.site,
+                occurrence=ca.from_ep.occurrence,
+            )
+            m_to = match_mechanism_endpoint(
+                u.mol,
+                kind=ca.to_ep.kind,
+                atom_map=ca.to_ep.atom_map,
+                bond_maps=ca.to_ep.bond_maps,
+                smarts=ca.to_ep.smarts,
+                smarts_index=ca.to_ep.smarts_index,
+                smarts_index2=ca.to_ep.smarts_index2,
+                site=ca.to_ep.site,
+                occurrence=ca.to_ep.occurrence,
+            )
+            if not m_from or not m_to or m_from[0] != "bond" or m_to[0] != "bond":
+                continue
+            s_from = set(m_from[1])
+            s_to = set(m_to[1])
+            shared = s_from & s_to
+            if len(shared) != 1:
+                continue
+            a_i = next(iter(shared))
+            b_i = next(iter(s_from - shared))
+            c_i = next(iter(s_to - shared))
+            pairs.append((a_i, b_i, c_i))
+        if not pairs:
+            continue
+
+        mol = u.mol
+        n_at = len(mol.atoms)
+        adj: list[list[int]] = [[] for _ in range(n_at)]
+        has_stereo_edge: set[tuple[int, int]] = set()
+        for b in mol.bonds:
+            if b.partial:
+                continue
+            adj[b.a].append(b.b)
+            adj[b.b].append(b.a)
+            if b.stereo or (getattr(b, "display", "") or "") in ("WedgeBegin", "WedgedHashBegin", "WedgeEnd", "WedgedHashEnd"):
+                has_stereo_edge.add((min(b.a, b.b), max(b.a, b.b)))
+
+        def _reach(start: int, blocked: int) -> set[int]:
+            seen = {start}
+            stk = [start]
+            while stk:
+                cur = stk.pop()
+                for nb in adj[cur]:
+                    if nb != blocked and nb not in seen:
+                        seen.add(nb)
+                        stk.append(nb)
+            return seen
+
+        coords = [(a.x, a.y) for a in mol.atoms]
+        changed = False
+        for a_i, b_i, c_i in pairs:
+            nbrs = adj[a_i]
+            if len(nbrs) != 4 or mol.atoms[a_i].z != 6:
+                continue
+            if b_i not in nbrs or c_i not in nbrs:
+                continue
+            sub_c = _reach(c_i, a_i)
+            ring_nbrs = [nb for nb in nbrs if nb in sub_c]
+            exo_nbrs = [nb for nb in nbrs if nb not in sub_c]
+            if len(ring_nbrs) != 2 or len(exo_nbrs) != 2 or b_i not in exo_nbrs:
+                continue
+            e_i = ring_nbrs[1] if ring_nbrs[0] == c_i else ring_nbrs[0]
+            d_i = exo_nbrs[1] if exo_nbrs[0] == b_i else exo_nbrs[0]
+            sub_b = _reach(b_i, a_i)
+            sub_d = _reach(d_i, a_i)
+            if (sub_b & sub_c) or (sub_d & sub_c) or (sub_b & sub_d):
+                continue
+            exo_all = sub_b | sub_d
+            if any(
+                (min(x, y), max(x, y)) in has_stereo_edge
+                for x in (exo_all | {a_i})
+                for y in adj[x]
+                if x in exo_all or y in exo_all
+            ):
+                continue
+
+            ax, ay = coords[a_i]
+            ang_order = sorted(
+                nbrs,
+                key=lambda nb: math.atan2(coords[nb][1] - ay, coords[nb][0] - ax) % (2.0 * math.pi),
+            )
+            ib = ang_order.index(b_i)
+            ic = ang_order.index(c_i)
+            if abs(ib - ic) in (1, 3):
+                continue
+
+            v1x, v1y = coords[c_i][0] - ax, coords[c_i][1] - ay
+            v2x, v2y = coords[e_i][0] - ax, coords[e_i][1] - ay
+            l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+            if l1 < 1e-4 or l2 < 1e-4:
+                continue
+            bx_u, by_u = v1x / l1 + v2x / l2, v1y / l1 + v2y / l2
+            bl_u = math.hypot(bx_u, by_u)
+            if bl_u < 1e-4:
+                continue
+            ux, uy = bx_u / bl_u, by_u / bl_u
+
+            new_coords = list(coords)
+            for idx_e in exo_all:
+                vx, vy = coords[idx_e][0] - ax, coords[idx_e][1] - ay
+                dot = vx * ux + vy * uy
+                new_coords[idx_e] = (ax + 2.0 * dot * ux - vx, ay + 2.0 * dot * uy - vy)
+
+            new_order = sorted(
+                nbrs,
+                key=lambda nb: math.atan2(new_coords[nb][1] - ay, new_coords[nb][0] - ax) % (2.0 * math.pi),
+            )
+            if abs(new_order.index(b_i) - new_order.index(c_i)) not in (1, 3):
+                continue
+            clash_lim = max(5.5, 0.42 * eff_bl)
+            has_clash = any(
+                math.hypot(new_coords[i1][0] - new_coords[i2][0], new_coords[i1][1] - new_coords[i2][1]) < clash_lim
+                for i1 in exo_all
+                for i2 in sub_c
+                if i2 != a_i
+            )
+            if has_clash:
+                continue
+            coords = new_coords
+            changed = True
+
+        if changed:
+            new_atoms = [
+                Atom2D(
+                    z=a.z,
+                    symbol=a.symbol,
+                    x=coords[idx_a][0],
+                    y=coords[idx_a][1],
+                    h=a.h,
+                    charge=a.charge,
+                    radical=a.radical,
+                    atom_map=a.atom_map,
+                    isotope=getattr(a, "isotope", 0),
+                    color=getattr(a, "color", None),
+                    label=getattr(a, "label", ""),
+                    ignore_warnings=getattr(a, "ignore_warnings", False),
+                )
+                for idx_a, a in enumerate(mol.atoms)
+            ]
+            new_mol = Mol2D(
+                new_atoms,
+                list(mol.bonds),
+                name=mol.name,
+                sub=mol.sub,
+                formula=mol.formula,
+                coord_tag=getattr(mol, "coord_tag", ""),
+                extra_labels=list(getattr(mol, "extra_labels", []) or []),
+                bracket_charge=getattr(mol, "bracket_charge", ""),
+            )
+            units[sp_idx] = Unit(
+                mol=new_mol,
+                smiles=u.smiles,
+                source=u.source,
+                formula=u.formula,
+                mw=u.mw,
+                warnings=list(u.warnings),
+                is_placeholder=u.is_placeholder,
+                query=u.query,
+            )
+    return units
+
+
+def _unit_visual_x_span(
+    frag_item: _FragmentSceneItem | None,
+    pgeom: _PlacedUnitGeom | None,
+    fallback: Rect,
+) -> tuple[float, float]:
+    """返回片段的真实可见水平范围 (vis_left, vis_right)，用于 `+` 号视觉严格居中（不含裸碳虚设填充）。"""
+    if frag_item is None or pgeom is None or not pgeom.mol.atoms:
+        return (fallback.left, fallback.right)
+    xs_l: list[float] = []
+    xs_r: list[float] = []
+    for i, a in enumerate(pgeom.mol.atoms):
+        xs_l.append(a.x)
+        xs_r.append(a.x)
+        lb = pgeom.atom_label_boxes.get(i)
+        if lb is not None:
+            xs_l.append(lb.left)
+            xs_r.append(lb.right)
+    for g in frag_item.frag_graphics:
+        xs_l.append(g.cx - 2.0)
+        xs_r.append(g.cx + 2.0)
+    if not xs_l:
+        return (fallback.left, fallback.right)
+    return (min(xs_l), max(xs_r))
+
+
 def _build_stage_scene(
     stage: MechStageSpec,
     fs: float,
@@ -207,9 +421,10 @@ def _build_stage_scene(
     item_gap = 12.0
 
     # 1. 为每个物种单次构建纯几何片段（局部坐标原点），零重复建图
-    unit_rects = [_unit_struct_rect(u) for u in stage.units]
+    aligned_units = _align_exocyclic_curved_arrow_bonds(stage, eff_bl)
+    unit_rects = [_unit_struct_rect(u) for u in aligned_units]
     built_units: list[tuple[Unit, Rect, _FragmentSceneItem | None, list, Rect, _PlacedUnitGeom | None]] = []
-    for sp_idx, (u, ur) in enumerate(zip(stage.units, unit_rects)):
+    for sp_idx, (u, ur) in enumerate(zip(aligned_units, unit_rects)):
         if u.is_placeholder or not u.mol.atoms:
             built_units.append((u, ur, None, [], ur, None))
         else:
@@ -263,7 +478,12 @@ def _build_stage_scene(
     extra_ca_obstacles: list[Rect] = []
     stage_warnings: list[str] = []
 
+    local_vis_spans = [
+        _unit_visual_x_span(entry[2], entry[5], entry[4]) for entry in built_units
+    ]
+
     for sp_idx, (u, ur, frag_item, ov_items, ub, pgeom) in enumerate(built_units):
+        cur_dx = 0.0
         if frag_item is None or pgeom is None:
             u_cx = cur_x + ur.width / 2.0
             disp = f"[{_format_chem_label(u.name) or 'Species'}]"
@@ -291,9 +511,11 @@ def _build_stage_scene(
                     is_placeholder=True,
                 )
             )
+            cur_dx = u_cx - ur.cx
             cur_x += ur.width
         else:
             dx = cur_x - ub.left
+            cur_dx = dx
             dy = -ur.cy
             frag_item.shift(dx, dy)
             for ov in ov_items:
@@ -306,7 +528,7 @@ def _build_stage_scene(
             placed_geoms.append(pgeom)
             cur_x = max(cur_x + ub.width, cbox.right)
 
-        if sp_idx < len(stage.units) - 1:
+        if sp_idx < len(built_units) - 1:
             if kind == "resonance":
                 ax0 = cur_x + res_gap
                 ax1 = ax0 + res_arrow_len
@@ -323,8 +545,11 @@ def _build_stage_scene(
                 extra_ca_obstacles.append(abox)
                 cur_x = ax1 + res_gap
             elif kind == "species":
-                left_vis_right = cur_x
-                right_vis_left = left_vis_right + plus_slot
+                left_vis_right = local_vis_spans[sp_idx][1] + cur_dx
+                next_ub = built_units[sp_idx + 1][4]
+                next_vis_offset = local_vis_spans[sp_idx + 1][0] - next_ub.left
+                next_cbox_left = max(cur_x + plus_slot, left_vis_right + plus_slot - next_vis_offset)
+                right_vis_left = next_cbox_left + next_vis_offset
                 plus_cx = 0.5 * (left_vis_right + right_vis_left)
                 items.append(
                     _RichTextSceneItem(
@@ -337,10 +562,15 @@ def _build_stage_scene(
                         base_face=0,
                     )
                 )
-                pbox = Rect(plus_cx - plus_w / 2.0, plus_y - (fs + 0.5) * 0.80, plus_cx + plus_w / 2.0, plus_y + 1.5)
+                pbox = Rect(
+                    plus_cx - plus_w / 2.0,
+                    plus_y - (fs + 0.5) * 0.80,
+                    plus_cx + plus_w / 2.0,
+                    plus_y + (fs + 0.5) * 0.25,
+                )
                 inner_bbox = pbox if inner_bbox is None else inner_bbox.union(pbox)
                 extra_ca_obstacles.append(pbox)
-                cur_x = right_vis_left
+                cur_x = next_cbox_left
             else:
                 cur_x += item_gap
 

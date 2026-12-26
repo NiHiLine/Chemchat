@@ -118,6 +118,7 @@ def _atom_label_box(
     has_cov_nbr: bool | None = None,
     charge_style: str = "superscript",
     eff_charge: int | None = None,
+    vertical_h_stack: int = 0,
 ) -> Rect | None:
     if has_cov_nbr is None:
         has_cov_nbr = has_nbr
@@ -154,6 +155,17 @@ def _atom_label_box(
         w = max(fs * 0.65, _formula_text_width(txt, fs)) + chg_w
         sub_drop = fs * 0.16 if any(ch.isdigit() for ch in txt) else 0.0
         return Rect(ax - half, ay - h * 0.55, ax - half + w + pad_r, ay + h * 0.45 + sub_drop)
+    if native_labels and vertical_h_stack != 0 and a.h >= 1 and has_nbr and not force_label:
+        # ChemDraw 原生排版中，内部含氢带电杂原子（如 [OH+]、[NH+]、[NH2+]）会将隐式 H 竖直堆叠在原子正下方/正上方
+        sym_w = max(fs * 0.65, _formula_text_width(sym, fs))
+        h_txt = "H" if a.h == 1 else f"H{a.h}"
+        h_w = _formula_text_width(h_txt, fs)
+        half_s = max(fs * 0.39, sym_w * 0.5)
+        left = ax - half_s
+        right = max(ax + half_s, ax - sym_w * 0.5 + h_w)
+        if vertical_h_stack > 0:
+            return Rect(left, ay - h * 0.55, right, ay + 1.65 * fs)
+        return Rect(left, ay - 1.65 * fs, right, ay + h * 0.45)
 
     if label_info is not None:
         text, just, _ = label_info
@@ -165,7 +177,8 @@ def _atom_label_box(
     if not has_nbr:
         just = "Left"
 
-    w = max(fs * 0.65, _formula_text_width(text, fs)) + chg_w
+    min_w = 2.0 if (native_labels and has_nbr and not force_label and not custom_lbl and a.h == 0) else (fs * 0.65)
+    w = max(min_w, _formula_text_width(text, fs)) + chg_w
     sub_drop = fs * 0.16 if any(ch.isdigit() for ch in text) else 0.0
     if just == "Right":
         return Rect(ax + half - w - pad_r, ay - h * 0.55, ax + half, ay + h * 0.45 + sub_drop)

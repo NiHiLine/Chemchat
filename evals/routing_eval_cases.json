@@ -556,6 +556,96 @@
         "rounds": 2,
         "action": "edit_canvas"
       }
+    },
+    {
+      "id": "route_33_draw_mechanism_template_sn2_ir",
+      "category": "routing_and_ir",
+      "tool": "draw_mechanism",
+      "request": "画 CN- 与 CH3Cl (R=Me) 的 SN2 机理",
+      "tool_call": {
+        "name": "draw_mechanism",
+        "arguments": {
+          "template": "sn2",
+          "substituents": {"Nu": "CN-", "R": "Me", "LG": "Cl"}
+        }
+      },
+      "expect": {
+        "action": "draw_mechanism",
+        "ir_kind": "draw_mechanism",
+        "stage_count": 3
+      }
+    },
+    {
+      "id": "route_34_draw_mechanism_template_suzuki_cycle_ir",
+      "category": "routing_and_ir",
+      "tool": "draw_mechanism",
+      "request": "画 PhCl 与 4-MeOC6H4B(OH)2 (PPh3 配体) 的 Suzuki-Miyaura 催化循环",
+      "tool_call": {
+        "name": "draw_mechanism",
+        "arguments": {
+          "template": "suzuki_miyaura",
+          "substituents": {"Ar1": "Ph", "Ar2": "4-MeOC6H4", "X": "Cl", "L": "PPh3"}
+        }
+      },
+      "expect": {
+        "action": "draw_mechanism",
+        "ir_kind": "draw_catalytic_cycle",
+        "node_count": 4,
+        "is_dual": false
+      }
+    },
+    {
+      "id": "guard_35_draw_mechanism_template_diels_alder_pass",
+      "category": "guard_pass",
+      "tool": "draw_mechanism",
+      "args": {
+        "template": "diels_alder",
+        "substituents": {"R": "Me", "EWG": "CO2Me"}
+      },
+      "expect": {
+        "must_reject": false
+      }
+    },
+    {
+      "id": "guard_36_draw_mechanism_unknown_template_reject",
+      "category": "guard_reject",
+      "tool": "draw_mechanism",
+      "args": {
+        "template": "nonexistent_magic_rxn"
+      },
+      "expect": {
+        "must_reject": true,
+        "error_contains": "未知机理模板"
+      }
+    },
+    {
+      "id": "guard_37_draw_mechanism_invalid_substituent_reject",
+      "category": "guard_reject",
+      "tool": "draw_mechanism",
+      "args": {
+        "template": "sn2",
+        "substituents": {"R": "not_a_smiles((("}
+      },
+      "expect": {
+        "must_reject": true,
+        "error_contains": "无法解析取代基"
+      }
+    },
+    {
+      "id": "guard_38_self_repair_loop_mechanism_template",
+      "category": "self_repair",
+      "tool": "draw_mechanism",
+      "request": "画经典 SN2 反应机理",
+      "bad_args": {
+        "template": "sn2_bad"
+      },
+      "good_args": {
+        "template": "sn2"
+      },
+      "expect": {
+        "rounds": 2,
+        "action": "draw_mechanism"
+      }
     }
   ]
 }

@@ -7,6 +7,7 @@
 每一步都有回退：某个 RDKit 功能在你的版本里不可用时，自动退回到更基础的做法。"""
 import copy
 import math
+import re
 from typing import NamedTuple
 
 from rdkit import Chem, DataStructs
@@ -474,6 +475,104 @@ def _fix_acyclic_quaternary_carbons(mol: Chem.Mol, fixed_atoms: set[int] | None 
                             for i, (bx, by) in enumerate(backup):
                                 conf.SetAtomPosition(i, Point3D(bx, by, 0.0))
 
+        # 展开因 90° 刚性旋转导致的末端支链向内卷曲（路径长度 4~6 的端基间距落入伪未闭合环区间）
+        bl_vals = [
+            math.hypot(
+                conf.GetAtomPosition(b.GetBeginAtomIdx()).x - conf.GetAtomPosition(b.GetEndAtomIdx()).x,
+                conf.GetAtomPosition(b.GetBeginAtomIdx()).y - conf.GetAtomPosition(b.GetEndAtomIdx()).y,
+            )
+            for b in mol.GetBonds()
+        ]
+        if bl_vals:
+            bl_vals.sort()
+            med_bl = bl_vals[len(bl_vals) // 2]
+            deg1_nodes = [i for i in range(n) if len(adj[i]) == 1]
+
+            def _deg1_pseudo_ring_metrics() -> tuple[int, float]:
+                bad_cnt = 0
+                min_d = float("inf")
+                for a_p in range(len(deg1_nodes)):
+                    u_i = deg1_nodes[a_p]
+                    pu = conf.GetAtomPosition(u_i)
+                    for b_p in range(a_p + 1, len(deg1_nodes)):
+                        v_i = deg1_nodes[b_p]
+                        if v_i in adj[u_i]:
+                            continue
+                        pv = conf.GetAtomPosition(v_i)
+                        d_uv = math.hypot(pu.x - pv.x, pu.y - pv.y)
+                        if d_uv < min_d:
+                            min_d = d_uv
+                        if 0.75 * med_bl <= d_uv <= 1.25 * med_bl:
+                            # BFS shortest path length up to 6
+                            q = [(u_i, 0)]
+                            seen_p = {u_i}
+                            plen = None
+                            while q:
+                                cur_p, dp = q.pop(0)
+                                if dp >= 6:
+                                    continue
+                                for nb_p in adj[cur_p]:
+                                    if nb_p == v_i:
+                                        plen = dp + 1
+                                        break
+                                    if nb_p not in seen_p:
+                                        seen_p.add(nb_p)
+                                        q.append((nb_p, dp + 1))
+                                if plen is not None:
+                                    break
+                            if plen is not None and 4 <= plen <= 6:
+                                bad_cnt += 1
+                return bad_cnt, min_d
+
+            base_pr, base_md = _deg1_pseudo_ring_metrics()
+            if base_pr > 0:
+                cur_snap = [(conf.GetAtomPosition(i).x, conf.GetAtomPosition(i).y) for i in range(n)]
+                pc_now = conf.GetAtomPosition(c_idx)
+                best_choice = (base_pr, -base_md, None)
+                for k_sub in range(4):
+                    s_set = subs[k_sub]
+                    if len(s_set) < 2 or (s_set & fixed):
+                        continue
+                    if any(mol.GetAtomWithIdx(ii).GetChiralTag() != Chem.ChiralType.CHI_UNSPECIFIED for ii in s_set):
+                        continue
+                    if any(
+                        b.GetBondType() == Chem.BondType.DOUBLE and b.GetStereo() > Chem.BondStereo.STEREOANY
+                        for b in mol.GetBonds()
+                        if b.GetBeginAtomIdx() in s_set and b.GetEndAtomIdx() in s_set
+                    ):
+                        continue
+                    nb_k = nbrs[k_sub]
+                    pnb = conf.GetAtomPosition(nb_k)
+                    vx, vy = pnb.x - pc_now.x, pnb.y - pc_now.y
+                    vl = math.hypot(vx, vy)
+                    if vl < 1e-4:
+                        continue
+                    ux, uy = vx / vl, vy / vl
+                    for idx_s in s_set:
+                        dx_s, dy_s = cur_snap[idx_s][0] - pc_now.x, cur_snap[idx_s][1] - pc_now.y
+                        proj = dx_s * ux + dy_s * uy
+                        conf.SetAtomPosition(
+                            idx_s,
+                            Point3D(pc_now.x + 2.0 * proj * ux - dx_s, pc_now.y + 2.0 * proj * uy - dy_s, 0.0),
+                        )
+                    bad_ref = _has_clash(mol) or bool(
+                        has_chiral and orig_cip and _conformer_cip_signature(mol) != orig_cip
+                    )
+                    if not bad_ref:
+                        pr_c, md_c = _deg1_pseudo_ring_metrics()
+                        cand_key = (pr_c, -md_c)
+                        if cand_key < (best_choice[0], best_choice[1]):
+                            best_choice = (
+                                pr_c,
+                                -md_c,
+                                [(conf.GetAtomPosition(i).x, conf.GetAtomPosition(i).y) for i in range(n)],
+                            )
+                    for i, (sx, sy) in enumerate(cur_snap):
+                        conf.SetAtomPosition(i, Point3D(sx, sy, 0.0))
+                if best_choice[2] is not None:
+                    for i, (fx, fy) in enumerate(best_choice[2]):
+                        conf.SetAtomPosition(i, Point3D(fx, fy, 0.0))
+
 
 def _half_extent_along_bond(w: float, h: float, ux: float, uy: float) -> float:
     """与 golden_auditor 一致的标签盒沿键方向半宽（水平键时等于 w/2）。"""
@@ -757,7 +856,8 @@ def _has_clash(mol, threshold: float = 0.50) -> bool:
 def depict_mol(mol: Chem.Mol, name: str = "", sub: str = "", align_backbone: bool = True, ref=None,
                bond_length: float = BOND_LEN, coord_map: dict | None = None,
                check_clash: bool = False, fallback_on_distort: bool = True,
-               relaxed: bool = False) -> Depiction:
+               relaxed: bool = False,
+               fix_quat_exclude: set[int] | None = None) -> Depiction:
     """从 RDKit Mol 生成 2D 坐标与 Mol2D（支持外部传入 coord_map 固定母核朝向）。"""
     mol = Chem.Mol(mol)
     # 显式标出醛基氢原子（IUPAC/ACS 1996 规范：醛基端部显式画出 H，避免与羰基混淆）
@@ -809,6 +909,11 @@ def depict_mol(mol: Chem.Mol, name: str = "", sub: str = "", align_backbone: boo
     if not relaxed:
         try:
             _fix_acyclic_quaternary_carbons(mol, fixed_atoms=set(cmap.keys()) if cmap else None)
+        except Exception:
+            pass
+    elif fix_quat_exclude is not None:
+        try:
+            _fix_acyclic_quaternary_carbons(mol, fixed_atoms=set(fix_quat_exclude))
         except Exception:
             pass
     rd_copy = Chem.Mol(mol)                      # 带坐标的副本，供后续分子做 MCS 对齐
@@ -1098,9 +1203,16 @@ def depict_mechanism_smiles(
     sub: str = "",
     bond_length: float = BOND_LEN,
 ) -> Depiction:
-    """解析机理物种或过渡态 SMILES（支持五价碳等非标准价态与 atom_map 虚线部分键连接）。"""
+    """解析机理物种或过渡态 SMILES（支持五价碳等非标准价态、显式映射氢与 atom_map 虚线部分键连接）。"""
+    keep_mapped_h = bool(re.search(r"\[(?:\d+)?H:\d+\]", smiles or ""))
     if not partial_bonds:
-        mol = Chem.MolFromSmiles(smiles)
+        if keep_mapped_h:
+            ps = Chem.SmilesParserParams()
+            ps.removeHs = False
+            ps.sanitize = True
+            mol = Chem.MolFromSmiles(smiles, ps)
+        else:
+            mol = Chem.MolFromSmiles(smiles)
         if mol is not None:
             return depict_mol(
                 mol,
@@ -1111,7 +1223,13 @@ def depict_mechanism_smiles(
                 relaxed=False,
             )
 
-    raw = Chem.MolFromSmiles(smiles, sanitize=False)
+    if keep_mapped_h:
+        ps_raw = Chem.SmilesParserParams()
+        ps_raw.removeHs = False
+        ps_raw.sanitize = False
+        raw = Chem.MolFromSmiles(smiles, ps_raw)
+    else:
+        raw = Chem.MolFromSmiles(smiles, sanitize=False)
     if raw is None:
         raise ValueError(f"invalid mechanism SMILES: {smiles}")
 
@@ -1192,6 +1310,7 @@ def depict_mechanism_smiles(
         align_backbone=False,
         bond_length=bond_length,
         relaxed=True,
+        fix_quat_exclude=partial_atoms,
     )
     for idx, rad in enumerate(orig_radicals):
         if idx < len(dep.mol2d.atoms):

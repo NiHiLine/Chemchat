@@ -16,6 +16,7 @@ from ..filemode import open_with_default_app, write_file_mode
 from ..ir import (
     IRValidationError,
     SpeciesIR,
+    _parse_bool_flag,
     cycle_from_plan,
     edit_canvas_from_plan,
     export_from_plan,
@@ -275,6 +276,87 @@ class Runner(
                 return self._run_cycle(cycle_ir, p, opts, out_dir, t0, target_snapshot=target_snap, raw_request=raw_request)
 
         if p and (p.get("action") == "draw_mechanism" or p.get("draw_mechanism") or p.get("mechanism")):
+            raw_mech = (
+                p["draw_mechanism"]
+                if isinstance(p.get("draw_mechanism"), dict)
+                else (p["mechanism"] if isinstance(p.get("mechanism"), dict) else p)
+            )
+            tpl_name = str(raw_mech.get("template") or "").strip() if isinstance(raw_mech, dict) else ""
+            if tpl_name and not raw_mech.get("stages"):
+                from ..mechanism_templates import expand_mechanism_template
+
+                try:
+                    raw_walden = raw_mech.get("expand_walden_3d")
+                    eff_walden = None if raw_walden is None else _parse_bool_flag(raw_walden, False)
+                    expanded = expand_mechanism_template(
+                        tpl_name,
+                        raw_mech.get("substituents"),
+                        title=str(raw_mech.get("title") or ""),
+                        style=str(raw_mech.get("style") or ""),
+                        charge_style=str(raw_mech.get("charge_style") or ""),
+                        expand_walden_3d=eff_walden,
+                    )
+                except IRValidationError as e:
+                    self.last_snapshot = None
+                    return RunResult(False, f"机理模板参数无效：{e}", notes=p.get("notes", ""),
+                                     elapsed=time.monotonic() - t0)
+                if expanded.kind == "cycle":
+                    cyc_payload = dict(expanded.payload)
+                    for ck in ("title", "style", "direction", "center_label", "center_sublabel"):
+                        if raw_mech.get(ck):
+                            cyc_payload[ck] = raw_mech[ck]
+                    if "color_cycles" in raw_mech and raw_mech.get("color_cycles") is not None:
+                        cyc_payload["color_cycles"] = raw_mech["color_cycles"]
+                    rev_id = str(raw_mech.get("revision_of") or p.get("revision_of") or "").strip()
+                    if rev_id:
+                        cyc_payload["revision_of"] = rev_id
+                    cyc_plan = {
+                        k: v for k, v in p.items()
+                        if k not in ("action", "draw_mechanism", "mechanism")
+                    }
+                    cyc_plan["action"] = "draw_catalytic_cycle"
+                    cyc_plan["draw_catalytic_cycle"] = cyc_payload
+                    if rev_id:
+                        cyc_plan["revision_of"] = rev_id
+                    cyc_plan, target_snap = backfill_cycle_plan(cyc_plan, self.session_memory, raw_request)
+                    try:
+                        cycle_ir = cycle_from_plan(cyc_plan)
+                    except IRValidationError as e:
+                        self.last_snapshot = None
+                        return RunResult(False, f"催化循环参数无效：{e}", notes=p.get("notes", ""),
+                                         elapsed=time.monotonic() - t0)
+                    if cycle_ir is not None:
+                        base = RenderOptions(
+                            native_labels=bool(self.cfg.get("native_labels", True)),
+                            compact_rows=bool(self.cfg.get("compact_rows", False)),
+                            style=cycle_ir.style or self.cfg.get("style", "ACS 1996"),
+                        )
+                        opts = agent.options_from_plan(cyc_plan, base, request=raw_request, memory=self.session_memory)
+                        if cycle_ir.style:
+                            opts.style = cycle_ir.style
+                        return self._run_cycle(
+                            cycle_ir, cyc_plan, opts, out_dir, t0,
+                            target_snapshot=target_snap, raw_request=raw_request,
+                        )
+                else:
+                    mech_payload = dict(expanded.payload)
+                    for mk in ("title", "style", "charge_style", "layout"):
+                        if raw_mech.get(mk):
+                            mech_payload[mk] = raw_mech[mk]
+                    if raw_mech.get("expand_walden_3d") is not None:
+                        mech_payload["expand_walden_3d"] = _parse_bool_flag(raw_mech["expand_walden_3d"], False)
+                    rev_id = str(raw_mech.get("revision_of") or p.get("revision_of") or "").strip()
+                    if rev_id:
+                        mech_payload["revision_of"] = rev_id
+                    mech_plan = {
+                        k: v for k, v in p.items()
+                        if k not in ("action", "draw_mechanism", "mechanism")
+                    }
+                    mech_plan["action"] = "draw_mechanism"
+                    mech_plan["draw_mechanism"] = mech_payload
+                    if rev_id:
+                        mech_plan["revision_of"] = rev_id
+                    p = mech_plan
             p, target_snap = backfill_mechanism_plan(p, self.session_memory, raw_request)
             try:
                 mech_ir = mechanism_from_plan(p)

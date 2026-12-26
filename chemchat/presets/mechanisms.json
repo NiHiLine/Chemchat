@@ -1,0 +1,633 @@
+{
+  "schema_version": 1,
+  "templates": [
+    {
+      "id": "sn2",
+      "name": "SN2",
+      "zh_name": "SN2 双分子亲核取代",
+      "kind": "mechanism",
+      "category": "substitution",
+      "description": "协同背面进攻双分子亲核取代（Walden 3D 伞形构型翻转与共线虚线部分键过渡态）",
+      "aliases": [
+        "sn2",
+        "s_n2",
+        "sₙ2",
+        "sn2 reaction",
+        "sn2 mechanism",
+        "bimolecular nucleophilic substitution",
+        "walden inversion",
+        "双分子亲核取代",
+        "sn2取代",
+        "sn2反应",
+        "sn2机理",
+        "瓦尔登翻转"
+      ],
+      "sites": [
+        {
+          "name": "Nu",
+          "role": "nucleophile",
+          "default": "OH-",
+          "description": "亲核试剂阴离子",
+          "examples": ["OH-", "CN-", "OMe-", "SH-", "N3-", "I-", "Cl-", "OAc-"]
+        },
+        {
+          "name": "R",
+          "role": "substituent",
+          "default": "H",
+          "description": "反应中心碳取代基",
+          "examples": ["H", "Me", "Et", "Ph"]
+        },
+        {
+          "name": "LG",
+          "role": "leaving_group",
+          "default": "Br",
+          "description": "离去基团",
+          "examples": ["Br", "Cl", "I", "OTs", "OTf"]
+        }
+      ],
+      "payload": {
+        "layout": "linear",
+        "expand_walden_3d": true,
+        "stages": [
+          {
+            "id": "s1",
+            "kind": "species",
+            "species": [
+              {"name": "{{Nu}}", "smiles": "{Nu:anion@1}"},
+              {"name": "Substrate", "smiles": "[CH2:2]({R})({LG:cov@3})"}
+            ],
+            "curved_arrows": [
+              {"from": {"atom_map": 1}, "to": {"atom_map": 2}, "electrons": 2},
+              {"from": {"bond_maps": [2, 3]}, "to": {"atom_map": 3}, "electrons": 2}
+            ]
+          },
+          {
+            "id": "ts",
+            "kind": "ts",
+            "species": [
+              {"name": "TS", "smiles": "{Nu:anion@1}.[CH2:2]({R})({LG:cov@3})"}
+            ],
+            "partial_bonds": [
+              {"a_map": 1, "b_map": 2, "kind": "forming"},
+              {"a_map": 2, "b_map": 3, "kind": "breaking"}
+            ],
+            "bracket_charge": "-",
+            "annotations": [
+              {"symbol": "delta_minus", "atom_map": 1},
+              {"symbol": "delta_plus", "atom_map": 2},
+              {"symbol": "delta_minus", "atom_map": 3}
+            ]
+          },
+          {
+            "id": "s2",
+            "kind": "species",
+            "species": [
+              {"name": "Product", "smiles": "[CH2:2]({R})({Nu:cov@1})"},
+              {"name": "{{LG}}-", "smiles": "{LG:anion@3}"}
+            ]
+          }
+        ],
+        "arrows": [
+          {"from_stage": "s1", "to_stage": "ts", "arrow_type": "single"},
+          {"from_stage": "ts", "to_stage": "s2", "arrow_type": "single"}
+        ]
+      }
+    },
+    {
+      "id": "e2",
+      "name": "E2",
+      "zh_name": "E2 双分子消除",
+      "kind": "mechanism",
+      "category": "elimination",
+      "description": "反式共平面协同双分子 β-消除反应（碱夺取 β-H、形成 C=C 双键与离去基离去一步协同）",
+      "aliases": [
+        "e2",
+        "e2 reaction",
+        "e2 mechanism",
+        "e2 elimination",
+        "bimolecular elimination",
+        "beta elimination",
+        "anti-periplanar elimination",
+        "双分子消除",
+        "e2消除",
+        "e2反应",
+        "e2机理",
+        "反式共平面消除"
+      ],
+      "sites": [
+        {
+          "name": "Base",
+          "role": "base",
+          "default": "OMe-",
+          "description": "强碱阴离子",
+          "examples": ["OMe-", "OEt-", "OH-", "t-BuO-"]
+        },
+        {
+          "name": "R",
+          "role": "substituent",
+          "default": "H",
+          "description": "β-碳取代基",
+          "examples": ["H", "Me", "Et", "Ph"]
+        },
+        {
+          "name": "LG",
+          "role": "leaving_group",
+          "default": "Br",
+          "description": "离去基团",
+          "examples": ["Br", "Cl", "I", "OTs"]
+        }
+      ],
+      "payload": {
+        "layout": "linear",
+        "stages": [
+          {
+            "id": "s1",
+            "kind": "species",
+            "species": [
+              {"name": "{{Base}}", "smiles": "{Base:anion@1}"},
+              {"name": "Alkyl halide", "smiles": "[H:4][CH:2]({R})[CH2:3]({LG:cov@5})"}
+            ],
+            "curved_arrows": [
+              {"from": {"atom_map": 1}, "to": {"atom_map": 4}, "electrons": 2},
+              {"from": {"bond_maps": [2, 4]}, "to": {"bond_maps": [2, 3]}, "electrons": 2},
+              {"from": {"bond_maps": [3, 5]}, "to": {"atom_map": 5}, "electrons": 2}
+            ]
+          },
+          {
+            "id": "s2",
+            "kind": "species",
+            "species": [
+              {"name": "Alkene", "smiles": "[CH:2]({R})=[CH2:3]"},
+              {"name": "Conjugate acid", "smiles": "{Base:acid}"},
+              {"name": "{{LG}}-", "smiles": "{LG:anion@5}"}
+            ]
+          }
+        ],
+        "arrows": [
+          {"from_stage": "s1", "to_stage": "s2", "arrow_type": "single"}
+        ]
+      }
+    },
+    {
+      "id": "aldol",
+      "name": "Aldol Reaction",
+      "zh_name": "羟醛加成 / 羟醛缩合",
+      "kind": "mechanism",
+      "category": "carbonyl",
+      "description": "碱催化羟醛加成机理（烯醇负离子亲核进攻羰基碳生成四面体烷氧负离子中间体，质子化得 β-羟基羰基产物）",
+      "aliases": [
+        "aldol",
+        "aldol reaction",
+        "aldol addition",
+        "aldol condensation",
+        "aldol mechanism",
+        "羟醛反应",
+        "羟醛加成",
+        "羟醛缩合",
+        "羟醛缩合反应",
+        "羟醛机理"
+      ],
+      "sites": [
+        {
+          "name": "R1",
+          "role": "substituent",
+          "default": "H",
+          "description": "亲核烯醇负离子羰基端取代基",
+          "examples": ["H", "Me", "Et", "Ph"]
+        },
+        {
+          "name": "R2",
+          "role": "substituent",
+          "default": "Me",
+          "description": "亲电醛取代基",
+          "examples": ["Me", "Ph", "Et", "i-Pr"]
+        }
+      ],
+      "payload": {
+        "layout": "linear",
+        "stages": [
+          {
+            "id": "s1",
+            "kind": "species",
+            "species": [
+              {"name": "Enolate", "smiles": "[O-:1][C:2]({R1})=[CH2:3]"},
+              {"name": "Aldehyde", "smiles": "[CH:4]({R2})=[O:5]"}
+            ],
+            "curved_arrows": [
+              {"from": {"atom_map": 1}, "to": {"bond_maps": [1, 2]}, "electrons": 2},
+              {"from": {"bond_maps": [2, 3]}, "to": {"atom_map": 4}, "electrons": 2},
+              {"from": {"bond_maps": [4, 5]}, "to": {"atom_map": 5}, "electrons": 2}
+            ]
+          },
+          {
+            "id": "int1",
+            "kind": "species",
+            "species": [
+              {"name": "Alkoxide", "smiles": "[O:1]=[C:2]({R1})[CH2:3][CH:4]({R2})[O-:5]"}
+            ]
+          },
+          {
+            "id": "s2",
+            "kind": "species",
+            "species": [
+              {"name": "Aldol product", "smiles": "[O:1]=[C:2]({R1})[CH2:3][CH:4]({R2})[OH:5]"},
+              {"name": "OH-", "smiles": "[OH-]"}
+            ]
+          }
+        ],
+        "arrows": [
+          {"from_stage": "s1", "to_stage": "int1", "arrow_type": "equilibrium"},
+          {"from_stage": "int1", "to_stage": "s2", "arrow_type": "equilibrium", "reagents_above": ["H2O"]}
+        ]
+      }
+    },
+    {
+      "id": "diels_alder",
+      "name": "Diels-Alder",
+      "zh_name": "Diels-Alder [4+2] 环加成",
+      "kind": "mechanism",
+      "category": "pericyclic",
+      "description": "共轭二烯与亲二烯体的热允许 [4+2] 协同周环反应，一步形成六元环己烯",
+      "aliases": [
+        "diels_alder",
+        "diels-alder",
+        "diels alder",
+        "da",
+        "[4+2]",
+        "4+2",
+        "4+2 cycloaddition",
+        "diels-alder reaction",
+        "diels-alder cycloaddition",
+        "diels-alder mechanism",
+        "双烯合成",
+        "狄尔斯-阿尔德",
+        "狄尔斯阿尔德",
+        "diels-alder环加成",
+        "4+2环加成"
+      ],
+      "sites": [
+        {
+          "name": "R",
+          "role": "substituent",
+          "default": "H",
+          "description": "共轭二烯 2-位取代基",
+          "examples": ["H", "Me", "OMe"]
+        },
+        {
+          "name": "EWG",
+          "role": "substituent",
+          "default": "CHO",
+          "description": "亲二烯体吸电子基团",
+          "examples": ["CHO", "CO2Me", "CN", "Ac", "H"]
+        }
+      ],
+      "payload": {
+        "layout": "linear",
+        "stages": [
+          {
+            "id": "s1",
+            "kind": "species",
+            "species": [
+              {"name": "Diene", "smiles": "[CH2:1]=[C:2]({R})[CH:3]=[CH2:4]"},
+              {"name": "Dienophile", "smiles": "[CH2:5]=[CH:6]({EWG})"}
+            ],
+            "curved_arrows": [
+              {"from": {"bond_maps": [1, 2]}, "to": {"atom_map": 5}, "electrons": 2},
+              {"from": {"bond_maps": [5, 6]}, "to": {"atom_map": 4}, "electrons": 2},
+              {"from": {"bond_maps": [3, 4]}, "to": {"bond_maps": [2, 3]}, "electrons": 2}
+            ]
+          },
+          {
+            "id": "s2",
+            "kind": "species",
+            "species": [
+              {"name": "Cyclohexene", "smiles": "[CH2:1]1[C:2]({R})=[CH:3][CH2:4][CH:6]({EWG})[CH2:5]1"}
+            ]
+          }
+        ],
+        "arrows": [
+          {"from_stage": "s1", "to_stage": "s2", "arrow_type": "single", "reagents_above": ["Δ"]}
+        ]
+      }
+    },
+    {
+      "id": "friedel_crafts_acylation",
+      "name": "Friedel-Crafts Acylation",
+      "zh_name": "傅-克酰基化",
+      "kind": "mechanism",
+      "category": "aromatic_substitution",
+      "description": "芳环与酰基正离子的亲电芳香取代（经由 Wheland σ-络合物芳正离子中间体脱质子回复芳香性得芳酮）",
+      "aliases": [
+        "friedel_crafts_acylation",
+        "friedel-crafts acylation",
+        "friedel crafts acylation",
+        "friedel-crafts",
+        "friedel_crafts",
+        "fc acylation",
+        "eas acylation",
+        "傅克酰基化",
+        "傅-克酰基化",
+        "傅瑞德尔-克拉夫茨酰基化",
+        "傅克反应",
+        "芳环酰基化"
+      ],
+      "sites": [
+        {
+          "name": "R_ar",
+          "role": "substituent",
+          "default": "H",
+          "description": "苯环对位取代基",
+          "examples": ["H", "OMe", "Me", "Cl"]
+        },
+        {
+          "name": "R",
+          "role": "substituent",
+          "default": "Me",
+          "description": "酰基取代基",
+          "examples": ["Me", "Ph", "Et"]
+        }
+      ],
+      "payload": {
+        "layout": "linear",
+        "stages": [
+          {
+            "id": "s1",
+            "kind": "species",
+            "species": [
+              {"name": "Arene", "smiles": "[cH:1]1[cH:2][cH:3][c:4]({R_ar})[cH:5][cH:6]1"},
+              {"name": "Acylium ion", "smiles": "[C:7]({R})#[O+:8]"}
+            ],
+            "curved_arrows": [
+              {"from": {"bond_maps": [1, 2]}, "to": {"atom_map": 7}, "electrons": 2},
+              {"from": {"bond_maps": [7, 8]}, "to": {"atom_map": 8}, "electrons": 2}
+            ]
+          },
+          {
+            "id": "int1",
+            "kind": "species",
+            "species": [
+              {"name": "Wheland intermediate", "smiles": "[C:1]1([H:9])([C:7]({R})=[O:8])[CH+:2][CH:3]=[C:4]({R_ar})[CH:5]=[CH:6]1"}
+            ],
+            "curved_arrows": [
+              {"from": {"bond_maps": [1, 9]}, "to": {"bond_maps": [1, 2]}, "electrons": 2}
+            ]
+          },
+          {
+            "id": "s2",
+            "kind": "species",
+            "species": [
+              {"name": "Aryl ketone", "smiles": "[c:1]1([C:7]({R})=[O:8])[cH:2][cH:3][c:4]({R_ar})[cH:5][cH:6]1"}
+            ]
+          }
+        ],
+        "arrows": [
+          {"from_stage": "s1", "to_stage": "int1", "arrow_type": "single"},
+          {"from_stage": "int1", "to_stage": "s2", "arrow_type": "single", "reagents_above": ["- H+"]}
+        ]
+      }
+    },
+    {
+      "id": "fischer_esterification",
+      "name": "Fischer Esterification",
+      "zh_name": "费歇尔酯化",
+      "kind": "mechanism",
+      "category": "acyl_substitution",
+      "description": "酸催化羧酸与醇的亲核酰基取代酯化机理（质子化羧酸加成 → 质子转移 → 消除水分子与脱质子得酯）",
+      "aliases": [
+        "fischer_esterification",
+        "fischer esterification",
+        "fischer",
+        "acid-catalyzed esterification",
+        "esterification mechanism",
+        "费歇尔酯化",
+        "费舍尔酯化",
+        "酸催化酯化",
+        "酯化机理",
+        "酯化反应机理"
+      ],
+      "sites": [
+        {
+          "name": "R1",
+          "role": "substituent",
+          "default": "Me",
+          "description": "羧酸取代基",
+          "examples": ["Me", "Ph", "Et"]
+        },
+        {
+          "name": "R2",
+          "role": "substituent",
+          "default": "Et",
+          "description": "醇烷基取代基",
+          "examples": ["Et", "Me", "i-Pr", "Bn"]
+        }
+      ],
+      "payload": {
+        "layout": "linear",
+        "stages": [
+          {
+            "id": "s1",
+            "kind": "species",
+            "species": [
+              {"name": "Protonated acid", "smiles": "[C:1]({R1})(=[OH+:2])[OH:3]"},
+              {"name": "Alcohol", "smiles": "[OH:4]({R2})"}
+            ],
+            "curved_arrows": [
+              {"from": {"atom_map": 4}, "to": {"atom_map": 1}, "electrons": 2},
+              {"from": {"bond_maps": [1, 2]}, "to": {"atom_map": 2}, "electrons": 2}
+            ]
+          },
+          {
+            "id": "int1",
+            "kind": "species",
+            "species": [
+              {"name": "Oxonium intermediate", "smiles": "[C:1]({R1})([OH:2])([OH:3])[OH+:4]({R2})"}
+            ]
+          },
+          {
+            "id": "int2",
+            "kind": "species",
+            "species": [
+              {"name": "Hydrated intermediate", "smiles": "[C:1]({R1})([OH:2])([OH2+:3])[O:4]({R2})"}
+            ],
+            "curved_arrows": [
+              {"from": {"atom_map": 2}, "to": {"bond_maps": [1, 2]}, "electrons": 2},
+              {"from": {"bond_maps": [1, 3]}, "to": {"atom_map": 3}, "electrons": 2}
+            ]
+          },
+          {
+            "id": "s2",
+            "kind": "species",
+            "species": [
+              {"name": "Ester", "smiles": "[C:1]({R1})(=[O:2])[O:4]({R2})"}
+            ]
+          }
+        ],
+        "arrows": [
+          {"from_stage": "s1", "to_stage": "int1", "arrow_type": "equilibrium"},
+          {"from_stage": "int1", "to_stage": "int2", "arrow_type": "equilibrium", "reagents_above": ["± H+"]},
+          {"from_stage": "int2", "to_stage": "s2", "arrow_type": "equilibrium", "reagents_above": ["- H2O", "- H+"]}
+        ]
+      }
+    },
+    {
+      "id": "claisen_condensation",
+      "name": "Claisen Condensation",
+      "zh_name": "克莱森酯缩合",
+      "kind": "mechanism",
+      "category": "carbonyl",
+      "description": "酯烯醇负离子对第二分子酯的亲核酰基取代机理（生成四面体烷氧负离子中间体后消除烷氧负离子得 β-酮酯）",
+      "aliases": [
+        "claisen_condensation",
+        "claisen condensation",
+        "claisen",
+        "claisen ester condensation",
+        "克莱森缩合",
+        "克莱森酯缩合",
+        "克莱森反应",
+        "酯缩合机理"
+      ],
+      "sites": [
+        {
+          "name": "R",
+          "role": "substituent",
+          "default": "H",
+          "description": "酯 α-位取代基",
+          "examples": ["H", "Me", "Et"]
+        },
+        {
+          "name": "R_alc",
+          "role": "substituent",
+          "default": "Et",
+          "description": "酯烷氧基烷基",
+          "examples": ["Et", "Me", "Bn"]
+        }
+      ],
+      "payload": {
+        "layout": "linear",
+        "stages": [
+          {
+            "id": "s1",
+            "kind": "species",
+            "species": [
+              {"name": "Ester enolate", "smiles": "[CH-:1]({R})[C:2](=[O:3])[O:4]({R_alc})"},
+              {"name": "Ester", "smiles": "[CH2:8]({R})[C:5](=[O:6])[O:7]({R_alc})"}
+            ],
+            "curved_arrows": [
+              {"from": {"atom_map": 1}, "to": {"atom_map": 5}, "electrons": 2},
+              {"from": {"bond_maps": [5, 6]}, "to": {"atom_map": 6}, "electrons": 2}
+            ]
+          },
+          {
+            "id": "int1",
+            "kind": "species",
+            "species": [
+              {"name": "Tetrahedral intermediate", "smiles": "[CH2:8]({R})[C:5]([O-:6])([O:7]({R_alc}))[CH:1]({R})[C:2](=[O:3])[O:4]({R_alc})"}
+            ],
+            "curved_arrows": [
+              {"from": {"atom_map": 6}, "to": {"bond_maps": [5, 6]}, "electrons": 2},
+              {"from": {"bond_maps": [5, 7]}, "to": {"atom_map": 7}, "electrons": 2}
+            ]
+          },
+          {
+            "id": "s2",
+            "kind": "species",
+            "species": [
+              {"name": "Beta-ketoester", "smiles": "[CH2:8]({R})[C:5](=[O:6])[CH:1]({R})[C:2](=[O:3])[O:4]({R_alc})"},
+              {"name": "Alkoxide", "smiles": "[O-:7]({R_alc})"}
+            ]
+          }
+        ],
+        "arrows": [
+          {"from_stage": "s1", "to_stage": "int1", "arrow_type": "equilibrium"},
+          {"from_stage": "int1", "to_stage": "s2", "arrow_type": "equilibrium"}
+        ]
+      }
+    },
+    {
+      "id": "suzuki_miyaura",
+      "name": "Suzuki-Miyaura Coupling",
+      "zh_name": "Suzuki-Miyaura 交叉偶联催化循环",
+      "kind": "cycle",
+      "category": "catalytic_cycle",
+      "description": "经典 4 节点 Pd(0)/Pd(II) 顺时针 Suzuki-Miyaura 交叉偶联催化循环（氧化加成 → 碱活化/配体交换 → 转金属化 → 还原消除）",
+      "aliases": [
+        "suzuki_miyaura",
+        "suzuki-miyaura",
+        "suzuki miyaura",
+        "suzuki",
+        "suzuki coupling",
+        "suzuki cycle",
+        "suzuki mechanism",
+        "suzuki-miyaura coupling",
+        "suzuki-miyaura cycle",
+        "铃木偶联",
+        "铃木反应",
+        "铃木-宫浦偶联",
+        "suzuki偶联",
+        "suzuki催化循环",
+        "suzuki机理"
+      ],
+      "sites": [
+        {
+          "name": "Ar1",
+          "role": "aryl",
+          "default": "Ar",
+          "description": "芳基卤代物芳基",
+          "examples": ["Ar", "Ph", "4-MeOC6H4", "p-Tol", "2-Py"]
+        },
+        {
+          "name": "Ar2",
+          "role": "aryl",
+          "default": "Ar'",
+          "description": "有机硼酸芳基/烯基",
+          "examples": ["Ar'", "Ph", "4-FC6H4", "Vinyl"]
+        },
+        {
+          "name": "X",
+          "role": "halide",
+          "default": "Br",
+          "description": "卤素/拟卤素离去基",
+          "examples": ["Br", "Cl", "I", "OTf"]
+        },
+        {
+          "name": "L",
+          "role": "ligand",
+          "default": "L",
+          "description": "配体",
+          "examples": ["L", "PPh3", "SPhos", "PCy3"]
+        }
+      ],
+      "payload": {
+        "direction": "cw",
+        "center_label": "Suzuki-Miyaura Cycle",
+        "center_sublabel": "Pd(0)/Pd(II)",
+        "nodes": [
+          {"name": "Pd(0){{L:2}}", "placeholder": true},
+          {"name": "{{Ar1}}-Pd(II)({{X}}){{L:2}}", "placeholder": true},
+          {"name": "{{Ar1}}-Pd(II)(OH){{L:2}}", "placeholder": true},
+          {"name": "{{Ar1}}-Pd(II)({{Ar2}}){{L:2}}", "placeholder": true}
+        ],
+        "edges": [
+          {
+            "label": "OA",
+            "entering": [{"text": "{{Ar1}}-{{X}}"}]
+          },
+          {
+            "label": "Base",
+            "entering": [{"text": "OH-"}],
+            "leaving": [{"text": "{{X}}-"}]
+          },
+          {
+            "label": "TM",
+            "entering": [{"text": "{{Ar2}}-B(OH)2"}],
+            "leaving": [{"text": "B(OH)3"}]
+          },
+          {
+            "label": "RE",
+            "leaving": [{"text": "{{Ar1}}-{{Ar2}}"}]
+          }
+        ]
+      }
+    }
+  ]
+}

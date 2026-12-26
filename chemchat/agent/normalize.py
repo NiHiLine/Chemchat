@@ -283,6 +283,34 @@ def normalize_tool_args(name: str, args: dict, request: str = "") -> dict:
             cv = out["color_cycles"].strip().lower()
             out["color_cycles"] = cv in ("true", "1", "yes", "on")
     elif name == "draw_mechanism":
+        _alias_first(out, "template", ("template_name", "named_reaction", "reaction_template", "mechanism_template"))
+        _alias_first(out, "substituents", ("subs", "r_groups", "groups", "site_substituents"))
+        if out.get("template") is not None:
+            tpl_s = str(out["template"]).strip()
+            if tpl_s:
+                out["template"] = tpl_s
+            else:
+                out.pop("template", None)
+        if "substituents" in out and out["substituents"] is not None:
+            raw_subs = _decode_json_container(out["substituents"])
+            if isinstance(raw_subs, str) and "=" in raw_subs:
+                parsed_subs: dict[str, str] = {}
+                for part in _CSV_SPLIT_RE.split(raw_subs.strip()):
+                    if "=" in part:
+                        sk, sv = part.split("=", 1)
+                        sk_c, sv_c = sk.strip(), sv.strip()
+                        if sk_c and sv_c:
+                            parsed_subs[sk_c] = sv_c
+                if parsed_subs:
+                    raw_subs = parsed_subs
+            if isinstance(raw_subs, dict):
+                out["substituents"] = {
+                    str(k).strip(): str(v).strip()
+                    for k, v in raw_subs.items()
+                    if str(k).strip() and v is not None and str(v).strip()
+                }
+            else:
+                out["substituents"] = raw_subs
         if isinstance(out.get("stages"), dict):
             out["stages"] = [out["stages"]]
         if isinstance(out.get("arrows"), dict):

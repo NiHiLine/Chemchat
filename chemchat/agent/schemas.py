@@ -316,8 +316,10 @@ TOOLS = [
          "notes": {"type": "string", "description": "简要说明"}
      }, "required": ["action"]}},
     {"name": "draw_mechanism",
-     "description": "绘制反应机理基元步与出版级机理原语（过渡态自适应方括号 [ ... ]‡、共振结构 [ A ↔ B ]、虚线部分成键/断键、⊕/⊖ 形式电荷圆圈、δ+/δ- 偶极、• 自由基点，支持线性或分支多步基元机理）。",
+     "description": "绘制反应机理基元步与出版级机理原语（过渡态自适应方括号 [ ... ]‡、共振结构 [ A ↔ B ]、虚线部分成键/断键、⊕/⊖ 形式电荷圆圈、δ+/δ- 偶极、• 自由基点，支持线性或分支多步基元机理，以及经典人名反应模板一键展开）。",
      "input_schema": {"type": "object", "properties": {
+         "template": {"type": "string", "description": "经典/人名反应机理模板名（sn2, e2, aldol, diels_alder, friedel_crafts_acylation, fischer_esterification, claisen_condensation, suzuki_miyaura）；填 template 时可省略 stages"},
+         "substituents": {"type": "object", "description": "模板可变位点取代基映射（如 {\"Nu\": \"CN-\", \"R\": \"Me\", \"LG\": \"OTs\"} 或 {\"Ar1\": \"Ph\", \"Ar2\": \"4-FC6H4\", \"X\": \"Cl\"}）"},
          "stages": {
              "type": "array",
              "description": "机理阶段列表（按基元步顺序排列；每项含 id, kind(species/ts/resonance), species, label, partial_bonds, annotations, bracket_charge）",
@@ -400,7 +402,7 @@ TOOLS = [
          "style": {"type": "string", "description": "期刊排版样式预设，如 ACS 1996, RSC, Wiley, Nature"},
          "revision_of": {"type": "string", "description": "基于[会话记忆]修改最近机理 IR 快照时填对应 IR ID（如 \"ir-1\"）；全新绘图留空"},
          "notes": {"type": "string", "description": "简要说明"},
-     }, "required": ["stages"]}},
+     }}},
 ]
 
 def _short_desc(text: str, max_len: int = 18) -> str:

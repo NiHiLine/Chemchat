@@ -925,8 +925,34 @@ class CatalyticCycleIR:
         return out
 
 
+def _cycle_from_template_raw(raw: dict, top_rev: str) -> CatalyticCycleIR | None:
+    tpl_name = str(raw.get("template") or "").strip()
+    if not tpl_name or raw.get("nodes") or raw.get("cycles") or raw.get("stages"):
+        return None
+    from ..mechanism_templates import expand_mechanism_template
+
+    expanded = expand_mechanism_template(
+        tpl_name,
+        raw.get("substituents"),
+        title=str(raw.get("title") or ""),
+        style=str(raw.get("style") or ""),
+    )
+    if expanded.kind != "cycle":
+        return None
+    merged = dict(expanded.payload)
+    for k in ("direction", "center_label", "center_sublabel", "title", "style"):
+        if raw.get(k):
+            merged[k] = raw[k]
+    if "color_cycles" in raw and raw.get("color_cycles") is not None:
+        merged["color_cycles"] = raw["color_cycles"]
+    rev = str(raw.get("revision_of") or top_rev or "").strip()
+    if rev:
+        merged["revision_of"] = rev
+    return CatalyticCycleIR.from_dict(merged)
+
+
 def cycle_from_plan(plan: dict) -> CatalyticCycleIR | None:
-    """从 agent.plan() 输出字典中提取 CatalyticCycleIR。"""
+    """从 agent.plan() 输出字典中提取 CatalyticCycleIR（兼容 draw_mechanism 的 cycle 类模板展开）。"""
     if not isinstance(plan, dict):
         return None
     top_rev = str(plan.get("revision_of") or "").strip()
@@ -934,12 +960,31 @@ def cycle_from_plan(plan: dict) -> CatalyticCycleIR | None:
         d = dict(plan["draw_catalytic_cycle"])
         if top_rev and not d.get("revision_of"):
             d["revision_of"] = top_rev
+        from_tpl = _cycle_from_template_raw(d, top_rev)
+        if from_tpl is not None:
+            return from_tpl
         return CatalyticCycleIR.from_dict(d)
     if isinstance(plan.get("catalytic_cycle"), dict):
         d = dict(plan["catalytic_cycle"])
         if top_rev and not d.get("revision_of"):
             d["revision_of"] = top_rev
+        from_tpl = _cycle_from_template_raw(d, top_rev)
+        if from_tpl is not None:
+            return from_tpl
         return CatalyticCycleIR.from_dict(d)
     if plan.get("action") == "draw_catalytic_cycle":
+        from_tpl = _cycle_from_template_raw(plan, top_rev)
+        if from_tpl is not None:
+            return from_tpl
         return CatalyticCycleIR.from_dict(plan)
+    # 兼容来自 draw_mechanism 的催化循环类模板（如 suzuki_miyaura）
+    mech_raw = None
+    if isinstance(plan.get("draw_mechanism"), dict):
+        mech_raw = plan["draw_mechanism"]
+    elif isinstance(plan.get("mechanism"), dict):
+        mech_raw = plan["mechanism"]
+    elif plan.get("action") == "draw_mechanism":
+        mech_raw = plan
+    if isinstance(mech_raw, dict) and str(mech_raw.get("template") or "").strip() and not mech_raw.get("stages"):
+        return _cycle_from_template_raw(mech_raw, top_rev)
     return None
