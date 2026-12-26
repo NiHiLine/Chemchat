@@ -3,12 +3,20 @@ from __future__ import annotations
 
 import json
 import unittest
+from unittest import mock
 import xml.etree.ElementTree as ET
 
 from chemchat import agent
 from chemchat.driver.session import DrawSession
 from chemchat.ir import IRValidationError, LinterIR, lint_from_plan
-from chemchat.linter import apply_safe_fixes, format_lint_report, lint_cdxml
+from chemchat.linter import (
+    LintIssue,
+    LintReport,
+    _merge_close_endpoints,
+    apply_safe_fixes,
+    format_lint_report,
+    lint_cdxml,
+)
 from chemchat.runner import Runner
 from chemchat.style_apply import STANDARD_CDXML_HEADER, extract_xml_header
 from chemchat.ui.controller import PanelController, format_result
@@ -191,6 +199,203 @@ class TestTopologyRulesAndFixes(unittest.TestCase):
         fixed = apply_safe_fixes(cdxml, rep, rules=["topology"])
         self.assertEqual(fixed.fixed, 0)
         self.assertEqual(fixed.cdxml, cdxml)
+
+    @staticmethod
+    def _benzene_frag_xml(
+        frag_id: int,
+        start_nid: int,
+        start_bid: int,
+        cx: float,
+        cy: float,
+        r: float = 14.4,
+        *,
+        aromatic_alt: bool = True,
+    ) -> str:
+        import math
+
+        pts = [
+            (cx + r * math.cos(math.radians(60 * k)), cy + r * math.sin(math.radians(60 * k)))
+            for k in range(6)
+        ]
+        nodes = "".join(
+            f'<n id="{start_nid + k}" p="{x:.2f} {y:.2f}"/>' for k, (x, y) in enumerate(pts)
+        )
+        bonds = []
+        for k in range(6):
+            a = start_nid + k
+            b = start_nid + ((k + 1) % 6)
+            order_attr = ' Order="2"' if (aromatic_alt and k % 2 == 0) else ""
+            bonds.append(f'<b id="{start_bid + k}" B="{a}" E="{b}"{order_attr}/>')
+        return f'<fragment id="{frag_id}">{nodes}{"".join(bonds)}</fragment>'
+
+    def test_overlapping_benzene_rings_not_welded_and_zero_valence_errors(self):
+        # 两个独立苯环（各 6 碳、交替单双键），右顶点 (114.4, 100.0) 与另一苯环左顶点 (115.6, 100.0) 相距 1.2 pt (< 2.0 pt)
+        frag1 = self._benzene_frag_xml(2, 10, 20, cx=100.0, cy=100.0, r=14.4, aromatic_alt=True)
+        frag2 = self._benzene_frag_xml(3, 30, 40, cx=130.0, cy=100.0, r=14.4, aromatic_alt=True)
+        cdxml = _wrap_cdxml(frag1 + frag2)
+
+        rep = lint_cdxml(cdxml, rules=["valence", "topology"])
+        self.assertEqual(rep.error_count, 0)
+        fixable_close = [i for i in rep.issues if i.code == "close_endpoints" and i.fixable]
+        self.assertEqual(fixable_close, [], f"重叠苯环不应产生可自动修复的 close_endpoints: {rep.issues}")
+
+        # 即使调用 apply_safe_fixes，两苯环也必须保持独立（2 fragment、12 原子、0 价态 Error）
+        fixed = apply_safe_fixes(cdxml, rep, rules=["valence", "topology"])
+        self.assertEqual(fixed.fixed, 0)
+        _, body = extract_xml_header(fixed.cdxml)
+        root = ET.fromstring(body)
+        self.assertEqual(len(root.findall(".//fragment")), 2)
+        self.assertEqual(len(root.findall(".//n")), 12)
+        self.assertEqual(lint_cdxml(fixed.cdxml, rules=["valence"]).error_count, 0)
+
+        # 防御纵深：即便伪造 fixable=True 的 close_endpoints 报告，执行期守卫与沙盒回滚也必须拦截
+        forged_issue = LintIssue(
+            rule="topology",
+            code="close_endpoints",
+            severity="warning",
+            message="forged overlap",
+            element_ids=["10", "33"],
+            fixable=True,
+            fix_data={"keep_id": "10", "drop_id": "33"},
+        )
+        forged_report = LintReport(cdxml=cdxml, issues=[forged_issue], scope_applied="all")
+        self.assertFalse(_merge_close_endpoints(ET.fromstring(body), "10", "33"))
+        safe_res = apply_safe_fixes(cdxml, forged_report, rules=["valence", "topology"])
+        self.assertEqual(safe_res.fixed, 0)
+        self.assertEqual(safe_res.cdxml, cdxml)
+        self.assertEqual(lint_cdxml(safe_res.cdxml, rules=["valence"]).error_count, 0)
+
+    def test_overlapping_cyclohexane_rings_blocked_by_ring_topology_guard(self):
+        # 两个独立环己烷（各自单键 deg=2, bos=2.0，合并总键级虽为 4，但同属双闭环，严禁焊合为螺环）
+        frag1 = self._benzene_frag_xml(2, 10, 20, cx=100.0, cy=100.0, r=14.4, aromatic_alt=False)
+        frag2 = self._benzene_frag_xml(3, 30, 40, cx=130.0, cy=100.0, r=14.4, aromatic_alt=False)
+        cdxml = _wrap_cdxml(frag1 + frag2)
+
+        rep = lint_cdxml(cdxml, rules=["valence", "topology"])
+        self.assertEqual([i for i in rep.issues if i.code == "close_endpoints" and i.fixable], [])
+        fixed = apply_safe_fixes(cdxml, rep, rules=["valence", "topology"])
+        self.assertEqual(fixed.fixed, 0)
+        _, body = extract_xml_header(fixed.cdxml)
+        root = ET.fromstring(body)
+        self.assertEqual(len(root.findall(".//fragment")), 2)
+        self.assertEqual(len(root.findall(".//n")), 12)
+        self.assertEqual(lint_cdxml(fixed.cdxml, rules=["valence"]).error_count, 0)
+
+    def test_terminal_single_bond_and_full_valence_tertiary_carbon_blocked(self):
+        # 片段 2：异丁烯型满价双键叔碳 #10（deg=3，1 个双键 + 2 个单键，共价键级和 = 4.0）
+        # 片段 3：末端单键碳 #20（deg=1，共价键级和 = 1.0），与 #10 仅相距 1.5 pt（合并将成 5 价碳）
+        cdxml = _wrap_cdxml(
+            '<fragment id="2">'
+            '<n id="10" p="100.0 100.0"/>'
+            '<n id="11" p="114.4 100.0"/>'
+            '<n id="12" p="92.8 87.5"/>'
+            '<n id="13" p="92.8 112.5"/>'
+            '<b id="30" B="10" E="11" Order="2"/>'
+            '<b id="31" B="10" E="12"/>'
+            '<b id="32" B="10" E="13"/>'
+            '</fragment>'
+            '<fragment id="3">'
+            '<n id="20" p="101.5 100.0"/>'
+            '<n id="21" p="101.5 114.4"/>'
+            '<b id="33" B="20" E="21"/>'
+            '</fragment>'
+        )
+        rep = lint_cdxml(cdxml, rules=["valence", "topology"])
+        self.assertEqual(rep.error_count, 0)
+        self.assertEqual([i for i in rep.issues if i.code == "close_endpoints" and i.fixable], [])
+
+        fixed = apply_safe_fixes(cdxml, rep, rules=["valence", "topology"])
+        self.assertEqual(fixed.fixed, 0)
+        self.assertEqual(fixed.cdxml, cdxml)
+        self.assertEqual(lint_cdxml(fixed.cdxml, rules=["valence"]).error_count, 0)
+
+        # 额外验证显式 NumHydrogens 满价拦截：#10 为单键碳带 NumHydrogens="3"（总价 4），#20 为末端单键碳（合并总价 5 > 4）
+        cdxml_nh = _wrap_cdxml(
+            '<fragment id="2">'
+            '<n id="10" p="100.0 100.0" NumHydrogens="3"/>'
+            '<n id="11" p="85.6 100.0"/>'
+            '<b id="30" B="10" E="11"/>'
+            '</fragment>'
+            '<fragment id="3">'
+            '<n id="20" p="101.2 100.0"/>'
+            '<n id="21" p="115.6 100.0"/>'
+            '<b id="31" B="20" E="21"/>'
+            '</fragment>'
+        )
+        rep_nh = lint_cdxml(cdxml_nh, rules=["valence", "topology"])
+        self.assertEqual([i for i in rep_nh.issues if i.code == "close_endpoints" and i.fixable], [])
+        fixed_nh = apply_safe_fixes(cdxml_nh, rep_nh, rules=["valence", "topology"])
+        self.assertEqual(fixed_nh.fixed, 0)
+        self.assertEqual(lint_cdxml(fixed_nh.cdxml, rules=["valence"]).error_count, 0)
+
+    def test_apply_safe_fixes_sandbox_rollback_blocks_new_valence_error(self):
+        # 模拟即使底层合并函数绕过静态守卫强行焊合，apply_safe_fixes 的 deepcopy + _check_valence 沙盒仍必须回滚
+        cdxml = _wrap_cdxml(
+            '<fragment id="2">'
+            '<n id="10" p="100.0 100.0"/>'
+            '<n id="11" p="114.4 100.0"/>'
+            '<n id="12" p="92.8 87.5"/>'
+            '<n id="13" p="92.8 112.5"/>'
+            '<b id="30" B="10" E="11" Order="2"/>'
+            '<b id="31" B="10" E="12"/>'
+            '<b id="32" B="10" E="13"/>'
+            '</fragment>'
+            '<fragment id="3">'
+            '<n id="20" p="101.5 100.0"/>'
+            '<n id="21" p="101.5 114.4"/>'
+            '<b id="33" B="20" E="21"/>'
+            '</fragment>'
+        )
+        forged = LintReport(
+            cdxml=cdxml,
+            issues=[
+                LintIssue(
+                    rule="topology",
+                    code="close_endpoints",
+                    severity="warning",
+                    message="forced merge",
+                    element_ids=["10", "20"],
+                    fixable=True,
+                    fix_data={"keep_id": "10", "drop_id": "20"},
+                )
+            ],
+            scope_applied="all",
+        )
+        with mock.patch("chemchat.linter._evaluate_endpoint_merge_safety", return_value=(True, "")):
+            res = apply_safe_fixes(cdxml, forged, rules=["valence", "topology"])
+        self.assertEqual(res.fixed, 0)
+        self.assertEqual(res.cdxml, cdxml)
+        self.assertEqual(lint_cdxml(res.cdxml, rules=["valence"]).error_count, 0)
+
+    def test_valid_broken_ring_gap_endpoints_still_autofixed(self):
+        # 合法断键场景：同片段未闭合六元环，首尾两个 deg=1 单键端点相距 1.5 pt，应正常合并为合法六元环
+        cdxml = _wrap_cdxml(
+            '<fragment id="2">'
+            '<n id="10" p="100.0 100.0"/>'
+            '<n id="11" p="112.5 92.8"/>'
+            '<n id="12" p="125.0 100.0"/>'
+            '<n id="13" p="125.0 114.4"/>'
+            '<n id="14" p="112.5 121.6"/>'
+            '<n id="15" p="100.0 114.4"/>'
+            '<n id="16" p="101.2 100.6"/>'
+            '<b id="20" B="10" E="11"/>'
+            '<b id="21" B="11" E="12"/>'
+            '<b id="22" B="12" E="13"/>'
+            '<b id="23" B="13" E="14"/>'
+            '<b id="24" B="14" E="15"/>'
+            '<b id="25" B="15" E="16"/>'
+            '</fragment>'
+        )
+        rep = lint_cdxml(cdxml, rules=["valence", "topology"])
+        fixable_close = [i for i in rep.issues if i.code == "close_endpoints" and i.fixable]
+        self.assertEqual(len(fixable_close), 1)
+        fixed = apply_safe_fixes(cdxml, rep, rules=["valence", "topology"])
+        self.assertEqual(fixed.fixed, 1)
+        self.assertEqual(lint_cdxml(fixed.cdxml, rules=["valence", "topology"]).issues, [])
+        _, body = extract_xml_header(fixed.cdxml)
+        root = ET.fromstring(body)
+        self.assertEqual(len(root.findall(".//n")), 6)
+        self.assertEqual(len(root.findall(".//b")), 6)
 
 
 class TestLabelAndOverlapRules(unittest.TestCase):

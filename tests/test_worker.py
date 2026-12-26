@@ -1,5 +1,12 @@
 import threading, time, unittest
-from chemchat.driver.worker import ComWorker, WedgedError
+from chemchat.driver.worker import (
+    BULK_TIMEOUT,
+    DEFAULT_TIMEOUT,
+    NUDGE_GRACE,
+    SLOW_TIMEOUT,
+    ComWorker,
+    WedgedError,
+)
 
 
 class Worker(unittest.TestCase):
@@ -70,6 +77,61 @@ class Worker(unittest.TestCase):
         w = ComWorker(nudge=lambda: 1 / 0, timeout=0.05, grace=0.05)
         with self.assertRaises(WedgedError):
             w.call(lambda: time.sleep(0.5))
+
+    def test_tiered_timeout_and_grace_constants(self):
+        self.assertEqual(DEFAULT_TIMEOUT, 15.0)
+        self.assertEqual(SLOW_TIMEOUT, 45.0)
+        self.assertEqual(BULK_TIMEOUT, 180.0)
+        self.assertEqual(NUDGE_GRACE, 6.0)
+
+    def test_current_op_and_op_elapsed_during_blocking_call(self):
+        w = ComWorker(timeout=2)
+        started = threading.Event()
+        release = threading.Event()
+        out = []
+
+        def _run_call():
+            out.append(
+                w.call(
+                    lambda: (started.set(), release.wait(5), "done")[2],
+                    op="export_cdxml",
+                )
+            )
+
+        t = threading.Thread(target=_run_call, daemon=True)
+        t.start()
+        self.assertTrue(started.wait(2))
+        time.sleep(0.02)
+        self.assertEqual(w.current_op, "export_cdxml")
+        self.assertGreater(w.op_elapsed, 0.0)
+        release.set()
+        t.join(timeout=2)
+        self.assertEqual(out, ["done"])
+        self.assertIsNone(w.current_op)
+        self.assertEqual(w.op_elapsed, 0.0)
+        w.close()
+
+    def test_wedged_message_warns_late_canvas_and_reset_clears_state(self):
+        block = threading.Event()
+        w = ComWorker(nudge=lambda: None, timeout=0.05, grace=0.05)
+        with self.assertRaises(WedgedError) as cm:
+            w.call(lambda: block.wait(5), op="insert")
+        msg = str(cm.exception)
+        self.assertIn("迟到", msg)
+        self.assertIn("画布", msg)
+        self.assertIn("insert", msg)
+        self.assertTrue(w.wedged)
+        self.assertEqual(w.current_op, "insert")
+        with self.assertRaises(WedgedError) as cm2:
+            w.call(lambda: "x", op="export_cdxml")
+        self.assertIn("insert", str(cm2.exception))
+        w.reset()
+        self.assertFalse(w.wedged)
+        self.assertIsNone(w.current_op)
+        self.assertEqual(w.op_elapsed, 0.0)
+        self.assertEqual(w.call(lambda: "ok"), "ok")
+        block.set()
+        w.close()
 
 
 if __name__ == "__main__":

@@ -271,5 +271,190 @@ class Verification(unittest.TestCase):
         self.assertTrue(all(r["status"] == "unverified" and "不符" in r["detail"] for r in res_bad))
 
 
+class _CorruptAppendPort(ComPort):
+    """在首次 insert 后模拟一次旧组被污染的 export_cdxml，用于测试串组自愈链路。"""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.insert_calls = 0
+        self.restore_calls = 0
+        self._corrupted_once = False
+
+    def insert(self, payload: str, mime: str):
+        self.insert_calls += 1
+        return super().insert(payload, mime)
+
+    def restore_snapshot(self, snapshot: str) -> None:
+        self.restore_calls += 1
+        return super().restore_snapshot(snapshot)
+
+    def export_cdxml(self) -> str:
+        xml = super().export_cdxml()
+        if self.insert_calls >= 1 and self.restore_calls == 0 and not self._corrupted_once:
+            self._corrupted_once = True
+            import xml.etree.ElementTree as ET
+            root = ET.fromstring(xml)
+            page = root.find("page")
+            first_grp = page.find("group") if page is not None else None
+            if first_grp is not None:
+                extra_t = ET.Element("t", {"id": "9991", "p": "40.00 40.00"})
+                extra_s = ET.SubElement(extra_t, "s")
+                extra_s.text = "STRAY_CORRUPTION"
+                first_grp.append(extra_t)
+            return ET.tostring(root, encoding="unicode")
+        return xml
+
+
+class TestWave3SessionHardening(unittest.TestCase):
+    def _preloaded_existing_block(self):
+        from chemchat.driver.payload import unit_cdxml
+        from chemchat.memory import tag_cdxml_entities
+        from chemchat.placement import pack_grid
+
+        pre = unit_cdxml(pack_grid([chain(5, "OLD_ANCHOR")], 1, page_w=540, page_h=720).placed[0])
+        return tag_cdxml_entities(pre, ir_uid="old-anchor-1", kind="molecules")
+
+    def _reaction_scheme(self, label: str = "EtOH"):
+        from chemchat.reactions import ReactionScheme
+
+        u_r = Unit(chain(4, label), smiles="CCO", formula="C2H6O")
+        u_p = Unit(chain(4, f"{label}-Prod"), smiles="CC=O", formula="C2H4O")
+        return ReactionScheme([u_r], [u_p], reagents="PCC")
+
+    def _cycle_scheme(self, label: str = "Pd"):
+        from chemchat.cycle import CatalyticCycleScheme, CycleEdgeSpec, CycleNodeSpec
+
+        def _ph(name: str):
+            u = Unit(chain(3, name), smiles="", formula="")
+            u.is_placeholder = True
+            return u
+
+        return CatalyticCycleScheme(
+            nodes=[
+                CycleNodeSpec(_ph(f"{label}(0)")),
+                CycleNodeSpec(Unit(chain(4, f"{label}-Ar"), smiles="c1ccccc1", formula="C6H6")),
+                CycleNodeSpec(_ph(f"{label}(II)")),
+            ],
+            edges=[CycleEdgeSpec(label="OA"), CycleEdgeSpec(label="TM"), CycleEdgeSpec(label="RE")],
+        )
+
+    def test_backup_same_second_generates_unique_uuid_filenames(self):
+        import re
+
+        pre = self._preloaded_existing_block()
+        app = FakeApp(preload_cdxml=pre)
+        p = ComPort(worker=ComWorker(timeout=2, grace=0.2), app_factory=lambda: app, settle=0.0)
+        with tempfile.TemporaryDirectory() as d:
+            sess = DrawSession(p, backup_dir=d)
+            paths = [sess._backup(pre) for _ in range(5)]
+            self.assertTrue(all(x and os.path.exists(x) for x in paths))
+            self.assertEqual(len(set(paths)), 5)
+            for path in paths:
+                self.assertRegex(
+                    os.path.basename(path),
+                    r"^backup_\d{8}_\d{6}_[0-9a-f]{6}\.cdxml$",
+                )
+        p.close()
+
+    def test_draw_reaction_corrupted_append_triggers_self_heal(self):
+        pre = self._preloaded_existing_block()
+        app = FakeApp(preload_cdxml=pre)
+        port = _CorruptAppendPort(worker=ComWorker(timeout=2, grace=0.2), app_factory=lambda: app, settle=0.0)
+        sess = DrawSession(port, checker=lambda u, x, n: [dict(status="ok") for _ in u])
+
+        rep = sess.draw_reaction(self._reaction_scheme("RxnHeal"), RenderOptions(), ir_uid="rxn-heal-1")
+        self.assertEqual(port.restore_calls, 1)
+        self.assertEqual(len(app.docs[0].groups), 2)
+        final_xml = port.export_cdxml()
+        self.assertIn("OLD_ANCHOR", final_xml)
+        self.assertNotIn("STRAY_CORRUPTION", final_xml)
+        self.assertIn("rxn-heal-1", final_xml)
+        self.assertIn("<arrow", final_xml)
+        self.assertGreater(len(rep.checks), 0)
+        self.assertEqual(rep.checks_ok, len(rep.checks))
+        port.close()
+
+    def test_draw_cycle_corrupted_append_triggers_self_heal(self):
+        pre = self._preloaded_existing_block()
+        app = FakeApp(preload_cdxml=pre)
+        port = _CorruptAppendPort(worker=ComWorker(timeout=2, grace=0.2), app_factory=lambda: app, settle=0.0)
+        sess = DrawSession(port, checker=lambda u, x, n: [dict(status="ok") for _ in u])
+
+        rep = sess.draw_cycle(self._cycle_scheme("CycHeal"), RenderOptions(), ir_uid="cyc-heal-1")
+        self.assertEqual(port.restore_calls, 1)
+        self.assertEqual(len(app.docs[0].groups), 2)
+        final_xml = port.export_cdxml()
+        self.assertIn("OLD_ANCHOR", final_xml)
+        self.assertNotIn("STRAY_CORRUPTION", final_xml)
+        self.assertIn("cyc-heal-1", final_xml)
+        self.assertGreater(len(rep.checks), 0)
+        self.assertEqual(rep.checks_ok, len(rep.checks))
+        port.close()
+
+    def test_draw_reaction_and_cycle_empty_poster_mode_and_inplace_replace(self):
+        ok_checker = lambda u, x, n: [dict(status="ok") for _ in u]
+
+        # 1. draw_reaction: 空画布切入 poster 模式 + 原地 replace_target
+        app_rxn = FakeApp(drawing_space=0)
+        p_rxn = ComPort(worker=ComWorker(timeout=2, grace=0.2), app_factory=lambda: app_rxn, settle=0.0)
+        sess_rxn = DrawSession(p_rxn, checker=ok_checker)
+        rep1 = sess_rxn.draw_reaction(self._reaction_scheme("RxnA"), RenderOptions(), ir_uid="rxn-1")
+        self.assertEqual(app_rxn.docs[0].DrawingSpace, 1)
+        self.assertIn('DrawingSpace="poster"', p_rxn.export_cdxml())
+        self.assertFalse(rep1.meta["replaced_in_place"])
+
+        rep2 = sess_rxn.draw_reaction(
+            self._reaction_scheme("RxnB"),
+            RenderOptions(),
+            ir_uid="rxn-2",
+            replace_target={"ir_uid": "rxn-1"},
+        )
+        self.assertTrue(rep2.meta["replaced_in_place"])
+        self.assertEqual(rep2.meta["replaced_from"], "rxn-1")
+        self.assertEqual(rep2.meta["ir_uid"], "rxn-2")
+        self.assertEqual(len(app_rxn.docs[0].groups), 1)
+        xml_rxn = p_rxn.export_cdxml()
+        self.assertIn("RxnB", xml_rxn)
+        self.assertNotIn("RxnA", xml_rxn)
+        p_rxn.close()
+
+        # 2. draw_cycle: 空画布切入 poster 模式 + 原地 replace_target
+        app_cyc = FakeApp(drawing_space=0)
+        p_cyc = ComPort(worker=ComWorker(timeout=2, grace=0.2), app_factory=lambda: app_cyc, settle=0.0)
+        sess_cyc = DrawSession(p_cyc, checker=ok_checker)
+        crep1 = sess_cyc.draw_cycle(self._cycle_scheme("CycA"), RenderOptions(), ir_uid="cyc-1")
+        self.assertEqual(app_cyc.docs[0].DrawingSpace, 1)
+        self.assertIn('DrawingSpace="poster"', p_cyc.export_cdxml())
+        self.assertFalse(crep1.meta["replaced_in_place"])
+
+        crep2 = sess_cyc.draw_cycle(
+            self._cycle_scheme("CycB"),
+            RenderOptions(),
+            ir_uid="cyc-2",
+            replace_target={"ir_uid": "cyc-1"},
+        )
+        self.assertTrue(crep2.meta["replaced_in_place"])
+        self.assertEqual(crep2.meta["replaced_from"], "cyc-1")
+        self.assertEqual(crep2.meta["ir_uid"], "cyc-2")
+        self.assertEqual(len(app_cyc.docs[0].groups), 1)
+        xml_cyc = p_cyc.export_cdxml()
+        self.assertIn("CycB", xml_cyc)
+        self.assertNotIn("CycA", xml_cyc)
+        p_cyc.close()
+
+    def test_draw_reaction_a4_518pt_stays_single_page_without_poster_bloat(self):
+        from scripts.smoke_live import _build_gf01_scheme
+
+        app = FakeApp(page=(523.2, 769.8), drawing_space=0)
+        p = ComPort(worker=ComWorker(timeout=2, grace=0.2), app_factory=lambda: app, settle=0.0)
+        sess = DrawSession(p, checker=lambda u, x, n: [dict(status="ok") for _ in u])
+        sess.draw_reaction(_build_gf01_scheme(), RenderOptions(style="ACS 1996"))
+        self.assertEqual(app.docs[0].DrawingSpace, 1)
+        self.assertEqual(app.docs[0].NumPagesWide, 1)
+        self.assertAlmostEqual(app.docs[0].Width, 523.2, places=2)
+        self.assertIn('WidthPages="1"', p.export_cdxml())
+        p.close()
+
+
 if __name__ == "__main__":
     unittest.main()

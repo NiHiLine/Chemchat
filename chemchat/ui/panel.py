@@ -3,17 +3,19 @@
 样子参照演示视频：置顶的小面板，标题 "ChemChat"，右上角是状态（Thinking → 总耗时）和 ··· ⤢ – × 四个小按钮；
 一个输入框（占位符"描述一个结构…"）和一个深色的"发送 ↗"按钮。默认贴在 ChemDraw 窗口的右上角。"""
 from __future__ import annotations
+import math
 import os
 import sys
 import threading
 import tkinter as tk
 from tkinter import ttk
+import unicodedata
 
 from ..config import get_active_profile_name, get_profile, list_profiles, load_config, save_config
 from ..driver import winutil
 from ..probe import API_BASE_PRESETS, CLOUD_LLM_PRESETS, LOCAL_LLM_PRESETS, get_recommended_models, probe_models
 from ..styles import STYLE_CHOICES
-from .controller import PanelController
+from .controller import PanelController, build_followup_chips
 
 W = 440
 PLACEHOLDER = "描述一个结构…"
@@ -21,6 +23,261 @@ BG, FG, MUTED, FIELD, DARK = "#fafafa", "#1f1f1f", "#8a8a8a", "#efeff0", "#1f1f1
 LEVEL_COLOR = {"info": "#555555", "warn": "#b26a00", "error": "#c62828", "none": "#555555"}
 FONT_UI = ("Microsoft YaHei UI", 10)
 FONT_TITLE = ("Georgia", 12, "bold")
+FONT_MSG = ("Microsoft YaHei UI", 9)
+
+_STRUCTURED_MSG_MARKERS: tuple[str, ...] = (
+    "Error（",
+    "Error(",
+    "Error (",
+    "Warning（",
+    "Warning(",
+    "Warning (",
+    "已自动修复",
+    "未执行自动修改",
+    "待确认",
+    "可撤销步骤",
+    "可重做步骤",
+    "请选择目标",
+    "请确认编号",
+    "复检通过",
+)
+
+
+def _is_structured_message(text: str) -> bool:
+    """判断消息是否为结构化诊断/修复/确认报告（默认不按 3 行硬截断）。"""
+    if not text:
+        return False
+    if any(marker in text for marker in _STRUCTURED_MSG_MARKERS):
+        return True
+    lines = text.splitlines()
+    if len(lines) > 3 and any(
+        ln.lstrip().startswith(("✓ ", "1. ", "1、")) for ln in lines
+    ):
+        return True
+    return False
+
+
+def _estimate_visual_lines(text: str, line_units: float = 58.0) -> int:
+    """按全角=2、半角=1 的等效列宽估算自动换行后的可视行数（约 38–42 中英混排字符/行）。"""
+    if not text:
+        return 1
+    total = 0
+    for raw_line in text.splitlines():
+        if not raw_line:
+            total += 1
+            continue
+        units = 0.0
+        for ch in raw_line:
+            eaw = unicodedata.east_asian_width(ch)
+            units += 2.0 if eaw in ("W", "F") else 1.0
+        total += max(1, math.ceil(units / line_units))
+    return max(1, total)
+
+
+class _ScrollableMessage:
+    """轻量可滚动消息视图适配器：真实 Tk 下用只读 Text + 按需 Scrollbar，faketk 下回退 Label。"""
+
+    def __init__(
+        self,
+        master,
+        *,
+        bg: str = BG,
+        fg: str = LEVEL_COLOR["info"],
+        font=FONT_MSG,
+        wraplength: int = W - 32,
+        max_lines: int = 14,
+    ):
+        self.master = master
+        self._text: str = ""
+        self._packed: bool = False
+        self._max_lines: int = max(1, int(max_lines))
+        self._visible_lines: int = 1
+        self._total_lines: int = 1
+        self._scrollbar_visible: bool = False
+        self._use_text: bool = hasattr(tk, "Text") and hasattr(tk, "Scrollbar")
+
+        if self._use_text:
+            self.cfg: dict = {"text": "", "bg": bg, "fg": fg, "font": font}
+            self._container = tk.Frame(master, bg=bg)
+            self._text_widget = tk.Text(
+                self._container,
+                wrap="word",
+                state="disabled",
+                relief="flat",
+                borderwidth=0,
+                highlightthickness=0,
+                bg=bg,
+                fg=fg,
+                font=font,
+                cursor="arrow",
+                width=1,
+                height=1,
+                padx=0,
+                pady=0,
+            )
+            self._scrollbar = tk.Scrollbar(
+                self._container,
+                orient="vertical",
+                command=self._text_widget.yview,
+            )
+            self._text_widget.configure(yscrollcommand=self._scrollbar.set)
+            self._text_widget.pack(side="left", fill="both", expand=True)
+            self._text_widget.bind("<MouseWheel>", self._on_mousewheel)
+            self._container.bind("<MouseWheel>", self._on_mousewheel)
+            if hasattr(master, "bind"):
+                master.bind("<MouseWheel>", self._on_master_mousewheel)
+        else:
+            self._label = tk.Label(
+                master,
+                text="",
+                bg=bg,
+                fg=fg,
+                font=font,
+                justify="left",
+                anchor="w",
+                wraplength=wraplength,
+            )
+            self.cfg = self._label.cfg if hasattr(self._label, "cfg") else {"text": "", "bg": bg, "fg": fg, "font": font}
+
+    @property
+    def text(self) -> str:
+        return self._text
+
+    @text.setter
+    def text(self, value: str) -> None:
+        self.configure(text=value)
+
+    @property
+    def packed(self) -> bool:
+        return self._packed
+
+    @property
+    def scrollbar_visible(self) -> bool:
+        return self._scrollbar_visible
+
+    @property
+    def visible_lines(self) -> int:
+        return self._visible_lines
+
+    @property
+    def total_lines(self) -> int:
+        return self._total_lines
+
+    @property
+    def max_lines(self) -> int:
+        return self._max_lines
+
+    def __getitem__(self, key: str):
+        return self.cfg.get(key)
+
+    def __setitem__(self, key: str, value) -> None:
+        self.configure(**{key: value})
+
+    def cget(self, key: str):
+        return self.cfg.get(key)
+
+    def _on_mousewheel(self, event):
+        if not (self._use_text and self._packed and self._scrollbar_visible):
+            return None
+        if not hasattr(self._text_widget, "yview_scroll"):
+            return None
+        delta = getattr(event, "delta", 0)
+        if delta:
+            step = -1 if delta > 0 else 1
+            units = max(1, abs(int(delta)) // 120)
+            self._text_widget.yview_scroll(step * units, "units")
+        elif getattr(event, "num", None) == 4:
+            self._text_widget.yview_scroll(-1, "units")
+        elif getattr(event, "num", None) == 5:
+            self._text_widget.yview_scroll(1, "units")
+        return "break"
+
+    def _on_master_mousewheel(self, event):
+        if self._packed and self._scrollbar_visible:
+            return self._on_mousewheel(event)
+        return None
+
+    def _sync_text_widget(self) -> None:
+        vis_lines = _estimate_visual_lines(self._text)
+        max_lines = max(1, int(self._max_lines))
+        height = min(vis_lines, max_lines)
+        needs_scroll = vis_lines > max_lines
+        self._total_lines = vis_lines
+        self._visible_lines = height
+        self._text_widget.configure(state="normal", height=height)
+        self._text_widget.delete("1.0", "end")
+        if self._text:
+            self._text_widget.insert("1.0", self._text)
+        self._text_widget.configure(state="disabled")
+        if hasattr(self._text_widget, "yview_moveto"):
+            self._text_widget.yview_moveto(0.0)
+        if needs_scroll:
+            if not self._scrollbar_visible:
+                # 先 pack 右侧滚动条，再 pack 左侧 Text，避免 Text 抢占全宽把滚动条挤出容器
+                self._text_widget.pack_forget()
+                self._scrollbar.pack(side="right", fill="y", padx=(4, 0))
+                self._text_widget.pack(side="left", fill="both", expand=True)
+                self._scrollbar_visible = True
+        else:
+            if self._scrollbar_visible:
+                self._scrollbar.pack_forget()
+                self._scrollbar_visible = False
+
+    def configure(self, **kw) -> None:
+        text_changed = "text" in kw
+        new_text = kw.pop("text", None)
+        max_lines = kw.pop("max_lines", None)
+        if max_lines is not None:
+            self._max_lines = max(1, int(max_lines))
+        if kw:
+            self.cfg.update(kw)
+        if text_changed:
+            self._text = "" if new_text is None else str(new_text)
+            self.cfg["text"] = self._text
+
+        if self._use_text:
+            style_kw = {k: v for k, v in kw.items() if k in ("fg", "bg", "font")}
+            if style_kw:
+                self._text_widget.configure(**style_kw)
+            if text_changed or max_lines is not None:
+                self._sync_text_widget()
+        else:
+            label_kw = dict(kw)
+            if text_changed:
+                label_kw["text"] = self._text
+            if label_kw:
+                self._label.configure(**label_kw)
+            if text_changed or max_lines is not None:
+                vis_lines = _estimate_visual_lines(self._text)
+                self._total_lines = vis_lines
+                self._visible_lines = min(vis_lines, self._max_lines)
+                self._scrollbar_visible = False
+
+    config = configure
+
+    def pack(self, **kw) -> None:
+        if self._use_text:
+            self._container.pack(**kw)
+        else:
+            self._label.pack(**kw)
+        self._packed = True
+
+    def pack_forget(self) -> None:
+        if self._use_text:
+            self._container.pack_forget()
+        else:
+            self._label.pack_forget()
+        self._packed = False
+
+    def winfo_reqheight(self) -> int:
+        if self._use_text:
+            return int(self._container.winfo_reqheight())
+        return int(self._label.winfo_reqheight())
+
+    def bind(self, seq: str, fn):
+        if self._use_text:
+            return self._text_widget.bind(seq, fn)
+        return self._label.bind(seq, fn)
 
 
 class SettingsDialog(tk.Toplevel):
@@ -275,6 +532,9 @@ class Panel:
         self.collapsed = False
         self._placeholder_on = False
         self._last_message = ("", "none")
+        self._chips: list[dict] = []
+        self._chip_rows: list[tk.Frame] = []
+        self._chip_buttons: list[tk.Button] = []
 
         # ---- 标题栏 ----
         self.header = tk.Frame(r, bg=BG)
@@ -312,6 +572,7 @@ class Panel:
         self.entry.bind("<Return>", lambda e: self._on_send())
         self.entry.bind("<Up>", self._on_history_up)
         self.entry.bind("<Down>", self._on_history_down)
+        self.entry.bind("<KeyRelease>", self._on_entry_key)
         self.entry.bind("<Button-1>", lambda e: r.focus_force())          # 无边框窗口默认拿不到键盘焦点
         r.bind("<Control-z>", self._on_ctrl_z)
         r.bind("<Control-Z>", self._on_ctrl_z)
@@ -321,14 +582,20 @@ class Panel:
         r.bind("<Control-Shift-Z>", self._on_ctrl_redo)
         r.bind("<Control-h>", self._on_ctrl_history)
         r.bind("<Control-H>", self._on_ctrl_history)
-        r.bind("<Control-l>", lambda e: (self.clear_input(), self.show_message("", "none")))
-        r.bind("<Control-L>", lambda e: (self.clear_input(), self.show_message("", "none")))
+        r.bind("<Control-l>", lambda e: (self.clear_input(), self.show_message("", "none"), self.clear_followup_chips()))
+        r.bind("<Control-L>", lambda e: (self.clear_input(), self.show_message("", "none"), self.clear_followup_chips()))
         self.send_btn = tk.Button(self.body, text="发送 ↗", command=self._on_send, bg=DARK, fg="white",
                                   activebackground="#000000", activeforeground="white", relief="flat",
                                   font=FONT_UI, padx=14, pady=5, cursor="hand2")
         self.send_btn.pack(side="right")
-        self.msg = tk.Label(r, text="", bg=BG, fg=LEVEL_COLOR["info"], font=("Microsoft YaHei UI", 9),
-                            justify="left", anchor="w", wraplength=W - 32)
+        self.msg = _ScrollableMessage(
+            r,
+            bg=BG,
+            fg=LEVEL_COLOR["info"],
+            font=FONT_MSG,
+            wraplength=W - 32,
+        )
+        self._chip_frame = tk.Frame(r, bg=BG)
         self._show_placeholder()
         self._place_window()
         r.after(150, self._round_corners)
@@ -369,12 +636,36 @@ class Panel:
     def set_busy(self, busy: bool):
         self.send_btn.configure(state="disabled" if busy else "normal", bg="#8a8a8a" if busy else DARK)
 
+    def _screen_height(self) -> int:
+        fn = getattr(self.root, "winfo_screenheight", None)
+        if callable(fn):
+            try:
+                val = int(fn())
+                if val > 0:
+                    return val
+            except Exception:                                        # noqa: BLE001
+                pass
+        return 1080
+
+    def _max_message_lines(self) -> int:
+        screen_h = self._screen_height()
+        try:
+            y = max(0, int(self.root.winfo_y()))
+        except Exception:                                            # noqa: BLE001
+            y = 80
+        avail = max(0, screen_h - y - 160)
+        cap = 20 if self.expanded else 14
+        return max(4, min(cap, avail // 18))
+
     def _adjust_height(self):
         try:
             self.root.update_idletasks()
-            h = self.root.winfo_reqheight()
-            x = self.root.winfo_x()
-            y = self.root.winfo_y()
+            req_h = int(self.root.winfo_reqheight())
+            x = int(self.root.winfo_x())
+            y = int(self.root.winfo_y())
+            screen_h = self._screen_height()
+            max_h = max(160, screen_h - max(0, y) - 48)
+            h = min(req_h, max_h)
             self.root.geometry(f"{W}x{h}+{x}+{y}")
         except Exception:                                            # noqa: BLE001
             pass
@@ -382,13 +673,113 @@ class Panel:
     def show_message(self, text: str, level: str = "info"):
         self._last_message = (text, level)
         if not text:
+            self.msg.configure(text="")
             self.msg.pack_forget()
             self._adjust_height()
             return
-        shown = text if self.expanded else "\n".join(text.splitlines()[:3])
-        self.msg.configure(text=shown, fg=LEVEL_COLOR.get(level, LEVEL_COLOR["info"]))
+        keep_full = self.expanded or _is_structured_message(text)
+        shown = text if keep_full else "\n".join(text.splitlines()[:3])
+        self.msg.configure(
+            text=shown,
+            fg=LEVEL_COLOR.get(level, LEVEL_COLOR["info"]),
+            max_lines=self._max_message_lines(),
+        )
         self.msg.pack(fill="x", padx=14, pady=(0, 10))
+        if self._chip_buttons and not self.collapsed:
+            self._chip_frame.pack_forget()
+            self._chip_frame.pack(fill="x", padx=14, pady=(0, 10))
         self._adjust_height()
+
+    def clear_followup_chips(self) -> None:
+        """收起并销毁轻量后续操作芯片栏。"""
+        for btn in self._chip_buttons:
+            try:
+                btn.destroy()
+            except Exception:                                        # noqa: BLE001
+                pass
+        for row in self._chip_rows:
+            try:
+                row.destroy()
+            except Exception:                                        # noqa: BLE001
+                pass
+        self._chip_buttons.clear()
+        self._chip_rows.clear()
+        self._chips.clear()
+        self._chip_frame.pack_forget()
+        self._adjust_height()
+
+    def show_followup_chips(self, chips: list[dict] | None) -> None:
+        """渲染轻量后续操作芯片（零占位收起/展开）。"""
+        self.clear_followup_chips()
+        if not chips:
+            return
+        self._chips = [dict(c) for c in chips]
+        row = tk.Frame(self._chip_frame, bg=BG)
+        row.pack(fill="x", pady=(0, 4))
+        self._chip_rows.append(row)
+        row_chars = 0
+        for chip in self._chips:
+            label = str(chip.get("label") or "").strip()
+            if not label:
+                continue
+            if row_chars > 0 and row_chars + len(label) + 4 > 34:
+                row = tk.Frame(self._chip_frame, bg=BG)
+                row.pack(fill="x", pady=(0, 4))
+                self._chip_rows.append(row)
+                row_chars = 0
+            kind = chip.get("kind", "")
+            if kind == "lint_fix":
+                btn_bg, btn_fg, active_bg = "#e8f5e9", "#1b5e20", "#d4edda"
+            elif kind == "cancel":
+                btn_bg, btn_fg, active_bg = "#f2f2f3", MUTED, "#e4e4e7"
+            else:
+                btn_bg, btn_fg, active_bg = "#eef2f6", FG, "#dfe5ec"
+            btn = tk.Button(
+                row,
+                text=label,
+                command=lambda c=dict(chip): self._on_chip_click(c),
+                bg=btn_bg,
+                fg=btn_fg,
+                activebackground=active_bg,
+                activeforeground=btn_fg,
+                relief="flat",
+                bd=0,
+                highlightthickness=1,
+                highlightbackground="#d6d6d8",
+                font=("Microsoft YaHei UI", 8),
+                padx=8,
+                pady=3,
+                cursor="hand2",
+            )
+            btn.pack(side="left", padx=(0, 6))
+            self._chip_buttons.append(btn)
+            row_chars += len(label) + 4
+        if self._chip_buttons and not self.collapsed:
+            self._chip_frame.pack(fill="x", padx=14, pady=(0, 10))
+        self._adjust_height()
+
+    def _on_chip_click(self, chip: dict) -> None:
+        self.clear_followup_chips()
+        if not self.controller:
+            return
+        action = chip.get("action")
+        if action == "submit":
+            prompt = str(chip.get("prompt") or "").strip()
+            if prompt:
+                self.controller.submit(prompt)
+        elif action == "cancel_confirm":
+            if hasattr(self.controller, "cancel_confirmation"):
+                self.controller.cancel_confirmation()
+            else:
+                self.controller.pending_confirmation = None
+                self.show_message("已取消操作。", "info")
+
+    def _on_entry_key(self, event=None) -> None:
+        keysym = getattr(event, "keysym", "") if event is not None else ""
+        if keysym in ("Return", "KP_Enter", "Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R", "Tab"):
+            return
+        if self._chip_buttons and self.get_input().strip():
+            self.clear_followup_chips()
 
     def focus_input(self):
         self.root.focus_force()
@@ -436,9 +827,12 @@ class Panel:
         if self.collapsed:
             self.body.pack_forget()
             self.msg.pack_forget()
+            self._chip_frame.pack_forget()
         else:
             self.body.pack(fill="x", padx=14, pady=(8, 12))
             self.show_message(*self._last_message)
+            if self._chip_buttons:
+                self._chip_frame.pack(fill="x", padx=14, pady=(0, 10))
         self._adjust_height()
 
     def toggle_expand(self):

@@ -1359,10 +1359,11 @@ def _is_vertically_stacked(pre_above: Rect, pre_below: Rect) -> bool:
     return horiz_overlap and pre_below.top > pre_above.top + 10.0
 
 
-def _live_container_bbox(
+def _live_container_bbox_with_defaults(
     container: ET.Element,
     font_map: dict[str, str],
-    preset: StylePreset,
+    default_font: str,
+    default_size: float,
 ) -> Rect | None:
     """按最新子节点与真实文本度量汇总容器外框（忽略陈旧 <group BoundingBox> 缓存）。"""
     box: Rect | None = None
@@ -1370,14 +1371,101 @@ def _live_container_bbox(
         if ch.tag not in _DRAWABLE_TAGS:
             continue
         if ch.tag == "t":
-            cb = _measured_text_rect(ch, font_map, preset.caption_font, preset.caption_size) or _element_bbox(ch)
+            cb = _measured_text_rect(ch, font_map, default_font, default_size) or _element_bbox(ch)
         elif ch.tag == "group":
-            cb = _live_container_bbox(ch, font_map, preset) or _element_bbox(ch)
+            cb = _live_container_bbox_with_defaults(ch, font_map, default_font, default_size) or _element_bbox(ch)
         else:
             cb = _element_bbox(ch)
         if cb is not None:
             box = cb if box is None else box.union(cb)
     return box
+
+
+def _live_container_bbox(
+    container: ET.Element,
+    font_map: dict[str, str],
+    preset: StylePreset,
+) -> Rect | None:
+    """按最新子节点与真实文本度量汇总容器外框（忽略陈旧 <group BoundingBox> 缓存）。"""
+    return _live_container_bbox_with_defaults(container, font_map, preset.caption_font, preset.caption_size)
+
+
+def normalize_bloated_page_width_pages(
+    root: ET.Element,
+    *,
+    font_map: dict[str, str] | None = None,
+    preset: StylePreset | None = None,
+) -> None:
+    """将全文档 <page> 上虚胖的 WidthPages>1 归一化为 WidthPages='1'，避免继承历史误扩页属性。"""
+    fmap = font_map
+    if fmap is None:
+        fmap = {
+            str(f.get("id")): str(f.get("name") or "Arial")
+            for f in root.findall("./fonttable/font")
+            if f.get("id")
+        }
+    default_font = (
+        preset.caption_font
+        if preset is not None
+        else (fmap.get(str(root.get("CaptionFont") or "3"), "Arial") or "Arial")
+    )
+    if preset is not None:
+        default_size = preset.caption_size
+    else:
+        try:
+            default_size = float(root.get("CaptionSize") or 10.0)
+        except ValueError:
+            default_size = 10.0
+
+    for page in root.iter("page"):
+        raw_wp = page.get("WidthPages")
+        if raw_wp is None:
+            continue
+        try:
+            cur_wp = int(raw_wp)
+        except ValueError:
+            continue
+        if cur_wp <= 1:
+            continue
+
+        content = _live_container_bbox_with_defaults(page, fmap, default_font, default_size) or _children_bbox(page)
+        if content is None:
+            continue
+
+        pbb = _floats(page.get("BoundingBox"), 4)
+        cur_pw = (max(pbb[0], pbb[2]) - min(pbb[0], pbb[2])) if pbb else 0.0
+        cur_ph = (max(pbb[1], pbb[3]) - min(pbb[1], pbb[3])) if pbb else 0.0
+        if cur_pw <= 1.0:
+            try:
+                cur_pw = float(page.get("Width") or 0.0)
+            except ValueError:
+                cur_pw = 0.0
+        if cur_ph <= 1.0:
+            try:
+                cur_ph = float(page.get("Height") or 0.0)
+            except ValueError:
+                cur_ph = 0.0
+        if cur_pw <= 1.0:
+            continue
+
+        ds = (page.get("DrawingSpace") or "").strip().lower()
+        if ds == "poster":
+            if content.width <= 504.0 + 0.5 and content.right <= max(cur_pw, 540.0) + 0.5:
+                page.set("WidthPages", "1")
+                single_guess = 523.2 if abs(cur_ph - 769.8) <= 5.0 else 540.0
+                if content.right <= single_guess + 0.5 and cur_pw > single_guess + 0.5:
+                    if page.get("Width") is not None:
+                        page.set("Width", _fmt_num(single_guess))
+                    if pbb and cur_ph > 1.0:
+                        page.set("BoundingBox", f"0 0 {_fmt(single_guess)} {_fmt(cur_ph)}")
+        else:
+            single_w = cur_pw / cur_wp
+            if single_w > 1.0 and content.right <= single_w + 0.5:
+                page.set("WidthPages", "1")
+                if page.get("Width") is not None:
+                    page.set("Width", _fmt_num(single_w))
+                if pbb and cur_ph > 1.0:
+                    page.set("BoundingBox", f"0 0 {_fmt(single_w)} {_fmt(cur_ph)}")
 
 
 def _reflow_scaled_top_groups(
@@ -1482,15 +1570,35 @@ def _refresh_group_bounds_and_caption(
                     gb_el = _element_bbox(g)
                     if gb_el is not None:
                         new_struct_bot = max(new_struct_bot, gb_el.bottom)
-            if new_struct_bot > old_bb.bottom + 0.5:
-                for t in grp.findall("t"):
-                    if _has_coord_tag(t):
-                        continue
-                    tp = _floats(t.get("p"), 2)
-                    if tp and tp[1] >= old_bb.bottom - 2.0 and tp[1] < new_struct_bot + 10.0:
-                        dy = (new_struct_bot + 12.0) - tp[1]
-                        if dy > 0:
-                            _shift_element(t, 0.0, dy)
+            for t in grp.findall("t"):
+                if _has_coord_tag(t):
+                    tb_el = _element_bbox(t)
+                    if tb_el is not None:
+                        new_struct_bot = max(new_struct_bot, tb_el.bottom)
+                    else:
+                        tp_c = _floats(t.get("p"), 2)
+                        if tp_c is not None:
+                            new_struct_bot = max(new_struct_bot, tp_c[1] + 0.25 * preset.caption_size)
+            cap_gap = max(6.0, 0.75 * preset.bond_length)
+            target_base_y = new_struct_bot + cap_gap + preset.caption_size * 0.85
+            cap_ts: list[tuple[float, ET.Element]] = []
+            for t in grp.findall("t"):
+                if _has_coord_tag(t):
+                    continue
+                tp = _floats(t.get("p"), 2)
+                if tp and tp[1] >= old_bb.bottom - 2.0:
+                    cap_ts.append((tp[1], t))
+            if cap_ts:
+                cap_ts.sort(key=lambda pair: pair[0])
+                first_y = cap_ts[0][0]
+                if new_struct_bot > old_bb.bottom + 0.5 and first_y < target_base_y:
+                    dy = target_base_y - first_y
+                    for _, t in cap_ts:
+                        _shift_element(t, 0.0, dy)
+                elif new_struct_bot < old_bb.bottom - 0.5 and first_y > target_base_y + 2.0:
+                    dy = target_base_y - first_y
+                    for _, t in cap_ts:
+                        _shift_element(t, 0.0, dy)
 
     if grp.get("BoundingBox") is not None:
         gb = _children_bbox(grp) or _element_bbox(grp)
@@ -1498,11 +1606,14 @@ def _refresh_group_bounds_and_caption(
             grp.set("BoundingBox", f"{_fmt(gb.left)} {_fmt(gb.top)} {_fmt(gb.right)} {_fmt(gb.bottom)}")
 
 
-def _arrow_attached_texts(container: ET.Element, arrow: ET.Element, targets: set[ET.Element]) -> list[ET.Element]:
-    ab = _element_bbox(arrow)
-    if ab is None:
-        return []
-    frag_boxes = [b for f in container.findall("fragment") if (b := _element_bbox(f)) is not None]
+def _arrow_attached_texts_for_bbox(
+    container: ET.Element,
+    ab: Rect,
+    targets: set[ET.Element],
+    *,
+    frag_boxes: list[Rect] | None = None,
+) -> list[ET.Element]:
+    fboxes = frag_boxes if frag_boxes is not None else [b for f in container.findall("fragment") if (b := _element_bbox(f)) is not None]
     attached: list[ET.Element] = []
     for child in container:
         if child.tag == "t" and child in targets:
@@ -1514,11 +1625,18 @@ def _arrow_attached_texts(container: ET.Element, arrow: ET.Element, targets: set
             # 排除紧贴在同容器某分子正下方的化合物名称标题
             under_frag = any(
                 (fb.left - 20.0) <= tp[0] <= (fb.right + 20.0) and fb.bottom - 2.0 <= tp[1] <= fb.bottom + 40.0
-                for fb in frag_boxes
+                for fb in fboxes
             )
             if not under_frag:
                 attached.append(child)
     return attached
+
+
+def _arrow_attached_texts(container: ET.Element, arrow: ET.Element, targets: set[ET.Element]) -> list[ET.Element]:
+    ab = _element_bbox(arrow)
+    if ab is None:
+        return []
+    return _arrow_attached_texts_for_bbox(container, ab, targets)
 
 
 def _fragment_caption_texts(
@@ -1532,22 +1650,21 @@ def _fragment_caption_texts(
         return []
     captions: list[ET.Element] = []
     for child in container:
-        if child.tag == "t" and child in targets and child not in arrow_texts:
+        if child.tag == "t" and child in targets and child not in arrow_texts and not _has_mech_tag(child):
+            if "".join(child.itertext()).strip() == "+":
+                continue
             tp = _floats(child.get("p"), 2)
-            if tp and (fb.left - 24.0) <= tp[0] <= (fb.right + 24.0) and (fb.bottom - 2.0) <= tp[1] <= (fb.bottom + 45.0):
+            if tp and (fb.left - 24.0) <= tp[0] <= (fb.right + 24.0) and (fb.bottom - 2.0) <= tp[1] <= (fb.bottom + 55.0):
                 captions.append(child)
     return captions
 
 
-def _arrow_attached_fragments(
+def _arrow_attached_fragments_for_bbox(
     container: ET.Element,
-    arrow: ET.Element,
+    ab: Rect,
     targets: set[ET.Element],
 ) -> list[ET.Element]:
-    """识别位于反应箭头正上方或正下方的 2D 试剂结构 <fragment>（如 structures_above/below）。"""
-    ab = _element_bbox(arrow)
-    if ab is None:
-        return []
+    """识别位于反应箭头（或复合可逆箭）正上方或正下方的 2D 试剂结构 <fragment>（如 structures_above/below）。"""
     out: list[ET.Element] = []
     for child in container:
         if child.tag != "fragment" or child not in targets or _has_mech_tag(child):
@@ -1556,24 +1673,162 @@ def _arrow_attached_fragments(
         if fb is None:
             continue
         if (ab.left - 12.0) <= fb.cx <= (ab.right + 12.0):
-            if fb.bottom <= ab.cy - 2.0 or fb.top >= ab.cy + 2.0:
+            # 仅吸附紧邻箭头上/下方的 2D 试剂结构，绝不跨行误吸相邻反应行的主底物/产物
+            if (ab.cy - 55.0 <= fb.bottom <= ab.cy - 2.0) or (ab.cy + 2.0 <= fb.top <= ab.cy + 55.0):
                 out.append(child)
     return out
 
 
-def _reflow_arrow_condition_stack(
+def _arrow_attached_fragments(
+    container: ET.Element,
     arrow: ET.Element,
+    targets: set[ET.Element],
+) -> list[ET.Element]:
+    ab = _element_bbox(arrow)
+    if ab is None:
+        return []
+    return _arrow_attached_fragments_for_bbox(container, ab, targets)
+
+
+def _is_curved_arrow_el(arrow: ET.Element) -> bool:
+    raw_ang = arrow.get("AngularSize")
+    if raw_ang is None:
+        return False
+    try:
+        return abs(float(raw_ang)) > 1e-3
+    except ValueError:
+        return True
+
+
+def _arrow_horiz_geom(arrow: ET.Element) -> tuple[Rect, float, float, float, float, bool, float] | None:
+    """提取直箭头的几何特征 (bbox, x0, x1, width, shaft_y, is_horizontal, dir_x)。"""
+    bb = _element_bbox(arrow)
+    if bb is None:
+        return None
+    if _is_curved_arrow_el(arrow):
+        return (bb, bb.left, bb.right, bb.width, bb.cy, False, 0.0)
+    if (arrow.get("LineType") or "").strip() == "Dashed" and not arrow.get("ArrowheadHead") and not arrow.get("ArrowheadTail"):
+        return (bb, bb.left, bb.right, bb.width, bb.cy, False, 0.0)
+    h = _floats(arrow.get("Head3D"), 2)
+    t = _floats(arrow.get("Tail3D"), 2)
+    if h and t:
+        dx = h[0] - t[0]
+        dy = h[1] - t[1]
+        x0, x1 = min(h[0], t[0]), max(h[0], t[0])
+        w = x1 - x0
+        shaft_y = (h[1] + t[1]) / 2.0
+        is_horiz = abs(dx) >= 4.0 and abs(dy) <= max(4.0, 0.25 * abs(dx))
+        dir_x = 1.0 if dx > 0 else (-1.0 if dx < 0 else 0.0)
+        return (bb, x0, x1, w, shaft_y, is_horiz, dir_x)
+    w = bb.width
+    is_horiz = w >= 4.0 and bb.height <= max(10.0, 0.35 * w)
+    return (bb, bb.left, bb.right, w, bb.cy, is_horiz, 0.0)
+
+
+def _group_paired_arrows(arrows: list[ET.Element]) -> list[list[ET.Element]]:
+    """识别反向平行/水平配对可逆箭头，将每对半箭合并为同一横向排布单元。"""
+    if len(arrows) < 2:
+        return [[a] for a in arrows]
+    infos = [_arrow_horiz_geom(a) for a in arrows]
+    candidates: list[tuple[tuple[int, float, float], int, int]] = []
+    for i in range(len(arrows)):
+        gi = infos[i]
+        if gi is None or not gi[5]:
+            continue
+        bbi, x0i, x1i, wi, syi, _, dxi = gi
+        for j in range(i + 1, len(arrows)):
+            gj = infos[j]
+            if gj is None or not gj[5]:
+                continue
+            bbj, x0j, x1j, wj, syj, _, dxj = gj
+            min_w = min(wi, wj)
+            if min_w <= 1.0:
+                continue
+            overlap_x = min(x1i, x1j) - max(x0i, x0j)
+            if overlap_x < 0.55 * min_w:
+                continue
+            cy_dist = abs(bbi.cy - bbj.cy)
+            shaft_dist = abs(syi - syj)
+            if min(cy_dist, shaft_dist) > 12.0:
+                continue
+            opposite = (dxi != 0.0 and dxj != 0.0 and dxi * dxj < 0.0)
+            score = (0 if opposite else 1, shaft_dist, -(overlap_x / min_w))
+            candidates.append((score, i, j))
+
+    candidates.sort(key=lambda item: item[0])
+    paired_indices: set[int] = set()
+    grouped: list[tuple[int, list[ET.Element]]] = []
+    for _, i, j in candidates:
+        if i in paired_indices or j in paired_indices:
+            continue
+        paired_indices.add(i)
+        paired_indices.add(j)
+        syi = infos[i][4] if infos[i] is not None else 0.0
+        syj = infos[j][4] if infos[j] is not None else 0.0
+        pair = [arrows[i], arrows[j]] if syi <= syj else [arrows[j], arrows[i]]
+        grouped.append((min(i, j), pair))
+
+    for idx, ar in enumerate(arrows):
+        if idx not in paired_indices:
+            grouped.append((idx, [ar]))
+
+    grouped.sort(key=lambda item: item[0])
+    return [grp for _, grp in grouped]
+
+
+def _arrow_group_geometry(arrows: list[ET.Element]) -> tuple[Rect | None, float, float, float]:
+    """返回箭头组（单箭或双半箭可逆对）的 (union_bbox, center_y, top_shaft_y, bottom_shaft_y)。"""
+    union_bb: Rect | None = None
+    shaft_ys: list[float] = []
+    for ar in arrows:
+        ab = _element_bbox(ar)
+        if ab is not None:
+            union_bb = ab if union_bb is None else union_bb.union(ab)
+        h = _floats(ar.get("Head3D"), 2)
+        t = _floats(ar.get("Tail3D"), 2)
+        if h and t:
+            shaft_ys.append((h[1] + t[1]) / 2.0)
+    if union_bb is None:
+        return None, 0.0, 0.0, 0.0
+    if len(arrows) >= 2 and len(shaft_ys) >= 2:
+        top_y, bot_y = min(shaft_ys), max(shaft_ys)
+        return union_bb, (top_y + bot_y) / 2.0, top_y, bot_y
+    if shaft_ys:
+        sy = sum(shaft_ys) / len(shaft_ys)
+        return union_bb, sy, sy, sy
+    return union_bb, union_bb.cy, union_bb.cy, union_bb.cy
+
+
+def _reflow_arrow_condition_stack(
+    arrow_or_arrows: ET.Element | list[ET.Element],
     cond_texts: list[ET.Element],
     font_map: dict[str, str],
     preset: StylePreset,
     arrow_frags: list[ET.Element] | None = None,
 ) -> None:
-    """样式字号放大后，展开箭头上下堆叠条件文本行与 2D 试剂结构的垂直间距，避免重叠或贴箭杆。"""
-    ab = _element_bbox(arrow)
-    if ab is None or (not cond_texts and not arrow_frags):
+    """样式字号放大后，展开箭头（或复合可逆箭）上下堆叠条件文本行与 2D 试剂结构的垂直间距，并对复合箭条件居中对齐。"""
+    arrows = arrow_or_arrows if isinstance(arrow_or_arrows, list) else [arrow_or_arrows]
+    if not arrows or (not cond_texts and not arrow_frags):
+        return
+    ab, mid_y, top_shaft_y, bot_shaft_y = _arrow_group_geometry(arrows)
+    if ab is None:
         return
     shaft_pad = max(3.2, 0.24 * preset.bond_length)
     line_gap = max(2.2, 0.20 * preset.condition_size)
+
+    # 复合可逆箭的独行上下条件同步对齐到整体可逆箭中心 x
+    if len(arrows) >= 2 and cond_texts:
+        t_pos: list[tuple[ET.Element, float]] = []
+        for t in cond_texts:
+            tp = _floats(t.get("p"), 2)
+            if tp is not None:
+                t_pos.append((t, tp[1]))
+        for t, ty in t_pos:
+            same_line = sum(1 for other, oy in t_pos if other is not t and abs(oy - ty) < 6.0)
+            if same_line == 0:
+                rect = _measured_text_rect(t, font_map, preset.caption_font, preset.condition_size) or _element_bbox(t)
+                if rect is not None and abs(rect.cx - ab.cx) > 0.25:
+                    _shift_element(t, ab.cx - rect.cx, 0.0)
 
     above: list[tuple[ET.Element, Rect]] = []
     below: list[tuple[ET.Element, Rect]] = []
@@ -1582,14 +1837,14 @@ def _reflow_arrow_condition_stack(
         rect = _measured_text_rect(t, font_map, preset.caption_font, preset.condition_size)
         if tp is None or rect is None:
             continue
-        if tp[1] < ab.cy:
+        if tp[1] < mid_y:
             above.append((t, rect))
         else:
             below.append((t, rect))
 
     # 上方堆叠：按离箭杆由近及远（y 降序）向上推开
     above.sort(key=lambda pair: pair[1].bottom, reverse=True)
-    ceiling = ab.cy - shaft_pad
+    ceiling = top_shaft_y - shaft_pad
     for t, rect in above:
         if rect.bottom > ceiling:
             dy = ceiling - rect.bottom
@@ -1600,13 +1855,13 @@ def _reflow_arrow_condition_stack(
     if arrow_frags:
         for fr in arrow_frags:
             fb = _element_bbox(fr)
-            if fb is not None and fb.cy < ab.cy and fb.bottom > ceiling - 3.0:
+            if fb is not None and fb.cy < mid_y and fb.bottom > ceiling - 3.0:
                 dy = (ceiling - 3.0) - fb.bottom
                 _shift_element(fr, 0.0, dy)
 
     # 下方堆叠：按离箭杆由近及远（y 升序）向下推开
     below.sort(key=lambda pair: pair[1].top)
-    floor_y = ab.cy + shaft_pad
+    floor_y = bot_shaft_y + shaft_pad
     for t, rect in below:
         if rect.top < floor_y:
             dy = floor_y - rect.top
@@ -1617,7 +1872,7 @@ def _reflow_arrow_condition_stack(
     if arrow_frags:
         for fr in arrow_frags:
             fb = _element_bbox(fr)
-            if fb is not None and fb.cy > ab.cy and fb.top < floor_y + 3.0:
+            if fb is not None and fb.cy > mid_y and fb.top < floor_y + 3.0:
                 dy = (floor_y + 3.0) - fb.top
                 _shift_element(fr, 0.0, dy)
 
@@ -1634,21 +1889,17 @@ def _align_rows_and_arrows(
     items: list[dict] = []
     arrow_text_set: set[ET.Element] = set()
     arrow_frag_set: set[ET.Element] = set()
-    arrow_frags_by_arrow: dict[ET.Element, list[ET.Element]] = {}
     arrow_map: dict[str, ET.Element] = {}
     superseded_graphics: dict[str, list[ET.Element]] = {}
     plus_texts: list[ET.Element] = []
+    target_arrows: list[ET.Element] = []
 
     for child in container:
-        if child.tag == "arrow" and child in targets:
+        if child.tag == "arrow" and child in targets and not _has_mech_tag(child):
             aid = child.get("id")
             if aid:
                 arrow_map[aid] = child
-            arrow_text_set.update(_arrow_attached_texts(container, child, targets))
-            afrags = _arrow_attached_fragments(container, child, targets)
-            if afrags:
-                arrow_frags_by_arrow[child] = afrags
-                arrow_frag_set.update(afrags)
+            target_arrows.append(child)
         elif child.tag == "t" and child in targets and "".join(child.itertext()).strip() == "+":
             plus_texts.append(child)
 
@@ -1658,11 +1909,71 @@ def _align_rows_and_arrows(
             if sup_id in arrow_map:
                 superseded_graphics.setdefault(sup_id, []).append(child)
 
+    # 先将反向平行可逆箭头配对为复合排布单元，再做附着条件文本/试剂结构去重归属（避免双半箭互相推开或双重平移文本）
+    arrow_groups = _group_paired_arrows(target_arrows)
+    arrow_group_by_lead: dict[ET.Element, tuple[list[ET.Element], Rect, float]] = {}
+    arrow_member_seen: set[ET.Element] = set()
+    group_specs: list[tuple[ET.Element, list[ET.Element], Rect, float]] = []
+    for grp_arrows in arrow_groups:
+        box, struct_cy, _, _ = _arrow_group_geometry(grp_arrows)
+        if box is None:
+            continue
+        lead = grp_arrows[0]
+        arrow_group_by_lead[lead] = (grp_arrows, box, struct_cy)
+        group_specs.append((lead, grp_arrows, box, struct_cy))
+        for ar in grp_arrows:
+            arrow_member_seen.add(ar)
+
+    frag_boxes_all = [b for f in container.findall("fragment") if (b := _element_bbox(f)) is not None]
+    texts_by_lead: dict[ET.Element, list[ET.Element]] = {lead: [] for lead, _, _, _ in group_specs}
+    frags_by_lead: dict[ET.Element, list[ET.Element]] = {lead: [] for lead, _, _, _ in group_specs}
+
+    # 每个附着条件文本仅归属最近的箭头单元，彻底杜绝双重位移
+    text_candidates: dict[ET.Element, list[tuple[float, ET.Element]]] = {}
+    frag_candidates: dict[ET.Element, list[tuple[float, ET.Element]]] = {}
+    for lead, _, box, struct_cy in group_specs:
+        for t in _arrow_attached_texts_for_bbox(container, box, targets, frag_boxes=frag_boxes_all):
+            tp = _floats(t.get("p"), 2)
+            dist = (abs(tp[0] - box.cx) + 0.5 * abs(tp[1] - struct_cy)) if tp else 0.0
+            text_candidates.setdefault(t, []).append((dist, lead))
+        for fr in _arrow_attached_fragments_for_bbox(container, box, targets):
+            fb = _element_bbox(fr)
+            dist = (abs(fb.cx - box.cx) + 0.5 * abs(fb.cy - struct_cy)) if fb else 0.0
+            frag_candidates.setdefault(fr, []).append((dist, lead))
+
+    for t, cands in text_candidates.items():
+        best_lead = min(cands, key=lambda x: x[0])[1]
+        texts_by_lead[best_lead].append(t)
+        arrow_text_set.add(t)
+    for fr, cands in frag_candidates.items():
+        best_lead = min(cands, key=lambda x: x[0])[1]
+        frags_by_lead[best_lead].append(fr)
+        arrow_frag_set.add(fr)
+
+    # 每个片段下方标题仅归属水平最近的非箭头片段，杜绝跨片段重复归属
+    cap_candidates: dict[ET.Element, list[tuple[float, ET.Element]]] = {}
+    for child in container:
+        if child.tag != "fragment" or child not in targets or _has_mech_tag(child) or child in arrow_frag_set:
+            continue
+        fb = _element_bbox(child)
+        if fb is None:
+            continue
+        for ct in _fragment_caption_texts(container, child, targets, arrow_text_set):
+            tp = _floats(ct.get("p"), 2)
+            dist = (abs(tp[0] - fb.cx) + 0.5 * max(0.0, tp[1] - fb.bottom)) if tp else 0.0
+            cap_candidates.setdefault(ct, []).append((dist, child))
+    captions_by_frag: dict[ET.Element, list[ET.Element]] = {}
+    for ct, cands in cap_candidates.items():
+        best_frag = min(cands, key=lambda x: x[0])[1]
+        captions_by_frag.setdefault(best_frag, []).append(ct)
+
     for child in container:
         if child.tag not in ("group", "fragment", "arrow"):
             continue
         if child not in targets or _has_mech_tag(child) or child in arrow_frag_set:
             continue
+        captions: list[ET.Element] = []
+        group_captions: list[ET.Element] = []
         if child.tag == "group":
             frags = child.findall("fragment")
             # 多步反应大组本身由外层统一或内部对齐处理，不作为单一小盒强行与单行对齐
@@ -1673,46 +1984,90 @@ def _align_rows_and_arrows(
                 box = rects[0]
                 for r in rects[1:]:
                     box = box.union(r)
+                for g_el in child.findall("graphic"):
+                    gb_el = _element_bbox(g_el)
+                    if gb_el is not None:
+                        box = box.union(gb_el)
+                for sub_t in child.findall("t"):
+                    if _has_coord_tag(sub_t):
+                        tb_el = _measured_text_rect(sub_t, fmap, preset.caption_font, preset.caption_size) or _element_bbox(sub_t)
+                        if tb_el is not None:
+                            box = box.union(tb_el)
             else:
                 box = _element_bbox(child)
             full_box = _live_container_bbox(child, fmap, preset) or _element_bbox(child) or box
+            els = [child]
             extras: list[ET.Element] = []
+            if box is not None and not _has_coord_tag(child):
+                for sub_t in child.findall("t"):
+                    if _has_coord_tag(sub_t) or _has_mech_tag(sub_t):
+                        continue
+                    stp = _floats(sub_t.get("p"), 2)
+                    if stp and stp[1] >= box.bottom - 2.0:
+                        group_captions.append(sub_t)
+            struct_cy = box.cy if box is not None else 0.0
         elif child.tag == "fragment":
             box = _element_bbox(child)
-            extras = _fragment_caption_texts(container, child, targets, arrow_text_set)
+            captions = captions_by_frag.get(child, [])
+            extras = []
             full_box = box
             if full_box is not None:
-                for ex in extras:
-                    eb = _measured_text_rect(ex, fmap, preset.caption_font, preset.caption_size) or _element_bbox(ex)
+                for ct in captions:
+                    eb = _measured_text_rect(ct, fmap, preset.caption_font, preset.caption_size) or _element_bbox(ct)
                     if eb is not None:
                         full_box = full_box.union(eb)
+            els = [child]
+            struct_cy = box.cy if box is not None else 0.0
         else:
-            box = _element_bbox(child)
+            if child not in arrow_group_by_lead:
+                continue
+            grp_arrows, box, struct_cy = arrow_group_by_lead[child]
             full_box = box
-            extras = _arrow_attached_texts(container, child, targets)
-            afrags = arrow_frags_by_arrow.get(child, [])
-            extras.extend(afrags)
-            aid = child.get("id")
-            if aid and aid in superseded_graphics:
-                extras.extend(superseded_graphics[aid])
+            els = list(grp_arrows)
+            extras = list(texts_by_lead.get(child, []))
+            extras.extend(frags_by_lead.get(child, []))
+            seen_sup: set[int] = set()
+            for ar in grp_arrows:
+                aid = ar.get("id")
+                if aid and aid in superseded_graphics:
+                    for sg in superseded_graphics[aid]:
+                        if id(sg) not in seen_sup:
+                            seen_sup.add(id(sg))
+                            extras.append(sg)
         if box is None or full_box is None:
             continue
         items.append({
-            "el": child,
+            "el": els[0],
+            "els": els,
             "extras": extras,
-            "struct_cy": box.cy,
+            "captions": captions,
+            "group_captions": group_captions,
+            "struct_cy": struct_cy,
             "struct_box": box,
             "box": full_box,
             "is_arrow": child.tag == "arrow",
         })
 
+    def _shift_item(it: dict, dx: float, dy: float) -> None:
+        for el in it["els"]:
+            _shift_element(el, dx, dy)
+        for ex in it["extras"]:
+            _shift_element(ex, dx, dy)
+        # 物种下方标题水平随片段同步居中，垂直平移解耦交由行级底标基线统一对齐
+        if abs(dx) > 1e-6:
+            for ct in it["captions"]:
+                _shift_element(ct, dx, 0.0)
+        it["box"] = it["box"].moved(dx, dy)
+        it["struct_box"] = it["struct_box"].moved(dx, dy)
+        it["struct_cy"] += dy
+
     if len(items) < 2:
-        # 即便仅有一支箭头，放大字号时也要展开其条件文本堆叠
+        # 即便仅有一支箭头（或一对可逆箭），放大字号时也要展开其条件文本堆叠
         for it in items:
             if it["is_arrow"]:
                 conds = [ex for ex in it["extras"] if ex.tag == "t"]
                 afrags = [ex for ex in it["extras"] if ex.tag == "fragment"]
-                _reflow_arrow_condition_stack(it["el"], conds, fmap, preset, arrow_frags=afrags)
+                _reflow_arrow_condition_stack(it["els"], conds, fmap, preset, arrow_frags=afrags)
         return 0, 0
 
     tol_y = max(25.0, preset.bond_length * 2.0)
@@ -1734,7 +2089,7 @@ def _align_rows_and_arrows(
             for it in row:
                 if it["is_arrow"]:
                     _reflow_arrow_condition_stack(
-                        it["el"],
+                        it["els"],
                         [ex for ex in it["extras"] if ex.tag == "t"],
                         fmap,
                         preset,
@@ -1751,25 +2106,74 @@ def _align_rows_and_arrows(
         for it in row:
             dy = ref_cy - it["struct_cy"]
             if abs(dy) > 0.5:
-                _shift_element(it["el"], 0.0, dy)
-                for ex in it["extras"]:
-                    _shift_element(ex, 0.0, dy)
-                it["box"] = it["box"].moved(0.0, dy)
-                it["struct_box"] = it["struct_box"].moved(0.0, dy)
+                _shift_item(it, 0.0, dy)
                 moved_row = True
         if moved_row:
             rows_aligned += 1
 
-        # 展开本行每支箭头的上下条件堆叠，避免放大至 12pt 后条件行重叠
+        # 展开本行每支箭头（或复合可逆箭）的上下条件堆叠，避免放大至 12pt 后条件行重叠
         for it in row:
             if it["is_arrow"]:
                 _reflow_arrow_condition_stack(
-                    it["el"],
+                    it["els"],
                     [ex for ex in it["extras"] if ex.tag == "t"],
                     fmap,
                     preset,
                     arrow_frags=[ex for ex in it["extras"] if ex.tag == "fragment"],
                 )
+
+        # 同行所有非箭头物种的下方标题统一基线对齐并收紧垂直留白
+        species_items = [it for it in row if not it["is_arrow"]]
+        if species_items and any(it["captions"] or it["group_captions"] for it in species_items):
+            row_bot = max(it["struct_box"].bottom for it in species_items)
+            for it in row:
+                if it["is_arrow"]:
+                    for ex in it["extras"]:
+                        if ex.tag == "fragment":
+                            fb = _element_bbox(ex)
+                            if fb is not None and fb.cy > it["struct_cy"]:
+                                row_bot = max(row_bot, fb.bottom)
+            cap_gap = max(6.0, 0.75 * preset.bond_length)
+            target_base_y = row_bot + cap_gap + preset.caption_size * 0.85
+            line_step = max(preset.caption_size * 1.25, 8.0)
+
+            for it in species_items:
+                cap_list = it["captions"] or it["group_captions"]
+                if not cap_list:
+                    continue
+                positioned: list[tuple[float, ET.Element]] = []
+                for ct in cap_list:
+                    tp = _floats(ct.get("p"), 2)
+                    if tp is not None:
+                        positioned.append((tp[1], ct))
+                if not positioned:
+                    continue
+                positioned.sort(key=lambda pair: pair[0])
+                cur_base_y = target_base_y
+                for old_y, ct in positioned:
+                    dy_c = cur_base_y - old_y
+                    if abs(dy_c) > 0.01:
+                        _shift_element(ct, 0.0, dy_c)
+                    if ct.get("BoundingBox") is not None:
+                        _refresh_text_bbox(ct, fmap, preset.caption_font, preset.caption_size)
+                    n_lines = max(1, "".join(ct.itertext()).count("\n") + 1)
+                    cur_base_y += n_lines * line_step
+                if it["el"].tag == "group":
+                    gb_sub = _live_container_bbox(it["el"], fmap, preset) or _element_bbox(it["el"])
+                    if gb_sub is not None:
+                        if it["el"].get("BoundingBox") is not None:
+                            it["el"].set(
+                                "BoundingBox",
+                                f"{_fmt(gb_sub.left)} {_fmt(gb_sub.top)} {_fmt(gb_sub.right)} {_fmt(gb_sub.bottom)}",
+                            )
+                        it["box"] = gb_sub
+                else:
+                    fb_union = it["struct_box"]
+                    for ct in cap_list:
+                        eb = _measured_text_rect(ct, fmap, preset.caption_font, preset.caption_size) or _element_bbox(ct)
+                        if eb is not None:
+                            fb_union = fb_union.union(eb)
+                    it["box"] = fb_union
 
         row.sort(key=lambda it: it["box"].left)
         row_pluses = [
@@ -1796,11 +2200,7 @@ def _align_rows_and_arrows(
                     elif pp[0] > nxt["struct_box"].left + 2.0:
                         right_pluses.append(pt)
                 for k in range(idx + 1, len(row)):
-                    _shift_element(row[k]["el"], dx, 0.0)
-                    for ex in row[k]["extras"]:
-                        _shift_element(ex, dx, 0.0)
-                    row[k]["box"] = row[k]["box"].moved(dx, 0.0)
-                    row[k]["struct_box"] = row[k]["struct_box"].moved(dx, 0.0)
+                    _shift_item(row[k], dx, 0.0)
                 for pt in mid_pluses:
                     _shift_element(pt, dx * 0.5, 0.0)
                 for pt in right_pluses:
@@ -2306,15 +2706,17 @@ def apply_style_to_cdxml(
                 rows_aligned += ra
                 arrows_adjusted += aa
 
-    # 6. 全画布缩放后保护组左缘 >= 36pt、防止多面板垂直碰撞并按需扩展 <page> 边界
-    if not is_selection_mode and top_group_scales:
-        _reflow_scaled_top_groups(
-            root,
-            pre_page_group_bbs,
-            top_group_scales,
-            font_map=font_map,
-            preset=preset,
-        )
+    # 6. 全画布缩放后保护组左缘 >= 36pt、防止多面板垂直碰撞并按需扩展 <page> 边界，再归一化虚胖 WidthPages
+    if not is_selection_mode:
+        if top_group_scales:
+            _reflow_scaled_top_groups(
+                root,
+                pre_page_group_bbs,
+                top_group_scales,
+                font_map=font_map,
+                preset=preset,
+            )
+        normalize_bloated_page_width_pages(root, font_map=font_map, preset=preset)
 
     out_xml = serialize_cdxml(root, header=header, ensure_header=ensure_header)
     return StyleApplyReport(

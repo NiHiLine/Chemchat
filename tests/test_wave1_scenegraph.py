@@ -76,16 +76,29 @@ class TestWave1SourceHygiene(unittest.TestCase):
     """AST / source-level architecture invariants for W1.4."""
 
     def test_mechanism_has_zero_inv_scale_and_zero_et_fromstring(self):
-        src_path = ROOT / "chemchat" / "mechanism.py"
-        src = src_path.read_text(encoding="utf-8")
-        tree = ast.parse(src, filename=str(src_path))
+        pkg_dir = ROOT / "chemchat" / "mechanism"
+        py_files = sorted(pkg_dir.glob("*.py"))
+        self.assertTrue(py_files, "chemchat/mechanism/ subpackage must contain .py modules")
 
-        self.assertNotIn("inv_scale", src)
-        self.assertNotIn("ET.fromstring", src)
-        self.assertNotIn("ElementTree", src)
+        fn_names: set[str] = set()
+        cls_names: set[str] = set()
+        for src_path in py_files:
+            src = src_path.read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=str(src_path))
 
-        fn_names = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
-        cls_names = {node.name for node in ast.walk(tree) if isinstance(node, ast.ClassDef)}
+            self.assertNotIn("inv_scale", src, msg=str(src_path))
+            self.assertNotIn("ET.fromstring", src, msg=str(src_path))
+            self.assertNotIn("ElementTree", src, msg=str(src_path))
+
+            fn_names.update(node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef))
+            cls_names.update(node.name for node in ast.walk(tree) if isinstance(node, ast.ClassDef))
+
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Name):
+                    self.assertNotEqual(node.id, "inv_scale", msg=str(src_path))
+                elif isinstance(node, ast.arg):
+                    self.assertNotEqual(node.arg, "inv_scale", msg=str(src_path))
+
         self.assertNotIn("_measure_stage", fn_names)
         self.assertNotIn("_emit_stage_ex", fn_names)
         self.assertNotIn("_label_char_width", fn_names)
@@ -93,20 +106,23 @@ class TestWave1SourceHygiene(unittest.TestCase):
         self.assertIn("_StageScene", cls_names)
         self.assertIn("_MechDocumentScene", cls_names)
 
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Name):
-                self.assertNotEqual(node.id, "inv_scale")
-            elif isinstance(node, ast.arg):
-                self.assertNotEqual(node.arg, "inv_scale")
-
     def test_cycle_dead_scale_group_xml_removed(self):
-        src_path = ROOT / "chemchat" / "cycle.py"
-        src = src_path.read_text(encoding="utf-8")
-        tree = ast.parse(src, filename=str(src_path))
+        pkg_dir = ROOT / "chemchat" / "cycle"
+        py_files = sorted(pkg_dir.glob("*.py"))
+        self.assertTrue(py_files, "chemchat/cycle/ subpackage must contain .py modules")
+        for src_path in py_files:
+            src = src_path.read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=str(src_path))
 
-        self.assertNotIn("_scale_cycle_group_xml", src)
-        fn_names = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
-        self.assertNotIn("_scale_cycle_group_xml", fn_names)
+            self.assertNotIn("_scale_cycle_group_xml", src, msg=str(src_path))
+            self.assertNotIn("inv_scale", src, msg=str(src_path))
+            fn_names = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+            self.assertNotIn("_scale_cycle_group_xml", fn_names, msg=str(src_path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Name):
+                    self.assertNotEqual(node.id, "inv_scale", msg=str(src_path))
+                elif isinstance(node, ast.arg):
+                    self.assertNotEqual(node.arg, "inv_scale", msg=str(src_path))
 
 
 class TestWave1MechanismSceneGraph(unittest.TestCase):

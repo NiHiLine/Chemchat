@@ -388,7 +388,7 @@ class TestArea1SN2Walden3DAndBr2Homolysis(unittest.TestCase):
         self.assertTrue(vis.passed, vis)
         self.assertGreaterEqual(vis.min_visible_pt or 0.0, 14.0)
 
-        # 2. Bold detached native Electron dot (radius == 9.5 pt, cx_dot == lbl_right + 2.4*scale)
+        # 2. Bold detached native Electron dot (radius == 9.5 pt, cx_dot == lbl_right + 1.0*scale tucked to 'r' shoulder)
         rad = ga.audit_radical_dedup(res.cdxml, radius_pt=15.0)
         self.assertTrue(rad.passed, rad)
         self.assertEqual(rad.standalone_dots, 0)
@@ -400,9 +400,9 @@ class TestArea1SN2Walden3DAndBr2Homolysis(unittest.TestCase):
         self.assertAlmostEqual(abs(bb[0] - bb[2]), 9.5, delta=0.05)
         br_rad_n = next(n for n in root.iter("n") if n.get("Radical") == "Doublet")
         br_nx = float((br_rad_n.get("p") or "0 0").split()[0])
-        # Single isolated Br label right edge is ~br_nx + 7.2 -> cx_dot ~ br_nx + 9.6 (tucked cleanly at r shoulder)
-        self.assertGreaterEqual(bb[0] - br_nx, 8.5)
-        self.assertLessEqual(bb[0] - br_nx, 11.0)
+        # Single isolated Br label right edge in ChemDraw is br_nx + 6.66 -> cx_dot = br_nx + 8.0 (1.34 pt off 'r' shoulder)
+        self.assertGreaterEqual(bb[0] - br_nx, 7.5)
+        self.assertLessEqual(bb[0] - br_nx, 8.8)
 
         # 3. Mirror fishhooks ΔR == 0.0, Δchord == 0.0
         half_ars = [ar for ar in root.iter("arrow") if ar.get("AngularSize") is not None]
@@ -503,6 +503,102 @@ class TestArea1SN2Walden3DAndBr2Homolysis(unittest.TestCase):
         self.assertAlmostEqual(doc.Settings.BondLength, 14.4, places=3)
         self.assertEqual(doc.DrawingSpace, 1)
         self.assertAlmostEqual(doc.Width, 523.2, places=2)
+
+    def test_wave3_batch_b_gf04b_enolate_gf05_plus_delta_and_gf03_fork_isolation(self) -> None:
+        # 1. GF-04b enolate carbanion minus tightly tucked (4.2-4.8 pt) & curved arrow launches cleanly (1.8-2.4 pt)
+        sc_eno = MechanismScheme(
+            stages=[
+                MechStageSpec(
+                    "res",
+                    "resonance",
+                    [_u("[CH2-:1][C:2](=[O:3])C", "Enolate A"), _u("[CH2:1]=[C:2]([O-:3])C", "Enolate B")],
+                    label="烯醇负离子共振",
+                    curved_arrows=[
+                        MechCurvedArrowSpec(
+                            MechCurvedArrowEndpoint(kind="atom", atom_map=1, species_index=0),
+                            MechCurvedArrowEndpoint(kind="bond", bond_maps=(1, 2), species_index=0),
+                            electrons=2,
+                        ),
+                        MechCurvedArrowSpec(
+                            MechCurvedArrowEndpoint(kind="bond", bond_maps=(2, 3), species_index=0),
+                            MechCurvedArrowEndpoint(kind="atom", atom_map=3, species_index=0),
+                            electrons=2,
+                        ),
+                    ],
+                )
+            ],
+            layout="linear",
+        )
+        res_eno = plan_mechanism_layout(sc_eno, page_w=540.0, style="ACS 1996")
+        r_eno = ga.parse_cdxml_root(res_eno.cdxml)
+        f0 = next(r_eno.iter("fragment"))
+        c_neg = next(n for n in f0.findall("n") if n.get("Charge") == "-1")
+        cx, cy = (float(v) for v in (c_neg.get("p") or "0 0").split()[:2])
+        mg = f0.find("graphic")
+        mx, my = (float(v) for v in (mg.get("BoundingBox") or "0 0 0 0").split()[:2])
+        d_cm = math.hypot(mx - cx, my - cy)
+        self.assertGreaterEqual(d_cm, 4.1)
+        self.assertLessEqual(d_cm, 4.9)
+        self.assertLess(my, cy, "Carbanion minus should sit on upper-outer shoulder, not drift below vertex")
+        c_arrows = [a for a in r_eno.iter("arrow") if a.get("AngularSize") is not None]
+        tx0, ty0 = (float(v) for v in (c_arrows[0].get("Tail3D") or "0 0").split()[:2])
+        d_tm = math.hypot(tx0 - mx, ty0 - my)
+        self.assertGreaterEqual(d_tm, 1.7)
+        self.assertLessEqual(d_tm, 2.5)
+        self.assertEqual(lint_cdxml(res_eno.cdxml).issues, [])
+        self.assertTrue(ga.audit_pairwise_text_overlaps(res_eno.cdxml, min_area_pt2=0.0).passed)
+
+        # 2. GF-05 3D Walden '+' optical baseline (+3.60 pt) & symmetry (<= 0.5 pt), TS δ+ >= 4.0 pt below H
+        res_sn2 = plan_mechanism_layout(self._sn2_scheme(expand_walden_3d=True), page_w=540.0, style="ACS 1996")
+        r_sn2 = ga.parse_cdxml_root(res_sn2.cdxml)
+        fmap5 = {f.get("id"): f.get("name") for f in r_sn2.findall("./fonttable/font")}
+        ts_frag = next(f for f in r_sn2.iter("fragment") if any(ot.get("Value") == "ts_fragment" for ot in f.findall("objecttag")))
+        max_h_y = max(float(n.get("p").split()[1]) for n in ts_frag.findall("n") if n.get("Element") == "1")
+        dp_t = next(t for t in r_sn2.iter("t") if any(ot.get("Value") == "delta:delta_plus" for ot in t.findall("objecttag")))
+        dp_bb = ga.measure_text_element_bbox(dp_t, fmap5)
+        self.assertGreaterEqual(dp_bb.top - (max_h_y + 4.75), 4.0)
+        frags5 = list(r_sn2.iter("fragment"))
+        plus_ts = [t for t in r_sn2.iter("t") if "".join(t.itertext()).strip() == "+"]
+        self.assertEqual(len(plus_ts), 2)
+        for idx_p, (pt, fl, fr) in enumerate(((plus_ts[0], frags5[0], frags5[1]), (plus_ts[1], frags5[3], frags5[4]))):
+            px, py = (float(v) for v in (pt.get("p") or "0 0").split()[:2])
+            ny_ref = float((fl.find("n") if idx_p == 0 else fr.find("n")).get("p").split()[1])
+            self.assertAlmostEqual(py - ny_ref, 3.60, delta=0.15)
+            bbl = [float(v) for v in fl.get("BoundingBox").split()[:4]]
+            bbr = [float(v) for v in fr.get("BoundingBox").split()[:4]]
+            gl = fl.find("graphic")
+            left_r = max(bbl[2], float(gl.get("BoundingBox").split()[0]) + 1.6) if gl is not None else bbl[2]
+            self.assertLessEqual(abs((px - left_r) - (bbr[0] - px)), 0.5)
+
+        # 3. GF-03 branched fork label clearance >= 12.0 pt & half-plane attribution isolation (even with upper -H+)
+        for upper_reags in (["H2O"], ["H2O", "- H+"]):
+            sc_br = MechanismScheme(
+                stages=[
+                    MechStageSpec("s0", "species", [_u("CC(C)(C)Br", "叔丁基溴")], label="SN1 / E1 起始底物"),
+                    MechStageSpec("cat", "species", [_u("C[C+](C)C", "碳正离子")], label="SN1 碳正离子中间体"),
+                    MechStageSpec("p_sn1", "species", [_u("CC(C)(C)O", "叔丁醇")], label="SN1 产物 (H2O)"),
+                    MechStageSpec("p_e1", "species", [_u("CC(=C)C", "异丁烯")], label="E1 消除产物"),
+                ],
+                arrows=[
+                    MechArrowSpec("s0", "cat", reagents_above=["- Br-"], conditions_below=["慢 (RDS)"]),
+                    MechArrowSpec("cat", "p_sn1", reagents_above=upper_reags, conditions_below=["SN1 路径"], branch="SN1"),
+                    MechArrowSpec("cat", "p_e1", reagents_above=["- H+"], conditions_below=["E1 路径"], branch="E1"),
+                ],
+                layout="branched",
+            )
+            xml_br = plan_mechanism_layout(sc_br, page_w=540.0, style="ACS 1996").cdxml
+            self.assertTrue(ga.audit_pairwise_text_overlaps(xml_br, min_area_pt2=0.0).passed)
+            self.assertEqual(lint_cdxml(xml_br).issues, [])
+            r3 = ga.parse_cdxml_root(xml_br)
+            fmap3 = {f.get("id"): f.get("name") for f in r3.findall("./fonttable/font")}
+            ars3 = sorted([a for a in r3.iter("arrow") if a.get("AngularSize") is None], key=lambda a: float(a.get("Tail3D").split()[0]))[1:]
+            mid_y = 0.5 * sum(float(a.get("Tail3D").split()[1]) for a in ars3)
+            sn1_path_bb = next(ga.measure_text_element_bbox(t, fmap3) for t in r3.iter("t") if "".join(t.itertext()).strip() == "SN1 路径")
+            sn1_prod_bb = next(ga.measure_text_element_bbox(t, fmap3) for t in r3.iter("t") if "".join(t.itertext()).strip() == "SN1 产物 (H2O)")
+            self.assertGreaterEqual(sn1_prod_bb.left - sn1_path_bb.right, 12.0)
+            self.assertLess(sn1_path_bb.bottom, mid_y)
+            e1_h_bbs = [ga.measure_text_element_bbox(t, fmap3) for t in r3.iter("t") if "".join(t.itertext()).strip() == "\u2212 H+"]
+            self.assertTrue(any(bb.top > mid_y for bb in e1_h_bbs))
 
 
 class TestArea2DualCycleSymmetrySETAndLeavingBranch(unittest.TestCase):

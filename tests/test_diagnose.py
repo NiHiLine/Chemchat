@@ -227,6 +227,58 @@ class Report(unittest.TestCase):
         rep_mol = diag(FakeApp(supported_mimes=("chemical/x-mdl-molfile",)))
         self.assertFalse(rep_mol["objecttag_roundtrip"]["tested"])
 
+    def test_probe_graphics_clear_handles_chemdraw23_without_clear_method(self):
+        from chemchat.diagnose import probe_graphics_clear
+
+        class _Item:
+            def __init__(self, col):
+                self._col = col
+
+            def Delete(self):
+                self._col._items.remove(self)
+
+        class _NoClearGraphics:
+            def __init__(self, count: int = 0):
+                self._items = [_Item(self) for _ in range(count)]
+
+            @property
+            def Count(self):
+                return len(self._items)
+
+            def Item(self, i: int):
+                return self._items[i - 1]
+
+        # 1. 空集合（ChemDraw 23.1.1.3 典型场景）-> ok=True, method="already_empty", 不触发 restore_snapshot
+        app_empty = FakeApp()
+        app_empty.docs[0].Graphics = _NoClearGraphics(0)
+        p_empty = factory(app_empty)()
+        p_empty.attach()
+        p_empty.ensure_document()
+        restore_calls = []
+        p_empty.restore_snapshot = lambda xml: restore_calls.append(xml)
+        res_empty = probe_graphics_clear(p_empty, restore_snapshot_xml="<CDXML/>")
+        self.assertTrue(res_empty["ok"])
+        self.assertEqual(res_empty["method"], "already_empty")
+        self.assertEqual(res_empty["cleared"], 0)
+        self.assertEqual(restore_calls, [])
+        p_empty.close()
+
+        # 2. 非空集合 -> 逆序 Delete 清空，ok=True, method="item_delete", 且恢复快照
+        app_full = FakeApp()
+        app_full.docs[0].Graphics = _NoClearGraphics(2)
+        p_full = factory(app_full)()
+        p_full.attach()
+        p_full.ensure_document()
+        restore_calls2 = []
+        p_full.restore_snapshot = lambda xml: restore_calls2.append(xml)
+        res_full = probe_graphics_clear(p_full, restore_snapshot_xml="<CDXML/>")
+        self.assertTrue(res_full["ok"])
+        self.assertEqual(res_full["method"], "item_delete")
+        self.assertEqual(res_full["cleared"], 2)
+        self.assertEqual(res_full["remaining"], 0)
+        self.assertEqual(len(restore_calls2), 1)
+        p_full.close()
+
 
 if __name__ == "__main__":
     unittest.main()

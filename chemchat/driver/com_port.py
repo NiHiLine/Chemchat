@@ -24,16 +24,73 @@ import xml.etree.ElementTree as ET
 from ..cdxml_read import content_bounds
 from ..log import get_logger
 from ..model import Rect
-from . import winutil
+from . import pngutil, winutil
 from .payload import strip_xml_header
 from .port import ChemDrawError, ChemDrawPort, InsertResult, NotAvailable
-from .worker import ComWorker, WedgedError
+from .worker import BULK_TIMEOUT, DEFAULT_TIMEOUT, SLOW_TIMEOUT, ComWorker, WedgedError
 
 _LOG = get_logger(__name__)
 
 DISPATCH_PROPERTYGET = 2
 DISPATCH_PROPERTYPUT = 4
 PROGIDS = ("ChemDraw_x64.Application", "ChemDraw.Application")     # 优先 64 位，现代版本主流
+
+# 4 类死代理 / RPC 断开 HRESULT（统一无符号 32 位比对）：
+#   0x800706BA RPC_S_SERVER_UNAVAILABLE (-2147023174)
+#   0x80010108 RPC_E_DISCONNECTED       (-2147417848)
+#   0x800706BE RPC_S_CALL_FAILED        (-2147023170)
+#   0x80010001 RPC_E_CALL_REJECTED      (-2147418111)
+DEAD_PROXY_HRESULTS = frozenset({0x800706BA, 0x80010108, 0x800706BE, 0x80010001})
+
+_HEX_HRESULT_RE = re.compile(r"0x([0-9a-fA-F]{8})\b")
+_NEG_HRESULT_RE = re.compile(r"(?<!\d)(-\d{9,10})\b")
+
+_UTF8_TEXT_MIMES = frozenset({
+    "text/xml",
+    "chemical/x-cdxml",
+    "chemical/x-mdl-molfile",
+    "chemical/x-daylight-smiles",
+    "chemical/x-smiles",
+    "text/plain",
+})
+_BULK_PAYLOAD_THRESHOLD = 200_000
+
+
+def _extract_hresult(exc: BaseException | None) -> int | None:
+    """从 pywintypes.com_error / OSError / 嵌套异常中提取无符号 32 位 HRESULT。"""
+    if exc is None:
+        return None
+    hr = getattr(exc, "hresult", None)
+    if isinstance(hr, int) and not isinstance(hr, bool):
+        return hr & 0xFFFFFFFF
+    args = getattr(exc, "args", ()) or ()
+    if args:
+        a0 = args[0]
+        if isinstance(a0, int) and not isinstance(a0, bool) and (a0 < 0 or a0 >= 0x80000000):
+            u0 = a0 & 0xFFFFFFFF
+            # DISP_E_EXCEPTION (0x80020009) 可能在 excepinfo[5] 中携带深层 scode
+            if u0 == 0x80020009 and len(args) >= 3 and isinstance(args[2], tuple) and len(args[2]) >= 6:
+                scode = args[2][5]
+                if isinstance(scode, int) and not isinstance(scode, bool) and scode != 0:
+                    return scode & 0xFFFFFFFF
+            return u0
+    msg = str(exc)
+    m_hex = _HEX_HRESULT_RE.search(msg)
+    if m_hex:
+        return int(m_hex.group(1), 16) & 0xFFFFFFFF
+    for m_neg in _NEG_HRESULT_RE.finditer(msg):
+        val = int(m_neg.group(1))
+        if -0x80000000 <= val < 0:
+            return val & 0xFFFFFFFF
+    cause = getattr(exc, "__cause__", None)
+    if cause is not None and cause is not exc:
+        return _extract_hresult(cause)
+    return None
+
+
+def _is_dead_proxy_error(exc: BaseException | None) -> bool:
+    hr = _extract_hresult(exc)
+    return hr in DEAD_PROXY_HRESULTS if hr is not None else False
 
 
 def _clsid_of(progid: str) -> str | None:
@@ -109,8 +166,18 @@ def _dispid(obj, name: str):
     return ids[0] if isinstance(ids, (tuple, list)) else ids
 
 
-def data_put(objects, mime: str, payload: str) -> None:
-    objects._oleobj_.Invoke(_dispid(objects, "Data"), 0, DISPATCH_PROPERTYPUT, 0, mime, payload)
+def data_put(objects, mime: str, payload: str | bytes, *, as_utf8_bytes: bool = True) -> None:
+    dispid = _dispid(objects, "Data")
+    if as_utf8_bytes and isinstance(payload, str) and (mime or "").strip().lower() in _UTF8_TEXT_MIMES:
+        raw = payload.encode("utf-8")
+        try:
+            objects._oleobj_.Invoke(dispid, 0, DISPATCH_PROPERTYPUT, 0, mime, raw)
+            return
+        except Exception as e:                                       # noqa: BLE001
+            if isinstance(e, WedgedError) or _is_dead_proxy_error(e):
+                raise
+            _LOG.debug("data_put UTF-8 bytes 回退为 str (mime=%s): %s", mime, e)
+    objects._oleobj_.Invoke(dispid, 0, DISPATCH_PROPERTYPUT, 0, mime, payload)
 
 
 def data_get(objects, mime: str):
@@ -149,12 +216,59 @@ def member_names(obj, limit: int = 400) -> list[str]:
     return sorted(n for n in dir(obj) if not n.startswith("_"))[:limit]
 
 
+# WHATWG Windows-1252 扩展单字节反查表（涵盖 Latin-1 0x80..0xFF 及全部 cp1252 0x80..0x9F 可见符号）
+_CP1252_EXT_ENCODE: dict[str, int] = {chr(i): i for i in range(256)}
+for _b in range(0x80, 0xA0):
+    try:
+        _CP1252_EXT_ENCODE[bytes([_b]).decode("cp1252")] = _b
+    except UnicodeDecodeError:
+        pass
+
+_CP1252_NON_ASCII_CHARS = "".join(sorted(ch for ch in _CP1252_EXT_ENCODE if ord(ch) >= 0x80))
+_CP1252_NON_ASCII_RE = re.compile(f"[{re.escape(_CP1252_NON_ASCII_CHARS)}]{{2,}}")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_MOJIBAKE_HINT_RE = re.compile(
+    r"[\u00c2\u00c3\u00ce\u00cf\u00e2-\u00ef\u00f0-\u00f4]"
+    r"[\u0080-\u00bf\u20ac\u201a\u0192\u201e\u2026\u2020\u2021\u02c6\u2030\u0160"
+    r"\u2039\u0152\u017d\u2018\u2019\u201c\u201d\u2022\u2013\u2014\u02dc\u2122"
+    r"\u0161\u203a\u0153\u017e\u0178]"
+)
+
+
+def fix_mojibake(text: str) -> str:
+    """安全修复 cp1252/latin1 误解码产生的 UTF-8 乱码（如 Ã©、âˆ’、æ°´æ\x9d¨é…¸），绝不误伤正常中文、希腊字母与真减号。"""
+    if not text or text.isascii():
+        return text
+    if _CJK_RE.search(text) and not _MOJIBAKE_HINT_RE.search(text):
+        return text
+
+    def _fix_run(match: re.Match[str]) -> str:
+        seg = match.group(0)
+        try:
+            raw = bytes(_CP1252_EXT_ENCODE[ch] for ch in seg)
+            decoded = raw.decode("utf-8", "strict")
+        except (KeyError, UnicodeDecodeError):
+            return seg
+        if len(decoded) >= len(seg):
+            return seg
+        # 2 字节组合仅放行 Latin-1 Supplement (0xC2..0xC3) 与希腊字母 (0xCE..0xCF)，保护 Å² / Å³ 等合法化学单位
+        if len(raw) == 2 and raw[0] not in (0xC2, 0xC3, 0xCE, 0xCF):
+            return seg
+        if any(ord(c) < 0x20 or 0x80 <= ord(c) <= 0x9F for c in decoded):
+            return seg
+        return decoded
+
+    return _CP1252_NON_ASCII_RE.sub(_fix_run, text)
+
+
 def _text(v) -> str:
     if v is None:
         return ""
+    if isinstance(v, memoryview):
+        return fix_mojibake(v.tobytes().decode("utf-8", "replace"))
     if isinstance(v, (bytes, bytearray)):
-        return bytes(v).decode("utf-8", "replace")
-    return str(v)
+        return fix_mojibake(bytes(v).decode("utf-8", "replace"))
+    return fix_mojibake(str(v))
 
 
 _DOC_SETTINGS_FLOAT_ATTRS = (
@@ -185,6 +299,7 @@ def _coord_paste_ref_bond_length(clean_cdxml: str, doc_bl: float = 14.4) -> floa
     cov_lens: list[float] = []
     all_lens: list[float] = []
     has_labeled_bond = False
+    has_dash_bond = False
     for frag in root.iter("fragment"):
         pos: dict[str, tuple[float, float]] = {}
         labeled_nids: set[str] = set()
@@ -199,8 +314,9 @@ def _coord_paste_ref_bond_length(clean_cdxml: str, doc_bl: float = 14.4) -> floa
                 if n.get("Element") or n.get("NumHydrogens") or n.find("t") is not None:
                     labeled_nids.add(nid)
         for b in frag.findall("b"):
-            if (b.get("Display") or "").strip().lower() == "dash":
-                continue
+            is_dash = (b.get("Display") or "").strip().lower() == "dash"
+            if is_dash:
+                has_dash_bond = True
             bid_a = b.get("B") or ""
             bid_b = b.get("E") or ""
             pa = pos.get(bid_a)
@@ -209,18 +325,19 @@ def _coord_paste_ref_bond_length(clean_cdxml: str, doc_bl: float = 14.4) -> floa
                 d = math.hypot(pb[0] - pa[0], pb[1] - pa[1])
                 if d > 0.1:
                     all_lens.append(d)
-                    if (b.get("Order") or "1").strip().lower() != "dative":
+                    if not is_dash and (b.get("Order") or "1").strip().lower() != "dative":
                         cov_lens.append(d)
                     if bid_a in labeled_nids or bid_b in labeled_nids:
                         has_labeled_bond = True
-    if not is_coord and not has_labeled_bond:
+    if not is_coord and not has_labeled_bond and not has_dash_bond:
         return None
-    lens = cov_lens or all_lens
-    if not lens:
+    if not all_lens:
         return None
     base = float(doc_bl) if doc_bl and doc_bl > 0.5 else 14.4
-    med = float(statistics.median(lens))
-    if med <= 1.15 * base:
+    med = float(statistics.median(all_lens))
+    if is_coord and cov_lens:
+        med = max(med, float(statistics.median(cov_lens)))
+    if med <= 1.08 * base:
         return None
     return min(48.0, max(base, med))
 
@@ -236,7 +353,7 @@ def _put_cdxml_preserving_coord_bonds(doc, mime: str, payload: str, clean_cdxml:
             cur_bl = 0.0
         if cur_bl > 0.5:
             ref_bl = _coord_paste_ref_bond_length(clean_cdxml, cur_bl)
-            if ref_bl is not None and ref_bl > cur_bl * 1.15:
+            if ref_bl is not None and ref_bl > cur_bl * 1.08:
                 try:
                     settings.BondLength = ref_bl
                     orig_bl = cur_bl
@@ -250,6 +367,47 @@ def _put_cdxml_preserving_coord_bonds(doc, mime: str, payload: str, clean_cdxml:
                 settings.BondLength = orig_bl
             except Exception:                                        # noqa: BLE001
                 pass
+
+
+def _clear_doc_graphics(doc) -> dict:
+    """安全清空 doc.Graphics（兼容 ChemDraw 26 .Clear() 与 ChemDraw 23.1.1 逐项 Delete 回退）。"""
+    graphics = getattr(doc, "Graphics", None)
+    if graphics is None:
+        return {"has_graphics": False, "method": "none", "cleared": 0, "remaining": 0, "ok": True}
+    try:
+        before_cnt = int(getattr(graphics, "Count", 0) or 0)
+    except Exception as e:                                           # noqa: BLE001
+        if _is_dead_proxy_error(e):
+            raise
+        before_cnt = 0
+    try:
+        graphics.Clear()
+        return {"has_graphics": True, "method": "clear", "cleared": before_cnt, "remaining": 0, "ok": True}
+    except Exception as e:                                           # noqa: BLE001
+        if _is_dead_proxy_error(e):
+            raise
+        if not isinstance(e, AttributeError) and _extract_hresult(e) != 0x80020003:
+            raise
+    cnt = int(getattr(graphics, "Count", 0) or 0)
+    if cnt <= 0:
+        return {"has_graphics": True, "method": "already_empty", "cleared": 0, "remaining": 0, "ok": True}
+    for i in range(cnt, 0, -1):
+        g = graphics.Item(i)
+        for fn in (lambda x: x.Delete(), lambda x: x.Objects.Clear()):
+            try:
+                fn(g)
+                break
+            except Exception as e:                                   # noqa: BLE001
+                if _is_dead_proxy_error(e):
+                    raise
+    remaining = int(getattr(graphics, "Count", 0) or 0)
+    return {
+        "has_graphics": True,
+        "method": "item_delete",
+        "cleared": max(0, cnt - remaining),
+        "remaining": remaining,
+        "ok": remaining == 0,
+    }
 
 
 def _sync_doc_settings_from_cdxml(doc, clean_cdxml: str) -> None:
@@ -310,8 +468,8 @@ def _sync_doc_settings_from_cdxml(doc, clean_cdxml: str) -> None:
             bounds = content_bounds(clean_cdxml)
             content_right = bounds.right if bounds is not None else 0.0
             content_bottom = bounds.bottom if bounds is not None else 0.0
-            target_w = cur_w if content_right <= cur_w - 8.0 else float(math.ceil(content_right + 72.0))
-            target_h = cur_h if content_bottom <= cur_h - 8.0 else float(math.ceil(content_bottom + 72.0))
+            target_w = cur_w if content_right <= cur_w + 0.5 else float(math.ceil(content_right + 72.0))
+            target_h = cur_h if content_bottom <= cur_h + 0.5 else float(math.ceil(content_bottom + 72.0))
             if hasattr(doc, "DrawingSpace"):
                 doc.DrawingSpace = 1
             if hasattr(doc, "Width"):
@@ -326,16 +484,135 @@ def _sync_doc_settings_from_cdxml(doc, clean_cdxml: str) -> None:
 
 class ComPort(ChemDrawPort):
     def __init__(self, worker: ComWorker | None = None, app_factory=None, settle: float = 0.15, retries: int = 3):
-        self._w = worker or ComWorker(init=_com_init, nudge=winutil.send_escape)
+        self._custom_worker = worker is not None
+        self._hwnd: int | None = None
+        self._pid: int | None = None
+        self._w = worker or ComWorker(init=_com_init, nudge=lambda: winutil.send_escape(self._hwnd))
         self._factory = app_factory or default_app_factory
         self._settle, self._retries = settle, retries
         self._app = None
         self._doc_name: str | None = None
 
     # ------------------------------------------------------------ 内部
-    def _run(self, fn):
+    def _effective_timeout(self, requested: float | None) -> float | None:
+        if requested is None:
+            return None
+        w_timeout = getattr(self._w, "timeout", DEFAULT_TIMEOUT)
+        if self._custom_worker and isinstance(w_timeout, (int, float)) and w_timeout < DEFAULT_TIMEOUT:
+            return min(float(requested), float(w_timeout))
+        return float(requested)
+
+    @staticmethod
+    def _payload_timeout(payload: str | bytes | None) -> float:
+        if payload is not None and len(payload) >= _BULK_PAYLOAD_THRESHOLD:
+            return BULK_TIMEOUT
+        return SLOW_TIMEOUT
+
+    def _clear_cached_refs(self) -> None:
+        self._app = None
+        self._doc_name = None
+        self._hwnd = None
+        self._pid = None
+
+    def _capture_window_info(self, app) -> None:
+        hwnd: int | None = None
         try:
-            return self._w.call(fn)
+            mw = getattr(app, "MainWindow", None)
+            if mw is not None:
+                cand = int(mw)
+                if cand > 0:
+                    hwnd = cand
+        except Exception:                                            # noqa: BLE001
+            hwnd = None
+        if hwnd is None:
+            hw = winutil.find_chemdraw_window()
+            if hw:
+                hwnd = int(hw[0])
+        self._hwnd = hwnd
+        self._pid = winutil.window_pid(hwnd) if hwnd else None
+
+    def _probe_app_alive(self) -> bool:
+        app = self._app
+        if app is None:
+            return False
+        try:
+            _ = bool(app.Visible)
+            return True
+        except AttributeError:
+            return True                                              # 极简 mock 未定义 Visible 时不误判
+        except Exception as e:                                       # noqa: BLE001
+            return not _is_dead_proxy_error(e)
+
+    def _reconnect_in_worker(self):
+        self._clear_cached_refs()
+        app = self._factory()
+        try:
+            app.Visible = True
+        except Exception:                                            # noqa: BLE001
+            pass
+        self._app = app
+        self._capture_window_info(app)
+        return app
+
+    def _run(
+        self,
+        fn,
+        *,
+        timeout: float | None = None,
+        op: str = "",
+        retry_dead_proxy: bool = False,
+    ):
+        eff_timeout = self._effective_timeout(timeout)
+
+        def _wrapped():
+            try:
+                return fn()
+            except (ChemDrawError, WedgedError):
+                raise
+            except Exception as e:                                   # noqa: BLE001
+                if not _is_dead_proxy_error(e):
+                    raise
+                hr = _extract_hresult(e)
+                hr_hex = f"0x{hr:08X}" if hr is not None else "unknown"
+                _LOG.warning(
+                    "ChemDraw COM 死代理错误 (%s, op=%s): %s",
+                    hr_hex,
+                    op or getattr(fn, "__name__", ""),
+                    e,
+                )
+                alive = self._probe_app_alive()
+                if not alive:
+                    self._clear_cached_refs()
+                if retry_dead_proxy:
+                    if hr == 0x80010001 and alive and self._app is not None:
+                        if self._settle > 0:
+                            time.sleep(min(0.2, self._settle))
+                        try:
+                            return fn()
+                        except Exception as e2:                      # noqa: BLE001
+                            if not _is_dead_proxy_error(e2):
+                                raise
+                            alive = False
+                    if not alive or self._app is None or hr in (0x800706BA, 0x80010108, 0x800706BE):
+                        self._reconnect_in_worker()
+                    try:
+                        return fn()
+                    except Exception as e3:                          # noqa: BLE001
+                        if _is_dead_proxy_error(e3):
+                            self._clear_cached_refs()
+                            raise ChemDrawError(
+                                f"ChemDraw 连接已断开（{hr_hex}），自动重连后仍失败，已重置连接，请重试。"
+                                f"（{type(e3).__name__}: {e3}，{_where(e3)}）"
+                            ) from e3
+                        raise
+                self._clear_cached_refs()
+                raise ChemDrawError(
+                    f"ChemDraw 连接已断开（{hr_hex}），已清理并重置失效连接，请重试当前操作。"
+                    f"（{type(e).__name__}: {e}，{_where(e)}）"
+                ) from e
+
+        try:
+            return self._w.call(_wrapped, timeout=eff_timeout, op=op)
         except (ChemDrawError, WedgedError):
             raise
         except Exception as e:                                       # noqa: BLE001  com_error 等
@@ -354,7 +631,7 @@ class ComPort(ChemDrawPort):
                 return d
         return None
 
-    def _find_doc(self):
+    def _find_doc(self, *, activate: bool = True):
         app = self._need_app()
         if self._doc_name:
             d = self._doc_by_name(self._doc_name)
@@ -364,7 +641,9 @@ class ComPort(ChemDrawPort):
         for _ in range(self._retries + 1):                           # ActiveDocument 偶尔返回 None
             try:
                 doc = app.ActiveDocument
-            except Exception:                                        # noqa: BLE001
+            except Exception as e:                                   # noqa: BLE001
+                if _is_dead_proxy_error(e):
+                    raise
                 doc = None
             if doc is not None:
                 break
@@ -375,25 +654,51 @@ class ComPort(ChemDrawPort):
                 doc = docs.Item(1)
             else:
                 doc = docs.Add()
+            if activate:
+                try:
+                    doc.Activate()
+                except Exception as e:                               # noqa: BLE001
+                    if _is_dead_proxy_error(e):
+                        raise
+                time.sleep(self._settle * 2)
+        elif activate:
             try:
                 doc.Activate()
-            except Exception:                                        # noqa: BLE001
-                pass
-            time.sleep(self._settle * 2)
-        else:
-            try:
-                doc.Activate()
-            except Exception:                                        # noqa: BLE001
-                pass
+            except Exception as e:                                   # noqa: BLE001
+                if _is_dead_proxy_error(e):
+                    raise
         return doc
 
     def _touch(self):
         try:
             self._need_app().Activate()
-        except Exception:                                            # noqa: BLE001
-            pass
+        except Exception as e:                                       # noqa: BLE001
+            if _is_dead_proxy_error(e):
+                raise
 
     # ------------------------------------------------------------ 接口
+    def reset_connection(self, *, kill_process: bool = False) -> None:
+        """同步清理失效缓存并重建干净 STA 线程（绝不在卡死旧线程里执行任何 COM 调用）。"""
+        pid = self._pid
+        if kill_process and pid:
+            winutil.terminate_pid(pid)
+        self._clear_cached_refs()
+        self._w.reset()
+
+    def fast_status(self) -> dict:
+        """非阻塞状态快照（纯内存 + Win32 ctypes，严禁触碰 COM 或投递到工作线程）。"""
+        pid = self._pid
+        return {
+            "connected": self._app is not None,
+            "wedged": self._w.wedged,
+            "current_op": self._w.current_op,
+            "op_elapsed": round(self._w.op_elapsed, 3),
+            "hwnd": self._hwnd,
+            "pid": pid,
+            "process_alive": winutil.is_pid_alive(pid) if pid else None,
+            "doc_name": self._doc_name,
+        }
+
     def attach(self) -> str:
         def f():
             app = self._factory()
@@ -402,38 +707,120 @@ class ComPort(ChemDrawPort):
             except Exception:                                        # noqa: BLE001
                 pass
             self._app = app
+            self._capture_window_info(app)
             try:
                 return f"{app.Name} {app.Version}".strip()
             except Exception:                                        # noqa: BLE001
                 return "ChemDraw"
-        return self._run(f)
+        return self._run(f, timeout=DEFAULT_TIMEOUT, op="attach")
 
     def ensure_document(self) -> str:
         def f():
-            doc = self._find_doc()
+            doc = self._find_doc(activate=True)
             self._doc_name = str(doc.Name)
             return self._doc_name
-        return self._run(f)
+        return self._run(f, timeout=DEFAULT_TIMEOUT, op="ensure_document", retry_dead_proxy=True)
+
+    def new_document(self) -> str:
+        """在 STA 线程内新建独立空白文档并激活跟踪，确保绝不污染用户原有打开文档。"""
+        def f():
+            app = self._need_app()
+            doc = app.Documents.Add()
+            try:
+                doc.Activate()
+            except Exception as e:                                   # noqa: BLE001
+                if _is_dead_proxy_error(e):
+                    raise
+            if self._settle > 0:
+                time.sleep(self._settle)
+            self._doc_name = str(doc.Name)
+            return self._doc_name
+        return self._run(f, timeout=DEFAULT_TIMEOUT, op="new_document", retry_dead_proxy=True)
+
+    def close_document(self, *, save: bool = False) -> None:
+        """在 STA 线程内安全关闭当前跟踪的文档（仅关闭 self._doc_name）并清空文档跟踪状态。"""
+        def f():
+            if self._app is None:
+                self._doc_name = None
+                return
+            doc = self._doc_by_name(self._doc_name) if self._doc_name else None
+            try:
+                if doc is not None:
+                    try:
+                        doc.Close(bool(save))
+                    except Exception as e1:                          # noqa: BLE001
+                        if _is_dead_proxy_error(e1):
+                            raise
+                        try:
+                            doc.Close()
+                        except Exception as e2:                      # noqa: BLE001
+                            if _is_dead_proxy_error(e2):
+                                raise
+                            _LOG.debug("close_document 忽略关闭异常: %s / %s", e1, e2)
+            finally:
+                self._doc_name = None
+        self._run(f, timeout=DEFAULT_TIMEOUT, op="close_document")
+
+    def export_png(self, path: str, *, dpi: int = 300, prefer_emf_300dpi: bool = False) -> dict:
+        """在 STA 线程内按多级可靠通道将当前文档导出为校验通过的 PNG 文件。"""
+        if not path or not str(path).strip():
+            raise ChemDrawError("PNG 导出路径不能为空")
+        abs_path = os.path.abspath(str(path).strip())
+        parent_dir = os.path.dirname(abs_path)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+
+        def f():
+            doc = self._find_doc(activate=False)
+            try:
+                doc.Objects.Unselect()
+            except Exception as e:                                   # noqa: BLE001
+                if _is_dead_proxy_error(e):
+                    raise
+            res = pngutil.export_doc_png(
+                doc,
+                abs_path,
+                dpi=dpi,
+                prefer_emf_300dpi=prefer_emf_300dpi,
+                data_get_fn=data_get,
+                is_dead_proxy_fn=_is_dead_proxy_error,
+            )
+            updated_name = res.pop("doc_name", "")
+            if updated_name:
+                self._doc_name = updated_name
+            if not res.get("ok"):
+                raise ChemDrawError(f"无法导出 PNG（{res.get('error') or '所有通道均失败'}）")
+            return res
+
+        return self._run(f, timeout=SLOW_TIMEOUT, op="export_png", retry_dead_proxy=True)
 
     def export_cdxml(self) -> str:
-        return self._run(lambda: _text(data_get(self._find_doc().Objects, "text/xml")))
+        return self._run(
+            lambda: _text(data_get(self._find_doc(activate=False).Objects, "text/xml")),
+            timeout=SLOW_TIMEOUT,
+            op="export_cdxml",
+            retry_dead_proxy=True,
+        )
 
     def _counts(self, doc):
         """(原子数, 组数)。优先用文档级集合；读不到时退回数导出 CDXML 里的 <n>（此时组数未知 = None）。"""
         try:
             return int(doc.Atoms.Count), int(doc.Groups.Count)
-        except Exception:                                            # noqa: BLE001
+        except Exception as e:                                       # noqa: BLE001
+            if _is_dead_proxy_error(e):
+                raise
             xml = _text(data_get(doc.Objects, "text/xml"))
             return len(re.findall(r"<n\b", xml)), None
 
     def insert(self, payload: str, mime: str) -> InsertResult:
         def f():
-            doc = self._find_doc()
+            doc = self._find_doc(activate=True)
             a0, g0 = self._counts(doc)
             try:
                 doc.Objects.Unselect()
-            except Exception:                                        # noqa: BLE001
-                pass
+            except Exception as e:                                   # noqa: BLE001
+                if _is_dead_proxy_error(e):
+                    raise
             clean = ""
             if (
                 mime in ("text/xml", "chemical/x-cdxml")
@@ -472,26 +859,31 @@ class ComPort(ChemDrawPort):
                         if area > best_area + 1e-6:
                             best_area = area
                             best_idx = idx
-                    except Exception:                                # noqa: BLE001
+                    except Exception as e:                           # noqa: BLE001
+                        if _is_dead_proxy_error(e):
+                            raise
                         best_idx = g0 + 1
                         break
                 target_group = best_idx
             try:
                 doc.Objects.Unselect()
-            except Exception:                                        # noqa: BLE001
-                pass
+            except Exception as e:                                   # noqa: BLE001
+                if _is_dead_proxy_error(e):
+                    raise
             return InsertResult(a1 - a0, added, target_group)
-        return self._run(f)
+        return self._run(f, timeout=self._payload_timeout(payload), op="insert")
 
     def bounds_of(self, group_index: int) -> Rect | None:
         def f():
-            g = self._find_doc().Groups.Item(group_index)
+            g = self._find_doc(activate=False).Groups.Item(group_index)
             try:
                 l, t, r, b = float(g.Left), float(g.Top), float(g.Right), float(g.Bottom)
-            except Exception:                                        # noqa: BLE001
+            except Exception as e:                                   # noqa: BLE001
+                if _is_dead_proxy_error(e):
+                    raise
                 return None
             return Rect(min(l, r), min(t, b), max(l, r), max(t, b))
-        return self._run(f)
+        return self._run(f, timeout=DEFAULT_TIMEOUT, op="bounds_of", retry_dead_proxy=True)
 
     def move_group(self, group_index: int, dx: float, dy: float) -> None:
         """移动第 group_index 个组。
@@ -504,24 +896,60 @@ class ComPort(ChemDrawPort):
         切勿额外移动内层组，否则内层组会产生二次位移导致结构与文字错位分离。
         """
         def f():
-            doc = self._find_doc()
+            doc = self._find_doc(activate=True)
             doc.Groups.Item(group_index).Objects.Move(dx, dy)
             try:
                 doc.Objects.Unselect()
-            except Exception:                                        # noqa: BLE001
-                pass
-        self._run(f)
+            except Exception as e:                                   # noqa: BLE001
+                if _is_dead_proxy_error(e):
+                    raise
+        self._run(f, timeout=DEFAULT_TIMEOUT, op="move_group")
 
     def open_file(self, path: str) -> None:
+        if not path or not str(path).strip():
+            raise ChemDrawError("无法打开空文件路径")
+        path_str = str(path).strip()
+        if self._factory is default_app_factory and not os.path.isfile(path_str):
+            raise ChemDrawError(f"文件不存在：{path_str}")
+
         def f():
-            self._need_app().Documents.Open(path)
-            self._doc_name = None                                    # 新打开的文档成为当前文档，下次重新解析
-        self._run(f)
+            app = self._need_app()
+            norm_abs = os.path.normcase(os.path.abspath(path_str))
+            slash_low = path_str.replace("\\", "/").lower()
+            base_name = os.path.basename(slash_low)
+            has_dir = bool(os.path.dirname(slash_low))
+            docs = app.Documents
+            for i in range(1, int(docs.Count) + 1):
+                d = docs.Item(i)
+                d_full = str(getattr(d, "FullName", "") or "").strip()
+                d_name = str(getattr(d, "Name", "") or "").strip()
+                matched = False
+                if d_full:
+                    if (
+                        os.path.normcase(os.path.abspath(d_full)) == norm_abs
+                        or d_full.replace("\\", "/").lower() == slash_low
+                    ):
+                        matched = True
+                if not matched and (not d_full or not has_dir) and d_name and base_name and d_name.lower() == base_name:
+                    matched = True
+                if matched:
+                    try:
+                        d.Activate()
+                    except Exception as e:                           # noqa: BLE001
+                        if _is_dead_proxy_error(e):
+                            raise
+                    self._doc_name = d_name or None
+                    return
+            opened = docs.Open(path_str)
+            if opened is None:
+                raise ChemDrawError(f"ChemDraw 未能打开文件：{path_str}")
+            self._doc_name = str(getattr(opened, "Name", "") or "") or None
+        self._run(f, timeout=SLOW_TIMEOUT, op="open_file")
 
     def set_poster_mode(self, min_w: float = 0.0, min_h: float = 0.0) -> None:
         """将当前文档切换为连续海报画布模式（DrawingSpace=1）；单页内放得下时严守单页宽高（保持 WidthPages=1）。"""
         def f():
-            doc = self._find_doc()
+            doc = self._find_doc(activate=True)
             try:
                 import math
                 cur_ds = int(getattr(doc, "DrawingSpace", 0) or 0)
@@ -536,14 +964,16 @@ class ComPort(ChemDrawPort):
                 if hasattr(doc, "DrawingSpace"):
                     doc.DrawingSpace = 1
                 if hasattr(doc, "Width"):
-                    target_w = cur_w if min_w <= cur_w + 4.0 else float(math.ceil(min_w))
+                    target_w = cur_w if min_w <= cur_w + 16.0 else float(math.ceil(min_w))
                     doc.Width = max(base_w, target_w)
                 if hasattr(doc, "Height"):
-                    target_h = cur_h if min_h <= cur_h + 4.0 else float(math.ceil(min_h))
+                    target_h = cur_h if min_h <= cur_h + 16.0 else float(math.ceil(min_h))
                     doc.Height = max(base_h, target_h)
             except Exception as e:                                   # noqa: BLE001
+                if _is_dead_proxy_error(e):
+                    raise
                 _LOG.debug("set_poster_mode 跳过: %s", e)
-        self._run(f)
+        self._run(f, timeout=DEFAULT_TIMEOUT, op="set_poster_mode")
 
     @staticmethod
     def _ensure_doc_page_size(doc, needed_w: float, needed_h: float) -> tuple[int, int]:
@@ -586,42 +1016,52 @@ class ComPort(ChemDrawPort):
     def ensure_page_size(self, needed_w: float, needed_h: float) -> tuple[int, int]:
         """根据内容所需的宽高，确保 ChemDraw 文档画布足够（兼容 Pages 与 Poster 双模式）。返回 (wp, hp)。"""
         def f():
-            doc = self._find_doc()
+            doc = self._find_doc(activate=True)
             try:
                 return self._ensure_doc_page_size(doc, needed_w, needed_h)
-            except Exception as e:                                        # noqa: BLE001
+            except Exception as e:                                   # noqa: BLE001
+                if _is_dead_proxy_error(e):
+                    raise
                 _LOG.warning("ensure_page_size 调整失败，回退 (1, 1): %s", e)
                 return (1, 1)
-        return self._run(f)
+        return self._run(f, timeout=DEFAULT_TIMEOUT, op="ensure_page_size")
 
     def clear_selection(self) -> None:
         """安全取消当前 ChemDraw 文档中的所有对象选中状态（吞掉空文档等无害 COM 异常）。"""
         def f():
             try:
-                doc = self._find_doc()
+                doc = self._find_doc(activate=False)
                 doc.Objects.Unselect()
-            except Exception as e:                                       # noqa: BLE001
+            except Exception as e:                                   # noqa: BLE001
+                if _is_dead_proxy_error(e):
+                    raise
                 _LOG.debug("clear_selection 跳过: %s", e)
         try:
-            self._run(f)
+            self._run(f, timeout=DEFAULT_TIMEOUT, op="clear_selection")
         except ChemDrawError:
             pass
 
     def bring_to_front(self) -> None:
-        winutil.bring_to_front()
+        winutil.bring_to_front(self._hwnd)
         try:
-            self._run(self._touch)
+            self._run(self._touch, timeout=DEFAULT_TIMEOUT, op="bring_to_front")
         except ChemDrawError:
             pass
 
     def restore_snapshot(self, snapshot: str) -> None:
         """恢复到指定 CDXML 快照（撤销生成或写回局部 DOM 修改），并补偿 ChemDraw 自动居中偏移。"""
         def f():
-            doc = self._find_doc()
+            doc = self._find_doc(activate=True)
             try:
                 doc.Objects.Clear()
-            except Exception:
-                pass
+            except Exception as e:                                   # noqa: BLE001
+                if _is_dead_proxy_error(e):
+                    raise
+            try:
+                _clear_doc_graphics(doc)
+            except Exception as e:                                   # noqa: BLE001
+                if _is_dead_proxy_error(e):
+                    raise
             clean = strip_xml_header(snapshot) if snapshot else ""
             if clean and "<CDXML" in clean:
                 _sync_doc_settings_from_cdxml(doc, clean)
@@ -629,17 +1069,18 @@ class ComPort(ChemDrawPort):
                 expected = content_bounds(clean)
                 if expected is not None:
                     try:
-                        cur_ds = int(getattr(doc, "DrawingSpace", 0) or 0)
                         cur_wp = max(1, int(getattr(doc, "NumPagesWide", 1) or 1))
+                        cur_hp = max(1, int(getattr(doc, "NumPagesHigh", 1) or 1))
                         cur_doc_w = float(getattr(doc, "Width", 540.0) or 540.0)
-                        single_w = cur_doc_w / cur_wp if (cur_ds == 0 and cur_wp > 0) else cur_doc_w
-                        need_w = (
-                            expected.right + 8.0
-                            if (cur_ds == 0 and expected.right + 8.0 <= single_w + 0.5)
-                            else expected.right + 36.0
-                        )
-                        self._ensure_doc_page_size(doc, need_w, expected.bottom + 36.0)
-                    except Exception as e:                                     # noqa: BLE001
+                        cur_doc_h = float(getattr(doc, "Height", 720.0) or 720.0)
+                        single_w = cur_doc_w / cur_wp if cur_wp > 0 else cur_doc_w
+                        single_h = cur_doc_h / cur_hp if cur_hp > 0 else cur_doc_h
+                        need_w = min(single_w, expected.right + 8.0) if expected.right <= single_w + 0.5 else expected.right + 36.0
+                        need_h = min(single_h, expected.bottom + 8.0) if expected.bottom <= single_h + 0.5 else expected.bottom + 36.0
+                        self._ensure_doc_page_size(doc, need_w, need_h)
+                    except Exception as e:                           # noqa: BLE001
+                        if _is_dead_proxy_error(e):
+                            raise
                         _LOG.debug("restore_snapshot 扩页跳过: %s", e)
                 _put_cdxml_preserving_coord_bonds(doc, "text/xml", clean, clean)
                 if expected is not None:
@@ -657,19 +1098,22 @@ class ComPort(ChemDrawPort):
                                     sy = -1.0 if abs(dy) > 2.0 and ay * dy < 0 else 1.0
                                     if sx < 0 or sy < 0:
                                         doc.Objects.Move((expected.cx - actual2.cx) * sx, (expected.cy - actual2.cy) * sy)
-                    except Exception as e:                                 # noqa: BLE001
+                    except Exception as e:                           # noqa: BLE001
+                        if _is_dead_proxy_error(e):
+                            raise
                         _LOG.debug("restore_snapshot 位置补偿跳过: %s", e)
             try:
                 doc.Objects.Unselect()
-            except Exception:                                            # noqa: BLE001
-                pass
-        self._run(f)
+            except Exception as e:                                   # noqa: BLE001
+                if _is_dead_proxy_error(e):
+                    raise
+        self._run(f, timeout=self._payload_timeout(snapshot), op="restore_snapshot")
 
     def get_selection_cdxml(self) -> str | None:
         """获取当前在 ChemDraw 中选中的内容 CDXML；未选中返回 None。"""
         def f():
             try:
-                doc = self._find_doc()
+                doc = self._find_doc(activate=False)
                 sel = getattr(doc, "Selection", None)
                 if sel is None:
                     return None
@@ -678,33 +1122,42 @@ class ComPort(ChemDrawPort):
                 if xml and any(tag in xml for tag in ("<fragment", "<n ", "<t ", "<arrow", "<graphic")):
                     return xml
                 return None
-            except Exception as e:
+            except Exception as e:                                   # noqa: BLE001
+                if _is_dead_proxy_error(e):
+                    raise
                 _LOG.debug("get_selection_cdxml 读取失败: %s", e)
                 return None
-        return self._run(f)
+        return self._run(f, timeout=DEFAULT_TIMEOUT, op="get_selection_cdxml", retry_dead_proxy=True)
 
     def export_data(self, mime: str):
         """按指定 MIME 类型读取数据（例如 text/xml, chemical/x-cdxml, chemical/x-cdx 等）。"""
-        return self._run(lambda: data_get(self._find_doc().Objects, mime))
+        return self._run(
+            lambda: data_get(self._find_doc(activate=False).Objects, mime),
+            timeout=SLOW_TIMEOUT,
+            op="export_data",
+            retry_dead_proxy=True,
+        )
 
     def describe_com(self) -> dict:
         """各 COM 对象公开的成员名（只有名字）。用来在真实 ChemDraw 上核对我们假设的 API 名字是否存在。"""
         def f():
             app = self._need_app()
-            doc = self._find_doc()
+            doc = self._find_doc(activate=False)
             targets = [("Application", lambda: app), ("Document", lambda: doc), ("Objects", lambda: doc.Objects),
                        ("Groups", lambda: doc.Groups), ("Atoms", lambda: doc.Atoms), ("Documents", lambda: app.Documents),
                        ("Selection", lambda: getattr(doc, "Selection", None)),
                        ("Captions", lambda: getattr(doc, "Captions", None)),
                        ("Texts", lambda: getattr(doc, "Texts", None)),
                        ("Pages", lambda: getattr(doc, "Pages", None)),
-                       ("Bonds", lambda: getattr(doc, "Bonds", None))]
+                       ("Bonds", lambda: getattr(doc, "Bonds", None)),
+                       ("Graphics", lambda: getattr(doc, "Graphics", None))]
             try:
                 if int(doc.Groups.Count) > 0:
                     g = doc.Groups.Item(1)
                     targets += [("Group", lambda: g), ("Group.Objects", lambda: g.Objects)]
-            except Exception:                                        # noqa: BLE001
-                pass
+            except Exception as e:                                   # noqa: BLE001
+                if _is_dead_proxy_error(e):
+                    raise
             out = {}
             for name, get in targets:
                 try:
@@ -714,9 +1167,11 @@ class ComPort(ChemDrawPort):
                     else:
                         out[name] = {"not_present": True}
                 except Exception as e:                               # noqa: BLE001
+                    if _is_dead_proxy_error(e):
+                        raise
                     out[name] = {"error": f"{type(e).__name__}: {e}"}
             return out
-        return self._run(f)
+        return self._run(f, timeout=SLOW_TIMEOUT, op="describe_com")
 
     def close(self):
         self._w.close()

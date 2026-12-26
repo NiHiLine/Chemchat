@@ -34,6 +34,18 @@ class ChemDrawPort(ABC):
     def ensure_document(self) -> str:
         """确保有一个可写的当前文档，返回它的名字。"""
 
+    def new_document(self) -> str:
+        """新建并切换到独立空白文档，返回文档名（默认回退 ensure_document）。"""
+        return self.ensure_document()
+
+    def close_document(self, *, save: bool = False) -> None:
+        """安全关闭当前跟踪的文档（默认 no-op）。"""
+        return None
+
+    def export_png(self, path: str, *, dpi: int = 300) -> dict:
+        """将当前文档导出为 PNG 文件（默认不支持并抛 ChemDrawError）。"""
+        raise ChemDrawError("当前端口不支持 PNG 导出")
+
     @abstractmethod
     def export_cdxml(self) -> str:
         """当前文档全部内容的 CDXML。"""
@@ -76,6 +88,23 @@ class ChemDrawPort(ABC):
 
     def bring_to_front(self) -> None:
         return None
+
+    def reset_connection(self, *, kill_process: bool = False) -> None:
+        """重置 COM 连接（重建 STA 工作线程）；kill_process=True 时可终止无响应的 ChemDraw 进程。"""
+        return None
+
+    def fast_status(self) -> dict:
+        """非阻塞返回连接/工作线程/窗口进程状态快照（严禁触碰 COM 通道）。"""
+        return {
+            "connected": False,
+            "wedged": False,
+            "current_op": None,
+            "op_elapsed": 0.0,
+            "hwnd": None,
+            "pid": None,
+            "process_alive": None,
+            "doc_name": None,
+        }
 
     def close(self) -> None:
         return None

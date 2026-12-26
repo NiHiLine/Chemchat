@@ -1051,7 +1051,7 @@ def _enforce_sn2_collinear_geometry(mol2d: Mol2D, target_bl: float) -> None:
     mol2d.atoms[nuc_idx].ignore_warnings = True
     mol2d.atoms[lg_idx].ignore_warnings = True
     has_center_label = (not expanded_tbp_methyl) and c_atom.z == 6 and c_atom.h > 0 and not c_nbrs
-    pb_len = max(1.65 * target_bl, 25.5) if has_center_label else max(1.60 * target_bl, 23.0)
+    pb_len = max(1.65 * target_bl, 25.5) if has_center_label else max(1.52 * target_bl, 22.0)
 
     # 3. 亲核试剂置于左侧 (-pb_len, 0)，离去基置于右侧 (+pb_len, 0)
     def _place_side(comp: set[int], anchor_idx: int, target_x: float, outward_left: bool) -> None:

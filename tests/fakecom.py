@@ -19,6 +19,7 @@
 """
 import copy
 import math
+import os
 import re
 import xml.etree.ElementTree as ET
 
@@ -47,6 +48,32 @@ def _shift(el, dx, dy):
                         e.set(attr, f"{nx:.2f} {ny:.2f}{tail}")
 
 
+def _payload_to_str(payload):
+    if isinstance(payload, memoryview):
+        return payload.tobytes().decode("utf-8", "replace")
+    if isinstance(payload, (bytes, bytearray)):
+        return bytes(payload).decode("utf-8", "replace")
+    return payload
+
+
+def _to_cp1252_mojibake(text: str) -> str:
+    """模拟 COM 将 UTF-8 字节流按 Windows-1252/Latin-1 误解码产生的字符串。"""
+    out = []
+    for b in text.encode("utf-8"):
+        try:
+            out.append(bytes([b]).decode("cp1252"))
+        except UnicodeDecodeError:
+            out.append(chr(b))
+    return "".join(out)
+
+
+class FakeComError(OSError):
+    """模拟 pywintypes.com_error：同时提供 .hresult 属性与 args=(hresult, message)。"""
+    def __init__(self, hresult: int, message: str = "Simulated COM error"):
+        self.hresult = int(hresult)
+        super().__init__(int(hresult), message)
+
+
 class _Oleobj:
     """pywin32 PyIDispatch 的最小替身：GetIDsOfNames / Invoke。"""
     def __init__(self, owner):
@@ -59,7 +86,11 @@ class _Oleobj:
 
     def Invoke(self, dispid, lcid, flags, want, *args):
         if flags == 4:                                    # PROPERTYPUT：args = (mime, payload)
-            return self.owner._put(args[0], args[1])
+            mime, raw_payload = args[0], args[1]
+            self.owner.doc.recorded_put_payloads.append((mime, raw_payload))
+            if self.owner.doc.app.put_reject_bytes and isinstance(raw_payload, (bytes, bytearray, memoryview)):
+                raise TypeError("simulated COM reject bytes payload")
+            return self.owner._put(mime, _payload_to_str(raw_payload))
         if flags == 2:                                    # PROPERTYGET：args = (mime,)
             return self.owner._get(args[0])
         raise ValueError(flags)
@@ -71,6 +102,7 @@ class FakeMove:
 
     def Move(self, dx, dy):
         app = self.g.doc.app
+        app._maybe_raise_dead_proxy("move")
         if app.move_noop:
             return
         sx, sy = app.move_sign
@@ -87,6 +119,7 @@ class FakeGroup:
         self.Objects = FakeMove(self)
 
     def _r(self):
+        self.doc.app._maybe_raise_dead_proxy("bounds")
         if self.doc.app.bounds_missing:
             raise AttributeError("Left")
         i = self.doc.app.inflate
@@ -116,13 +149,37 @@ class _Groups(_Count):
         return self.doc.groups[i - 1]
 
 
+class FakeGraphics:
+    def __init__(self, doc):
+        self.doc = doc
+        self.items: list = []
+
+    @property
+    def Count(self):
+        return len(self.items)
+
+    def Item(self, i):
+        return self.items[i - 1]
+
+    def Add(self, item=None):
+        self.items.append(item if item is not None else ET.Element("graphic"))
+        return self.items[-1]
+
+    def Clear(self):
+        self.doc.app._maybe_raise_dead_proxy("clear")
+        self.items.clear()
+        self.doc.graphics_cleared += 1
+
+
 class FakeObjects:
     def __init__(self, doc):
         self.doc = doc
         self._oleobj_ = _Oleobj(self)
 
     def _put(self, mime, payload):
+        payload = _payload_to_str(payload)
         app = self.doc.app
+        app._maybe_raise_dead_proxy("put")
         if app.put_error:
             raise app.put_error
         self.doc.puts.append(mime)
@@ -131,21 +188,43 @@ class FakeObjects:
         self.doc._insert(mime, payload)
 
     def _get(self, mime):
-        return self.doc._export() if mime == "text/xml" else None
+        app = self.doc.app
+        app._maybe_raise_dead_proxy("get")
+        if mime == "image/png":
+            src = app.png_data_bytes
+            if src is None:
+                return None
+            return src(self.doc) if callable(src) else src
+        if mime == "image/x-emf":
+            src = app.emf_data_bytes
+            if src is None:
+                return None
+            return src(self.doc) if callable(src) else src
+        if mime != "text/xml":
+            return None
+        xml = self.doc._export()
+        if app.return_memoryview:
+            return memoryview(xml.encode("utf-8"))
+        if app.mojibake_export or app.return_mojibake_bytes:
+            return _to_cp1252_mojibake(xml)
+        return xml
 
     def Clear(self):
+        self.doc.app._maybe_raise_dead_proxy("clear")
         self.doc.groups.clear()
         self.doc._root_attrs.clear()
         self.doc._fonttable = None
         self.doc._mutated()
 
     def Unselect(self):
+        self.doc.app._maybe_raise_dead_proxy("unselect")
         self.doc.unselect_calls += 1
         self.doc.has_selection = False
         self.doc.selected_xml = None
 
     def Move(self, dx, dy):
         app = self.doc.app
+        app._maybe_raise_dead_proxy("move")
         if app.move_noop:
             return
         sx, sy = app.move_sign
@@ -167,9 +246,14 @@ class FakeSelection:
 class FakeDoc:
     def __init__(self, app, name):
         self.app, self.Name, self.groups, self.puts = app, name, [], []
+        self.FullName: str = ""
         self.Objects = FakeObjects(self)
         self.Groups = _Groups(self)
         self.Atoms = _Count(self._atom_count)
+        self.Graphics = FakeGraphics(self)
+        self.graphics_cleared: int = 0
+        self.activate_count: int = 0
+        self.recorded_put_payloads: list[tuple[str, object]] = []
         self._num_pages_wide = 1
         self._num_pages_high = 1
         self._width = float(app.page[0])
@@ -180,8 +264,45 @@ class FakeDoc:
         self.selected_xml = None
         self.unselect_calls: int = 0
         self.has_selection: bool = False
+        self.closed: bool = False
+        self.closed_with_save: bool | None = None
+        self.saved_as: list[tuple[str, str | None]] = []
         self._root_attrs: dict[str, str] = {}
         self._fonttable: ET.Element | None = None
+
+    @property
+    def activate_calls(self) -> int:
+        return self.activate_count
+
+    def Activate(self):
+        self.app._maybe_raise_dead_proxy("activate")
+        self.activate_count += 1
+
+    def Close(self, save=False):
+        self.app._maybe_raise_dead_proxy("close")
+        self.closed = True
+        self.closed_with_save = bool(save)
+        if self in self.app.docs:
+            self.app.docs.remove(self)
+
+    def SaveAs(self, path, mime=None):
+        self.app._maybe_raise_dead_proxy("save_as")
+        path_str = str(path)
+        self.saved_as.append((path_str, mime))
+        low = path_str.lower()
+        data = None
+        if (mime == "image/png" or low.endswith(".png")) and self.app.save_png_bytes is not None:
+            src = self.app.save_png_bytes
+            data = src(self) if callable(src) else src
+        elif (mime == "image/x-emf" or low.endswith(".emf")) and self.app.save_emf_bytes is not None:
+            src = self.app.save_emf_bytes
+            data = src(self) if callable(src) else src
+        if data is not None:
+            parent = os.path.dirname(os.path.abspath(path_str))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(path_str, "wb") as fh:
+                fh.write(bytes(data))
 
     @property
     def NumPagesWide(self):
@@ -370,19 +491,26 @@ class _Docs:
 
     @property
     def Count(self):
+        self.app._maybe_raise_dead_proxy("documents")
         return len(self.app.docs)
 
     def Item(self, i):
+        self.app._maybe_raise_dead_proxy("documents")
         return self.app.docs[i - 1]
 
     def Add(self):
+        self.app._maybe_raise_dead_proxy("documents")
         d = FakeDoc(self.app, f"Untitled-{len(self.app.docs) + 1}")
         self.app.docs.append(d)
         return d
 
     def Open(self, path):
+        self.app._maybe_raise_dead_proxy("open")
+        if self.app.open_returns_none:
+            return None
         d = FakeDoc(self.app, path.replace("\\", "/").split("/")[-1])
         d.opened_from = path
+        d.FullName = path
         self.app.docs.append(d)
         self.app.opened.append(path)
         return d
@@ -400,26 +528,77 @@ class FakeApp:
     def __init__(self, *, supported_mimes=("text/xml",), recenter=None, stale_reads=0, active_none=0,
                  move_sign=(1, 1), inflate=0.0, put_error=None, move_noop=False, bounds_missing=False,
                  page=(540, 720), preload_cdxml=None, doc_name="Untitled Document", counts_broken=False,
-                 tuple_ids=False, version_error=False, drawing_space=0):
+                 tuple_ids=False, version_error=False, drawing_space=0,
+                 return_memoryview=False, return_mojibake_bytes=False, mojibake_export=False,
+                 dead_proxy_hresult=None, dead_proxy_calls_before_fail=0,
+                 dead_proxy_visible_fails=True, dead_proxy_methods=None,
+                 main_hwnd=None, open_returns_none=False, put_reject_bytes=False,
+                 save_png_bytes=None, png_data_bytes=None,
+                 save_emf_bytes=None, emf_data_bytes=None):
         self.counts_broken, self.tuple_ids, self.version_error = counts_broken, tuple_ids, version_error
         self.drawing_space = drawing_space
+        self.return_memoryview = return_memoryview
+        self.return_mojibake_bytes = return_mojibake_bytes
+        self.mojibake_export = mojibake_export
+        self.dead_proxy_hresult = dead_proxy_hresult
+        self.dead_proxy_calls_before_fail = dead_proxy_calls_before_fail
+        self.dead_proxy_visible_fails = dead_proxy_visible_fails
+        self.dead_proxy_methods = set(dead_proxy_methods) if dead_proxy_methods is not None else None
+        self._dead_proxy_call_count = 0
+        self._dead_proxy_tripped = False
+        self.MainWindow = main_hwnd
+        self.open_returns_none = open_returns_none
+        self.put_reject_bytes = put_reject_bytes
+        self.save_png_bytes = save_png_bytes
+        self.png_data_bytes = png_data_bytes
+        self.save_emf_bytes = save_emf_bytes
+        self.emf_data_bytes = emf_data_bytes
         self.supported_mimes = set(supported_mimes)
         self.recenter, self.stale_reads, self._active_none = recenter, stale_reads, active_none
         self.move_sign, self.inflate, self.put_error = move_sign, inflate, put_error
         self.move_noop, self.bounds_missing, self.page = move_noop, bounds_missing, page
-        self.Visible, self.opened, self.activated = False, [], 0
+        self._visible = False
+        self.opened, self.activated = [], 0
         self.docs = [FakeDoc(self, doc_name)]
         self.Documents = _Docs(self)
         if preload_cdxml:
             self.docs[0]._insert("text/xml", preload_cdxml)
             self.docs[0]._stale = 0
 
+    def _maybe_raise_dead_proxy(self, method: str = ""):
+        hr = self.dead_proxy_hresult
+        if hr is None:
+            return
+        if method == "visible":
+            if self.dead_proxy_visible_fails and (
+                self._dead_proxy_tripped or self._dead_proxy_call_count >= self.dead_proxy_calls_before_fail
+            ):
+                raise FakeComError(hr, f"Simulated dead proxy on Visible (0x{int(hr) & 0xFFFFFFFF:08X})")
+            return
+        if self.dead_proxy_methods is not None and method not in self.dead_proxy_methods:
+            return
+        self._dead_proxy_call_count += 1
+        if self._dead_proxy_call_count > self.dead_proxy_calls_before_fail:
+            self._dead_proxy_tripped = True
+            raise FakeComError(hr, f"Simulated dead proxy on {method or 'COM'} (0x{int(hr) & 0xFFFFFFFF:08X})")
+
+    @property
+    def Visible(self):
+        self._maybe_raise_dead_proxy("visible")
+        return self._visible
+
+    @Visible.setter
+    def Visible(self, val):
+        self._visible = bool(val)
+
     @property
     def ActiveDocument(self):
+        self._maybe_raise_dead_proxy("active_document")
         if self._active_none > 0:
             self._active_none -= 1
             return None
         return self.docs[-1] if self.docs else None
 
     def Activate(self):
+        self._maybe_raise_dead_proxy("activate")
         self.activated += 1

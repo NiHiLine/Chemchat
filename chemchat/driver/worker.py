@@ -9,7 +9,13 @@
 from __future__ import annotations
 import queue
 import threading
+import time
 from concurrent.futures import Future, TimeoutError as FutureTimeout
+
+DEFAULT_TIMEOUT = 15.0
+SLOW_TIMEOUT = 45.0
+BULK_TIMEOUT = 180.0
+NUDGE_GRACE = 6.0
 
 
 class WedgedError(RuntimeError):
@@ -17,12 +23,22 @@ class WedgedError(RuntimeError):
 
 
 class ComWorker:
-    def __init__(self, init=None, nudge=None, timeout: float = 20.0, grace: float = 5.0, name: str = "chemchat-com"):
+    def __init__(
+        self,
+        init=None,
+        nudge=None,
+        timeout: float = DEFAULT_TIMEOUT,
+        grace: float = NUDGE_GRACE,
+        name: str = "chemchat-com",
+    ):
         self._init, self._nudge = init, nudge
         self.timeout, self.grace, self._name = timeout, grace, name
         self._wedged = False
         self._closed = False
         self._lock = threading.Lock()
+        self._op_lock = threading.Lock()
+        self._current_op: str | None = None
+        self._op_started_at: float | None = None
         self._start()
 
     # ------------------------------------------------------------ 线程
@@ -42,28 +58,61 @@ class ComWorker:
             item = q.get()
             if item is None:
                 break
-            fn, args, fut = item
+            fn, args, fut, op_name = item
             if not fut.set_running_or_notify_cancel():
                 continue
+            started = time.monotonic()
+            if q is self._q:
+                with self._op_lock:
+                    self._current_op = op_name
+                    self._op_started_at = started
             try:
                 result = fn(*args)
             except BaseException as e:                  # noqa: BLE001  原样交还给调用方
                 fut.set_exception(e)
             else:
                 fut.set_result(result)
-            if q is self._q:                            # 迟到返回的调用说明线程活着：自动恢复
-                self._wedged = False
+            finally:
+                if q is self._q:                        # 迟到返回的调用说明线程活着：自动恢复
+                    with self._op_lock:
+                        self._current_op = None
+                        self._op_started_at = None
+                    self._wedged = False
 
-    # ------------------------------------------------------------ 调用
+    # ------------------------------------------------------------ 可观测状态与调用
     @property
     def wedged(self) -> bool:
         return self._wedged
 
-    def call(self, fn, *args, timeout: float | None = None):
+    @property
+    def current_op(self) -> str | None:
+        with self._op_lock:
+            return self._current_op
+
+    @property
+    def op_elapsed(self) -> float:
+        with self._op_lock:
+            started = self._op_started_at
+        if started is None:
+            return 0.0
+        return max(0.0, time.monotonic() - started)
+
+    def call(self, fn, *args, timeout: float | None = None, op: str = ""):
         if self._wedged:
-            raise WedgedError("ChemDraw 没有响应：上一次操作仍卡住。请关闭 ChemDraw 里弹出的对话框或退出文字编辑状态后重试。")
+            if self._nudge:
+                try:
+                    self._nudge()
+                except Exception:
+                    pass
+            cur = self.current_op
+            cur_hint = f"（当前阻塞操作：{cur}）" if cur else ""
+            raise WedgedError(
+                f"ChemDraw 没有响应：上一次操作仍卡住{cur_hint}。"
+                "请关闭 ChemDraw 里弹出的对话框或退出文字编辑状态后重试，或调用 reset_connection 重建连接。"
+            )
+        op_name = op or getattr(fn, "__name__", None) or "call"
         fut: Future = Future()
-        self._q.put((fn, args, fut))
+        self._q.put((fn, args, fut, op_name))
         t = self.timeout if timeout is None else timeout
         try:
             return fut.result(t)
@@ -78,8 +127,12 @@ class ComWorker:
             return fut.result(self.grace)
         except FutureTimeout:
             self._wedged = True
-            raise WedgedError(f"ChemDraw 在 {t + self.grace:.0f} 秒内没有响应，已放弃这次操作。"
-                              "请检查 ChemDraw 是否有未关闭的对话框。") from None
+            op_hint = f"（操作：{op_name}）" if op else ""
+            raise WedgedError(
+                f"ChemDraw 在 {t + self.grace:.0f} 秒内没有响应{op_hint}，已放弃这次操作。"
+                "请检查 ChemDraw 是否有未关闭的对话框或文本编辑状态；"
+                "注意后台操作仍可能在恢复后迟到落入画布，建议检查画布内容或调用 reset_connection 重建连接。"
+            ) from None
 
     def reset(self):
         """放弃卡死的线程（它是 daemon，会随进程结束），换一条新的。"""
@@ -88,6 +141,9 @@ class ComWorker:
             old.put(None)
             self._wedged = False
             self._closed = False
+            with self._op_lock:
+                self._current_op = None
+                self._op_started_at = None
             self._start()
 
     def close(self):
