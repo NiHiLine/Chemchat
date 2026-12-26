@@ -930,7 +930,7 @@ class MechanismIR:
 
 
 def mechanism_from_plan(plan: dict) -> MechanismIR | None:
-    """从 agent.plan() 输出字典中提取 MechanismIR。"""
+    """从 agent.plan() 输出字典中提取 MechanismIR（支持经典人名反应模板一键展开）。"""
     if not isinstance(plan, dict):
         return None
     raw = None
@@ -938,10 +938,35 @@ def mechanism_from_plan(plan: dict) -> MechanismIR | None:
         raw = dict(plan["draw_mechanism"])
     elif isinstance(plan.get("mechanism"), dict):
         raw = dict(plan["mechanism"])
-    elif plan.get("action") == "draw_mechanism" or "stages" in plan:
+    elif plan.get("action") == "draw_mechanism" or "stages" in plan or "template" in plan:
         raw = dict(plan)
     if raw is None:
         return None
     if plan.get("revision_of") and not raw.get("revision_of"):
         raw["revision_of"] = plan["revision_of"]
+    tpl_name = str(raw.get("template") or "").strip()
+    if tpl_name and not raw.get("stages"):
+        from ..mechanism_templates import expand_mechanism_template
+
+        raw_walden = raw.get("expand_walden_3d")
+        eff_walden = None if raw_walden is None else _parse_bool_flag(raw_walden, False)
+        expanded = expand_mechanism_template(
+            tpl_name,
+            raw.get("substituents"),
+            title=str(raw.get("title") or ""),
+            style=str(raw.get("style") or ""),
+            charge_style=str(raw.get("charge_style") or ""),
+            expand_walden_3d=eff_walden,
+        )
+        if expanded.kind != "mechanism":
+            raise IRValidationError(
+                f"机理模板 {expanded.template.id!r} 属于催化循环模板 (kind={expanded.kind!r})，"
+                "请通过 cycle_from_plan 或 Runner 自动分派渲染"
+            )
+        merged = dict(expanded.payload)
+        if raw.get("layout"):
+            merged["layout"] = raw["layout"]
+        if raw.get("revision_of"):
+            merged["revision_of"] = raw["revision_of"]
+        return MechanismIR.from_dict(merged)
     return MechanismIR.from_dict(raw)

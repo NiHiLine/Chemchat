@@ -6,8 +6,10 @@ import math
 
 from ..chem2d import match_mechanism_endpoint
 from ..geom.primitives import (
+    BBox as _PrimBBox,
     arc_bbox as _prim_arc_bbox,
     point_to_segment_dist as _prim_point_to_seg_dist,
+    segment_intersects_rect as _prim_segment_intersects_rect,
     segments_intersect as _prim_segments_intersect,
 )
 from ..ir import normalize_curved_arrow_head, normalize_curved_arrow_side
@@ -40,6 +42,39 @@ class _PlacedArcInfo:
     normal: tuple[float, float]
     electrons: int
     samples: list[tuple[float, float]]
+    tail: tuple[float, float] | None = None
+    head: tuple[float, float] | None = None
+
+    def polyline(self) -> list[tuple[float, float]]:
+        pts: list[tuple[float, float]] = []
+        if self.tail is not None:
+            pts.append(self.tail)
+        pts.extend(self.samples)
+        if self.head is not None:
+            pts.append(self.head)
+        return pts
+
+
+def _safe_atom_label_box(ep: _ResolvedCurvedEndpoint, fs: float) -> Rect | None:
+    """估算 ChemDraw 实机物化原生标签后的安全外框（覆盖中心原子半宽、下标落差与微移容差）。"""
+    lb = ep.label_box
+    if lb is None:
+        return None
+    if ep.atom_meta is None:
+        return lb
+    z, h_cnt = ep.atom_meta
+    if z == 6:
+        return lb
+    ax, ay = ep.pt
+    half_x = 0.42 * fs
+    top_y = 0.50 * fs
+    bot_y = (0.64 if h_cnt >= 2 else 0.45) * fs
+    return Rect(
+        min(lb.left, ax - half_x),
+        min(lb.top, ay - top_y),
+        max(lb.right, ax + half_x),
+        max(lb.bottom, ay + bot_y),
+    )
 
 
 @dataclass
@@ -283,7 +318,11 @@ def _pick_curved_arrow_arc(
     existing_arcs: list[_PlacedArcInfo],
     eff_bl: float = 14.4,
     preset: StylePreset | None = None,
+    fs: float | None = None,
 ) -> _ArcCandidate | None:
+    eff_fs = float(fs) if fs is not None else (preset.label_size if preset is not None else (eff_bl * (10.0 / 14.4)))
+    src_safe_box = _safe_atom_label_box(src, eff_fs)
+    dst_safe_box = _safe_atom_label_box(dst, eff_fs)
     is_charge_atom_to_bond = (
         src.kind == "atom"
         and dst.kind == "bond"
@@ -345,6 +384,18 @@ def _pick_curved_arrow_arc(
         dr = n_right[0] * pref_vec[0] + n_right[1] * pref_vec[1]
         pref_normal = n_left if dl >= dr else n_right
 
+    is_adj_bond_to_atom = (
+        src.kind == "bond"
+        and dst.kind == "atom"
+        and bool(dst.incident_atoms)
+        and dst.incident_atoms.issubset(src.incident_atoms)
+    )
+    is_short_bond_to_atom = (
+        src.kind == "bond"
+        and dst.kind == "atom"
+        and (is_adj_bond_to_atom or chord_raw < 11.5)
+    )
+
     if curvature_hint is not None:
         ratios = [
             float(curvature_hint),
@@ -357,6 +408,8 @@ def _pick_curved_arrow_arc(
                 k_cands.append(r)
     elif is_charge_atom_to_bond:
         k_cands = [0.35, 0.40, 0.48]
+    elif is_short_bond_to_atom:
+        k_cands = [0.36, 0.41, 0.48, 0.28, 0.24] if electrons == 2 else [0.34, 0.40, 0.48]
     elif chord_raw < 0.80 * eff_bl:
         k_cands = [0.36, 0.41, 0.48] if electrons == 2 else [0.34, 0.40, 0.48]
     else:
@@ -367,7 +420,7 @@ def _pick_curved_arrow_arc(
     bare_tail = 2.4
     bare_head = 2.8
     bond_off = max(2.4, 0.19 * eff_bl)
-    lbl_clr = max(2.16, 0.15 * eff_bl)
+    lbl_clr = max(1.8, 0.15 * eff_bl)
     ov_clr = max(2.0, 0.14 * eff_bl)
     bond_clr = max(2.45, 0.17 * eff_bl)
     arc_clr = max(4.46, 0.31 * eff_bl)
@@ -377,7 +430,6 @@ def _pick_curved_arrow_arc(
         pa for pa in existing_arcs
         if math.hypot(pa.src_pt[0] - src.pt[0], pa.src_pt[1] - src.pt[1]) < 3.0
     ]
-    is_short_bond_to_atom = (src.kind == "bond" and dst.kind == "atom" and chord_raw < 11.5)
     is_horiz_intermol = (chord_raw >= 20.0 and abs(uy) < 0.35)
 
     incident_union = src.incident_atoms | dst.incident_atoms
@@ -405,20 +457,22 @@ def _pick_curved_arrow_arc(
             if is_tail and shared_src_arcs and electrons == 1:
                 along = 0.75
             elif is_tail and is_short_bond_to_atom and electrons == 2:
-                # 若源键一端为裸碳、另一端为带标签离去基（如 3D 伞形 C—Br），可见中点偏近裸碳，
-                # 保持在键中腹（t >= 0.34）确保清晰从 σ 键起笔且不靠到裸碳顶点
+                # 若源键一端为裸碳、另一端为带标签离去基（如 3D 伞形 C—Br 或 C—OH2+），可见中点可能偏近裸碳，
+                # 严格锚定在目标键中腹 t ∈ [0.36, 0.64]，确保实机回读后稳定归属到键中点而不触发 MECH-05
                 if ep.bond_endpoints is not None:
                     p1_e, p2_e = ep.bond_endpoints
                     bdx_e, bdy_e = p2_e[0] - p1_e[0], p2_e[1] - p1_e[1]
                     bl_e = math.hypot(bdx_e, bdy_e)
                     if bl_e > 1e-4:
                         t_cur = ((ep.pt[0] - p1_e[0]) * bdx_e + (ep.pt[1] - p1_e[1]) * bdy_e) / (bl_e * bl_e)
-                        if t_cur < 0.34:
-                            along = (0.36 - t_cur) * bl_e * (1.0 if (bdx_e * ux + bdy_e * uy) >= 0.0 else -1.0)
-                        elif t_cur > 0.66:
-                            along = (t_cur - 0.64) * bl_e * (-1.0 if (bdx_e * ux + bdy_e * uy) >= 0.0 else 1.0)
+                        sign_dir = 1.0 if (bdx_e * ux + bdy_e * uy) >= 0.0 else -1.0
+                        if t_cur < 0.36:
+                            t_target = 0.36
+                        elif t_cur > 0.64:
+                            t_target = 0.64
                         else:
-                            along = -1.2
+                            t_target = max(0.36, min(0.64, t_cur - (1.2 / bl_e) * sign_dir))
+                        along = (t_target - t_cur) * bl_e * sign_dir
                     else:
                         along = -1.2
                 else:
@@ -432,7 +486,23 @@ def _pick_curved_arrow_arc(
             onorm = math.hypot(outer_dx, outer_dy) or 1.0
             odx, ody = outer_dx / onorm, outer_dy / onorm
             if ep.label_box is not None:
-                d_exit = _box_exit_dist(ep.pt[0], ep.pt[1], odx, ody, ep.label_box, 1.4)
+                safe_b = (dst_safe_box if not is_tail else src_safe_box) or ep.label_box
+                head_pad = max(1.4, 0.10 * eff_bl)
+                d_exit = _box_exit_dist(ep.pt[0], ep.pt[1], odx, ody, safe_b, head_pad)
+                max_short_head_exit = max(9.2, 0.66 * eff_bl)
+                if d_exit > max_short_head_exit:
+                    best_od = (d_exit, odx, ody)
+                    for wn, wu in ((1.0, 0.0), (0.94, -0.34), (0.86, -0.51), (0.76, -0.65)):
+                        tx_d = normal[0] * wn + ux * wu
+                        ty_d = normal[1] * wn + uy * wu
+                        tn = math.hypot(tx_d, ty_d) or 1.0
+                        tx_d, ty_d = tx_d / tn, ty_d / tn
+                        d_try = _box_exit_dist(ep.pt[0], ep.pt[1], tx_d, ty_d, safe_b, head_pad)
+                        if d_try < best_od[0] - 0.15:
+                            best_od = (d_try, tx_d, ty_d)
+                        if d_try <= max_short_head_exit:
+                            break
+                    d_exit, odx, ody = best_od
                 return (ep.pt[0] + odx * d_exit, ep.pt[1] + ody * d_exit)
             head_r = 2.1 if electrons == 2 else bare_head
             return (ep.pt[0] + odx * head_r, ep.pt[1] + ody * head_r)
@@ -444,8 +514,14 @@ def _pick_curved_arrow_arc(
                 anchor_x = min(ep.label_box.right - 0.4, ep.pt[0] + 0.30 * max(0.0, ep.label_box.right - ep.pt[0]))
                 anchor_y = (ep.label_box.top - ho_pad) if normal[1] < 0.0 else (ep.label_box.bottom + ho_pad)
                 return (anchor_x, anchor_y)
-            d_exit = _box_exit_dist(ep.pt[0], ep.pt[1], dep_dir[0], dep_dir[1], ep.label_box, pad)
-            max_exit = max(2.0, chord_raw * 0.36)
+            safe_b = (src_safe_box if is_tail else dst_safe_box) or ep.label_box
+            d_exit = _box_exit_dist(ep.pt[0], ep.pt[1], dep_dir[0], dep_dir[1], safe_b, pad)
+            is_native_h_hetero = (
+                ep.atom_meta is not None and ep.atom_meta[0] != 6 and ep.atom_meta[1] >= 1
+            )
+            min_safe_pad = max(1.1, 0.08 * eff_bl) if is_native_h_hetero else max(0.8, 0.06 * eff_bl)
+            min_safe_exit = _box_exit_dist(ep.pt[0], ep.pt[1], dep_dir[0], dep_dir[1], safe_b, min_safe_pad)
+            max_exit = max(2.0, chord_raw * 0.36, min_safe_exit)
             d_exit = min(d_exit, max_exit)
             return (ep.pt[0] + dep_dir[0] * d_exit, ep.pt[1] + dep_dir[1] * d_exit)
         bare = bare_tail if is_tail else bare_head
@@ -506,12 +582,18 @@ def _pick_curved_arrow_arc(
             pt_h = _retract(dst, t_head, normal, is_tail=False)
             eff_chord = math.hypot(pt_h[0] - pt_t[0], pt_h[1] - pt_t[1])
             if eff_chord < 3.5:
-                pt_t = (src.pt[0] + normal[0] * 1.6, src.pt[1] + normal[1] * 1.6)
-                pt_h = (dst.pt[0] + normal[0] * 1.6, dst.pt[1] + normal[1] * 1.6)
-                eff_chord = math.hypot(pt_h[0] - pt_t[0], pt_h[1] - pt_t[1])
-                if eff_chord < 2.0:
+                if src.label_box is None and dst.label_box is None:
+                    pt_t = (src.pt[0] + normal[0] * 1.6, src.pt[1] + normal[1] * 1.6)
+                    pt_h = (dst.pt[0] + normal[0] * 1.6, dst.pt[1] + normal[1] * 1.6)
+                    eff_chord = math.hypot(pt_h[0] - pt_t[0], pt_h[1] - pt_t[1])
+                if eff_chord < 2.2:
                     continue
-            min_sag = 3.2 if (is_charge_atom_to_bond or (is_short_bond_to_atom and electrons == 2)) else 1.8
+            if is_charge_atom_to_bond:
+                min_sag = 3.2
+            elif is_short_bond_to_atom and electrons == 2:
+                min_sag = 3.2 if eff_chord >= 8.5 else 1.4
+            else:
+                min_sag = 1.8
             sagitta = min(eff_chord * 0.55, max(min_sag, k * eff_chord))
             arc = _build_circular_arc(pt_t, pt_h, normal, sagitta, bb_pad, n_samples=15)
             if arc is None:
@@ -527,10 +609,22 @@ def _pick_curved_arrow_arc(
             ):
                 hard_pen += 600.0
 
-            # 1. 检测穿透原子标签框
+            # 1. 检测穿透原子标签框（含原生杂原子实机物化安全外框）
+            if src_safe_box is not None and not is_charge_atom_to_bond:
+                d_tail_own = _dist_to_rect(pt_t[0], pt_t[1], src_safe_box)
+                if d_tail_own < 0.8:
+                    hard_pen += 650.0 + (0.8 - d_tail_own) * 120.0
+            if dst_safe_box is not None:
+                d_head_own = _dist_to_rect(pt_h[0], pt_h[1], dst_safe_box)
+                if d_head_own < 0.8:
+                    hard_pen += 650.0 + (0.8 - d_head_own) * 120.0
             for lb, owner in label_boxes:
                 if owner is not None and owner in incident_union:
                     if is_short_bond_to_atom:
+                        chk_lb = dst_safe_box if (owner in dst.incident_atoms and dst_safe_box is not None) else lb
+                        for s_pt in samples[1:-2]:
+                            if _dist_to_rect(s_pt[0], s_pt[1], chk_lb) < 0.5:
+                                hard_pen += 320.0
                         continue
                     if is_charge_atom_to_bond:
                         for s_pt in samples[1:-1]:
@@ -548,10 +642,11 @@ def _pick_curved_arrow_arc(
                     if d_lbl < lbl_clr:
                         hard_pen += 900.0 + (lbl_clr - d_lbl) * 60.0
 
-            # 2. 检测压到电荷/偶极/自由基/加号等叠加框
+            # 2. 检测压到电荷/偶极/自由基/加号等叠加框（对独立文本如 '+' 同步检测折线段净空）
+            poly = [pt_t] + samples + [pt_h]
             for ob, ob_owner in overlay_boxes:
                 is_src_own_ov = ob_owner is not None and ob_owner in src.incident_atoms
-                chk_samples = samples[3:] if (is_src_own_ov and is_charge_atom_to_bond) else (samples[2:] if is_src_own_ov else samples)
+                chk_samples = samples[3:] if (is_src_own_ov and is_charge_atom_to_bond) else (samples[2:] if is_src_own_ov else poly)
                 for s_pt in chk_samples:
                     d_ov = _dist_to_rect(s_pt[0], s_pt[1], ob)
                     if d_ov < ov_clr:
@@ -559,9 +654,14 @@ def _pick_curved_arrow_arc(
                             soft_pen += 60.0 + (ov_clr - d_ov) * 20.0
                         else:
                             hard_pen += 520.0 + (ov_clr - d_ov) * 50.0
+                if ob_owner is None:
+                    ob_box = _PrimBBox(ob.left, ob.top, ob.right, ob.bottom)
+                    for si in range(len(poly) - 1):
+                        if _prim_segment_intersects_rect(poly[si], poly[si + 1], ob_box, pad=ov_clr):
+                            hard_pen += 520.0
+                            break
 
             # 3. 检测穿共价键（覆盖全部共价键，含目标原子相连键如 3D 伞形 C–H 键的内部段 0.12<t<0.88 交叉与紧邻避让）
-            poly = [pt_t] + samples + [pt_h]
             inc_clr = max(2.05, 0.14 * eff_bl)
             for bp1, bp2, b_o1, b_o2 in bond_segs:
                 is_src_bond = (src.kind == "bond" and {b_o1, b_o2} == src.incident_atoms)
@@ -594,13 +694,46 @@ def _pick_curved_arrow_arc(
                         if d_in < inc_clr:
                             hard_pen += 140.0 + (inc_clr - d_in) * 50.0
 
-            # 4. 检测与已放置的其他弯箭头重叠
+            # 4. 检测与已放置的其他弯箭头交叉或过近（同阶段弯箭头互斥避让）
+            arc_hard_clr = max(2.0, 0.14 * eff_bl)
             for prev_arc in existing_arcs:
                 same_origin = math.hypot(prev_arc.src_pt[0] - src.pt[0], prev_arc.src_pt[1] - src.pt[1]) < 3.0
                 pvx = prev_arc.dst_pt[0] - prev_arc.src_pt[0]
                 pvy = prev_arc.dst_pt[1] - prev_arc.src_pt[1]
                 diverging_pair = same_origin and ((pvx * vx + pvy * vy) < 0.0)
                 if not diverging_pair:
+                    cur_poly = (samples[3:] + [pt_h]) if same_origin else poly
+                    prev_poly_all = prev_arc.polyline()
+                    prev_poly = (
+                        (prev_arc.samples[3:] + ([prev_arc.head] if prev_arc.head is not None else []))
+                        if same_origin
+                        else prev_poly_all
+                    )
+                    arcs_cross = False
+                    for si in range(len(cur_poly) - 1):
+                        for pj in range(len(prev_poly) - 1):
+                            if _seg_intersect(cur_poly[si], cur_poly[si + 1], prev_poly[pj], prev_poly[pj + 1]):
+                                arcs_cross = True
+                                break
+                        if arcs_cross:
+                            break
+                    if arcs_cross:
+                        hard_pen += 680.0
+                    min_arc_d = float("inf")
+                    if len(prev_poly) >= 2:
+                        for s_pt in cur_poly:
+                            for pj in range(len(prev_poly) - 1):
+                                d_seg = _point_to_seg_dist(s_pt, prev_poly[pj], prev_poly[pj + 1])
+                                if d_seg < min_arc_d:
+                                    min_arc_d = d_seg
+                    if len(cur_poly) >= 2:
+                        for p_pt in prev_poly:
+                            for si in range(len(cur_poly) - 1):
+                                d_seg = _point_to_seg_dist(p_pt, cur_poly[si], cur_poly[si + 1])
+                                if d_seg < min_arc_d:
+                                    min_arc_d = d_seg
+                    if min_arc_d < arc_hard_clr:
+                        hard_pen += 320.0 + (arc_hard_clr - min_arc_d) * 90.0
                     cur_chk = samples[4:-1] if same_origin else samples[1:-1]
                     prev_chk = prev_arc.samples[4:-1] if same_origin else prev_arc.samples[1:-1]
                     for s_pt in cur_chk:
@@ -809,6 +942,7 @@ def _build_stage_curved_arrows(
                 existing_arcs=existing_arcs,
                 eff_bl=eff_bl,
                 preset=preset,
+                fs=fs,
             )
         if arc is None:
             warnings.append("弯箭头起止坐标过近，无法构造有效圆弧，已跳过。")
@@ -821,6 +955,8 @@ def _build_stage_curved_arrows(
                 normal=arc.normal,
                 electrons=e_count,
                 samples=arc.samples,
+                tail=arc.tail,
+                head=arc.head,
             )
         )
         norm_head = normalize_curved_arrow_head(ca.arrow_head, electrons=e_count)
