@@ -23,6 +23,7 @@ from .richtext import (
     FACE_BOLD,
     FACE_ITALIC,
     FACE_PLAIN,
+    FACE_SUPERSCRIPT,
     FACE_UNDERLINE,
     _CJK_RUN_RE,
     _expand_greek_nu_runs,
@@ -47,6 +48,80 @@ _XML_HEADER_RE = re.compile(
 _DRAWABLE_TAGS = frozenset({"group", "fragment", "n", "b", "t", "arrow", "graphic", "curve"})
 MECH_TAG_NAME = "ChemChat_Mech"
 COORD_TAG_NAME = "ChemChat_Coord"
+ENERGY_TAG_NAME = "ChemChat_Energy"
+_ENERGY_Y_AXIS_RE = re.compile(
+    r"^\u0394G\s*(?:\(\s*(kcal|kJ)\s*/\s*mol\s*\)|\[\s*(kcal|kJ)\s*(?:mol(?:\u207b\u00b9|[\u2212-]1)|/mol)\s*\])$"
+)
+
+
+def _has_energy_tag(el: ET.Element) -> bool:
+    return any(ot.get("Name") == ENERGY_TAG_NAME for ot in el.findall("objecttag"))
+
+
+def _reformat_energy_y_axis_label(
+    t: ET.Element,
+    preset: StylePreset,
+    caption_font_id: str,
+) -> bool:
+    """在 ACS 与 Wiley/RSC/Nature 等期刊样式间自动转换自由能图纵轴标题格式（保持正体 Δ + 斜体 G 与真减号上标 −1）。"""
+    raw = "".join(t.itertext()).strip()
+    m = _ENERGY_Y_AXIS_RE.match(raw)
+    if not m:
+        return False
+    unit_num = m.group(1) or m.group(2)
+    s_els = t.findall("s")
+    first_s = s_els[0] if s_els else None
+    sz_str = (first_s.get("size") if first_s is not None else None) or "10"
+    col = first_s.get("color") if first_s is not None else None
+    try:
+        base_face = FACE_BOLD if (int((first_s.get("face") if first_s is not None else "1") or "1") & FACE_BOLD) else FACE_PLAIN
+    except ValueError:
+        base_face = FACE_BOLD
+
+    if (preset.id or "").strip().lower() == "acs":
+        new_runs = [
+            ("\u0394", base_face),
+            ("G", base_face | FACE_ITALIC),
+            (f" ({unit_num}/mol)", base_face),
+        ]
+    else:
+        new_runs = [
+            ("\u0394", base_face),
+            ("G", base_face | FACE_ITALIC),
+            (f" [{unit_num} mol", base_face),
+            ("\u22121", base_face | FACE_SUPERSCRIPT),
+            ("]", base_face),
+        ]
+
+    other_children = [ch for ch in list(t) if ch.tag != "s"]
+    for ch in list(t):
+        t.remove(ch)
+    t.text = None
+    for rtxt, rface in new_runs:
+        attrs = {"font": caption_font_id, "size": sz_str, "face": str(rface)}
+        if col is not None:
+            attrs["color"] = col
+        se = ET.SubElement(t, "s", attrs)
+        se.text = rtxt
+    for ch in other_children:
+        t.append(ch)
+    if t.get("WordWrapWidth") is not None:
+        try:
+            fs_val = float(sz_str)
+        except ValueError:
+            fs_val = 10.0
+        plain_new = "".join(r[0] for r in new_runs)
+        t.set("WordWrapWidth", _fmt(max(40.0, len(plain_new) * fs_val * 0.72 + 12.0)))
+    return True
+
+
+def _in_energy_block(el: ET.Element, parent_map: dict[ET.Element, ET.Element]) -> bool:
+    cur: ET.Element | None = el
+    while cur is not None:
+        if _has_energy_tag(cur):
+            return True
+        cur = parent_map.get(cur)
+    return False
 
 
 def _has_coord_tag(el: ET.Element) -> bool:
@@ -1895,7 +1970,7 @@ def _align_rows_and_arrows(
     target_arrows: list[ET.Element] = []
 
     for child in container:
-        if child.tag == "arrow" and child in targets and not _has_mech_tag(child):
+        if child.tag == "arrow" and child in targets and not _has_mech_tag(child) and not _has_energy_tag(child):
             aid = child.get("id")
             if aid:
                 arrow_map[aid] = child
@@ -1970,7 +2045,7 @@ def _align_rows_and_arrows(
     for child in container:
         if child.tag not in ("group", "fragment", "arrow"):
             continue
-        if child not in targets or _has_mech_tag(child) or child in arrow_frag_set:
+        if child not in targets or _has_mech_tag(child) or _has_energy_tag(child) or child in arrow_frag_set:
             continue
         captions: list[ET.Element] = []
         group_captions: list[ET.Element] = []
@@ -2528,15 +2603,36 @@ def apply_style_to_cdxml(
                     ):
                         _shift_element(sib, dx_m, dy_m)
 
-    # 2. 刷新受影响 <group> 的外框（仅对单分子组且向下放大时保护标题；跳过已整体缩放的机理组）
+    # 2. 刷新受影响 <group> 的外框（仅对单分子组且向下放大时保护标题；跳过已整体缩放的机理组与自由能剖面图组）
     for grp in root.iter("group"):
-        if grp in targets and grp not in scaled_mech_groups:
+        if grp in targets and grp not in scaled_mech_groups and not _has_energy_tag(grp):
             _refresh_group_bounds_and_caption(grp, preset, scaled_frags=scaled_frags)
 
     # 3. 更新所有目标箭头样式，并收集箭头附近条件文本（含多步反应 <group> 内箭头）
     cond_texts: set[ET.Element] = set()
     for arrow in root.iter("arrow"):
         if arrow in targets:
+            if _in_energy_block(arrow, parent_map):
+                is_bold_bar = (arrow.get("LineType") or "").strip() == "Bold"
+                has_head = (
+                    (arrow.get("ArrowheadHead") or "").strip() not in ("", "None")
+                    or (arrow.get("ArrowheadTail") or "").strip() not in ("", "None")
+                )
+                if is_bold_bar:
+                    bold_lw = round(max(2.2, preset.bold_width * 1.15), 2)
+                    arrow.set("LineWidth", _fmt_num(bold_lw))
+                    arrow.set("BoldWidth", _fmt_num(bold_lw))
+                elif not has_head:
+                    arrow.set("LineWidth", _fmt_num(round(max(0.75, preset.line_width), 2)))
+                else:
+                    is_barrier = bool(arrow.get("ArrowheadTail"))
+                    target_ar_lw = (
+                        round(max(0.75, preset.line_width), 2)
+                        if is_barrier
+                        else round(max(0.85, preset.line_width * 1.15), 2)
+                    )
+                    arrow.set("LineWidth", _fmt_num(target_ar_lw))
+                continue
             if _has_mech_tag(arrow, ("curved_arrow",)):
                 arrow.set("LineWidth", _fmt_num(round(0.70 * preset.line_width, 3)))
                 arrow.set("BoldWidth", _fmt_num(preset.bold_width))
@@ -2555,6 +2651,30 @@ def apply_style_to_cdxml(
                 for ct in _arrow_attached_texts(container, arrow, targets):
                     cond_texts.add(ct)
 
+    # 3b. 同步更新自由能剖面图块内矢量线段（能级粗线 vs 虚线/刻度线）线宽，确保满足目标期刊 PUB-02 底线
+    for el in root.iter():
+        if el not in targets or el.tag not in ("graphic", "curve"):
+            continue
+        if not _in_energy_block(el, parent_map):
+            continue
+        if el.tag == "graphic" and (el.get("GraphicType") or "").strip() != "Line":
+            continue
+        try:
+            cur_lw = float(el.get("LineWidth") or preset.line_width)
+        except ValueError:
+            cur_lw = preset.line_width
+        is_dashed = (el.get("LineType") or "").strip() == "Dashed"
+        is_bold_bar = (el.get("LineType") or "").strip() == "Bold"
+        if not is_dashed and (is_bold_bar or cur_lw >= 1.75):
+            bold_lw = round(max(2.2, preset.bold_width * 1.15), 2)
+            el.set("LineWidth", _fmt_num(bold_lw))
+            if is_bold_bar or el.get("BoldWidth") is not None:
+                el.set("BoldWidth", _fmt_num(bold_lw))
+        elif cur_lw >= 1.1:
+            el.set("LineWidth", _fmt_num(round(max(1.25, preset.line_width * 1.6), 2)))
+        else:
+            el.set("LineWidth", _fmt_num(round(max(0.75, preset.line_width), 2)))
+
     # 4. 格式化文本（原子标签 / 条件文本 / 标题保护 / 化学式上下标 / ACS 斜体构型 / <t BoundingBox> 同步刷新）
     font_map = {
         str(f.get("id")): str(f.get("name") or preset.font_name)
@@ -2567,6 +2687,35 @@ def apply_style_to_cdxml(
     descriptors_italicized = 0
     for t in root.iter("t"):
         if t not in targets:
+            continue
+        if _in_energy_block(t, parent_map):
+            _reformat_energy_y_axis_label(t, preset, caption_font_id)
+            _apply_font_to_runs(
+                t,
+                caption_font_id,
+                target_size=None,
+                greek_font_id=greek_font_id,
+                cjk_font_id=cjk_font_id,
+            )
+            s_pub = float(preset.publisher_constraints.get("nominal_scale", 1.0))
+            pub_floor = max(5.0, float(preset.publisher_constraints.get("min_final_font_pt", 5.0)))
+            for s_el in t.findall("s"):
+                raw_sz = s_el.get("size")
+                if not raw_sz:
+                    continue
+                try:
+                    cur_sz = float(raw_sz)
+                    cur_face = int(s_el.get("face") or "0")
+                except ValueError:
+                    continue
+                fac = 0.75 if (cur_face & 96) in (32, 64) else 1.0
+                min_eff = pub_floor * fac
+                floor_src = max(9.0, math.ceil((min_eff / max(0.25, s_pub)) * 2.0 - 1e-9) / 2.0)
+                if cur_sz * s_pub < min_eff - 0.05 or cur_sz < 9.0 - 1e-4:
+                    s_el.set("size", _fmt_num(floor_src))
+            if t.get("BoundingBox") is not None:
+                _refresh_text_bbox(t, font_map, preset.caption_font, preset.caption_size)
+            texts_styled += 1
             continue
         if _has_mech_tag(t):
             _apply_font_to_runs(
@@ -2700,7 +2849,7 @@ def apply_style_to_cdxml(
             arrows_adjusted += aa
         for grp in root.iter("group"):
             if grp in targets and (grp.findall("arrow") or len(grp.findall("fragment")) > 1):
-                if _in_mech_block(grp, parent_map):
+                if _in_mech_block(grp, parent_map) or _in_energy_block(grp, parent_map):
                     continue
                 ra, aa = _align_rows_and_arrows(grp, targets, preset, font_map=font_map)
                 rows_aligned += ra

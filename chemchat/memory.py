@@ -24,6 +24,9 @@ from .ir import (
     CycleEdgeIR,
     CycleNodeIR,
     CycleSubLoopIR,
+    EnergyPathIR,
+    EnergyProfileIR,
+    EnergyStateIR,
     MechArrowIR,
     MechanismIR,
     MechStageIR,
@@ -608,6 +611,10 @@ _MECH_EDIT_CUE_RE = re.compile(
     r"(?:机理|过渡态|共振|基元步|方括号|虚键|transition\s*state|resonance|mechanism)",
     re.IGNORECASE,
 )
+_ENERGY_EDIT_CUE_RE = re.compile(
+    r"(?:自由能|剖面图|能级|能垒|势能面|能量图|energy[\s_-]*profile|kcal/mol|kJ/mol|\u0394G|delta\s*G|\bdG\b)",
+    re.IGNORECASE,
+)
 _EDIT_VERB_RE = re.compile(
     r"(?:加上|增加|补充|加个|加一个|改[成为]|换[成为]|替换为|去掉|删除|微调|调整|改成|换成)"
 )
@@ -644,9 +651,11 @@ def detect_revision_intent(raw_text: str, memory: "SessionMemory | None" = None)
             return True
         if _MECH_EDIT_CUE_RE.search(s) and _EDIT_VERB_RE.search(s):
             return True
+        if _ENERGY_EDIT_CUE_RE.search(s) and _EDIT_VERB_RE.search(s):
+            return True
         if _EDIT_VERB_RE.search(s) and (
             _ENTITY_REF_CUE_RE.search(s)
-            or any(k in s for k in ("催化循环", "循环", "机理", "过渡态", "共振", "反应式", "反应", "步骤", "条件", "温度", "收率", "溶剂", "试剂"))
+            or any(k in s for k in ("催化循环", "循环", "机理", "过渡态", "共振", "反应式", "反应", "步骤", "条件", "温度", "收率", "溶剂", "试剂", "自由能", "剖面图", "能级", "能垒", "单位", "路径", "标题", "样式"))
         ):
             return True
     return False
@@ -957,6 +966,10 @@ class SessionMemory:
             if explicit is not None:
                 return explicit
         s = raw_text or ""
+        if _ENERGY_EDIT_CUE_RE.search(s):
+            ep = self.get_active_snapshot("energy_profile") or self.get_latest_snapshot("energy_profile")
+            if ep is not None:
+                return ep
         if _CYCLE_EDIT_CUE_RE.search(s) or "催化循环" in s:
             cyc = self.get_active_snapshot("cycle") or self.get_latest_snapshot("cycle")
             if cyc is not None:
@@ -1045,7 +1058,11 @@ class SessionMemory:
                 tool_hint = (
                     "draw"
                     if snap.kind == "reaction"
-                    else ("draw_mechanism" if snap.kind == "mechanism" else "draw_catalytic_cycle")
+                    else (
+                        "draw_mechanism"
+                        if snap.kind == "mechanism"
+                        else ("draw_energy_profile" if snap.kind == "energy_profile" else "draw_catalytic_cycle")
+                    )
                 )
                 lines.append(f"最近IR[{snap.uid}|{snap.kind}]: {ir_json}")
                 lines.append(f'增量修改要求: 调{tool_hint}并填revision_of="{snap.uid}"，在上面IR基础上改动并提交完整数组。')
@@ -1104,6 +1121,14 @@ def _compact_ir_json_for_budget(snap: IRSnapshot, avail: int) -> str:
             for sp in st.get("species") or []:
                 if isinstance(sp, dict) and len(str(sp.get("smiles") or "")) > 28:
                     sp.pop("smiles", None)
+    elif snap.kind == "energy_profile":
+        d.pop("notes", None)
+        if isinstance(d.get("paths"), list):
+            for p_item in d["paths"]:
+                if isinstance(p_item, dict):
+                    for st in p_item.get("states") or []:
+                        if isinstance(st, dict) and not st.get("sublabel"):
+                            st.pop("sublabel", None)
     s = json.dumps(d, ensure_ascii=False, separators=(",", ":"))
     if len(s) <= avail:
         return s
@@ -2115,6 +2140,128 @@ def backfill_mechanism_plan(
     return out, None
 
 
+def backfill_energy_profile_plan(
+    plan: dict,
+    memory: SessionMemory | None,
+    raw_request: str = "",
+) -> tuple[dict, IRSnapshot | None]:
+    """基于最近自由能剖面图 IR 快照补全增量修改（改单位、改标题/样式、开关能垒、改某态能量、增删路径）。"""
+    if not isinstance(plan, dict):
+        return plan, None
+    out = copy.deepcopy(plan)
+    if isinstance(out.get("draw_energy_profile"), dict):
+        key = "draw_energy_profile"
+        raw_ep = out[key]
+    elif isinstance(out.get("energy_profile"), dict):
+        key = "energy_profile"
+        raw_ep = out[key]
+    else:
+        key = ""
+        raw_ep = out
+
+    explicit_uid = str(raw_ep.get("revision_of") or out.get("revision_of") or "").strip()
+    target_snap = _infer_target_snapshot(memory, explicit_uid, "energy_profile", raw_request)
+    merged_raw = copy.deepcopy(raw_ep)
+
+    base_ir: EnergyProfileIR | None = None
+    if target_snap is not None:
+        try:
+            base_ir = EnergyProfileIR.from_dict(target_snap.ir_dict)
+        except Exception:
+            base_ir = None
+
+    if target_snap is not None and base_ir is not None:
+        base_dict = base_ir.to_dict()
+        has_in_paths = bool(merged_raw.get("paths") or merged_raw.get("pathways") or merged_raw.get("curves") or merged_raw.get("series"))
+        has_in_states = bool(merged_raw.get("states") or merged_raw.get("levels") or merged_raw.get("steps") or merged_raw.get("points"))
+
+        if not has_in_paths and not has_in_states:
+            merged_raw["paths"] = copy.deepcopy(base_dict["paths"])
+        elif has_in_states and not has_in_paths:
+            in_states = merged_raw.get("states") or merged_raw.get("levels") or merged_raw.get("steps") or merged_raw.get("points")
+            # 单态局部修改（如仅传 [{"label": "TS1", "energy": 20.5}]）时原地更新对应态能量
+            if isinstance(in_states, list) and len(in_states) == 1 and isinstance(in_states[0], dict):
+                patched_paths = copy.deepcopy(base_dict["paths"])
+                upd = in_states[0]
+                upd_lbl = str(upd.get("label") or upd.get("name") or "").strip().lower()
+                matched_any = False
+                for p_d in patched_paths:
+                    for st_d in p_d.get("states") or []:
+                        if str(st_d.get("label") or "").strip().lower() == upd_lbl:
+                            for fk in ("energy", "dg", "dG", "delta_g", "value"):
+                                if fk in upd and upd[fk] is not None:
+                                    st_d["energy"] = upd[fk]
+                                    matched_any = True
+                                    break
+                            if upd.get("sublabel"):
+                                st_d["sublabel"] = upd["sublabel"]
+                            if upd.get("kind"):
+                                st_d["kind"] = upd["kind"]
+                if matched_any:
+                    merged_raw.pop("states", None)
+                    merged_raw["paths"] = patched_paths
+        elif has_in_paths and isinstance(merged_raw.get("paths"), list) and len(merged_raw["paths"]) == 1:
+            req = raw_request or ""
+            p_new = merged_raw["paths"][0]
+            if isinstance(p_new, dict) and _ADDITIVE_CUE_RE.search(req):
+                new_name = str(p_new.get("name") or "").strip().lower()
+                existing_names = {p.name.strip().lower() for p in base_ir.paths if p.name}
+                if new_name and new_name not in existing_names:
+                    merged_raw["paths"] = copy.deepcopy(base_dict["paths"]) + [copy.deepcopy(p_new)]
+
+        for top_k in ("unit", "show_barriers", "color_paths", "y_label", "x_label", "title", "style", "barriers"):
+            if merged_raw.get(top_k) is None and base_dict.get(top_k) is not None:
+                if top_k in ("y_label", "x_label", "title", "style") and top_k in merged_raw and merged_raw[top_k] == "":
+                    continue
+                merged_raw[top_k] = copy.deepcopy(base_dict[top_k])
+
+        try:
+            new_ir = EnergyProfileIR.from_dict(merged_raw)
+        except Exception:
+            return out, None
+
+        # 防止多轮修订（如单位换算或增删对比路径）意外颠倒原路径态序（如把 INT1/TS1 互换导致 PES-01 违规）
+        if not re.search(r"(?:调换|交换|重排|互换|对调|换一下顺序|调整顺序|reorder|swap)", raw_request or "", re.IGNORECASE):
+            from .ir import validate_energy_profile_topology
+
+            if validate_energy_profile_topology(new_ir):
+                cand_ir = copy.deepcopy(new_ir)
+                reordered_any = False
+                for pi in range(min(len(cand_ir.paths), len(base_ir.paths))):
+                    b_keys = [st.label.strip().lower() for st in base_ir.paths[pi].states]
+                    n_keys = [st.label.strip().lower() for st in cand_ir.paths[pi].states]
+                    if (
+                        len(b_keys) == len(n_keys) == len(set(b_keys))
+                        and set(b_keys) == set(n_keys)
+                        and b_keys != n_keys
+                    ):
+                        by_k = {st.label.strip().lower(): st for st in cand_ir.paths[pi].states}
+                        cand_ir.paths[pi].states = [by_k[k] for k in b_keys]
+                        reordered_any = True
+                if reordered_any and not validate_energy_profile_topology(cand_ir):
+                    new_ir = cand_ir
+
+        new_ir.revision_of = target_snap.uid
+        ir_dict = new_ir.to_dict()
+        if key:
+            out[key] = ir_dict
+            out["revision_of"] = target_snap.uid
+        else:
+            out.update(ir_dict)
+        return out, target_snap
+
+    try:
+        new_ir = EnergyProfileIR.from_dict(merged_raw)
+    except Exception:
+        return out, None
+    ir_dict = new_ir.to_dict()
+    if key:
+        out[key] = ir_dict
+    else:
+        out.update(ir_dict)
+    return out, None
+
+
 def backfill_compounds_plan(plan: dict, memory: SessionMemory | None) -> dict:
     """为普通化合物列表画图展开自定义缩写与实体账本中已知的 SMILES。"""
     if not isinstance(plan, dict) or memory is None or memory.is_empty:
@@ -2417,6 +2564,68 @@ def _scale_element(el: ET.Element, cx: float, cy: float, scale: float) -> None:
                 sub.set("CurvePoints", " ".join(scaled_pts))
 
 
+def _sync_block_colors_to_doc(
+    doc_root: ET.Element,
+    new_root: ET.Element,
+    new_children: list[ET.Element],
+) -> None:
+    """将新图块引用的 <colortable> RGB 条目按值去重同步到目标文档并重映射 color 索引，零破坏既有元素颜色。"""
+    used = {el.get("color") for ch in new_children for el in ch.iter() if el.get("color")}
+    if not used:
+        return
+    new_ct = new_root.find("colortable")
+    if new_ct is None:
+        return
+    new_colors = new_ct.findall("color")
+    doc_ct = doc_root.find("colortable")
+    if doc_ct is None:
+        doc_ct = ET.Element("colortable")
+        for cel in new_colors:
+            ET.SubElement(doc_ct, "color", dict(cel.attrib))
+        doc_root.insert(0, doc_ct)
+        return
+    if not doc_ct.findall("color"):
+        for cel in new_colors:
+            ET.SubElement(doc_ct, "color", dict(cel.attrib))
+        return
+    doc_rgb: list[tuple[float, float, float]] = []
+    for cel in doc_ct.findall("color"):
+        try:
+            doc_rgb.append((float(cel.get("r") or 0.0), float(cel.get("g") or 0.0), float(cel.get("b") or 0.0)))
+        except ValueError:
+            doc_rgb.append((0.0, 0.0, 0.0))
+
+    color_map: dict[str, str] = {}
+    for raw_idx in used:
+        if not str(raw_idx).isdigit():
+            continue
+        pal_i = int(raw_idx) - 2
+        if not (0 <= pal_i < len(new_colors)):
+            continue
+        cel = new_colors[pal_i]
+        try:
+            rgb = (float(cel.get("r") or 0.0), float(cel.get("g") or 0.0), float(cel.get("b") or 0.0))
+        except ValueError:
+            continue
+        hit_idx = None
+        for di, drgb in enumerate(doc_rgb):
+            if abs(rgb[0] - drgb[0]) < 1e-3 and abs(rgb[1] - drgb[1]) < 1e-3 and abs(rgb[2] - drgb[2]) < 1e-3:
+                hit_idx = di
+                break
+        if hit_idx is None:
+            ET.SubElement(doc_ct, "color", dict(cel.attrib))
+            hit_idx = len(doc_rgb)
+            doc_rgb.append(rgb)
+        color_map[str(raw_idx)] = str(hit_idx + 2)
+
+    if color_map:
+        for ch in new_children:
+            for el in ch.iter():
+                oc = el.get("color")
+                if oc in color_map:
+                    el.set("color", color_map[oc])
+
+
 def replace_ir_block_in_cdxml(
     doc_cdxml: str,
     new_block_cdxml: str,
@@ -2542,6 +2751,9 @@ def replace_ir_block_in_cdxml(
                 of = s.get("font")
                 if of in font_map:
                     s.set("font", font_map[of])
+
+    # 颜色映射（若新图块使用自定义色板如 Okabe–Ito，向文档 <colortable> 增量去重追加并重映射 color 索引）
+    _sync_block_colors_to_doc(doc_root, new_root, new_children)
 
     # ID 重映射（严格从文档 max_id + 1 递增）
     id_map: dict[str, str] = {}
@@ -2725,6 +2937,8 @@ def append_ir_block_to_cdxml(
                 of = s.get("font")
                 if of in font_map:
                     s.set("font", font_map[of])
+
+    _sync_block_colors_to_doc(doc_root, new_root, new_children)
 
     id_map: dict[str, str] = {}
     for ch in new_children:

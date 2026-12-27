@@ -319,7 +319,7 @@ class TestIRBackfillAndAgentProtocol(unittest.TestCase):
         self.assertEqual(cyc.edges[2].leaving[0].species[0].name, "biphenyl")
 
     def test_agent_tool_count_and_compact_budget_preserved(self):
-        self.assertEqual(len(agent.TOOLS), 13)
+        self.assertEqual(len(agent.TOOLS), 14)
         draw_props = next(t for t in agent.TOOLS if t["name"] == "draw")["input_schema"]["properties"]
         cyc_props = next(t for t in agent.TOOLS if t["name"] == "draw_catalytic_cycle")["input_schema"]["properties"]
         self.assertIn("revision_of", draw_props)

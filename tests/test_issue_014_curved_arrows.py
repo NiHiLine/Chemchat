@@ -427,7 +427,7 @@ class TestCurvedArrowLayoutAndCDXML(unittest.TestCase):
 
 class TestAgentRunnerUndoAndMemory(unittest.TestCase):
     def test_tool_budget_and_normalize_curved_arrows(self) -> None:
-        self.assertEqual(len(agent.TOOLS), 13)
+        self.assertEqual(len(agent.TOOLS), 14)
         full_tools = agent._tools_openai(compact=False)
         compact_tools = agent._tools_openai(compact=True)
         full_chars = len(agent.SYSTEM) + len(json.dumps(full_tools, ensure_ascii=False))

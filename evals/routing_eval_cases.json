@@ -646,6 +646,248 @@
         "rounds": 2,
         "action": "draw_mechanism"
       }
+    },
+    {
+      "id": "route_39_draw_energy_profile_zh_single_path",
+      "category": "routing_and_ir",
+      "tool": "draw_energy_profile",
+      "request": "画一段从反应物 0.0 到过渡态 TS1 16.8 再到中间体 -4.5 和产物 -22.6 kcal/mol 的自由能剖面图",
+      "tool_call": {
+        "name": "draw_energy_profile",
+        "arguments": {
+          "states": [
+            {"label": "反应物", "energy": 0.0},
+            {"label": "TS1", "energy": 16.8, "kind": "auto"},
+            {"label": "中间体", "energy": -4.5},
+            {"label": "产物", "energy": -22.6}
+          ],
+          "unit": "kcal/mol"
+        }
+      },
+      "expect": {
+        "action": "draw_energy_profile",
+        "ir_kind": "energy_profile",
+        "paths_count": 1,
+        "states_count": 4,
+        "unit": "kcal/mol",
+        "show_barriers": true,
+        "min_ts_count": 1
+      }
+    },
+    {
+      "id": "route_40_draw_energy_profile_dual_path_selectivity",
+      "category": "routing_and_ir",
+      "tool": "draw_energy_profile",
+      "request": "绘制催化与非催化双路径竞争自由能对比图，单位 kcal/mol",
+      "tool_call": {
+        "name": "draw_energy_profile",
+        "arguments": {
+          "paths": [
+            {
+              "name": "Catalyzed",
+              "states": [
+                {"label": "R", "energy": 0.0},
+                {"label": "INT1", "energy": -5.2},
+                {"label": "TS1", "energy": 12.4, "kind": "ts"},
+                {"label": "P", "energy": -14.8}
+              ]
+            },
+            {
+              "name": "Uncatalyzed",
+              "states": [
+                {"label": "R", "energy": 0.0},
+                {"label": "TS1'", "energy": 26.5, "kind": "auto"},
+                {"label": "P", "energy": -14.8}
+              ]
+            }
+          ],
+          "units": "kcal/mol"
+        }
+      },
+      "expect": {
+        "action": "draw_energy_profile",
+        "ir_kind": "energy_profile",
+        "paths_count": 2,
+        "states_count": 7,
+        "unit": "kcal/mol",
+        "min_ts_count": 2
+      }
+    },
+    {
+      "id": "route_41_draw_energy_profile_kj_and_revision_of",
+      "category": "routing_and_ir",
+      "tool": "draw_energy_profile",
+      "request": "把刚才 ir-1 的自由能图改成 kJ/mol 单位并关闭能垒标注",
+      "tool_call": {
+        "name": "draw_energy_profile",
+        "arguments": {
+          "revision_of": "#ir-1",
+          "unit": "kJ/mol",
+          "show_barriers": false,
+          "color_paths": false,
+          "levels": [
+            {"label": "R", "energy": 0.0},
+            {"label": "TS1", "energy": 75.4},
+            {"label": "P", "energy": -42.8}
+          ]
+        }
+      },
+      "expect": {
+        "action": "draw_energy_profile",
+        "ir_kind": "energy_profile",
+        "paths_count": 1,
+        "states_count": 3,
+        "unit": "kJ/mol",
+        "show_barriers": false,
+        "revision_of": "ir-1",
+        "color_paths": false,
+        "min_ts_count": 1
+      }
+    },
+    {
+      "id": "extract_42_draw_energy_profile_text_tool_call",
+      "category": "text_extraction",
+      "text": "<think>需要画单路径自由能台阶图</think>\n<tool_call>{\"name\": \"draw_energy_profile\", \"arguments\": {\"states\": [{\"label\": \"R\", \"energy\": 0.0}, {\"label\": \"TS1\", \"energy\": 18.2}, {\"label\": \"P\", \"energy\": -12.0}], \"unit\": \"kcal/mol\"}}</tool_call>",
+      "expect": {
+        "call_count": 1,
+        "first_tool": "draw_energy_profile"
+      }
+    },
+    {
+      "id": "guard_43_energy_profile_non_numeric_energy_reject",
+      "category": "guard_reject",
+      "tool": "draw_energy_profile",
+      "args": {
+        "states": [
+          {"label": "R", "energy": 0.0},
+          {"label": "TS1", "energy": "high"},
+          {"label": "P", "energy": -10.0}
+        ]
+      },
+      "expect": {
+        "must_reject": true,
+        "error_contains": "有限实数"
+      }
+    },
+    {
+      "id": "guard_44_energy_profile_single_state_or_bad_unit_reject",
+      "category": "guard_reject",
+      "tool": "draw_energy_profile",
+      "args": {
+        "states": [
+          {"label": "R", "energy": 0.0}
+        ],
+        "unit": "eV"
+      },
+      "expect": {
+        "must_reject": true,
+        "error_contains": "eV"
+      }
+    },
+    {
+      "id": "guard_45_energy_profile_dual_path_pass",
+      "category": "guard_pass",
+      "tool": "draw_energy_profile",
+      "args": {
+        "paths": [
+          {
+            "name": "Path A",
+            "states": [
+              {"label": "R", "energy": 0.0},
+              {"label": "TS1", "energy": 14.2},
+              {"label": "P", "energy": -9.5}
+            ]
+          },
+          {
+            "name": "Path B",
+            "states": [
+              {"label": "R", "energy": 0.0},
+              {"label": "TS1'", "energy": 21.6},
+              {"label": "P", "energy": -9.5}
+            ]
+          }
+        ],
+        "unit": "kcal/mol"
+      },
+      "expect": {
+        "must_reject": false
+      }
+    },
+    {
+      "id": "repair_46_energy_profile_self_repair",
+      "category": "self_repair",
+      "tool": "draw_energy_profile",
+      "request": "画一段 R(0.0) -> TS1(15.4) -> P(-8.2) kcal/mol 的自由能图",
+      "bad_args": {
+        "states": [
+          {"label": "R", "energy": 0.0}
+        ],
+        "unit": "eV"
+      },
+      "good_args": {
+        "states": [
+          {"label": "R", "energy": 0.0},
+          {"label": "TS1", "energy": 15.4, "kind": "ts"},
+          {"label": "P", "energy": -8.2}
+        ],
+        "unit": "kcal/mol"
+      },
+      "expect": {
+        "rounds": 2,
+        "action": "draw_energy_profile"
+      }
+    },
+    {
+      "id": "guard_47_energy_profile_pes_swapped_minima_reject",
+      "category": "guard_reject",
+      "tool": "draw_energy_profile",
+      "args": {
+        "states": [
+          {"label": "R", "energy": 0.0},
+          {"label": "TS1", "energy": 70.3},
+          {"label": "INT1", "energy": -18.8},
+          {"label": "INT2", "energy": -34.3},
+          {"label": "TS2", "energy": 47.7},
+          {"label": "P", "energy": -94.6}
+        ],
+        "unit": "kJ/mol"
+      },
+      "expect": {
+        "must_reject": true,
+        "error_contains": "PES-01"
+      }
+    },
+    {
+      "id": "repair_48_energy_profile_pes_self_repair",
+      "category": "self_repair",
+      "tool": "draw_energy_profile",
+      "request": "画 Catalyzed 自由能路径：R(0.0) -> INT1(-18.8) -> TS1(70.3) -> INT2(-34.3) -> TS2(47.7) -> P(-94.6) kJ/mol",
+      "bad_args": {
+        "states": [
+          {"label": "R", "energy": 0.0},
+          {"label": "TS1", "energy": 70.3},
+          {"label": "INT1", "energy": -18.8},
+          {"label": "INT2", "energy": -34.3},
+          {"label": "TS2", "energy": 47.7},
+          {"label": "P", "energy": -94.6}
+        ],
+        "unit": "kJ/mol"
+      },
+      "good_args": {
+        "states": [
+          {"label": "R", "energy": 0.0},
+          {"label": "INT1", "energy": -18.8},
+          {"label": "TS1", "energy": 70.3},
+          {"label": "INT2", "energy": -34.3},
+          {"label": "TS2", "energy": 47.7},
+          {"label": "P", "energy": -94.6}
+        ],
+        "unit": "kJ/mol"
+      },
+      "expect": {
+        "rounds": 2,
+        "action": "draw_energy_profile"
+      }
     }
   ]
 }

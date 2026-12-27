@@ -19,6 +19,7 @@ from ..ir import (
     _parse_bool_flag,
     cycle_from_plan,
     edit_canvas_from_plan,
+    energy_profile_from_plan,
     export_from_plan,
     history_control_from_plan,
     import_from_plan,
@@ -33,6 +34,7 @@ from ..memory import (
     MEMORY_BLOCK_START,
     backfill_compounds_plan,
     backfill_cycle_plan,
+    backfill_energy_profile_plan,
     backfill_mechanism_plan,
     backfill_reaction_plan,
     strip_injected_context,
@@ -43,6 +45,7 @@ from .common import RunResult, _LOG, _has_cjk, default_out_dir
 from .handlers import (
     CanvasToolsHandlerMixin,
     CycleHandlerMixin,
+    EnergyProfileHandlerMixin,
     MechanismHandlerMixin,
     ReactionHandlerMixin,
 )
@@ -53,6 +56,7 @@ class Runner(
     CanvasToolsHandlerMixin,
     CycleHandlerMixin,
     MechanismHandlerMixin,
+    EnergyProfileHandlerMixin,
 ):
     def __init__(self, cfg: dict, *, port_factory=None, plan_fn=agent.plan, prepare_fn=prepare_units,
                  save_cfg=None, emit=None, checker=default_checker, chat_fn=None, open_file_fn=open_with_default_app,
@@ -374,6 +378,25 @@ class Runner(
                 if mech_ir.style:
                     opts.style = mech_ir.style
                 return self._run_mechanism(mech_ir, p, opts, out_dir, t0, target_snapshot=target_snap, raw_request=raw_request)
+
+        if p and (p.get("action") == "draw_energy_profile" or p.get("draw_energy_profile") or p.get("energy_profile")):
+            p, target_snap = backfill_energy_profile_plan(p, self.session_memory, raw_request)
+            try:
+                ep_ir = energy_profile_from_plan(p)
+            except IRValidationError as e:
+                self.last_snapshot = None
+                return RunResult(False, f"自由能剖面图参数无效：{e}", notes=p.get("notes", ""),
+                                 elapsed=time.monotonic() - t0)
+            if ep_ir is not None:
+                base = RenderOptions(
+                    native_labels=bool(self.cfg.get("native_labels", True)),
+                    compact_rows=bool(self.cfg.get("compact_rows", False)),
+                    style=ep_ir.style or self.cfg.get("style", "ACS 1996"),
+                )
+                opts = agent.options_from_plan(p, base, request=raw_request, memory=self.session_memory)
+                if ep_ir.style:
+                    opts.style = ep_ir.style
+                return self._run_energy_profile(ep_ir, p, opts, out_dir, t0, target_snapshot=target_snap, raw_request=raw_request)
 
         if p and (p.get("action") == "edit_canvas" or p.get("edit_canvas")):
             try:

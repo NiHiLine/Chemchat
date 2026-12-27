@@ -188,6 +188,35 @@ def write_mechanism_file_mode(scheme, opts: RenderOptions, out_dir: str,
     return FileDraftResult(str(path), xml, unrendered_draft=True, kind="mechanism")
 
 
+def write_energy_profile_file_mode(layout, opts: RenderOptions, out_dir: str,
+                                   font_size: float = 10.0, page=PAGE) -> FileDraftResult:
+    """自由能剖面图离线兜底：写出带完整 XML/CDXML 头的 .cdxml 并返回 `FileDraftResult`。"""
+    from .energy_profile import EnergyProfileLayout, plan_energy_profile_layout
+
+    if not isinstance(layout, EnergyProfileLayout):
+        layout = plan_energy_profile_layout(
+            layout,
+            page_w=page[0],
+            page_h=page[1],
+            margin=MARGIN,
+            origin_y=MARGIN,
+            style=getattr(opts, "style", None),
+            font_size=font_size,
+        )
+    xml = layout.full_cdxml
+    if not xml.lstrip().startswith("<?xml"):
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8" ?>\n'
+            '<!DOCTYPE CDXML SYSTEM "http://www.cambridgesoft.com/xml/cdxml.dtd" >\n'
+            + xml
+        )
+    d = pathlib.Path(out_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / f"ChemChat_{datetime.datetime.now():%Y%m%d_%H%M%S}.cdxml"
+    path.write_text(xml, encoding="utf-8")
+    return FileDraftResult(str(path), xml, unrendered_draft=True, kind="energy_profile")
+
+
 def open_with_default_app(path: str) -> bool:
     """没有 COM 时的最后手段：交给系统用默认程序（通常就是 ChemDraw）打开。"""
     try:

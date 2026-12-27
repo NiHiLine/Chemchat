@@ -504,7 +504,7 @@ class TestDualCycleIR(unittest.TestCase):
         self.assertEqual(norm["revision_of"], "ir-2")
 
         # 工具数量与本地紧凑协议预算守卫
-        self.assertEqual(len(agent.TOOLS), 13)
+        self.assertEqual(len(agent.TOOLS), 14)
         self.assertLessEqual(len(agent.TOOLS), 15)
         full_chars = len(agent.SYSTEM) + len(json.dumps(agent._tools_openai(compact=False), ensure_ascii=False))
         compact_chars = len(agent.LOCAL_SYSTEM) + len(json.dumps(agent._tools_openai(compact=True), ensure_ascii=False))

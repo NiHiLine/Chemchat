@@ -403,6 +403,45 @@ TOOLS = [
          "revision_of": {"type": "string", "description": "基于[会话记忆]修改最近机理 IR 快照时填对应 IR ID（如 \"ir-1\"）；全新绘图留空"},
          "notes": {"type": "string", "description": "简要说明"},
      }}},
+    {"name": "draw_energy_profile",
+     "description": "绘制机理自由能剖面图（DFT ΔG 矢量台阶图），支持单路径与多路径对比（默认纯黑白灰阶+实虚线区分，仅显式 color_paths=true 启用 Okabe–Ito 配色；共享起终态自动去重）、自动决速步 ΔG‡ 能垒双箭头标注、kcal/mol 与 kJ/mol 单位及期刊样式。",
+     "input_schema": {"type": "object", "properties": {
+         "states": {
+             "type": "array",
+             "description": "单路径简写：严格按反应坐标顺序排列的能级态数组（至少 2 个，严禁调换用户态顺序），每项含 label（态名，如 R、INT1、TS1、P）、energy（相对自由能数值，如 0.0、-4.5、18.4）、可选 kind（auto/minimum/ts）与 sublabel",
+             "items": {
+                 "type": "object",
+                 "properties": {
+                     "label": {"type": "string"},
+                     "energy": {"type": "number"},
+                     "kind": {"type": "string", "enum": ["auto", "minimum", "ts"]},
+                     "sublabel": {"type": "string"},
+                 },
+                 "required": ["label", "energy"],
+             },
+         },
+         "paths": {
+             "type": "array",
+             "description": "多路径对比数组（如 Catalyzed vs Uncatalyzed），每条路径含 name（路径名称）与 states（>=2 个能级态数组，严禁调换顺序）",
+             "items": {
+                 "type": "object",
+                 "properties": {
+                     "name": {"type": "string"},
+                     "states": {"type": "array", "items": {"type": "object"}},
+                 },
+                 "required": ["states"],
+             },
+         },
+         "unit": {"type": "string", "enum": ["kcal/mol", "kJ/mol"], "description": "自由能单位：kcal/mol（默认）或 kJ/mol"},
+         "show_barriers": {"type": "boolean", "description": "是否自动标注决速步能垒 ΔG‡ 双箭头，默认 true"},
+         "color_paths": {"type": "boolean", "description": "是否对路径着色（默认 false，单/多路径均为纯黑白灰阶输出；仅当用户明确要求彩色时才设为 true 启用 Okabe–Ito 色盲安全配色）"},
+         "y_label": {"type": "string", "description": "可选自定义纵轴标题（默认按期刊体例自动输出 ΔG (kcal/mol) 或 ΔG [kJ mol⁻¹]）"},
+         "x_label": {"type": "string", "description": "可选自定义横轴标题（默认 Reaction Coordinate / 反应坐标）"},
+         "title": {"type": "string", "description": "仅当用户明确要求图标题时填写，默认留空"},
+         "style": {"type": "string", "description": "期刊排版样式预设，如 ACS 1996, RSC, Wiley, Nature"},
+         "revision_of": {"type": "string", "description": "基于[会话记忆]修改最近自由能剖面图 IR 快照时填对应 IR ID（如 \"ir-1\"）；全新绘图留空"},
+         "notes": {"type": "string", "description": "简要说明"},
+     }}},
 ]
 
 def _short_desc(text: str, max_len: int = 18) -> str:
@@ -419,6 +458,11 @@ _COMPACT_FIELD_HINTS = {
     "preset": "仅氨基酸用，否则不填",
     "reaction_steps": "步骤数组[{...}]",
     "stages": "阶段数组[{id,kind,species,partial_bonds,annotations}]",
+    "states": "[{label,energy,kind}]",
+    "paths": "[{name,states}]",
+    "off_cycle": "[{node_index,kind,species}]",
+    "cycles": "[{id,nodes,edges}]",
+    "bridges": "[{kind,from_cycle,to_cycle}]",
 }
 
 
@@ -468,7 +512,10 @@ def _compact_schema(node: object, _depth: int = 0, _prop_name: str = "") -> obje
         if k == "properties" and isinstance(v, dict):
             out[k] = {pk: _compact_schema(pv, _depth + 1, pk) for pk, pv in v.items()}
         elif k == "items":
-            out[k] = _compact_schema(v, _depth + 1)
+            if _prop_name in ("states", "paths", "off_cycle", "cycles", "bridges"):
+                out[k] = {"type": "object"}
+            else:
+                out[k] = _compact_schema(v, _depth + 1)
         else:
             out[k] = v
     return out

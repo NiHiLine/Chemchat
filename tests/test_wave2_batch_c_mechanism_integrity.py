@@ -670,7 +670,7 @@ class TestFix6SN2WaldenInversionTBPProportionsAndSchemaBudget(unittest.TestCase)
         self.assertAlmostEqual(acs.ratio("curved_arrow_tail_pad_bl"), 0.14, places=3)
         self.assertAlmostEqual(acs.ratio("curved_arrow_head_pad_bl"), 0.17, places=3)
 
-        self.assertEqual(len(agent.TOOLS), 13)
+        self.assertEqual(len(agent.TOOLS), 14)
         self.assertLessEqual(len(agent.SYSTEM), 6000)
         self.assertIn("严禁绘制 curved_arrows", agent.SYSTEM)
         self.assertIn("省略「反应物」「过渡态」「产物」", agent.SYSTEM)

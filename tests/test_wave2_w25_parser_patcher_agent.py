@@ -675,7 +675,7 @@ class TestAgentFullToolGuardsPromptSlimmingAndEvals(unittest.TestCase):
         for needle in ("没有任何确认", "顺序", "教科书", "中文", "columns", "show_english=false", "reaction_steps", "过渡态", "中英混排"):
             self.assertIn(needle, agent.SYSTEM, needle)
 
-        self.assertEqual(len(agent.TOOLS), 13)
+        self.assertEqual(len(agent.TOOLS), 14)
         self.assertLessEqual(len(agent.TOOLS), 15)
         full_chars = cur_len + len(json.dumps(agent._tools_openai(compact=False), ensure_ascii=False))
         compact_chars = len(agent.LOCAL_SYSTEM) + len(json.dumps(agent._tools_openai(compact=True), ensure_ascii=False))

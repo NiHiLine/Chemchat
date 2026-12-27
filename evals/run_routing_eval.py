@@ -69,6 +69,7 @@ def _eval_routing_and_ir(case: dict[str, Any]) -> str | None:
     from chemchat.ir import (
         cycle_from_plan,
         edit_canvas_from_plan,
+        energy_profile_from_plan,
         export_from_plan,
         history_control_from_plan,
         import_from_plan,
@@ -193,6 +194,26 @@ def _eval_routing_and_ir(case: dict[str, Any]) -> str | None:
             return "history_control_from_plan returned None"
         if "steps" in exp and ir.steps != exp["steps"]:
             return f"expected steps={exp['steps']!r}, got {ir.steps!r}"
+    elif ir_kind == "energy_profile":
+        ir = energy_profile_from_plan(plan)
+        if ir is None:
+            return "energy_profile_from_plan returned None"
+        if "paths_count" in exp and len(ir.paths) != exp["paths_count"]:
+            return f"expected {exp['paths_count']} paths, got {len(ir.paths)}"
+        if "states_count" in exp and ir.total_states != exp["states_count"]:
+            return f"expected {exp['states_count']} states, got {ir.total_states}"
+        if "unit" in exp and ir.unit != exp["unit"]:
+            return f"expected unit={exp['unit']!r}, got {ir.unit!r}"
+        if "show_barriers" in exp and ir.show_barriers != exp["show_barriers"]:
+            return f"expected show_barriers={exp['show_barriers']!r}, got {ir.show_barriers!r}"
+        if "min_ts_count" in exp:
+            ts_count = sum(1 for p in ir.paths for st in p.states if st.kind == "ts")
+            if ts_count < exp["min_ts_count"]:
+                return f"expected >= {exp['min_ts_count']} TS states, got {ts_count}"
+        if "revision_of" in exp and ir.revision_of != exp["revision_of"]:
+            return f"expected revision_of={exp['revision_of']!r}, got {ir.revision_of!r}"
+        if "color_paths" in exp and ir.color_paths != exp["color_paths"]:
+            return f"expected color_paths={exp['color_paths']!r}, got {ir.color_paths!r}"
     return None
 
 
