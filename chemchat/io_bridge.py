@@ -23,6 +23,21 @@ from .ir import (
     ImportIR,
     ReactionPathwayIR,
 )
+from .lit_extract import (
+    HRMSVerification,
+    LiteratureExtractionResult,
+    LiteratureSection,
+    LiteratureStepRecord,
+    SICompoundRecord,
+    extract_bilingual_conditions,
+    extract_docx_text,
+    extract_literature_batch,
+    extract_pdf_text,
+    format_literature_markdown,
+    read_literature_document,
+    split_literature_sections,
+    verify_si_hrms,
+)
 from .pubchem import fetch_name_by_smiles
 from .selfcheck import cdxml_to_mols
 
@@ -256,19 +271,26 @@ def _parse_delimited(text: str, fmt: str) -> ImportResult:
 
 
 def load_import_source(ir: ImportIR) -> tuple[str, str]:
-    """根据 ImportIR 读取文本内容并推断实际格式。"""
+    """根据 ImportIR 读取文本内容并推断实际格式（支持 .txt / .md / .docx / .pdf 文献读取）。"""
     fmt = ir.format
     if ir.source == "file":
         p = pathlib.Path(ir.path)
         if not p.exists() or not p.is_file():
             raise IRValidationError(f"导入文件不存在：{ir.path}")
+        ext = p.suffix.lower()
+        if ir.kind in ("experimental", "literature") or ext in (".docx", ".pdf"):
+            content, doc_fmt, _warns = read_literature_document(p)
+            return content, (doc_fmt if fmt == "auto" else fmt)
         try:
-            content = p.read_text(encoding="utf-8-sig")
+            raw = p.read_bytes()
         except OSError as e:
             raise IRValidationError(f"无法读取导入文件 {ir.path}：{e}") from e
+        try:
+            content = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            content = raw.decode("gb18030", errors="replace")
         if fmt == "auto":
-            ext = p.suffix.lower()
-            fmt = {".csv": "csv", ".tsv": "tsv", ".smi": "smiles"}.get(ext, "auto")
+            fmt = {".csv": "csv", ".tsv": "tsv", ".smi": "smiles", ".txt": "txt", ".md": "md"}.get(ext, "auto")
         return content, fmt
     return ir.content, fmt
 

@@ -33,6 +33,7 @@ _JSON_CONTAINER_FIELDS = (
     "paths",
     "barriers",
     "stoich_items",
+    "si_entries",
 )
 
 
@@ -259,10 +260,32 @@ def normalize_tool_args(name: str, args: dict, request: str = "") -> dict:
         _alias_first(out, "path", ("file", "file_path", "filepath"))
         _alias_first(out, "kind", ("mode", "type"))
         _alias_first(out, "reaction_steps", ("steps",))
+        _alias_first(out, "si_entries", ("si", "compounds_si", "characterization", "hrms_entries"))
+        _alias_first(out, "draw_scheme", ("draw", "render_scheme", "write_canvas"))
+        _alias_first(out, "extract_si", ("verify_hrms", "check_hrms", "with_si"))
+        _alias_first(out, "style", ("journal", "journal_style"))
+        _alias_first(out, "table_format", ("output_format",))
         if out.get("path") and not out.get("source"):
             out["source"] = "file"
         if "reaction_steps" in out:
             out["reaction_steps"] = _normalize_reaction_steps_list(_decode_json_container(out["reaction_steps"]))
+        if "si_entries" in out:
+            raw_si = _decode_json_container(out["si_entries"])
+            if isinstance(raw_si, dict):
+                out["si_entries"] = [raw_si]
+            else:
+                out["si_entries"] = raw_si
+        for bkey in ("draw_scheme", "extract_si"):
+            if bkey in out and isinstance(out[bkey], str):
+                bv = out[bkey].strip().lower()
+                if bv in ("true", "1", "yes", "on"):
+                    out[bkey] = True
+                elif bv in ("false", "0", "no", "off"):
+                    out[bkey] = False
+        if not out.get("kind"):
+            raw_path_low = str(out.get("path") or "").strip().lower()
+            if out.get("si_entries") or raw_path_low.endswith((".docx", ".pdf", ".md")):
+                out["kind"] = "literature"
     elif name == "export_structures":
         _alias_first(out, "formats", ("format", "export_formats", "types"))
         _alias_first(out, "out_dir", ("output_dir", "dir", "directory", "path"))

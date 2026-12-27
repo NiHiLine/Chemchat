@@ -262,7 +262,7 @@ class Runner(
                 return RunResult(False, f"导入参数无效：{e}", notes=p.get("notes", ""),
                                  elapsed=time.monotonic() - t0)
             if imp_ir is not None:
-                return self._run_import(imp_ir, p, request, out_dir, t0)
+                return self._run_import(imp_ir, p, raw_request, out_dir, t0)
 
         if p and (p.get("action") == "draw_catalytic_cycle" or p.get("draw_catalytic_cycle") or p.get("catalytic_cycle")):
             p, target_snap = backfill_cycle_plan(p, self.session_memory, raw_request)

@@ -644,6 +644,8 @@ class CanvasToolsHandlerMixin:
         )
 
     def _run_import(self, imp_ir: ImportIR, p: dict, request: str, out_dir: str, t0: float) -> RunResult:
+        if imp_ir.kind in ("literature", "experimental"):
+            return self._run_literature_import(imp_ir, p, request, out_dir, t0)
         try:
             content, fmt = load_import_source(imp_ir)
         except IRValidationError as e:
@@ -678,6 +680,201 @@ class CanvasToolsHandlerMixin:
         if run_res.ok:
             run_res.notes = f"{rep_text}\n\n{run_res.notes}".strip() if run_res.notes else rep_text
         return run_res
+
+    def _run_literature_import(
+        self,
+        imp_ir: ImportIR,
+        p: dict,
+        request: str,
+        out_dir: str,
+        t0: float,
+    ) -> RunResult:
+        from ...lit_extract import extract_literature_batch, format_literature_markdown, read_literature_document
+
+        doc_warnings: list[str] = []
+        source_fmt = imp_ir.format or "text"
+        if imp_ir.source == "file":
+            try:
+                text, source_fmt, doc_warnings = read_literature_document(imp_ir.path)
+            except IRValidationError as e:
+                self.last_snapshot = None
+                return RunResult(False, str(e), notes=p.get("notes", ""), elapsed=time.monotonic() - t0)
+        else:
+            text = imp_ir.content
+
+        lit_res = extract_literature_batch(
+            text,
+            reaction_steps=imp_ir.reaction_steps or None,
+            si_entries=imp_ir.si_entries or None,
+            title=imp_ir.title,
+            locale=imp_ir.locale,
+            table_format=imp_ir.table_format,
+            extract_si=imp_ir.extract_si,
+            source_format=source_fmt,
+        )
+        if doc_warnings:
+            for dw in reversed(doc_warnings):
+                if dw not in lit_res.warnings:
+                    lit_res.warnings.insert(0, dw)
+            lit_res.markdown_table = format_literature_markdown(
+                lit_res, table_format=imp_ir.table_format, locale=imp_ir.locale
+            )
+
+        if not lit_res.steps and not lit_res.si_records:
+            self.last_snapshot = None
+            msg = lit_res.warnings[0] if lit_res.warnings else "未能从文献内容中提取到有效反应步骤或 SI 表征信息。"
+            return RunResult(
+                False, msg, warnings=list(lit_res.warnings), notes=p.get("notes", ""), elapsed=time.monotonic() - t0
+            )
+
+        md_path: str | None = None
+        if lit_res.markdown_table:
+            try:
+                out_p = pathlib.Path(out_dir)
+                out_p.mkdir(parents=True, exist_ok=True)
+                ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                md_file = out_p / f"literature_si_{ts}.md"
+                md_file.write_text(lit_res.markdown_table + "\n", encoding="utf-8")
+                md_path = str(md_file)
+            except OSError:
+                md_path = None
+
+        si_entities: list[EntityRecord] = []
+        for idx, rec in enumerate(lit_res.si_records, start=1):
+            code = (rec.code or rec.name or f"si-{idx}").strip()
+            sub_parts = [x for x in (rec.calc_formula or rec.reported_formula, rec.yield_text, rec.melting_point) if x]
+            si_entities.append(
+                EntityRecord(
+                    code=code,
+                    name=(rec.name or code).strip(),
+                    label=rec.code.strip(),
+                    sublabel="; ".join(sub_parts),
+                    smiles=rec.smiles,
+                    kind="literature_si",
+                )
+            )
+
+        n_steps = len(lit_res.steps)
+        n_si = len(lit_res.si_records)
+        n_alerts = sum(
+            1 for r in lit_res.si_records
+            if r.hrms is not None and r.hrms.status in ("warn", "mismatch", "formula_mismatch")
+        )
+
+        # 1. 绘制多步反应路线 + 附带 SI 核对表
+        if imp_ir.draw_scheme and lit_res.steps:
+            rxn_plan = {
+                "reaction_steps": [st.to_step_dict() for st in lit_res.steps],
+                "title": lit_res.title or imp_ir.title,
+                "notes": p.get("notes", ""),
+            }
+            base = RenderOptions(
+                native_labels=bool(self.cfg.get("native_labels", True)),
+                compact_rows=bool(self.cfg.get("compact_rows", False)),
+                style=imp_ir.style or self.cfg.get("style", "ACS 1996"),
+            )
+            opts = agent.options_from_plan(p, base, request=request, memory=self.session_memory)
+            if imp_ir.style:
+                opts.style = imp_ir.style
+            run_res = self._run_reaction(rxn_plan, opts, out_dir, t0, raw_request=request)
+            if not run_res.ok:
+                for w in lit_res.warnings:
+                    if w not in run_res.warnings:
+                        run_res.warnings.append(w)
+                return run_res
+
+            if run_res.report is None:
+                run_res.report = DrawReport(mode=run_res.mode, drawn=run_res.drawn, expected=run_res.expected, kind="literature")
+            if not isinstance(run_res.report.meta, dict):
+                run_res.report.meta = {}
+            run_res.report.meta["markdown_table"] = lit_res.markdown_table
+            if md_path:
+                run_res.report.meta["markdown_path"] = md_path
+            run_res.report.meta["literature_report"] = lit_res.to_dict()
+
+            # 将 SI 实体安全合并进同一次 memory_update（单步 Undo 可一并回滚）
+            if si_entities:
+                base_upd = dict(self.last_memory_update or {})
+                merged_entities: list[EntityRecord] = list(base_upd.get("entities") or [])
+                by_code = {
+                    (e.code if isinstance(e, EntityRecord) else str(e.get("code") or "")).strip().lower(): i
+                    for i, e in enumerate(merged_entities)
+                }
+                for se in si_entities:
+                    key = se.code.lower()
+                    if key in by_code:
+                        cur = merged_entities[by_code[key]]
+                        if isinstance(cur, EntityRecord):
+                            if not cur.smiles and se.smiles:
+                                cur.smiles = se.smiles
+                            if not cur.sublabel and se.sublabel:
+                                cur.sublabel = se.sublabel
+                    else:
+                        by_code[key] = len(merged_entities)
+                        merged_entities.append(se)
+                base_upd["entities"] = merged_entities
+                self._commit_memory_update(base_upd, run_res.report)
+
+            for w in lit_res.warnings:
+                if w not in run_res.warnings:
+                    run_res.warnings.append(w)
+            si_note = f" · SI 核对 {n_si} 项" + (f"（告警 {n_alerts} 项）" if n_alerts else "") if n_si else ""
+            run_res.summary = f"文献抽取完成（{n_steps} 步反应{si_note}）· {run_res.summary}"
+            if md_path:
+                run_res.summary += f" 汇总表已保存：{md_path}"
+            notes_parts = [lit_res.markdown_table] if lit_res.markdown_table else []
+            if md_path:
+                notes_parts.append(f"文献汇总表已保存：{md_path}")
+            run_res.notes = "\n\n".join(notes_parts) or run_res.notes
+            return run_res
+
+        # 2. 仅抽表 / SI HRMS 核对（不打开/不改写 ChemDraw，不入 Undo 栈）
+        self.last_snapshot = None
+        meta = {
+            "mode": "literature",
+            "drawn_on_canvas": False,
+            "step_count": n_steps,
+            "si_count": n_si,
+            "alert_count": n_alerts,
+            "markdown_table": lit_res.markdown_table,
+            "report_text": lit_res.markdown_table,
+            "literature_report": lit_res.to_dict(),
+        }
+        if md_path:
+            meta["markdown_path"] = md_path
+        elapsed = time.monotonic() - t0
+        item_cnt = n_si or n_steps
+        rep = DrawReport(
+            mode="live",
+            drawn=item_cnt,
+            expected=item_cnt,
+            kind="literature",
+            warnings=list(lit_res.warnings),
+            elapsed=elapsed,
+            meta=meta,
+        )
+        if si_entities:
+            self._commit_memory_update({"entities": si_entities}, rep)
+        summary = f"文献实验与 SI 核对完成（{n_steps} 步反应 / {n_si} 项 SI 表征"
+        summary += f"，HRMS/分子式告警 {n_alerts} 项）。" if n_alerts else "）。"
+        if md_path:
+            summary += f" 汇总表已保存：{md_path}"
+        notes_text = lit_res.markdown_table + (f"\n\n文献汇总表已保存：{md_path}" if md_path else "")
+        return RunResult(
+            True,
+            summary,
+            "live",
+            item_cnt,
+            item_cnt,
+            0,
+            0,
+            elapsed,
+            notes_text,
+            None,
+            list(lit_res.warnings),
+            [],
+            rep,
+        )
 
     def _run_scope(self, scope_ir: SubstrateScopeIR, p: dict, opts: RenderOptions, out_dir: str, t0: float) -> RunResult:
         from ...scope import ScopeCoreError, ScopeError, ScopeNeedsCombination, ScopeNeedsSite, generate_scope_units

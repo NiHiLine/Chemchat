@@ -475,14 +475,30 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
                 payload["revision_of"] = str(args["revision_of"]).strip()
             return {"ok": True, "note": "SI 理化性质 / 投料表标注指令已提交"}, payload
         if name == "import_structures":
-            if (args.get("kind") or "structures") == "experimental" and args.get("reaction_steps"):
+            err = _guard_tool(
+                name,
+                args,
+                "import_structures 参数或 SMILES 校验未通过，请修正后重新调用 import_structures：",
+            )
+            if err is not None:
+                return err, None
+            kind = str(args.get("kind") or "structures").strip().lower()
+            src = str(args.get("source") or "text").strip().lower()
+            draw_scheme = args.get("draw_scheme", True) is not False
+            if (
+                kind == "experimental"
+                and args.get("reaction_steps")
+                and not args.get("si_entries")
+                and src == "text"
+                and draw_scheme
+            ):
                 return {"ok": True, "note": "实验段落反应式抽取指令已提交"}, {
                     "reaction_steps": list(args["reaction_steps"]),
                     "title": str(args.get("title") or "").strip(),
                     "experimental_text": str(args.get("content") or ""),
                     "notes": args.get("notes", ""),
                 }
-            return {"ok": True, "note": "批量导入指令已提交"}, {
+            return {"ok": True, "note": "批量导入与文献抽取指令已提交"}, {
                 "action": "import_structures",
                 "import_structures": dict(args),
                 "notes": args.get("notes", ""),
