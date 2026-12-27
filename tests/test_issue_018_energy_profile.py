@@ -1251,6 +1251,73 @@ class TestEnergyProfileSessionMemoryIncrementalRevision(unittest.TestCase):
         self.assertAlmostEqual(fixed_states[1]["energy"], -18.8, places=2)
         self.assertAlmostEqual(fixed_states[2]["energy"], 70.3, places=2)
 
+    def test_round4_stereo_subscript_ascending_barriers_and_dual_slot_avoidance(self):
+        """第 4 轮精修回归：P_endo/P_exo 真下标斜体、(endo)/(exo) 图例斜体、能垒上升侧优先与双路径防斜穿。"""
+        from chemchat.energy_profile import _assign_x_slots, _profile_runs
+
+        # 1. P_endo / P_exo 去除字面下划线并渲染为斜体下标；Major (endo) / Minor (exo) 括号内斜体
+        self.assertEqual(_profile_runs("P_endo", base_face=1), [("P", 1), ("endo", 35)])
+        self.assertEqual(_profile_runs("P_exo", base_face=1), [("P", 1), ("exo", 35)])
+        self.assertEqual(_profile_runs("Major (endo)", base_face=0), [("Major (", 0), ("endo", 2), (")", 0)])
+        self.assertEqual(_profile_runs("Minor (exo)", base_face=0), [("Minor (", 0), ("exo", 2), (")", 0)])
+
+        ep4_ir = EnergyProfileIR.from_dict(
+            {
+                "paths": [
+                    {"name": "Major (endo)", "states": [{"label": "R", "energy": 0.0}, {"label": "TS1", "energy": 72.5}, {"label": "P_endo", "energy": -38.6}]},
+                    {"name": "Minor (exo)", "states": [{"label": "R", "energy": 0.0}, {"label": "TS2", "energy": 89.4}, {"label": "P_exo", "energy": -24.1}]},
+                ],
+                "unit": "kJ/mol",
+                "style": "Wiley",
+            }
+        )
+        ep4_xml = plan_energy_profile_layout(ep4_ir).full_cdxml
+        _assert_all_golden_and_lint(self, ep4_xml, style_name="Wiley", ctx="round4_ep04_stereo")
+        self.assertNotIn("P_endo", _plain_text(ep4_xml))
+        self.assertNotIn("P_exo", _plain_text(ep4_xml))
+        ep4_root = _parse_body(ep4_xml)
+        self.assertTrue(any(s.text == "endo" and (int(s.get("face") or "0") & 34) == 34 for s in ep4_root.iter("s")))
+        self.assertTrue(any(s.text == "exo" and (int(s.get("face") or "0") & 34) == 34 for s in ep4_root.iter("s")))
+
+        # 2. EP-01 / EP-02 单路径全部能垒双箭头默认位于上升侧（箭头 x 位于对应 TS 横杠左侧或中心内）
+        for name, states in (
+            ("EP-01", [{"label": "R", "energy": 0.0}, {"label": "INT1", "energy": -4.5}, {"label": "TS1", "energy": 16.8}, {"label": "INT2", "energy": -8.2}, {"label": "TS2", "energy": 11.4}, {"label": "P", "energy": -22.6}]),
+            ("EP-02", [{"label": "R", "energy": 0.0}, {"label": "TS1", "energy": 12.3}, {"label": "INT1", "energy": -15.7}, {"label": "TS2", "energy": -3.2}, {"label": "P", "energy": -28.4}]),
+        ):
+            xml = plan_energy_profile_layout(EnergyProfileIR.from_dict({"states": states, "unit": "kcal/mol"})).full_cdxml
+            _assert_all_golden_and_lint(self, xml, style_name="ACS 1996", ctx=f"round4_{name}")
+            root = _parse_body(xml)
+            bar_xs = sorted(
+                (float(g.get("BoundingBox").split()[0]), float(g.get("BoundingBox").split()[2]))
+                for g in root.iter("graphic")
+                if g.get("GraphicType") == "Line" and g.get("LineType") == "Bold"
+            )
+            ts_idxs = [i for i, st in enumerate(states) if "TS" in st["label"]]
+            barrier_xs = sorted(
+                float(ar.get("Head3D").split()[0])
+                for ar in root.iter("arrow")
+                if ar.get("ArrowheadTail")
+            )
+            self.assertEqual(len(barrier_xs), len(ts_idxs), f"{name} missing barriers")
+            for bx, ti in zip(barrier_xs, ts_idxs):
+                ts_cx = 0.5 * (bar_xs[ti][0] + bar_xs[ti][1])
+                self.assertLessEqual(bx, ts_cx + 1.0, f"{name} TS index {ti} barrier landed on descending side: bx={bx}, ts_cx={ts_cx}")
+
+        # 3. EP-03 双路径插值 TS1' 自动错位，避免 TS1' -> P 斜虚线斜穿 TS1 横杠
+        ep3_ir = EnergyProfileIR.from_dict(
+            {
+                "paths": [
+                    {"name": "Catalyzed", "states": [{"label": "R", "energy": 0.0}, {"label": "INT1", "energy": -5.2}, {"label": "TS1", "energy": 12.4}, {"label": "P", "energy": -14.8}]},
+                    {"name": "Uncatalyzed", "states": [{"label": "R", "energy": 0.0}, {"label": "TS1'", "energy": 26.5}, {"label": "P", "energy": -14.8}]},
+                ],
+                "unit": "kcal/mol",
+            }
+        )
+        slots, _ = _assign_x_slots(ep3_ir.paths)
+        self.assertNotAlmostEqual(slots[1][1], 1.5, places=2)
+        ep3_xml = plan_energy_profile_layout(ep3_ir).full_cdxml
+        _assert_all_golden_and_lint(self, ep3_xml, style_name="ACS 1996", ctx="round4_ep03_avoid")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,7 +21,7 @@ from .geom.primitives import BBox, point_to_segment_dist, segment_intersects_rec
 from .ir.energy_profile import EnergyPathIR, EnergyProfileIR, EnergyStateIR
 from .model import Rect
 from .richtext import (
-    FACE_BOLD, FACE_ITALIC, FACE_PLAIN, FACE_SUPERSCRIPT,
+    FACE_BOLD, FACE_ITALIC, FACE_PLAIN, FACE_SUBSCRIPT, FACE_SUPERSCRIPT,
     Run, _expand_greek_nu_runs, rich_runs_detailed, runs_to_cdxml,
 )
 from .styles import DEFAULT_STYLE, StylePreset, get_style
@@ -191,11 +191,14 @@ def _default_y_label(unit: str, preset: StylePreset) -> str:
     return f"\u0394G [{num} mol\u207b\u00b9]"
 
 
+_STEREO_SUB_WORDS = frozenset({"endo", "exo", "syn", "anti", "cis", "trans", "fac", "mer", "rac", "meso", "erythro", "threo", "e", "z", "r", "s"})
+_UNDERSCORE_SUB_RE = re.compile(r"^([A-Za-z][A-Za-z0-9'\u2032]*)_([A-Za-z0-9+\-\u2212]+)$")
+_PAREN_STEREO_RE = re.compile(r"^(\()(endo|exo|syn|anti|cis|trans|fac|mer|rac|meso|erythro|threo)(\))$", re.IGNORECASE)
+
+
 def _formula_segment_runs(seg: str, *, base_face: int, allow_formulas: bool) -> list[Run]:
-    if not seg:
-        return []
-    if not allow_formulas:
-        return [(seg, base_face)]
+    if not seg or not allow_formulas:
+        return [(seg, base_face)] if seg else []
     out_runs: list[Run] = []
     pos = 0
     for m in re.finditer(r"[^\s,;，；+/]+", seg):
@@ -203,7 +206,14 @@ def _formula_segment_runs(seg: str, *, base_face: int, allow_formulas: bool) -> 
         if s > pos:
             out_runs.append((seg[pos:s], base_face))
         tok = m.group(0)
-        if _STATE_ID_PROTECT_RE.fullmatch(tok) and not _DIATOMIC_GAS_RE.fullmatch(tok):
+        m_us = _UNDERSCORE_SUB_RE.fullmatch(tok)
+        m_ps = None if m_us else _PAREN_STEREO_RE.fullmatch(tok)
+        if m_us:
+            stem, sub = m_us.group(1), m_us.group(2)
+            out_runs.extend([(stem, base_face), (sub, base_face | FACE_SUBSCRIPT | (FACE_ITALIC if sub.lower() in _STEREO_SUB_WORDS else 0))])
+        elif m_ps:
+            out_runs.extend([(m_ps.group(1), base_face), (m_ps.group(2), base_face | FACE_ITALIC), (m_ps.group(3), base_face)])
+        elif _STATE_ID_PROTECT_RE.fullmatch(tok) and not _DIATOMIC_GAS_RE.fullmatch(tok):
             out_runs.append((tok, base_face))
         else:
             rr = rich_runs_detailed(tok, base_face=base_face, formulas=True, italics=True, formula_mode="explicit", debold_cjk=True)
@@ -368,6 +378,36 @@ def _assign_x_slots(paths: list[EnergyPathIR]) -> tuple[list[list[float]], float
         else [j * max_slot / float(len(p.states) - 1) for j in range(len(p.states))]
         for p in paths
     ]
+    if len(paths) >= 2:
+        all_e = [st.energy for p in paths for st in p.states]
+        e_tol, hb = max(0.06 * (max(all_e) - min(all_e)), 1.5), 0.22
+
+        def _hits(x0: float, y0: float, x1: float, y1: float, bx: float, by: float) -> bool:
+            lo, hi = max(min(x0, x1), bx - hb - 0.04), min(max(x0, x1), bx + hb + 0.04)
+            if hi <= lo or abs(x1 - x0) < 1e-6:
+                return False
+            ya, yb = y0 + (y1 - y0) * ((lo - x0) / (x1 - x0)), y0 + (y1 - y0) * ((hi - x0) / (x1 - x0))
+            return (min(ya, yb) - e_tol) <= by <= (max(ya, yb) + e_tol)
+
+        for pi, p in enumerate(paths):
+            if len(p.states) >= n_max:
+                continue
+            others = [(per_path[oi][oj], ost.energy) for oi, op in enumerate(paths) if oi != pi for oj, ost in enumerate(op.states) if 0 < oj < len(op.states) - 1]
+            for j in range(1, len(p.states) - 1):
+                if p.states[j].x is not None:
+                    continue
+                orig, sl_l, sl_r = per_path[pi][j], per_path[pi][j - 1], per_path[pi][j + 1]
+                e_l, e_c, e_r = p.states[j - 1].energy, p.states[j].energy, p.states[j + 1].energy
+                best_s = (999.0, orig)
+                for d in (0.0, -0.25, -0.40, -0.55, 0.25, 0.40):
+                    s = orig + d
+                    if s <= sl_l + 0.55 or s >= sl_r - 0.55:
+                        continue
+                    hits = sum(1 for bx, by in others if _hits(sl_l + hb, e_l, s - hb, e_c, bx, by) or _hits(s + hb, e_c, sl_r - hb, e_r, bx, by))
+                    score = hits * 10.0 + sum(1 for bx, _ in others if abs(s - bx) < 0.35) * 1.5 + abs(d)
+                    if score < best_s[0]:
+                        best_s = (score, s)
+                per_path[pi][j] = best_s[1]
     return per_path, max_slot
 
 
@@ -534,7 +574,7 @@ def _place_bar_labels(bar: _LevelBar, ctx: _CollisionCtx, *, state_fs: float, en
     ):
         y_signs = (-1.0, 1.0) if pref_up else (1.0, -1.0)
         best: tuple[float, _TextItem] | None = None
-        for tpad, lpad, apad in ((3.8, 3.2, 3.5), (2.4, 2.0, 2.4)):
+        for tpad, lpad, apad in ((3.8, 3.6, 3.5), (2.4, 3.2, 2.5)):
             for dx in (0.0, 6.0, -6.0, 12.0, -12.0, 20.0, -20.0, 30.0, -30.0, 40.0, -40.0):
                 for ys in y_signs:
                     for dy in (4.0, 9.0, 15.0, 22.0, 30.0):
@@ -570,7 +610,13 @@ def _try_place_barrier(
         return None
     runs = _profile_runs(text, base_face=FACE_PLAIN, allow_formulas=False)
     valid_xs: list[float] = []
-    for cx in (ts_bar.cx, ts_bar.x0 - 8.0, ts_bar.x1 + 8.0, ts_bar.x0 + 6.0, ts_bar.x1 - 6.0, ts_bar.x0 - 14.0, ts_bar.x1 + 14.0, ts_bar.x0 - 22.0, ts_bar.x1 + 22.0):
+    # 上升侧优先（前序极小值 → TS 之间，底端参考虚线直连前序极小值黑杠），下降侧仅作避障回退
+    cand_xs = (
+        (ts_bar.x0 - 8.0, ts_bar.x0 - 5.0, ts_bar.x0 - 12.0, ts_bar.x0 + 4.0, ts_bar.cx, ts_bar.x0 - 18.0, ts_bar.x1 - 5.0, ts_bar.x1 + 8.0, ts_bar.x1 + 14.0, ts_bar.x1 + 20.0)
+        if ref_bar.cx <= ts_bar.cx
+        else (ts_bar.x1 + 8.0, ts_bar.x1 + 5.0, ts_bar.x1 + 12.0, ts_bar.x1 - 4.0, ts_bar.cx, ts_bar.x0 - 8.0, ts_bar.x0 - 14.0)
+    )
+    for cx in cand_xs:
         if ctx.axis_x + 8.0 < cx < ctx.max_right - 4.0 and all(abs(cx - vx) >= 2.0 for vx in valid_xs):
             valid_xs.append(cx)
 
@@ -619,17 +665,25 @@ def _try_place_barrier(
             if any(_seg_to_bbox_dist((sg.x0, sg.y0), (sg.x1, sg.y1), ctx._safe_box(pt.bbox)) < 2.2 for sg in aux for pt in ctx.placed_texts):
                 continue
 
+            is_desc_side = (bx > ts_bar.cx + 1.0) if ref_bar.cx <= ts_bar.cx else (bx < ts_bar.cx - 1.0)
+            desc_pen = 12.0 if is_desc_side else 0.0
             level_cross_pen = 25.0 * sum(
                 1 for lv in other_levels
                 if lv.x0 - 1.5 <= bx <= lv.x1 + 1.5 and y_top <= lv.y0 <= y_bot
             )
+            other_conn_pen = 16.0 * sum(
+                1 for sg in ctx.line_segs
+                if sg.role == "connector" and sg.color != color
+                and min(sg.x0, sg.x1) < bx < max(sg.x0, sg.x1)
+                and y_top < (sg.y0 + (sg.y1 - sg.y0) * ((bx - sg.x0) / max(1e-6, sg.x1 - sg.x0))) < y_bot
+            )
             ar_item = _ArrowItem(p0=p0, p1=p1, line_width=barrier_lw, double_headed=True, dashed=True, color=color, role="barrier")
-            for frac in (0.50, 0.42, 0.58, 0.34, 0.66, 0.26, 0.74, 0.20, 0.80):
+            for frac in (0.50, 0.58, 0.66, 0.42, 0.74, 0.34, 0.26, 0.80, 0.20):
                 py = y_top + (y_bot - y_top) * frac + 0.28 * barrier_fs
                 for side_idx, (px, just) in enumerate((
-                    (bx + 5.0, "Left"), (bx - 5.0, "Right"),
-                    (bx + 8.0, "Left"), (bx - 8.0, "Right"),
-                    (bx + 12.0, "Left"), (bx - 12.0, "Right"),
+                    (bx + 4.2, "Left"), (bx + 6.5, "Left"),
+                    (bx - 4.2, "Right"), (bx - 6.5, "Right"),
+                    (bx + 10.0, "Left"), (bx - 10.0, "Right"),
                 )):
                     it = ctx.make_text(px, py, runs, barrier_fs, just, "barrier_label", text, color)
                     if it.bbox.left < ctx.axis_x + 4.0:
@@ -652,10 +706,10 @@ def _try_place_barrier(
                             )
                             else 0.0
                         )
-                        cost = rank_x * 2.0 + abs(frac - 0.50) * 5.0 + side_idx * 0.4 + sep_pen + level_cross_pen
+                        cost = rank_x * 1.6 + abs(frac - 0.54) * 4.5 + side_idx * 0.4 + sep_pen + level_cross_pen + desc_pen + other_conn_pen
                         if best is None or cost < best[0]:
                             best = (cost, ar_item, aux, it)
-            if best is not None and best[0] <= 2.5:
+            if best is not None and best[0] <= 2.2:
                 break
         if best is not None:
             return best[1], best[2], best[3]
@@ -930,26 +984,15 @@ def plan_energy_profile_layout(
     ids = itertools.count(100)
     pes_meta_json = json.dumps(
         {
-            "unit": ir.unit,
-            "show_barriers": bool(ir.show_barriers),
-            "paths": [
-                {
-                    "name": p.name,
-                    "states": [{"label": st.label, "energy": st.energy, "kind": st.kind} for st in p.states],
-                }
-                for p in ir.paths
-            ],
-            "rds": rds_records,
-            "drawn_barriers": drawn_barrier_records,
+            "unit": ir.unit, "show_barriers": bool(ir.show_barriers),
+            "paths": [{"name": p.name, "states": [{"label": st.label, "energy": st.energy, "kind": st.kind} for st in p.states]} for p in ir.paths],
+            "rds": rds_records, "drawn_barriers": drawn_barrier_records,
         },
-        ensure_ascii=False,
-        separators=(",", ":"),
+        ensure_ascii=False, separators=(",", ":"),
     )
     body_parts: list[str] = [
-        f'<objecttag id="{next(ids)}" TagType="String" Visible="no" Persistent="yes" '
-        f'Name="{ENERGY_TAG_NAME}" Value="energy_profile"/>',
-        f'<objecttag id="{next(ids)}" TagType="String" Visible="no" Persistent="yes" '
-        f'Name="{ENERGY_META_TAG_NAME}" Value="{escape(pes_meta_json, {chr(34): "&quot;"})}"/>',
+        f'<objecttag id="{next(ids)}" TagType="String" Visible="no" Persistent="yes" Name="{ENERGY_TAG_NAME}" Value="energy_profile"/>',
+        f'<objecttag id="{next(ids)}" TagType="String" Visible="no" Persistent="yes" Name="{ENERGY_META_TAG_NAME}" Value="{escape(pes_meta_json, {chr(34): "&quot;"})}"/>',
     ]
     role_order = {"barrier_aux": 0, "connector": 1, "tick": 2, "level": 3, "legend_swatch": 4}
     for sg in sorted(line_segs, key=lambda s: role_order.get(s.role, 2)):
