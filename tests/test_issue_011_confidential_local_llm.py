@@ -374,7 +374,7 @@ class TestLocalLLMDeepAdaptation(unittest.TestCase):
 
     def test_plan_multi_step_json_fallback_and_tools_400_retry(self):
         # TOOLS 总数护栏校验（≤ 15，ISSUE-013 引入 draw_mechanism 后为 13）
-        self.assertEqual(len(agent.TOOLS), 13)
+        self.assertEqual(len(agent.TOOLS), 14)
         self.assertLessEqual(len(agent.TOOLS), 15)
 
         # 模拟不支持 tools 参数的本地 vLLM/LM Studio：第一次 HTTP 400 -> 自动去掉 tools 重试，随后用 JSON 块完成两轮工具循环

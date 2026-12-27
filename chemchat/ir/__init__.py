@@ -66,6 +66,17 @@ from .cycle_norm import (
     normalize_off_cycle_side,
     outer_label_contains_main,
 )
+from .energy_profile import (
+    VALID_ENERGY_STATE_KINDS,
+    VALID_ENERGY_UNITS,
+    EnergyBarrierIR,
+    EnergyPathIR,
+    EnergyProfileIR,
+    EnergyStateIR,
+    energy_profile_from_plan,
+    normalize_energy_state_kind,
+    normalize_energy_unit,
+)
 from .mechanism import (
     VALID_CHARGE_STYLES,
     VALID_CURVED_ARROW_HEADS,

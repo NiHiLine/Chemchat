@@ -931,7 +931,7 @@ class TestDeliverable4MicroPolishesAndEval(unittest.TestCase):
         self.assertGreater(total, 0)
         self.assertEqual(passed, total)
 
-        self.assertEqual(len(agent.TOOLS), 13)
+        self.assertEqual(len(agent.TOOLS), 14)
         self.assertLessEqual(len(agent.SYSTEM), 6000)
         full_tools = agent._tools_openai(compact=False)
         compact_tools = agent._tools_openai(compact=True)

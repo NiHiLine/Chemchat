@@ -515,6 +515,22 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
             if args.get("revision_of"):
                 payload["revision_of"] = str(args["revision_of"]).strip()
             return {"ok": True, "note": "反应机理绘制指令已提交"}, payload
+        if name == "draw_energy_profile":
+            err = _guard_tool(
+                name,
+                args,
+                "draw_energy_profile 参数校验未通过，请修正后重新调用 draw_energy_profile：",
+            )
+            if err is not None:
+                return err, None
+            payload = {
+                "action": "draw_energy_profile",
+                "draw_energy_profile": dict(args),
+                "notes": args.get("notes", ""),
+            }
+            if args.get("revision_of"):
+                payload["revision_of"] = str(args["revision_of"]).strip()
+            return {"ok": True, "note": "自由能剖面图绘制指令已提交"}, payload
         if name == "edit_canvas":
             err = _guard_tool(
                 name,
@@ -551,6 +567,7 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
         "export_structures",
         "draw_catalytic_cycle",
         "draw_mechanism",
+        "draw_energy_profile",
         "edit_canvas",
         "history_control",
     ):

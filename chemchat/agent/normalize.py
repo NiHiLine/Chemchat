@@ -29,6 +29,9 @@ _JSON_CONTAINER_FIELDS = (
     "rules",
     "yields",
     "header_reaction",
+    "states",
+    "paths",
+    "barriers",
 )
 
 
@@ -353,6 +356,48 @@ def normalize_tool_args(name: str, args: dict, request: str = "") -> dict:
                 else:
                     norm_arrows.append(ar)
             out["arrows"] = norm_arrows
+        if "revision_of" in out:
+            out["revision_of"] = str(out.get("revision_of") or "").strip().lstrip("#")
+    elif name == "draw_energy_profile":
+        _alias_first(out, "states", ("levels", "steps", "points"))
+        _alias_first(out, "paths", ("pathways", "curves", "series"))
+        _alias_first(out, "unit", ("units",))
+        _alias_first(out, "style", ("journal", "journal_style"))
+        _alias_first(out, "y_label", ("ylabel", "y_title"))
+        _alias_first(out, "x_label", ("xlabel", "x_title"))
+        if "states" in out:
+            out["states"] = _decode_json_container(out["states"])
+            if isinstance(out["states"], dict):
+                out["states"] = [out["states"]]
+        if "paths" in out:
+            out["paths"] = _decode_json_container(out["paths"])
+            if isinstance(out["paths"], dict):
+                out["paths"] = [out["paths"]]
+            if isinstance(out["paths"], list):
+                norm_paths = []
+                for p_item in out["paths"]:
+                    if isinstance(p_item, dict):
+                        pc = dict(p_item)
+                        _alias_first(pc, "states", ("levels", "steps", "points", "nodes"))
+                        if "states" in pc:
+                            pc["states"] = _decode_json_container(pc["states"])
+                            if isinstance(pc["states"], dict):
+                                pc["states"] = [pc["states"]]
+                        norm_paths.append(pc)
+                    else:
+                        norm_paths.append(p_item)
+                out["paths"] = norm_paths
+        if "barriers" in out:
+            out["barriers"] = _decode_json_container(out["barriers"])
+            if isinstance(out["barriers"], dict):
+                out["barriers"] = [out["barriers"]]
+        for bkey in ("show_barriers", "color_paths"):
+            if bkey in out and isinstance(out[bkey], str):
+                bv = out[bkey].strip().lower()
+                if bv in ("true", "1", "yes", "on"):
+                    out[bkey] = True
+                elif bv in ("false", "0", "no", "off"):
+                    out[bkey] = False
         if "revision_of" in out:
             out["revision_of"] = str(out.get("revision_of") or "").strip().lstrip("#")
     elif name == "edit_canvas":

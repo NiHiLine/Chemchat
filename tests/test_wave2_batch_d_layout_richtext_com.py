@@ -637,7 +637,7 @@ class TestArea3BalancedMultistepReactionLayoutAndAgentNote(unittest.TestCase):
         self.assertIn("SOCl2", agent.SYSTEM)
         self.assertIn("single", agent.SYSTEM)
         self.assertIn("equilibrium", agent.SYSTEM)
-        self.assertEqual(len(agent.TOOLS), 13)
+        self.assertEqual(len(agent.TOOLS), 14)
         self.assertLessEqual(len(agent.SYSTEM), 6000)
         full_tools = agent._tools_openai(compact=False)
         compact_tools = agent._tools_openai(compact=True)

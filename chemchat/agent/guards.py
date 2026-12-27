@@ -550,6 +550,31 @@ def _find_tool_validation_errors(name: str, args: dict) -> list[str]:
         return _find_edit_canvas_smiles_errors(args)
     if name == "generate_scope":
         return _find_scope_validation_errors(args)
+    if name == "draw_energy_profile":
+        return _find_energy_profile_errors(args)
+    return []
+
+
+def _find_energy_profile_errors(args: dict) -> list[str]:
+    """对 draw_energy_profile 执行能级态数、有限实数能量、非空标签与合法单位预校验。"""
+    from ..ir import EnergyProfileIR, IRValidationError, normalize_energy_unit
+
+    has_rev = bool(str(args.get("revision_of") or "").strip())
+    has_data = any(
+        args.get(k) is not None
+        for k in ("states", "levels", "steps", "points", "paths", "pathways", "curves", "series")
+    )
+    if has_rev and not has_data:
+        if args.get("unit") is not None:
+            try:
+                normalize_energy_unit(args.get("unit"))
+            except IRValidationError as e:
+                return [str(e)]
+        return []
+    try:
+        EnergyProfileIR.from_dict(args)
+    except IRValidationError as e:
+        return [str(e)]
     return []
 
 

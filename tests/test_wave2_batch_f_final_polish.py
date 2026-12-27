@@ -1017,7 +1017,7 @@ class TestArea3ChineseReactionConsistencyAndSingleRowFit(unittest.TestCase):
                 _assert_monochrome(self, xml, f"CN Aspirin Amide pw={pw}")
 
     def test_agent_system_and_tool_budgets_strictly_within_limits(self) -> None:
-        self.assertEqual(len(agent.TOOLS), 13)
+        self.assertEqual(len(agent.TOOLS), 14)
         self.assertLessEqual(len(agent.SYSTEM), 6000)
         full_tools = agent._tools_openai(compact=False)
         compact_tools = agent._tools_openai(compact=True)

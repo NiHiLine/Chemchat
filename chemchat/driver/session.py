@@ -1227,6 +1227,84 @@ class DrawSession:
             expected_initial=len(scheme.stages),
         )
 
+    # ------------------------------------------------------------ 机理自由能剖面图单事务原子写入
+    def draw_energy_profile(
+        self,
+        ir,
+        opts: RenderOptions,
+        *,
+        ir_uid: str = "",
+        replace_target: dict | None = None,
+    ) -> DrawReport:
+        """规划自由能剖面图矢量台阶图并以单顶层 <group> full_cdxml 原子化写入 ChemDraw。"""
+        total_states = getattr(ir, "total_states", 0) or sum(len(p.states) for p in getattr(ir, "paths", []))
+
+        def _plan(*, before, page_w, page_h, doc_bl, existing, origin_y, is_replace) -> _BlockPlan:
+            from ..energy_profile import plan_energy_profile_layout
+
+            layout = plan_energy_profile_layout(
+                ir,
+                page_w=page_w,
+                page_h=page_h,
+                margin=MARGIN,
+                origin_y=origin_y,
+                style=getattr(opts, "style", None),
+                font_size=self.fs,
+            )
+            effective_origin_y = origin_y
+            if existing is not None and not is_replace and page_h > 2.0 * MARGIN:
+                diag_h = layout.rect.height
+                page_idx = int(origin_y // page_h)
+                page_safe_bottom = (page_idx + 1) * page_h - MARGIN
+                if diag_h <= (page_h - 2.0 * MARGIN) and (origin_y + diag_h) > page_safe_bottom:
+                    next_origin_y = (page_idx + 1) * page_h + MARGIN
+                    effective_origin_y = next_origin_y
+                    layout = plan_energy_profile_layout(
+                        ir,
+                        page_w=page_w,
+                        page_h=page_h,
+                        margin=MARGIN,
+                        origin_y=next_origin_y,
+                        style=getattr(opts, "style", None),
+                        font_size=self.fs,
+                    )
+            drawn_names = [st.label for p in ir.paths for st in p.states]
+            extra_meta = dict(layout.meta)
+            extra_meta.update({
+                "state_count": layout.state_count,
+                "path_count": layout.path_count,
+                "warnings": list(layout.warnings),
+            })
+            return _BlockPlan(
+                full_cdxml=layout.full_cdxml,
+                full_rect=layout.rect,
+                drawn_count=layout.state_count,
+                drawn_names=drawn_names,
+                check_units=[],
+                expected_count=layout.state_count,
+                warnings=list(layout.warnings),
+                effective_origin_y=effective_origin_y,
+                extra_meta=extra_meta,
+            )
+
+        def _reposition(group_index, target_rect, rep, *, effective_origin_y, **kw):
+            return self._reposition_centered_block(
+                group_index, target_rect, rep, min_top=max(MARGIN, effective_origin_y)
+            )
+
+        return self._commit_block_transaction(
+            kind="energy_profile",
+            insert_fail_msg="ChemDraw 没有接受自由能剖面图 CDXML 插入格式",
+            replace_miss_warning="未在当前画布中定位到原自由能剖面图块，已作为新图追加绘制。",
+            plan_fn=_plan,
+            reposition_fn=_reposition,
+            ir_uid=ir_uid,
+            entity_codes=None,
+            replace_target=replace_target,
+            expected_initial=total_states,
+            apply_doc_bl_guard=False,
+        )
+
     # ------------------------------------------------------------ 原地期刊样式规范化
     def apply_style(self, ir, preset) -> DrawReport:
         """导出当前文档并按期刊预设做 CDXML DOM 局部/全局规范化，再通过 restore_snapshot 原子写回。"""

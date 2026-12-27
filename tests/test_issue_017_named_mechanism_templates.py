@@ -174,7 +174,7 @@ class TestTemplateRegistryAndAliasResolution(unittest.TestCase):
         self.assertEqual(norm2["substituents"], {"R": "Me", "EWG": "CO2Me"})
 
     def test_zero_new_tools_and_local_compact_budget(self):
-        self.assertEqual(len(agent.TOOLS), 13)
+        self.assertEqual(len(agent.TOOLS), 14)
         self.assertLessEqual(len(agent.TOOLS), 15)
 
         full_tools = agent._tools_openai(compact=False)

@@ -1215,7 +1215,7 @@ class TestW22BatchBCoordRoutingGalleryAndChargeLint(unittest.TestCase):
         self.assertIn("template_params", item_props)
         dm_tool = next(t for t in agent.TOOLS if t["name"] == "draw_mechanism")
         self.assertIn("gallery", dm_tool["input_schema"]["properties"]["layout"]["enum"])
-        self.assertEqual(len(agent.TOOLS), 13)
+        self.assertEqual(len(agent.TOOLS), 14)
         self.assertLessEqual(len(agent.SYSTEM), 6000)
         full_chars = len(agent.SYSTEM) + len(json.dumps(agent._tools_openai(compact=False), ensure_ascii=False))
         compact_chars = len(agent.LOCAL_SYSTEM) + len(json.dumps(agent._tools_openai(compact=True), ensure_ascii=False))

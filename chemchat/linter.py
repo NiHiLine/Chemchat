@@ -190,6 +190,24 @@ _LEFT_FACING_TO_RIGHT: dict[str, str] = {v: k for k, v in _RIGHT_FACING_TO_LEFT.
 _CHARGE_SUFFIX_RE = re.compile(r"^(?P<core>.+?)(?P<charge>(?:\^?[+\-\u2212]?\d*[+\-\u2212])|(?:\d*[+\-\u2212]))$")
 MECH_TAG_NAME = "ChemChat_Mech"
 COORD_TAG_NAME = "ChemChat_Coord"
+ENERGY_TAG_NAME = "ChemChat_Energy"
+
+
+def _has_energy_tag(el: ET.Element) -> bool:
+    return any(ot.get("Name") == ENERGY_TAG_NAME for ot in el.findall("objecttag"))
+
+
+def _in_energy_scope(el: ET.Element, parent_map: dict[ET.Element, ET.Element] | None) -> bool:
+    if _has_energy_tag(el):
+        return True
+    if parent_map is None:
+        return False
+    cur = parent_map.get(el)
+    while cur is not None:
+        if _has_energy_tag(cur):
+            return True
+        cur = parent_map.get(cur)
+    return False
 
 
 def _coord_tags(el: ET.Element) -> list[str]:
@@ -3038,7 +3056,7 @@ def _check_valence_iupac(
         for t in root.iter("t"):
             if t not in targets or id(t) in checked_caption_ids:
                 continue
-            if _is_embedded_text(t, parent_map) or _has_coord_tag(t) or _has_mech_tag(t):
+            if _is_embedded_text(t, parent_map) or _has_coord_tag(t) or _has_mech_tag(t) or _in_energy_scope(t, parent_map):
                 continue
             raw_txt = "".join(t.itertext()).strip()
             if not raw_txt:
@@ -3378,7 +3396,7 @@ def _check_step_balance_root(root: ET.Element) -> list[StepBalanceResult]:
     # Tier 2: 空间箭头回退（无 <scheme><step> 时，按同行直反应箭头左右分区）
     rxn_arrows: list[tuple[ET.Element, float, float, float]] = []
     for ar in root.iter("arrow"):
-        if not _is_straight_reaction_arrow(ar) or _in_cycle_block(ar, parent_map):
+        if not _is_straight_reaction_arrow(ar) or _in_cycle_block(ar, parent_map) or _in_energy_scope(ar, parent_map):
             continue
         tail = parse_floats(ar.get("Tail3D"), 2)
         head = parse_floats(ar.get("Head3D"), 2)
@@ -4270,7 +4288,7 @@ def _check_mech_cycle(
 
     h_arrows: list[tuple[str, float, float, float]] = []
     for ar in root.iter("arrow"):
-        if not _is_straight_reaction_arrow(ar) or _in_cycle_block(ar, parent_map):
+        if not _is_straight_reaction_arrow(ar) or _in_cycle_block(ar, parent_map) or _in_energy_scope(ar, parent_map):
             continue
         t3 = parse_floats(ar.get("Tail3D"), 2)
         h3 = parse_floats(ar.get("Head3D"), 2)
