@@ -65,6 +65,9 @@
   - **只读步级守恒、价态安全修复与一键后续芯片**：支持步级质量、同位素与净电荷守恒检查（只报告缺失副产物或电荷差，绝不静默补画）；端点自动合并内置价态与闭环拓扑双端守卫及修复前沙盒预检回滚，绝不误焊满价环碳；检查发现可安全修复项或局部编辑命中多候选歧义时，面板结果区直接展示轻量一键操作芯片（如「一键修复」「确认 1. …」）并支持自适应高度可滚动查看完整多行报告，画布修改支持单步 `Undo` 完整还原。
 - **SI 理化性质一键标注（SI Property Annotator）**：
   - 支持对当前选区或全画布自动计算并标注 Hill System 分子式（含规范上下标）、分子量（MW）、精确质量（Exact Mass）、HRMS 加合离子（`[M+H]+`、`[M+Na]+`、`[M+K]+`、`[M+NH4]+`、`[M-H]-`、`[M+Cl]-` 等，严格计入电子质量修正）及可选 IUPAC 名称；重复标注自动原地更新防重复，含 `R`/`Ar` 或聚合物括号结构优雅跳过，同步导出 Word/LaTeX 兼容的 Markdown 汇总表（支持在 `···` 菜单一键复制），画布修改支持单步 `Undo` 还原。
+- **投料当量表与实验记录联动（Stoichiometry Table & ELN Linkage）**：
+  - 支持选中一步反应式、直接传入物种清单或结合会话记忆，输入主底物规模（`mmol` 或 `mg`/`g`）与各物料当量、`mol%` 催化剂、液体密度（`g/mL`）、纯度（`%`）或溶液摩尔浓度（`M`）及预期收率，按十进制四舍五入与 3 位有效数字精确计算 **MW (`g/mol`) / Equiv / mmol / Mass (`mg`/`g`) / Volume (`µL`/`mL`，`< 1.0 mL` 自动切 `µL`) / 理论产量**；内置离线无机盐/金属配合物/水合物分子量解析，保密离线模式下零公网出流可用。
+  - **ELN 与画布双输出**：一键输出可直接复制贴入 ELN / Word / LaTeX 的 Markdown 投料表（支持仅出表不写画布），并可选以出版级纯黑白三线表（双行 `MW / (g/mol)` 表头、自动细分 `Catalyst`/`Base`/`Acid`/`Solvent`、中文物料自动全中文化、物理量 `*d*` 与 `*n*-BuLi` 斜体）原子写入反应式下方；多轮修订当量或催化剂用量时**自动原地替换表格并同步刷新上方反应箭头条件**，兼容 ACS/RSC/Wiley/Nature 期刊样式切换（反应式与表格等宽对齐）、化学自检零误报、20 步 `Undo/Redo` 及离线 `.cdxml` 降级。
 - **多源化学格式双向打通（Import & Export Bridge）**：
   - **批量导入与实验段落抽取**：支持粘贴或读取本地文件（`.smi`/`.csv`/`.tsv`/`.txt`）中的 SMILES / InChI / CSV / TSV 一键转 2D 网格，非法行按物理行号逐行报错并保留其余合法条目，写入画布支持单步 `Undo`；支持英文 Experimental Section 段落抽取为规范化学反应式并自动补全反应条件与收率。
   - **多格式与 3D 构象导出**：支持将当前选区或全画布导出为 Canonical Isomeric SMILES、InChI、InChIKey、IUPAC 名称、SVG / PNG 图像及 3D 初始构象（MOL / SDF / XYZ，`ETKDGv3` + `MMFF94`/`UFF` 力场优化并严格回检保留 R/S 与 E/Z 立体化学），默认保存至 `%USERPROFILE%\Documents\ChemChat\exports\<时间戳>\`。
@@ -129,6 +132,11 @@
   - `帮我标注当前画布分子的分子式、分子量、精确质量和 HRMS`
   - `把 HRMS 改成同时标注 [M+Na]+ 和 [M+K]+`
   - `只计算当前画布的 SI 理化性质并生成汇总表，不要写入画布`
+- **投料当量表与实验记录联动（Stoichiometry）**：
+  - `针对当前选中的反应式，以 4-溴苯甲醛 0.5 mmol 为主底物，苯硼酸 1.2 equiv、Pd(OAc)2 5 mol%、K2CO3 2.0 equiv，生成投料当量表并标注理论产量（预期收率 88%），写入画布下方`
+  - `把刚才的投料表放大到 2.0 mmol，Pd(OAc)2 改为 2 mol%`（自动原地替换表格并同步刷新上方反应箭头条件）
+  - `生成中文投料表（0.5 mmol）：4-甲氧基溴苯（98% 纯度，密度 1.494 g/mL）、4-三氟甲基苯硼酸 1.25 equiv、四(三苯基膦)钯 Pd(PPh3)4 3 mol%、碳酸铯 Cs2CO3 2.0 equiv、产物 4-甲氧基-4'-三氟甲基联苯，预期收率 92%`
+  - `只输出 Markdown 投料表不写画布：4-溴联苯 1.0 mmol（95% 纯度）、n-BuLi 1.1 equiv（2.5 M 己烷溶液）、TMEDA 5 mol%（密度 0.775 g/mL）、DMF 1.5 equiv（密度 0.944 g/mL）、THF 5.0 mL`
 - **多源格式导入与导出**：
   - `帮我批量导入这些 SMILES：CCO ethanol / C[C@H](N)C(=O)O L-alanine / InChI=1S/C6H6/c1-2-4-6-5-3-1/h1-6H`
   - `导入 D:\data\compounds.csv 中的结构`
@@ -197,6 +205,7 @@ chemchat/
   style_apply.py  CDXML DOM 样式规范化引擎（选区/全画布、可逆箭整体对齐、底标基线齐平与单页归一）
   linter.py       化学合理性自检与确定性安全修复（35 条规则 + 端点合并价态/闭环守卫与沙盒预检）
   properties.py   SI 理化性质一键标注（Hill 分子式、MW/Exact Mass/HRMS、防重标注与 Markdown 汇总表）
+  stoichiometry.py & stoichiometry_render.py  投料当量表引擎（十进制高精度计算、离线无机/配合物 MW、ELN Markdown、纯黑白三线表与反应箭头双向同步）
   io_bridge.py    多源化学格式双向打通（SMILES/InChI/CSV/TSV 批量导入、实验段落条件补全、多格式与 3D 导出）
   reactions.py    单步与多步化学反应方程式排版
   mechanism/      机理出版级原语子包（过渡态括号/虚键/3D Walden 翻转/弯箭头与分支基元步排版）
