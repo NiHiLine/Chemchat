@@ -1,17 +1,14 @@
 """机理自由能剖面图（DFT ΔG 矢量台阶图）纯 Python 排版与 CDXML 发射引擎。
 
-核心特性：
-  - 零第三方图形硬依赖（纯 stdlib + 仓库内 geom/richtext/xml_emit/styles）；
-  - 整图包裹于单个顶层 `<group>` + `<objecttag Name="ChemChat_Energy" Value="energy_profile"/>`；
-  - 默认单路径 100% 纯黑白，多路径对比采用 Okabe–Ito 色盲安全调色板，共享起/终态自动去重；
-  - 严守单页幅宽（min_x >= 36.0 pt, content_width <= 504.0 pt, WidthPages="1"）、
-    字号底线（全部 <t> >= 9.0 pt）、线宽底线（>= preset.line_width）、真减号 − (U+2212) 与零倾角箭头；
-  - 2D 确定性防重叠避障求解器（与 golden_auditor.py 共享 chemchat.geom.metrics 真字体度量）。
+零第三方图形硬依赖；单顶层 <group> + ChemChat_Energy/ChemChat_Energy_Meta 标签；
+默认单/多路径均为纯黑白灰阶（显式 color_paths=True 启用 Okabe–Ito），共享起终态去重；
+严守单页幅宽、字号/线宽底线、斜体 G 与真减号 −、零倾角箭头与 2D 确定性防重叠避障。
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 import itertools
+import json
 import math
 import re
 from typing import Any
@@ -24,31 +21,23 @@ from .geom.primitives import BBox, point_to_segment_dist, segment_intersects_rec
 from .ir.energy_profile import EnergyPathIR, EnergyProfileIR, EnergyStateIR
 from .model import Rect
 from .richtext import (
-    FACE_BOLD,
-    FACE_PLAIN,
-    FACE_SUPERSCRIPT,
-    Run,
-    _expand_greek_nu_runs,
-    rich_runs_detailed,
-    runs_to_cdxml,
+    FACE_BOLD, FACE_ITALIC, FACE_PLAIN, FACE_SUPERSCRIPT,
+    Run, _expand_greek_nu_runs, rich_runs_detailed, runs_to_cdxml,
 )
 from .styles import DEFAULT_STYLE, StylePreset, get_style
 from .xml_emit.arrows import build_straight_arrow_xml
 from .xml_emit.doc import (
-    CAPTION_FONT_ID,
-    CJK_FONT_ID,
-    CJK_FONT_NAME,
-    FONT_ID,
-    GREEK_FONT_ID,
-    GREEK_FONT_NAME,
-    caption_font_id_for_preset,
-    wrap_cdxml_document,
+    CAPTION_FONT_ID, CJK_FONT_ID, CJK_FONT_NAME, FONT_ID, GREEK_FONT_ID, GREEK_FONT_NAME,
+    caption_font_id_for_preset, wrap_cdxml_document,
 )
 
 ENERGY_TAG_NAME = "ChemChat_Energy"
-
-# Okabe–Ito 调色板在 CDXML <colortable> 中的索引（index + 2），跳过低对比浅黄 10
+ENERGY_META_TAG_NAME = "ChemChat_Energy_Meta"
 OKABE_ITO_PATH_COLORS: tuple[str, ...] = ("5", "4", "6", "7", "9", "8")
+# monochrome_gray: Path 0 纯黑实线；Path 1 深灰 #666666 虚线；Path 2 纯黑虚线；Path 3 中灰 #888888 实线
+_MONO_MULTIPATH_CYCLE: tuple[tuple[str | None, bool], ...] = (
+    (None, False), ("4", True), (None, True), ("5", False), ("5", True), ("6", False),
+)
 
 _NAMED_PATH_COLORS: dict[str, str | None] = {
     "blue": "5", "navy": "5", "vermilion": "4", "red": "4", "red-orange": "4", "crimson": "4",
@@ -64,91 +53,46 @@ _STATE_ID_PROTECT_RE = re.compile(
 )
 _DIATOMIC_GAS_RE = re.compile(r"^(?:H2|N2|O2|F2|I2)$")
 _ASCII_NEG_NUM_RE = re.compile(r"(?:(?<=^)|(?<=[\s=(\[,;]))-(\d+(?:\.\d+)?)")
+_THERMO_TOKEN_RE = re.compile(r"(\u0394G(?![A-Za-z])|\u2021|\u207b\u00b9|mol[\u2212-]1(?![A-Za-z0-9]))")
 
+
+@dataclass(frozen=True)
+class _PathVisualStyle:
+    color: str | None; level_lw: float; conn_dashed: bool; swatch_lw: float
 
 @dataclass
 class EnergyProfileLayout:
-    """自由能剖面图排版结果。"""
-
-    full_cdxml: str
-    rect: Rect
-    state_count: int
-    path_count: int
-    warnings: list[str] = field(default_factory=list)
-    meta: dict[str, Any] = field(default_factory=dict)
-
+    full_cdxml: str; rect: Rect; state_count: int; path_count: int
+    warnings: list[str] = field(default_factory=list); meta: dict[str, Any] = field(default_factory=dict)
     @property
-    def cdxml(self) -> str:
-        return self.full_cdxml
-
+    def cdxml(self) -> str: return self.full_cdxml
 
 @dataclass
 class _LevelBar:
-    key: tuple[int, str, int]
-    col_slot: float
-    cx: float
-    x0: float
-    x1: float
-    y: float
-    label: str
-    sublabel: str
-    energy: float
-    kind: str
-    color: str | None
-    line_width: float
-    shared: bool
-    path_indices: list[int] = field(default_factory=list)
-    neighbor_energies: list[float] = field(default_factory=list)
-
+    key: tuple[int, str, int]; col_slot: float; cx: float; x0: float; x1: float; y: float
+    label: str; sublabel: str; energy: float; kind: str; color: str | None; line_width: float; shared: bool
+    path_indices: list[int] = field(default_factory=list); neighbor_energies: list[float] = field(default_factory=list)
 
 @dataclass
 class _LineSeg:
-    x0: float
-    y0: float
-    x1: float
-    y1: float
-    line_width: float
-    dashed: bool = False
-    color: str | None = None
-    role: str = "connector"
-
+    x0: float; y0: float; x1: float; y1: float; line_width: float
+    dashed: bool = False; color: str | None = None; role: str = "connector"
 
 @dataclass
 class _ArrowItem:
-    p0: tuple[float, float]
-    p1: tuple[float, float]
-    line_width: float
-    double_headed: bool = False
-    dashed: bool = False
-    color: str | None = None
-    role: str = "axis"
-
+    p0: tuple[float, float]; p1: tuple[float, float]; line_width: float
+    double_headed: bool = False; dashed: bool = False; color: str | None = None; role: str = "axis"
 
 @dataclass
 class _TextItem:
-    px: float
-    py: float
-    runs: list[Run]
-    font_size: float
-    just: str
-    bbox: BBox
-    color: str | None = None
-    role: str = "label"
-    plain_text: str = ""
-
+    px: float; py: float; runs: list[Run]; font_size: float; just: str; bbox: BBox
+    color: str | None = None; role: str = "label"; plain_text: str = ""
 
 @dataclass
 class _CollisionCtx:
-    placed_texts: list[_TextItem]
-    line_segs: list[_LineSeg]
-    arrows: list[_ArrowItem]
-    cap_font_id: int
-    cap_font_name: str
-    axis_x: float
-    axis_y: float
-    min_left: float
-    max_right: float
-    min_top: float
+    placed_texts: list[_TextItem]; line_segs: list[_LineSeg]; arrows: list[_ArrowItem]
+    cap_font_id: int; cap_font_name: str; axis_x: float; axis_y: float
+    min_left: float; max_right: float; min_top: float
 
     def measure(self, runs: list[Run], font_size: float) -> tuple[float, float]:
         return _measure_styled_text(runs, font_size, cap_font_id=self.cap_font_id, cap_font_name=self.cap_font_name)
@@ -158,6 +102,12 @@ class _CollisionCtx:
         l, t, r, b = text_bbox_from_baseline(px, py, w, fs, justification=just, n_lines=1)
         return _TextItem(px=px, py=py, runs=runs, font_size=fs, just=just, bbox=BBox(l, t, r, b), color=color, role=role, plain_text=txt)
 
+    @staticmethod
+    def _safe_box(box: BBox) -> BBox:
+        # 水平 +10% 宽度安全系数（覆盖 Windows GDI / Wiley 字体渲染宽度差异）
+        extra = 0.05 * box.width
+        return BBox(box.left - extra, box.top, box.right + extra, box.bottom)
+
     def box_clear(
         self,
         box: BBox,
@@ -165,22 +115,23 @@ class _CollisionCtx:
         extra_texts: list[_TextItem] = (),  # type: ignore[assignment]
         extra_segs: list[_LineSeg] = (),    # type: ignore[assignment]
         extra_arrows: list[_ArrowItem] = (),  # type: ignore[assignment]
-        text_pad: float = 2.2,
-        line_pad: float = 2.5,
-        arrow_pad: float = 3.0,
+        text_pad: float = 3.8,
+        line_pad: float = 3.2,
+        arrow_pad: float = 3.5,
     ) -> bool:
+        sbox = self._safe_box(box)
         if box.left < self.min_left - 0.1 or box.right > self.max_right + 0.1:
             return False
         if box.top < self.min_top - 0.1 or box.bottom > (self.axis_y - 3.5) + 0.1:
             return False
         for pt in itertools.chain(self.placed_texts, extra_texts):
-            if box.distance_to_rect(pt.bbox) < text_pad:
+            if sbox.distance_to_rect(self._safe_box(pt.bbox)) < text_pad:
                 return False
         for ar in itertools.chain(self.arrows, extra_arrows):
-            if _seg_to_bbox_dist(ar.p0, ar.p1, box) < arrow_pad:
+            if _seg_to_bbox_dist(ar.p0, ar.p1, sbox) < arrow_pad:
                 return False
         for seg in itertools.chain(self.line_segs, extra_segs):
-            if _seg_to_bbox_dist((seg.x0, seg.y0), (seg.x1, seg.y1), box) < line_pad:
+            if _seg_to_bbox_dist((seg.x0, seg.y0), (seg.x1, seg.y1), sbox) < line_pad:
                 return False
         return True
 
@@ -232,29 +183,25 @@ def _merge_runs(runs: list[Run]) -> list[Run]:
     return merged
 
 
-def _profile_runs(text: str, *, base_face: int = FACE_PLAIN, allow_formulas: bool = True) -> list[Run]:
-    """拆分自由能图文本 runs：上标 `‡`、保护 P1/I1/S1/TS1/INT1 态编号、支持真实化学式与真减号。"""
-    if not text:
-        return []
-    norm_txt = _ASCII_NEG_NUM_RE.sub("\u2212\\1", text)
-    if "\u2021" in norm_txt:
-        out: list[Run] = []
-        parts = norm_txt.split("\u2021")
-        for idx, part in enumerate(parts):
-            if part:
-                out.extend(_profile_runs(part, base_face=base_face, allow_formulas=allow_formulas))
-            if idx < len(parts) - 1:
-                out.append(("\u2021", base_face | FACE_SUPERSCRIPT))
-        return _merge_runs(out)
-    if not allow_formulas:
-        return [(norm_txt, base_face)]
+def _default_y_label(unit: str, preset: StylePreset) -> str:
+    """按期刊体例生成默认纵轴标题：ACS 用 ΔG (unit)，Wiley/RSC/Nature 等用 ΔG [unit mol⁻¹]。"""
+    if (preset.id or "").strip().lower() == "acs":
+        return f"\u0394G ({unit})"
+    num = unit.split("/", 1)[0].strip() or "kcal"
+    return f"\u0394G [{num} mol\u207b\u00b9]"
 
+
+def _formula_segment_runs(seg: str, *, base_face: int, allow_formulas: bool) -> list[Run]:
+    if not seg:
+        return []
+    if not allow_formulas:
+        return [(seg, base_face)]
     out_runs: list[Run] = []
     pos = 0
-    for m in re.finditer(r"[^\s,;，；+/]+", norm_txt):
+    for m in re.finditer(r"[^\s,;，；+/]+", seg):
         s, e = m.span()
         if s > pos:
-            out_runs.append((norm_txt[pos:s], base_face))
+            out_runs.append((seg[pos:s], base_face))
         tok = m.group(0)
         if _STATE_ID_PROTECT_RE.fullmatch(tok) and not _DIATOMIC_GAS_RE.fullmatch(tok):
             out_runs.append((tok, base_face))
@@ -262,9 +209,37 @@ def _profile_runs(text: str, *, base_face: int = FACE_PLAIN, allow_formulas: boo
             rr = rich_runs_detailed(tok, base_face=base_face, formulas=True, italics=True, formula_mode="explicit", debold_cjk=True)
             out_runs.extend(rr.runs or [(tok, base_face)])
         pos = e
+    if pos < len(seg):
+        out_runs.append((seg[pos:], base_face))
+    return out_runs
+
+
+def _profile_runs(text: str, *, base_face: int = FACE_PLAIN, allow_formulas: bool = True) -> list[Run]:
+    """拆分自由能图文本 runs：正体 Δ + 斜体 G、上标 ‡ 与 mol⁻¹、保护态编号、支持真实化学式与真减号。"""
+    if not text:
+        return []
+    norm_txt = _ASCII_NEG_NUM_RE.sub("\u2212\\1", text)
+    out: list[Run] = []
+    pos = 0
+    for m in _THERMO_TOKEN_RE.finditer(norm_txt):
+        s, e = m.span()
+        if s > pos:
+            out.extend(_formula_segment_runs(norm_txt[pos:s], base_face=base_face, allow_formulas=allow_formulas))
+        tok = m.group(1)
+        if tok == "\u0394G":
+            out.append(("\u0394", base_face))
+            out.append(("G", base_face | FACE_ITALIC))
+        elif tok == "\u2021":
+            out.append(("\u2021", base_face | FACE_SUPERSCRIPT))
+        elif tok == "\u207b\u00b9":
+            out.append(("\u22121", base_face | FACE_SUPERSCRIPT))
+        else:
+            out.append(("mol", base_face))
+            out.append(("\u22121", base_face | FACE_SUPERSCRIPT))
+        pos = e
     if pos < len(norm_txt):
-        out_runs.append((norm_txt[pos:], base_face))
-    return _merge_runs(out_runs)
+        out.extend(_formula_segment_runs(norm_txt[pos:], base_face=base_face, allow_formulas=allow_formulas))
+    return _merge_runs(out)
 
 
 def _measure_styled_text(runs: list[Run], font_size: float, *, cap_font_id: int, cap_font_name: str) -> tuple[float, float]:
@@ -292,45 +267,78 @@ def _seg_to_bbox_dist(p0: tuple[float, float], p1: tuple[float, float], box: BBo
 
 
 def _compute_nice_ticks(e_min: float, e_max: float) -> tuple[float, float, float, list[float]]:
-    """生成 4–7 格圆整 Y 轴刻度，并保证最高/最低能级上下均有充裕标签留白。"""
+    """生成 4–7 格紧凑圆整 Y 轴刻度，消除底部/顶部过度留白同时保障极值态标签空间。"""
     span = e_max - e_min
     if span < 1e-6:
         span = max(10.0, abs(e_min) * 0.4)
-        lo_raw, hi_raw = e_min - span * 0.5, e_max + span * 0.5
+        e_min_eff, e_max_eff = e_min - span * 0.4, e_max + span * 0.4
+        min_bot_pad = min_top_pad = 0.0
     else:
-        lo_raw, hi_raw = e_min - max(0.18 * span, 2.0), e_max + max(0.18 * span, 2.0)
+        e_min_eff, e_max_eff = e_min, e_max
+        min_bot_pad = max(0.06 * span, 1.2)
+        min_top_pad = max(0.04 * span, 1.0)
 
-    exp10 = 10.0 ** math.floor(math.log10(max((hi_raw - lo_raw) / 5.0, 1e-6)))
-    best: tuple[int, float, float, float, list[float]] | None = None
-    for mult in (1.0, 2.0, 2.5, 5.0, 10.0, 20.0):
+    raw_step = max((e_max_eff - e_min_eff + min_bot_pad + min_top_pad) / 5.5, 1e-6)
+    exp10 = 10.0 ** math.floor(math.log10(raw_step))
+    best: tuple[float, float, float, float, list[float]] | None = None
+    for mult in (0.5, 1.0, 2.0, 2.5, 4.0, 5.0, 10.0, 20.0):
         step = mult * exp10
-        y_lo, y_hi = math.floor(lo_raw / step) * step, math.ceil(hi_raw / step) * step
-        if (e_min - y_lo) < 0.14 * (y_hi - y_lo):
-            y_lo -= step
-        if (y_hi - e_max) < 0.12 * (y_hi - y_lo):
-            y_hi += step
+        y_lo = math.floor((e_min_eff - min_bot_pad) / step + 1e-9) * step
+        y_hi = math.ceil((e_max_eff + min_top_pad) / step - 1e-9) * step
         n_int = int(round((y_hi - y_lo) / step))
-        if 4 <= n_int <= 7:
-            cand = (abs(n_int - 5), y_lo, y_hi, step, [round(y_lo + k * step, 8) for k in range(n_int + 1)])
-            if best is None or cand[0] < best[0]:
-                best = cand
+        if not (4 <= n_int <= 7):
+            continue
+        waste = ((y_hi - y_lo) - max(span, 1e-6)) / max(span, 1e-6)
+        has_zero = (y_lo <= 1e-9 <= y_hi) and (abs(y_lo / step - round(y_lo / step)) < 1e-6)
+        mult_pen = 0.08 if mult == 4.0 else (0.12 if mult == 2.5 else 0.0)
+        score = waste * 4.0 + abs(n_int - 5.5) * 0.35 + mult_pen - (0.15 if has_zero else 0.0)
+        ticks = [round(y_lo + k * step, 8) for k in range(n_int + 1)]
+        if best is None or score < best[0]:
+            best = (score, y_lo, y_hi, step, ticks)
     if best is not None:
         return best[1], best[2], best[3], best[4]
 
-    for mult in (0.5, 1.0, 2.0, 2.5, 5.0, 10.0, 20.0, 25.0, 50.0):
+    for mult in (0.5, 1.0, 2.0, 2.5, 4.0, 5.0, 10.0, 20.0, 25.0, 50.0):
         step = mult * exp10
-        y_lo, y_hi = math.floor(lo_raw / step) * step, math.ceil(hi_raw / step) * step
-        if (e_min - y_lo) < 0.14 * (y_hi - y_lo):
-            y_lo -= step
-        if (y_hi - e_max) < 0.12 * (y_hi - y_lo):
-            y_hi += step
+        y_lo = math.floor((e_min_eff - min_bot_pad) / step + 1e-9) * step
+        y_hi = math.ceil((e_max_eff + min_top_pad) / step - 1e-9) * step
         cnt = int(round((y_hi - y_lo) / step))
         if 3 <= cnt <= 8:
             return y_lo, y_hi, step, [round(y_lo + k * step, 8) for k in range(cnt + 1)]
     step = 2.5 * exp10
-    y_lo, y_hi = math.floor(lo_raw / step) * step, math.ceil(hi_raw / step) * step
+    y_lo = math.floor((e_min_eff - min_bot_pad) / step) * step
+    y_hi = math.ceil((e_max_eff + min_top_pad) / step) * step
     cnt = max(2, int(round((y_hi - y_lo) / step)))
     return y_lo, y_hi, step, [round(y_lo + k * step, 8) for k in range(cnt + 1)]
+
+
+def _resolve_path_styles(
+    ir: EnergyProfileIR,
+    *,
+    use_color: bool,
+    level_lw: float,
+    swatch_lw: float,
+) -> tuple[list[_PathVisualStyle], str | None]:
+    """为每条路径生成单数据源 _PathVisualStyle 与色板 ID（默认 100% 纯黑白/灰阶）。"""
+    if len(ir.paths) == 1:
+        col = _resolve_path_color(ir.paths[0], 0, use_color)
+        return [_PathVisualStyle(col, level_lw, True, swatch_lw)], ("okabe_ito_8" if use_color else None)
+
+    styles: list[_PathVisualStyle] = []
+    if use_color:
+        for i, p in enumerate(ir.paths):
+            col = _resolve_path_color(p, i, True)
+            # 色彩 + 线型双编码：Path 0 实线，Path 1 虚线，后续交替
+            dsh = (i % 2 == 1) or (p.line_style == "dashed")
+            styles.append(_PathVisualStyle(col, level_lw, dsh, swatch_lw))
+        return styles, "okabe_ito_8"
+
+    for i, p in enumerate(ir.paths):
+        col, dsh = _MONO_MULTIPATH_CYCLE[i % len(_MONO_MULTIPATH_CYCLE)]
+        if p.line_style == "dashed":
+            dsh = True
+        styles.append(_PathVisualStyle(col, level_lw, dsh, swatch_lw))
+    return styles, "monochrome_gray"
 
 
 def _resolve_path_color(path: EnergyPathIR, idx: int, use_color: bool) -> str | None:
@@ -383,22 +391,46 @@ def _select_barriers(
     ir: EnergyProfileIR,
     path_bar_keys: list[list[tuple[int, str, int]]],
     bars_by_key: dict[tuple[int, str, int], _LevelBar],
-) -> list[tuple[int, _LevelBar, _LevelBar, str]]:
+) -> tuple[list[tuple[int, _LevelBar, _LevelBar, str, bool, float]], list[dict[str, Any]]]:
+    """选择待标能垒（每条路径的最高能垒 RDS 置最高优先级必标，其次尝试标注次级基元能垒）。"""
+    rds_records: list[dict[str, Any]] = []
+    for pi, p in enumerate(ir.paths):
+        keys = path_bar_keys[pi]
+        best_step: tuple[float, _LevelBar, _LevelBar] | None = None
+        for j, st in enumerate(p.states):
+            if st.kind != "ts" or j == 0:
+                continue
+            prev_mins = [k for k in range(j - 1, -1, -1) if p.states[k].kind != "ts"]
+            ri = prev_mins[0] if prev_mins else min(range(j), key=lambda k: p.states[k].energy)
+            rb, tb = bars_by_key[keys[ri]], bars_by_key[keys[j]]
+            dg = tb.energy - rb.energy
+            if dg > 0.5 and (best_step is None or dg > best_step[0]):
+                best_step = (dg, rb, tb)
+        if best_step is not None:
+            rds_records.append({
+                "path_index": pi,
+                "from": best_step[1].label,
+                "to": best_step[2].label,
+                "dg": round(best_step[0], 4),
+            })
+
     if not ir.show_barriers:
-        return []
-    selected: list[tuple[int, _LevelBar, _LevelBar, str]] = []
+        return [], rds_records
     if ir.barriers:
+        explicit: list[tuple[int, _LevelBar, _LevelBar, str, bool, float]] = []
         for b in ir.barriers:
             p, keys = ir.paths[b.path_index], path_bar_keys[b.path_index]
             ri, ti = _match_state_index(p.states, b.from_state), _match_state_index(p.states, b.to_state)
             if ri is None or ti is None or ri == ti:
                 continue
             rb, tb = bars_by_key[keys[ri]], bars_by_key[keys[ti]]
-            txt = b.label or f"\u0394G\u2021 = {_fmt_energy_val(tb.energy - rb.energy)}"
-            selected.append((b.path_index, rb, tb, txt))
-        return selected
+            dg = tb.energy - rb.energy
+            txt = b.label or f"\u0394G\u2021 = {_fmt_energy_val(dg)}"
+            explicit.append((b.path_index, rb, tb, txt, True, dg))
+        return explicit, rds_records
 
-    is_multi = len(ir.paths) >= 2
+    rds_tier: list[tuple[float, int, _LevelBar, _LevelBar, str]] = []
+    sec_tier: list[tuple[float, int, _LevelBar, _LevelBar, str]] = []
     for pi, p in enumerate(ir.paths):
         keys = path_bar_keys[pi]
         cands: list[tuple[float, int, _LevelBar, _LevelBar, str]] = []
@@ -409,13 +441,24 @@ def _select_barriers(
             ri = prev_mins[0] if prev_mins else min(range(j), key=lambda k: p.states[k].energy)
             rb, tb = bars_by_key[keys[ri]], bars_by_key[keys[j]]
             dg = tb.energy - rb.energy
-            if dg > 0.5 and (rb.y - tb.y) >= 22.0:
+            if dg > 0.5 and (rb.y - tb.y) >= 18.0:
                 cands.append((dg, j, rb, tb, f"\u0394G\u2021 = {_fmt_energy_val(dg)}"))
         if not cands:
             continue
-        chosen = [max(cands, key=lambda c: c[0])] if is_multi else sorted(sorted(cands, key=lambda c: -c[0])[:2], key=lambda c: c[1])
-        selected.extend((pi, rb, tb, txt) for _, _, rb, tb, txt in chosen)
-    return selected
+        cands.sort(key=lambda c: (-c[0], c[1]))
+        rds_c = cands[0]
+        rds_tier.append((rds_c[0], pi, rds_c[2], rds_c[3], rds_c[4]))
+        for sc in cands[1:2]:
+            sec_tier.append((sc[0], pi, sc[2], sc[3], sc[4]))
+
+    rds_tier.sort(key=lambda c: -c[0])
+    sec_tier.sort(key=lambda c: -c[0])
+    ordered: list[tuple[int, _LevelBar, _LevelBar, str, bool, float]] = [
+        (pi, rb, tb, txt, True, dg) for dg, pi, rb, tb, txt in rds_tier
+    ] + [
+        (pi, rb, tb, txt, False, dg) for dg, pi, rb, tb, txt in sec_tier
+    ]
+    return ordered, rds_records
 
 
 # ------------------------------------------------------------------ 2D 避障求解
@@ -474,9 +517,14 @@ def _place_bar_labels(bar: _LevelBar, ctx: _CollisionCtx, *, state_fs: float, en
                 _add_mode(mode, dx, vo, pen)
 
     cands.sort(key=lambda c: c[0])
-    for _, l_it, v_it in cands:
-        if l_it.bbox.distance_to_rect(v_it.bbox) >= 2.2 and ctx.box_clear(l_it.bbox) and ctx.box_clear(v_it.bbox):
-            return [l_it, v_it]
+    for tpad, lpad, apad in ((3.8, 3.2, 3.5), (2.4, 2.2, 2.5)):
+        for _, l_it, v_it in cands:
+            if (
+                l_it.bbox.distance_to_rect(v_it.bbox) >= 2.2
+                and ctx.box_clear(l_it.bbox, text_pad=tpad, line_pad=lpad, arrow_pad=apad)
+                and ctx.box_clear(v_it.bbox, text_pad=tpad, line_pad=lpad, arrow_pad=apad)
+            ):
+                return [l_it, v_it]
 
     # 独立逐项求解兜底（密集多路径场景仍严守零文本重叠）
     placed: list[_TextItem] = []
@@ -486,14 +534,14 @@ def _place_bar_labels(bar: _LevelBar, ctx: _CollisionCtx, *, state_fs: float, en
     ):
         y_signs = (-1.0, 1.0) if pref_up else (1.0, -1.0)
         best: tuple[float, _TextItem] | None = None
-        for lpad, apad in ((2.5, 3.0), (1.2, 2.0)):
+        for tpad, lpad, apad in ((3.8, 3.2, 3.5), (2.4, 2.0, 2.4)):
             for dx in (0.0, 6.0, -6.0, 12.0, -12.0, 20.0, -20.0, 30.0, -30.0, 40.0, -40.0):
                 for ys in y_signs:
                     for dy in (4.0, 9.0, 15.0, 22.0, 30.0):
                         px, just = _anchor(bar.cx + dx, w)
                         py = (bar.y - dy - 0.25 * fs) if ys < 0 else (bar.y + dy + 0.80 * fs)
                         it = ctx.make_text(px, py, runs, fs, just, role, txt, bar.color)
-                        if ctx.box_clear(it.bbox, extra_texts=placed, text_pad=2.0, line_pad=lpad, arrow_pad=apad):
+                        if ctx.box_clear(it.bbox, extra_texts=placed, text_pad=tpad, line_pad=lpad, arrow_pad=apad):
                             cost = 0.15 * abs(dx) + 0.25 * dy + (0.0 if ys == y_signs[0] else 2.5)
                             if best is None or cost < best[0]:
                                 best = (cost, it)
@@ -514,69 +562,104 @@ def _try_place_barrier(
     barrier_fs: float,
     barrier_lw: float,
     tick_lw: float,
+    is_rds: bool = False,
 ) -> tuple[_ArrowItem, list[_LineSeg], _TextItem] | None:
-    """为单个能垒寻找零碰撞竖直双箭头 + ΔG‡ 标注落位；无法零碰撞时返回 None。"""
+    """为单个能垒寻找零碰撞竖直双箭头 + ΔG‡ 标注落位（仅紧邻 ts_bar、杜绝超长辅助线）。"""
     y_top, y_bot = ts_bar.y + 2.5, ref_bar.y - 2.5
-    if y_bot - y_top < 16.0:
+    if y_bot - y_top < 15.0:
         return None
     runs = _profile_runs(text, base_face=FACE_PLAIN, allow_formulas=False)
     valid_xs: list[float] = []
-    for cx in (ts_bar.x0 - 8.0, ts_bar.cx, ts_bar.x0 + 6.0, ts_bar.x1 - 6.0, 0.5 * (ref_bar.x1 + ts_bar.x0), ts_bar.x1 + 8.0, ref_bar.cx):
+    for cx in (ts_bar.cx, ts_bar.x0 - 8.0, ts_bar.x1 + 8.0, ts_bar.x0 + 6.0, ts_bar.x1 - 6.0, ts_bar.x0 - 14.0, ts_bar.x1 + 14.0, ts_bar.x0 - 22.0, ts_bar.x1 + 22.0):
         if ctx.axis_x + 8.0 < cx < ctx.max_right - 4.0 and all(abs(cx - vx) >= 2.0 for vx in valid_xs):
             valid_xs.append(cx)
 
-    best: tuple[float, _ArrowItem, list[_LineSeg], _TextItem] | None = None
-    for rank_x, bx in enumerate(valid_xs):
-        p0, p1 = (bx, y_bot), (bx, y_top)
-        if any(_seg_to_bbox_dist(p0, p1, pt.bbox) < 3.0 for pt in ctx.placed_texts):
-            continue
-        if any(abs(ar.p0[0] - ar.p1[0]) < 1.0 and abs(ar.p0[0] - bx) < 8.0 for ar in ctx.arrows):
-            continue
+    col_diff = abs(ts_bar.col_slot - ref_bar.col_slot)
+    other_levels = [
+        sg for sg in ctx.line_segs
+        if sg.role == "level"
+        and abs(sg.y0 - ref_bar.y) > 1.0
+        and abs(sg.y0 - ts_bar.y) > 1.0
+    ]
 
-        aux: list[_LineSeg] = []
-        if bx > ref_bar.x1 + 1.5:
-            aux.append(_LineSeg(ref_bar.x1, ref_bar.y, bx + 2.0, ref_bar.y, tick_lw, dashed=True, color=color, role="barrier_aux"))
-        elif bx < ref_bar.x0 - 1.5:
-            aux.append(_LineSeg(bx - 2.0, ref_bar.y, ref_bar.x0, ref_bar.y, tick_lw, dashed=True, color=color, role="barrier_aux"))
-        if bx < ts_bar.x0 - 1.5:
-            aux.append(_LineSeg(bx - 2.0, ts_bar.y, ts_bar.x0, ts_bar.y, tick_lw, dashed=True, color=color, role="barrier_aux"))
-        elif bx > ts_bar.x1 + 1.5:
-            aux.append(_LineSeg(ts_bar.x1, ts_bar.y, bx + 2.0, ts_bar.y, tick_lw, dashed=True, color=color, role="barrier_aux"))
-        if any(_seg_to_bbox_dist((sg.x0, sg.y0), (sg.x1, sg.y1), pt.bbox) < 2.0 for sg in aux for pt in ctx.placed_texts):
-            continue
+    pad_passes = ((3.8, 3.2, 3.5), (2.4, 2.2, 2.6)) if is_rds else ((3.8, 3.2, 3.5),)
+    for tpad, lpad, apad in pad_passes:
+        best: tuple[float, _ArrowItem, list[_LineSeg], _TextItem] | None = None
+        for rank_x, bx in enumerate(valid_xs):
+            p0, p1 = (bx, y_bot), (bx, y_top)
+            if any(_seg_to_bbox_dist(p0, p1, ctx._safe_box(pt.bbox)) < apad for pt in ctx.placed_texts):
+                continue
+            if any(abs(ar.p0[0] - ar.p1[0]) < 1.0 and abs(ar.p0[0] - bx) < 8.0 for ar in ctx.arrows):
+                continue
 
-        ar_item = _ArrowItem(p0=p0, p1=p1, line_width=barrier_lw, double_headed=True, dashed=True, color=color, role="barrier")
-        for frac in (0.50, 0.62, 0.70, 0.38, 0.30, 0.76, 0.24):
-            py = y_top + (y_bot - y_top) * frac + 0.28 * barrier_fs
-            for side_idx, (px, just) in enumerate(((bx + 4.2, "Left"), (bx + 6.5, "Left"), (bx - 4.2, "Right"), (bx - 6.5, "Right"), (bx + 9.5, "Left"), (bx - 9.5, "Right"))):
-                it = ctx.make_text(px, py, runs, barrier_fs, just, "barrier_label", text, color)
-                if it.bbox.left < ctx.axis_x + 4.0:
-                    continue
-                if ctx.box_clear(it.bbox, extra_segs=aux, extra_arrows=[ar_item], text_pad=2.2, line_pad=2.5, arrow_pad=3.2):
-                    # 惩罚有虚线连线穿插在双箭头与 ΔG‡ 标注之间的落位，优先紧贴箭头且无隔断的一侧
-                    bridge_box = BBox(
-                        min(bx, it.bbox.left) + 0.5,
-                        it.bbox.top + 1.0,
-                        max(bx, it.bbox.right) - 0.5,
-                        it.bbox.bottom - 1.0,
+            # 仅当 ref_bar 与 ts_bar 紧邻且不穿越任何态柱/文本时才延伸至 ref_bar，否则仅画 18pt 短参考刻度虚线
+            aux: list[_LineSeg] = []
+            if bx > ref_bar.x1 + 1.5 or bx < ref_bar.x0 - 1.5:
+                ext_x0, ext_x1 = (ref_bar.x1, bx + 2.0) if bx > ref_bar.x1 + 1.5 else (bx - 2.0, ref_bar.x0)
+                ext_clear = (
+                    col_diff <= 1.15
+                    and abs(ext_x1 - ext_x0) <= 56.0
+                    and all(_seg_to_bbox_dist((ext_x0, ref_bar.y), (ext_x1, ref_bar.y), ctx._safe_box(pt.bbox)) >= 2.6 for pt in ctx.placed_texts)
+                    and not any(
+                        abs(lv.y0 - ref_bar.y) < 3.5 and min(ext_x1, lv.x1) > max(ext_x0, lv.x0) + 1.0
+                        for lv in other_levels
                     )
-                    sep_pen = (
-                        14.0
-                        if (
-                            bridge_box.width > 1.0
-                            and any(
-                                sg.role == "connector" and segment_intersects_rect((sg.x0, sg.y0), (sg.x1, sg.y1), bridge_box, pad=0.0)
-                                for sg in ctx.line_segs
-                            )
+                )
+                if ext_clear:
+                    aux.append(_LineSeg(ext_x0, ref_bar.y, ext_x1, ref_bar.y, tick_lw, dashed=True, color=color, role="barrier_aux"))
+                else:
+                    tx0, tx1 = (bx - 14.0, bx + 4.0) if ref_bar.cx < bx else (bx - 4.0, bx + 14.0)
+                    tx0 = max(ctx.axis_x + 3.0, tx0)
+                    tx1 = min(ctx.max_right - 2.0, tx1)
+                    aux.append(_LineSeg(tx0, ref_bar.y, tx1, ref_bar.y, tick_lw, dashed=True, color=color, role="barrier_aux"))
+            if bx < ts_bar.x0 - 1.5:
+                aux.append(_LineSeg(bx - 2.0, ts_bar.y, ts_bar.x0, ts_bar.y, tick_lw, dashed=True, color=color, role="barrier_aux"))
+            elif bx > ts_bar.x1 + 1.5:
+                aux.append(_LineSeg(ts_bar.x1, ts_bar.y, bx + 2.0, ts_bar.y, tick_lw, dashed=True, color=color, role="barrier_aux"))
+            if any(_seg_to_bbox_dist((sg.x0, sg.y0), (sg.x1, sg.y1), ctx._safe_box(pt.bbox)) < 2.2 for sg in aux for pt in ctx.placed_texts):
+                continue
+
+            level_cross_pen = 25.0 * sum(
+                1 for lv in other_levels
+                if lv.x0 - 1.5 <= bx <= lv.x1 + 1.5 and y_top <= lv.y0 <= y_bot
+            )
+            ar_item = _ArrowItem(p0=p0, p1=p1, line_width=barrier_lw, double_headed=True, dashed=True, color=color, role="barrier")
+            for frac in (0.50, 0.42, 0.58, 0.34, 0.66, 0.26, 0.74, 0.20, 0.80):
+                py = y_top + (y_bot - y_top) * frac + 0.28 * barrier_fs
+                for side_idx, (px, just) in enumerate((
+                    (bx + 5.0, "Left"), (bx - 5.0, "Right"),
+                    (bx + 8.0, "Left"), (bx - 8.0, "Right"),
+                    (bx + 12.0, "Left"), (bx - 12.0, "Right"),
+                )):
+                    it = ctx.make_text(px, py, runs, barrier_fs, just, "barrier_label", text, color)
+                    if it.bbox.left < ctx.axis_x + 4.0:
+                        continue
+                    if ctx.box_clear(it.bbox, extra_segs=aux, extra_arrows=[ar_item], text_pad=tpad, line_pad=lpad, arrow_pad=apad):
+                        bridge_box = BBox(
+                            min(bx, it.bbox.left) + 0.5,
+                            it.bbox.top + 1.0,
+                            max(bx, it.bbox.right) - 0.5,
+                            it.bbox.bottom - 1.0,
                         )
-                        else 0.0
-                    )
-                    cost = rank_x * 2.0 + abs(frac - 0.54) * 5.0 + side_idx * 0.4 + sep_pen
-                    if best is None or cost < best[0]:
-                        best = (cost, ar_item, aux, it)
-        if best is not None and best[0] <= 2.2:
-            break
-    return None if best is None else (best[1], best[2], best[3])
+                        sep_pen = (
+                            60.0
+                            if (
+                                bridge_box.width > 1.0
+                                and any(
+                                    sg.role == "connector" and segment_intersects_rect((sg.x0, sg.y0), (sg.x1, sg.y1), bridge_box, pad=0.0)
+                                    for sg in ctx.line_segs
+                                )
+                            )
+                            else 0.0
+                        )
+                        cost = rank_x * 2.0 + abs(frac - 0.50) * 5.0 + side_idx * 0.4 + sep_pen + level_cross_pen
+                        if best is None or cost < best[0]:
+                            best = (cost, ar_item, aux, it)
+            if best is not None and best[0] <= 2.5:
+                break
+        if best is not None:
+            return best[1], best[2], best[3]
+    return None
 
 
 # ------------------------------------------------------------------ 主排版引擎
@@ -606,13 +689,13 @@ def plan_energy_profile_layout(
     title_fs = round(max(11.5, 11.5 * fs_scale), 1)
 
     level_lw = round(max(2.2, preset.bold_width * 1.15), 2)
-    level_lw_alt = round(max(1.8, preset.line_width * 2.2), 2)
+    swatch_lw = round(max(1.25, preset.line_width * 1.6), 2)
     conn_lw = tick_lw = barrier_lw = round(max(0.75, preset.line_width), 2)
     axis_lw = round(max(0.85, preset.line_width * 1.15), 2)
 
-    use_color = (len(ir.paths) >= 2 and ir.color_paths is not False) or (ir.color_paths is True)
-    palette_id = "okabe_ito_8" if use_color else None
-    path_colors = [_resolve_path_color(p, i, use_color) for i, p in enumerate(ir.paths)]
+    # 默认 100% 纯黑白/单色灰阶（含多路径）；仅显式 color_paths=True 时启用 Okabe–Ito 彩色
+    use_color = ir.color_paths is True
+    path_styles, palette_id = _resolve_path_styles(ir, use_color=use_color, level_lw=level_lw, swatch_lw=swatch_lw)
 
     any_cjk = any(
         bool(s and _CJK_RE.search(s))
@@ -623,7 +706,7 @@ def plan_energy_profile_layout(
             + [st.sublabel for p in ir.paths for st in p.states]
         )
     )
-    y_label_text = ir.y_label or f"\u0394G ({ir.unit})"
+    y_label_text = ir.y_label or _default_y_label(ir.unit, preset)
     x_label_text = ir.x_label or ("反应坐标" if any_cjk else "Reaction Coordinate")
 
     # 1. Y 轴圆整刻度
@@ -687,7 +770,8 @@ def plan_energy_profile_layout(
             pname = p.name or f"Path {pi + 1}"
             pruns = _profile_runs(pname, base_face=FACE_PLAIN, allow_formulas=True)
             pw_t, _ = _measure_styled_text(pruns, legend_fs, cap_font_id=cap_font_id, cap_font_name=cap_font_name)
-            ent = (pname, pruns, pw_t, path_colors[pi], level_lw if (use_color or pi == 0) else level_lw_alt, (not use_color and pi > 0) or p.line_style == "dashed")
+            psty = path_styles[pi]
+            ent = (pname, pruns, pw_t, psty.color, psty.swatch_lw, psty.conn_dashed)
             ent_w = swatch_w + swatch_gap + pw_t
             if leg_rows[-1] and (row_w + item_gap + ent_w) > max_leg_w:
                 leg_rows.append([ent])
@@ -716,7 +800,7 @@ def plan_energy_profile_layout(
     placed_texts.append(_TextItem(y_lbl_x, y_lbl_py, y_lbl_runs, axis_fs, "Left", y_lbl_bb, role="y_label", plain_text=y_label_text))
 
     y_axis_top = y_lbl_bb.bottom + 9.5
-    plot_top = y_axis_top + 16.0
+    plot_top = y_axis_top + 20.0
     plot_h = 205.0 if len(ir.paths) == 1 else 220.0
     axis_y = plot_top + plot_h
 
@@ -741,14 +825,14 @@ def plan_energy_profile_layout(
     x_lbl_bb = _text_box(x_lbl_cx, x_lbl_py, x_lbl_runs, axis_fs, "Center", cap_font_id=cap_font_id, cap_font_name=cap_font_name)
     placed_texts.append(_TextItem(x_lbl_cx, x_lbl_py, x_lbl_runs, axis_fs, "Center", x_lbl_bb, role="x_label", plain_text=x_label_text))
 
-    # 4. 构建能级短线（共享态自动去重为中性黑线）与虚线连线
+    # 4. 构建能级短线（共享态自动去重为中性黑线）与同源连接线
     bars_by_key: dict[tuple[int, str, int], _LevelBar] = {}
     bar_order: list[tuple[int, str, int]] = []
     path_bar_keys: list[list[tuple[int, str, int]]] = []
 
     for pi, p in enumerate(ir.paths):
         p_keys: list[tuple[int, str, int]] = []
-        p_lw = level_lw if (use_color or pi == 0) else level_lw_alt
+        psty = path_styles[pi]
         for j, st in enumerate(p.states):
             sl = per_path_slots[pi][j]
             key = (int(round(sl * 1000.0)), st.label.strip().lower(), int(round(st.energy * 1_000_000.0)))
@@ -761,7 +845,7 @@ def plan_energy_profile_layout(
                 cx, y_val = _slot_to_cx(sl), _energy_to_y(st.energy)
                 bar = _LevelBar(
                     key, sl, cx, cx - bar_w * 0.5, cx + bar_w * 0.5, y_val,
-                    st.label, st.sublabel, st.energy, st.kind, path_colors[pi], p_lw, False, [pi],
+                    st.label, st.sublabel, st.energy, st.kind, psty.color, psty.level_lw, False, [pi],
                 )
                 bars_by_key[key] = bar
                 bar_order.append(key)
@@ -769,16 +853,16 @@ def plan_energy_profile_layout(
         path_bar_keys.append(p_keys)
 
     for pi, keys in enumerate(path_bar_keys):
-        pcol = path_colors[pi]
+        psty = path_styles[pi]
         for j, k in enumerate(keys):
             cur_b = bars_by_key[k]
             if j > 0:
                 prev_b = bars_by_key[keys[j - 1]]
                 cur_b.neighbor_energies.append(prev_b.energy)
                 if cur_b.x0 > prev_b.x1 + 0.5:
-                    line_segs.append(_LineSeg(prev_b.x1, prev_b.y, cur_b.x0, cur_b.y, conn_lw, dashed=True, color=pcol))
+                    line_segs.append(_LineSeg(prev_b.x1, prev_b.y, cur_b.x0, cur_b.y, conn_lw, dashed=psty.conn_dashed, color=psty.color))
                 elif prev_b.x0 > cur_b.x1 + 0.5:
-                    line_segs.append(_LineSeg(prev_b.x0, prev_b.y, cur_b.x1, cur_b.y, conn_lw, dashed=True, color=pcol))
+                    line_segs.append(_LineSeg(prev_b.x0, prev_b.y, cur_b.x1, cur_b.y, conn_lw, dashed=psty.conn_dashed, color=psty.color))
             if j + 1 < len(keys):
                 cur_b.neighbor_energies.append(bars_by_key[keys[j + 1]].energy)
 
@@ -791,18 +875,26 @@ def plan_energy_profile_layout(
     for bar in sorted((bars_by_key[k] for k in bar_order), key=lambda b: (0 if b.kind == "ts" else 1, b.col_slot, b.y)):
         placed_texts.extend(_place_bar_labels(bar, ctx, state_fs=state_fs, energy_fs=energy_fs))
 
-    # 6. 能垒 ΔG‡ 双箭头与标注
+    # 6. 能垒 ΔG‡ 双箭头与标注（每条路径的决速步 RDS 优先必标）
     barriers_drawn = 0
-    for pi, rb, tb, b_txt in _select_barriers(ir, path_bar_keys, bars_by_key):
-        sol = _try_place_barrier(rb, tb, b_txt, ctx, color=path_colors[pi], barrier_fs=barrier_fs, barrier_lw=barrier_lw, tick_lw=tick_lw)
+    drawn_barrier_records: list[dict[str, Any]] = []
+    sel_barriers, rds_records = _select_barriers(ir, path_bar_keys, bars_by_key)
+    for pi, rb, tb, b_txt, is_rds, dg_val in sel_barriers:
+        sol = _try_place_barrier(
+            rb, tb, b_txt, ctx,
+            color=path_styles[pi].color, barrier_fs=barrier_fs, barrier_lw=barrier_lw, tick_lw=tick_lw, is_rds=is_rds,
+        )
         if sol is None:
-            warnings.append(f"画布空间紧凑，已跳过次要能垒标注（{rb.label} → {tb.label}: {b_txt}）以避免重叠。")
+            warnings.append(f"画布空间紧凑，已跳过{'决速步' if is_rds else '次要'}能垒标注（{rb.label} → {tb.label}: {b_txt}）以避免重叠。")
             continue
         ar_item, aux_segs, t_item = sol
         arrows.append(ar_item)
         line_segs.extend(aux_segs)
         placed_texts.append(t_item)
         barriers_drawn += 1
+        drawn_barrier_records.append({
+            "path_index": pi, "from": rb.label, "to": tb.label, "dg": round(dg_val, 4), "text": b_txt, "is_rds": is_rds,
+        })
 
     # 7. 真实包围盒与水平居中（严守 min_x >= 36.0 pt）
     all_boxes = (
@@ -834,15 +926,34 @@ def plan_energy_profile_layout(
             ar.p1 = (ar.p1[0] + shift_x, ar.p1[1])
         overall = overall.shift(shift_x, 0.0)
 
-    # 8. 单次序列化为单顶层 <group> CDXML
+    # 8. 单次序列化为单顶层 <group> CDXML（附隐藏势能面元数据供 Linter PES-01..05 真实审计）
     ids = itertools.count(100)
+    pes_meta_json = json.dumps(
+        {
+            "unit": ir.unit,
+            "show_barriers": bool(ir.show_barriers),
+            "paths": [
+                {
+                    "name": p.name,
+                    "states": [{"label": st.label, "energy": st.energy, "kind": st.kind} for st in p.states],
+                }
+                for p in ir.paths
+            ],
+            "rds": rds_records,
+            "drawn_barriers": drawn_barrier_records,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
     body_parts: list[str] = [
         f'<objecttag id="{next(ids)}" TagType="String" Visible="no" Persistent="yes" '
-        f'Name="{ENERGY_TAG_NAME}" Value="energy_profile"/>'
+        f'Name="{ENERGY_TAG_NAME}" Value="energy_profile"/>',
+        f'<objecttag id="{next(ids)}" TagType="String" Visible="no" Persistent="yes" '
+        f'Name="{ENERGY_META_TAG_NAME}" Value="{escape(pes_meta_json, {chr(34): "&quot;"})}"/>',
     ]
     role_order = {"barrier_aux": 0, "connector": 1, "tick": 2, "level": 3, "legend_swatch": 4}
     for sg in sorted(line_segs, key=lambda s: role_order.get(s.role, 2)):
-        is_bold_bar = (not sg.dashed) and sg.role in ("level", "legend_swatch")
+        is_bold_bar = (not sg.dashed) and sg.role == "level"
         lt = ' LineType="Dashed"' if sg.dashed else (' LineType="Bold"' if is_bold_bar else "")
         bw_attr = f' BoldWidth="{_fmt_num(sg.line_width)}"' if is_bold_bar else ""
         col = f' color="{escape(sg.color)}"' if sg.color else ""
@@ -898,6 +1009,8 @@ def plan_energy_profile_layout(
             "unique_level_count": len(bar_order),
             "total_state_count": ir.total_states,
             "barriers_drawn": barriers_drawn,
+            "drawn_barriers": drawn_barrier_records,
+            "rds": rds_records,
             "use_color": use_color,
             "palette_id": palette_id or preset.color_palette_id,
             "y_range": [y_lo, y_hi],

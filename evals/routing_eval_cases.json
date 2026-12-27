@@ -836,6 +836,58 @@
         "rounds": 2,
         "action": "draw_energy_profile"
       }
+    },
+    {
+      "id": "guard_47_energy_profile_pes_swapped_minima_reject",
+      "category": "guard_reject",
+      "tool": "draw_energy_profile",
+      "args": {
+        "states": [
+          {"label": "R", "energy": 0.0},
+          {"label": "TS1", "energy": 70.3},
+          {"label": "INT1", "energy": -18.8},
+          {"label": "INT2", "energy": -34.3},
+          {"label": "TS2", "energy": 47.7},
+          {"label": "P", "energy": -94.6}
+        ],
+        "unit": "kJ/mol"
+      },
+      "expect": {
+        "must_reject": true,
+        "error_contains": "PES-01"
+      }
+    },
+    {
+      "id": "repair_48_energy_profile_pes_self_repair",
+      "category": "self_repair",
+      "tool": "draw_energy_profile",
+      "request": "画 Catalyzed 自由能路径：R(0.0) -> INT1(-18.8) -> TS1(70.3) -> INT2(-34.3) -> TS2(47.7) -> P(-94.6) kJ/mol",
+      "bad_args": {
+        "states": [
+          {"label": "R", "energy": 0.0},
+          {"label": "TS1", "energy": 70.3},
+          {"label": "INT1", "energy": -18.8},
+          {"label": "INT2", "energy": -34.3},
+          {"label": "TS2", "energy": 47.7},
+          {"label": "P", "energy": -94.6}
+        ],
+        "unit": "kJ/mol"
+      },
+      "good_args": {
+        "states": [
+          {"label": "R", "energy": 0.0},
+          {"label": "INT1", "energy": -18.8},
+          {"label": "TS1", "energy": 70.3},
+          {"label": "INT2", "energy": -34.3},
+          {"label": "TS2", "energy": 47.7},
+          {"label": "P", "energy": -94.6}
+        ],
+        "unit": "kJ/mol"
+      },
+      "expect": {
+        "rounds": 2,
+        "action": "draw_energy_profile"
+      }
     }
   ]
 }

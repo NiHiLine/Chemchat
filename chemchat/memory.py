@@ -2220,6 +2220,27 @@ def backfill_energy_profile_plan(
         except Exception:
             return out, None
 
+        # 防止多轮修订（如单位换算或增删对比路径）意外颠倒原路径态序（如把 INT1/TS1 互换导致 PES-01 违规）
+        if not re.search(r"(?:调换|交换|重排|互换|对调|换一下顺序|调整顺序|reorder|swap)", raw_request or "", re.IGNORECASE):
+            from .ir import validate_energy_profile_topology
+
+            if validate_energy_profile_topology(new_ir):
+                cand_ir = copy.deepcopy(new_ir)
+                reordered_any = False
+                for pi in range(min(len(cand_ir.paths), len(base_ir.paths))):
+                    b_keys = [st.label.strip().lower() for st in base_ir.paths[pi].states]
+                    n_keys = [st.label.strip().lower() for st in cand_ir.paths[pi].states]
+                    if (
+                        len(b_keys) == len(n_keys) == len(set(b_keys))
+                        and set(b_keys) == set(n_keys)
+                        and b_keys != n_keys
+                    ):
+                        by_k = {st.label.strip().lower(): st for st in cand_ir.paths[pi].states}
+                        cand_ir.paths[pi].states = [by_k[k] for k in b_keys]
+                        reordered_any = True
+                if reordered_any and not validate_energy_profile_topology(cand_ir):
+                    new_ir = cand_ir
+
         new_ir.revision_of = target_snap.uid
         ir_dict = new_ir.to_dict()
         if key:

@@ -76,6 +76,7 @@ from .energy_profile import (
     energy_profile_from_plan,
     normalize_energy_state_kind,
     normalize_energy_unit,
+    validate_energy_profile_topology,
 )
 from .mechanism import (
     VALID_CHARGE_STYLES,

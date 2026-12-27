@@ -24,6 +24,7 @@ from __future__ import annotations
 from collections import Counter, deque
 import copy
 from dataclasses import dataclass, field
+import json
 import math
 import re
 import statistics
@@ -191,6 +192,7 @@ _CHARGE_SUFFIX_RE = re.compile(r"^(?P<core>.+?)(?P<charge>(?:\^?[+\-\u2212]?\d*[
 MECH_TAG_NAME = "ChemChat_Mech"
 COORD_TAG_NAME = "ChemChat_Coord"
 ENERGY_TAG_NAME = "ChemChat_Energy"
+ENERGY_META_TAG_NAME = "ChemChat_Energy_Meta"
 
 
 def _has_energy_tag(el: ET.Element) -> bool:
@@ -4565,6 +4567,251 @@ def _check_mech_cycle(
                     )
 
 
+def _seg_to_bbox_dist_ep(p0: tuple[float, float], p1: tuple[float, float], box: BBox) -> float:
+    if _geom_segment_intersects_rect(p0, p1, box, pad=0.0):
+        return 0.0
+    dx0, dy0 = max(box.left - p0[0], 0.0, p0[0] - box.right), max(box.top - p0[1], 0.0, p0[1] - box.bottom)
+    dx1, dy1 = max(box.left - p1[0], 0.0, p1[0] - box.right), max(box.top - p1[1], 0.0, p1[1] - box.bottom)
+    corners = ((box.left, box.top), (box.right, box.top), (box.right, box.bottom), (box.left, box.bottom))
+    return min(math.hypot(dx0, dy0), math.hypot(dx1, dy1), min(_geom_point_to_segment_dist(c, p0, p1) for c in corners))
+
+
+def _check_energy_profile(
+    root: ET.Element,
+    targets: set[ET.Element],
+    preset: StylePreset,
+    issues: list[LintIssue],
+    parent_map: dict[ET.Element, ET.Element],
+) -> None:
+    """对 ChemChat_Energy 自由能剖面图执行真实势能面拓扑与排版碰撞自检（PES-01..PES-05）。"""
+    fmap = _font_map(root)
+    caption_font = fmap.get(str(root.get("CaptionFont") or "3"), preset.caption_font) or preset.caption_font
+    try:
+        caption_size = float(root.get("CaptionSize") or preset.caption_size)
+    except ValueError:
+        caption_size = preset.caption_size
+
+    for grp in root.iter("group"):
+        if grp not in targets or not _has_energy_tag(grp):
+            continue
+        gid = grp.get("id") or ""
+        gbb = element_bbox(grp)
+        gpos = (round(gbb.cx, 2), round(gbb.cy, 2)) if gbb is not None else None
+
+        # 1. 读取 ChemChat_Energy_Meta 执行 PES-01/02/03/04
+        meta_raw = next(
+            (
+                ot.get("Value") or ""
+                for ot in grp.findall("objecttag")
+                if ot.get("Name") == ENERGY_META_TAG_NAME
+            ),
+            "",
+        )
+        if meta_raw:
+            try:
+                meta = json.loads(meta_raw)
+            except (ValueError, TypeError):
+                meta = None
+            if isinstance(meta, dict):
+                paths = meta.get("paths") or []
+                multi = len(paths) > 1
+                drawn_barriers = meta.get("drawn_barriers") or []
+                show_barriers = bool(meta.get("show_barriers", True))
+                double_arrows = [
+                    ar for ar in grp.iter("arrow")
+                    if (ar.get("ArrowheadTail") or "").strip() not in ("", "None")
+                ]
+
+                for pi, p in enumerate(paths):
+                    if not isinstance(p, dict):
+                        continue
+                    states = [st for st in (p.get("states") or []) if isinstance(st, dict)]
+                    n = len(states)
+                    pname = str(p.get("name") or "").strip()
+                    p_tag = f"路径「{pname}」" if pname else (f"路径 #{pi + 1}" if multi else "路径")
+
+                    for i in range(n - 1):
+                        a, b = states[i], states[i + 1]
+                        ka, kb = str(a.get("kind") or "minimum"), str(b.get("kind") or "minimum")
+                        la, lb = str(a.get("label") or "?"), str(b.get("label") or "?")
+                        if ka == "minimum" and kb == "minimum" and i > 0 and (i + 1) < (n - 1):
+                            issues.append(
+                                LintIssue(
+                                    rule="mech_cycle",
+                                    rule_id="PES-01",
+                                    code="pes_adjacent_minima",
+                                    severity="error",
+                                    message=f"势能面 {p_tag} 存在内部极小值直连：{la} → {lb} 之间缺少过渡态 TS（疑为 TS/INT 顺序颠倒）",
+                                    element_ids=[gid] if gid else [],
+                                    pos=gpos,
+                                    fixable=False,
+                                )
+                            )
+                        elif ka == "ts" and kb == "ts":
+                            issues.append(
+                                LintIssue(
+                                    rule="mech_cycle",
+                                    rule_id="PES-02",
+                                    code="pes_adjacent_ts",
+                                    severity="error",
+                                    message=f"势能面 {p_tag} 存在相邻过渡态直连：{la} → {lb}，两者间必须存在中间体极小值",
+                                    element_ids=[gid] if gid else [],
+                                    pos=gpos,
+                                    fixable=False,
+                                )
+                            )
+                    for i in range(1, n - 1):
+                        st = states[i]
+                        if str(st.get("kind") or "") == "ts":
+                            try:
+                                e_cur = float(st.get("energy"))
+                                e_prev = float(states[i - 1].get("energy"))
+                                e_next = float(states[i + 1].get("energy"))
+                            except (TypeError, ValueError):
+                                continue
+                            if not (e_cur > e_prev and e_cur > e_next):
+                                issues.append(
+                                    LintIssue(
+                                        rule="mech_cycle",
+                                        rule_id="PES-03",
+                                        code="pes_ts_not_local_max",
+                                        severity="error",
+                                        message=(
+                                            f"势能面 {p_tag} 过渡态 {st.get('label', '?')} ({e_cur:g}) 不是局部能量极大值"
+                                            f"（邻态 {e_prev:g}, {e_next:g}）"
+                                        ),
+                                        element_ids=[gid] if gid else [],
+                                        pos=gpos,
+                                        fixable=False,
+                                    )
+                                )
+
+                    if show_barriers:
+                        best_rds: tuple[float, str, str] | None = None
+                        for j, st in enumerate(states):
+                            if str(st.get("kind") or "") != "ts" or j == 0:
+                                continue
+                            prev_mins = [k for k in range(j - 1, -1, -1) if str(states[k].get("kind") or "") != "ts"]
+                            ri = prev_mins[0] if prev_mins else 0
+                            try:
+                                dg = float(st.get("energy")) - float(states[ri].get("energy"))
+                            except (TypeError, ValueError):
+                                continue
+                            if dg > 0.5 and (best_rds is None or dg > best_rds[0]):
+                                best_rds = (dg, str(states[ri].get("label") or "?"), str(st.get("label") or "?"))
+                        if best_rds is not None:
+                            rds_dg, rds_from, rds_to = best_rds
+                            has_rds_drawn = bool(double_arrows) and any(
+                                isinstance(db, dict)
+                                and int(db.get("path_index", -1)) == pi
+                                and (
+                                    str(db.get("to") or "").strip().lower() == rds_to.strip().lower()
+                                    or abs(float(db.get("dg") or -1e9) - rds_dg) < 0.2
+                                )
+                                for db in drawn_barriers
+                            )
+                            if not has_rds_drawn:
+                                issues.append(
+                                    LintIssue(
+                                        rule="mech_cycle",
+                                        rule_id="PES-04",
+                                        code="pes_missing_rds_barrier",
+                                        severity="warning",
+                                        message=f"势能面 {p_tag} 启用能垒标注但漏标决速步 RDS（{rds_from} → {rds_to}, ΔG‡ = {rds_dg:.1f}）",
+                                        element_ids=[gid] if gid else [],
+                                        pos=gpos,
+                                        fixable=False,
+                                    )
+                                )
+
+        # 2. PES-05：自由能块内文本与线段/箭头实测碰撞与文本重叠检查
+        ep_texts: list[tuple[str, str, BBox]] = []
+        ep_lines: list[tuple[str, tuple[float, float], tuple[float, float]]] = []
+        ep_arrows: list[tuple[str, tuple[float, float], tuple[float, float]]] = []
+
+        for gr in grp.iter("graphic"):
+            if (gr.get("GraphicType") or "").strip() != "Line":
+                continue
+            bb = parse_floats(gr.get("BoundingBox"), 4)
+            if bb is not None:
+                ep_lines.append((gr.get("id") or "?", (bb[0], bb[1]), (bb[2], bb[3])))
+        for ar in grp.iter("arrow"):
+            t3 = parse_floats(ar.get("Tail3D"), 2)
+            h3 = parse_floats(ar.get("Head3D"), 2)
+            if t3 is None or h3 is None:
+                continue
+            has_head = (
+                (ar.get("ArrowheadHead") or "").strip() not in ("", "None")
+                or (ar.get("ArrowheadTail") or "").strip() not in ("", "None")
+            )
+            if not has_head:
+                ep_lines.append((ar.get("id") or "?", (t3[0], t3[1]), (h3[0], h3[1])))
+            else:
+                ep_arrows.append((ar.get("id") or "?", (t3[0], t3[1]), (h3[0], h3[1])))
+        for t in grp.iter("t"):
+            if _has_ancestor_tag(t, parent_map, ("objecttag",)):
+                continue
+            raw_t = "".join(t.itertext()).strip()
+            if not raw_t:
+                continue
+            tb = _estimate_text_bbox(
+                t, font_map=fmap, default_font=caption_font, default_size=caption_size,
+                shrink_bbox=0.0, prefer_measured=True,
+            )
+            if tb is not None:
+                ep_texts.append((t.get("id") or "?", raw_t, BBox(tb.left, tb.top, tb.right, tb.bottom)))
+
+        for i in range(len(ep_texts)):
+            id1, txt1, b1 = ep_texts[i]
+            for j in range(i + 1, len(ep_texts)):
+                id2, txt2, b2 = ep_texts[j]
+                area = b1.overlap_area(b2)
+                if area > 0.05:
+                    issues.append(
+                        LintIssue(
+                            rule="mech_cycle",
+                            rule_id="PES-05",
+                            code="pes_label_collision",
+                            severity="error",
+                            message=f"自由能图文本「{txt1[:16]}」(#{id1}) 与「{txt2[:16]}」(#{id2}) 重叠（{area:.2f} pt²）",
+                            element_ids=[x for x in (id1, id2) if x != "?"],
+                            pos=(round(0.5 * (b1.cx + b2.cx), 2), round(0.5 * (b1.cy + b2.cy), 2)),
+                            fixable=False,
+                        )
+                    )
+        for tid, txt, bb in ep_texts:
+            for aid, p0, p1 in ep_arrows:
+                d = _seg_to_bbox_dist_ep(p0, p1, bb)
+                if d < 1.5:
+                    issues.append(
+                        LintIssue(
+                            rule="mech_cycle",
+                            rule_id="PES-05",
+                            code="pes_label_collision",
+                            severity="error" if d < 0.05 else "warning",
+                            message=f"自由能图文本「{txt[:16]}」(#{tid}) 与箭头 #{aid} 碰撞/过近（{d:.2f} pt < 1.5 pt）",
+                            element_ids=[x for x in (tid, aid) if x != "?"],
+                            pos=(round(bb.cx, 2), round(bb.cy, 2)),
+                            fixable=False,
+                        )
+                    )
+            for lid, p0, p1 in ep_lines:
+                d = _seg_to_bbox_dist_ep(p0, p1, bb)
+                if d < 0.8:
+                    issues.append(
+                        LintIssue(
+                            rule="mech_cycle",
+                            rule_id="PES-05",
+                            code="pes_label_collision",
+                            severity="error" if d < 0.05 else "warning",
+                            message=f"自由能图文本「{txt[:16]}」(#{tid}) 与能级/连接线 #{lid} 碰撞/压线（{d:.2f} pt < 0.8 pt）",
+                            element_ids=[x for x in (tid, lid) if x != "?"],
+                            pos=(round(bb.cx, 2), round(bb.cy, 2)),
+                            fixable=False,
+                        )
+                    )
+
+
 # ------------------------------------------------------------ 公开检查入口
 def _expand_active_rules(
     rules: list[str] | tuple[str, ...] | None,
@@ -4680,6 +4927,7 @@ def lint_cdxml(
         )
     if "mech_cycle" in active_rules:
         _check_mech_cycle(root, frags, targets, preset, bl, issues, parent_map)
+        _check_energy_profile(root, targets, preset, issues, parent_map)
 
     return LintReport(cdxml=cdxml, issues=issues, scope_applied=scope_applied)
 

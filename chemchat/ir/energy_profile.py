@@ -554,3 +554,43 @@ def energy_profile_from_plan(plan: dict | None) -> EnergyProfileIR | None:
         if not raw.get(k) and plan.get(k):
             raw[k] = plan[k]
     return EnergyProfileIR.from_dict(raw)
+
+
+def validate_energy_profile_topology(ir: EnergyProfileIR) -> list[str]:
+    """校验自由能剖面图的化学势能面（PES）拓扑合法性（PES-01/02/03）。
+
+    规则：
+      - PES-01：严禁内部相邻极小值直连（仅允许首步 i==0 无垒配位 R→INT1 或末步 i+1==n-1 无垒脱附 INT→P）；
+      - PES-02：严禁相邻过渡态直连（两 TS 之间必须有极小值中间体）；
+      - PES-03：内部过渡态能量必须严格高于左邻与右邻极小值（局部极大值）。
+    """
+    errs: list[str] = []
+    multi = len(ir.paths) > 1
+    for pi, p in enumerate(ir.paths):
+        states = p.states
+        n = len(states)
+        p_tag = f"路径「{p.name}」" if p.name else (f"路径 #{pi + 1}" if multi else "路径")
+        for i in range(n - 1):
+            a, b = states[i], states[i + 1]
+            if a.kind == "minimum" and b.kind == "minimum":
+                if i > 0 and (i + 1) < (n - 1):
+                    errs.append(
+                        f"[PES-01] {p_tag}存在内部相邻极小值直连：{a.label} ({a.energy:g}) → {b.label} ({b.energy:g}) "
+                        f"之间缺少过渡态 TS，请核对是否将 TS 与 INT 顺序颠倒并按正确反应坐标重排。"
+                    )
+            elif a.kind == "ts" and b.kind == "ts":
+                errs.append(
+                    f"[PES-02] {p_tag}存在相邻过渡态直连：{a.label} → {b.label}，"
+                    f"两个过渡态之间必须存在极小值中间体（INT）。"
+                )
+        for i in range(1, n - 1):
+            st = states[i]
+            if st.kind == "ts":
+                prev_st, next_st = states[i - 1], states[i + 1]
+                if not (st.energy > prev_st.energy and st.energy > next_st.energy):
+                    errs.append(
+                        f"[PES-03] {p_tag}过渡态 {st.label} ({st.energy:g}) 不是局部能量极大值"
+                        f"（左邻 {prev_st.label}={prev_st.energy:g}，右邻 {next_st.label}={next_st.energy:g}），"
+                        f"过渡态能量必须严格高于左右相邻态。"
+                    )
+    return errs

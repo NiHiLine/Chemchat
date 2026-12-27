@@ -556,8 +556,8 @@ def _find_tool_validation_errors(name: str, args: dict) -> list[str]:
 
 
 def _find_energy_profile_errors(args: dict) -> list[str]:
-    """对 draw_energy_profile 执行能级态数、有限实数能量、非空标签与合法单位预校验。"""
-    from ..ir import EnergyProfileIR, IRValidationError, normalize_energy_unit
+    """对 draw_energy_profile 执行能级态数、有限实数能量、非空标签、合法单位与 PES 拓扑硬校验。"""
+    from ..ir import EnergyProfileIR, IRValidationError, normalize_energy_unit, validate_energy_profile_topology
 
     has_rev = bool(str(args.get("revision_of") or "").strip())
     has_data = any(
@@ -572,10 +572,10 @@ def _find_energy_profile_errors(args: dict) -> list[str]:
                 return [str(e)]
         return []
     try:
-        EnergyProfileIR.from_dict(args)
+        ir = EnergyProfileIR.from_dict(args)
     except IRValidationError as e:
         return [str(e)]
-    return []
+    return validate_energy_profile_topology(ir)
 
 
 def _find_mechanism_curved_arrow_errors(args: dict) -> list[str]:
