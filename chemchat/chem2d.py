@@ -106,7 +106,8 @@ class RefPool:
         rd = dep.rdmol
         try:
             if rd.GetNumHeavyAtoms() >= self.min_heavy:
-                self._items.append((rd, self._gen.GetFingerprint(rd)))
+                fp_mol = Chem.RemoveHs(rd)
+                self._items.append((rd, self._gen.GetFingerprint(fp_mol)))
         except Exception:
             pass
 

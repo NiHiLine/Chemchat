@@ -38,6 +38,12 @@ _STOICH_TABLE_FORMAT_ALIASES: dict[str, str] = {
     "latex": "latex", "markdown": "markdown", "md": "markdown",
     "plain": "plain", "word": "plain", "text": "plain",
 }
+STOICH_LOCALES: tuple[str, ...] = ("auto", "en", "zh")
+_STOICH_LOCALE_ALIASES: dict[str, str] = {
+    "auto": "auto", "": "auto",
+    "en": "en", "en-us": "en", "en_us": "en", "en-gb": "en", "english": "en", "英文": "en",
+    "zh": "zh", "zh-cn": "zh", "zh_cn": "zh", "zh-hans": "zh", "cn": "zh", "chinese": "zh", "中文": "zh",
+}
 
 _NUM_UNIT_RE = re.compile(r"^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(.*?)\s*$")
 _SCALE_MOLAR_FACTORS: dict[str, float] = {
@@ -331,6 +337,7 @@ class StoichiometryIR:
     scope: str = "auto"
     annotate: bool = True
     table_format: str = "latex"
+    locale: str = "auto"
     title: str = ""
     style: str = ""
     revision_of: str = ""
@@ -381,6 +388,12 @@ class StoichiometryIR:
         if tf not in STOICH_TABLE_FORMATS:
             raise IRValidationError(f"不支持的 table_format {self.table_format!r}，可选值：{', '.join(STOICH_TABLE_FORMATS)}")
         self.table_format = tf
+        if not isinstance(self.locale, str):
+            raise IRValidationError(f"locale 必须为字符串，收到 {type(self.locale).__name__}")
+        loc = _STOICH_LOCALE_ALIASES.get(self.locale.strip().lower(), "")
+        if loc not in STOICH_LOCALES:
+            raise IRValidationError(f"不支持的 locale {self.locale!r}，可选值：{', '.join(STOICH_LOCALES)}")
+        self.locale = loc
         self.title = str(self.title or "").strip()
         self.style = str(self.style or "").strip()
         self.revision_of = str(self.revision_of or "").strip().lstrip("#")
@@ -429,6 +442,7 @@ class StoichiometryIR:
             scope=str(d.get("scope") or "auto").strip().lower() or "auto",
             annotate=_parse_bool_flag(d.get("annotate", True), True),
             table_format=str(d.get("table_format") or "latex").strip() or "latex",
+            locale=str(d.get("locale") or "auto").strip() or "auto",
             title=str(d.get("title") or "").strip(), style=str(d.get("style") or "").strip(),
             revision_of=str(d.get("revision_of") or "").strip().lstrip("#"),
         )
@@ -447,6 +461,8 @@ class StoichiometryIR:
         for k in ("scale_text", "title", "style", "revision_of"):
             if getattr(self, k):
                 out[k] = getattr(self, k)
+        if self.locale and self.locale != "auto":
+            out["locale"] = self.locale
         return out
 
 

@@ -890,6 +890,19 @@ class SessionMemory:
                 commit=False,
             )
 
+        for extra_sn in update.get("extra_snapshots") or []:
+            if isinstance(extra_sn, IRSnapshot):
+                prev_act = self.active_ir_uid
+                self.record_snapshot(copy.deepcopy(extra_sn), replaced_uid=extra_sn.uid, commit=False)
+                if prev_act:
+                    self.active_ir_uid = prev_act
+            elif isinstance(extra_sn, dict):
+                sn_obj = IRSnapshot.from_dict(extra_sn)
+                prev_act = self.active_ir_uid
+                self.record_snapshot(sn_obj, replaced_uid=sn_obj.uid, commit=False)
+                if prev_act:
+                    self.active_ir_uid = prev_act
+
         snap_raw = update.get("ir_snapshot")
         replaced_uid = str(update.get("replaced_uid") or "").strip() or None
         if isinstance(snap_raw, IRSnapshot):
@@ -2409,7 +2422,7 @@ def backfill_stoichiometry_plan(
                         break
             merged["stoich_items"] = enriched_new
 
-    for top_k in ("expected_yield_pct", "title", "style", "table_format", "use_selection", "use_memory", "scope", "annotate"):
+    for top_k in ("expected_yield_pct", "title", "style", "table_format", "locale", "use_selection", "use_memory", "scope", "annotate"):
         if merged.get(top_k) is None and base_dict.get(top_k) is not None:
             if top_k in ("title", "style") and top_k in merged and merged[top_k] == "":
                 continue
@@ -3154,7 +3167,8 @@ def append_ir_block_to_cdxml(
         pbb = parse_floats(doc_page.get("BoundingBox"), 4)
         cur_pw = pbb[2] if pbb else page_w
         cur_ph = pbb[3] if pbb else page_h
-        need_w = max(cur_pw, new_bbox.right + margin)
+        eff_w = new_bbox.right if new_bbox.right <= page_w + 0.5 else (new_bbox.right + margin)
+        need_w = max(cur_pw, eff_w)
         need_h = max(cur_ph, new_bbox.bottom + margin)
         wp = max(int(doc_page.get("WidthPages") or "1"), int(math.ceil(need_w / page_w)))
         hp = max(int(doc_page.get("HeightPages") or "1"), int(math.ceil(need_h / page_h)))

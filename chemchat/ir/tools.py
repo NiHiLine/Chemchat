@@ -603,7 +603,7 @@ class PropertiesIR:
             stoich_payload.setdefault("scope", raw_scope.strip().lower() or "auto")
             stoich_payload.setdefault("annotate", annotate_flag)
             stoich_payload.setdefault("table_format", table_format)
-            for passthrough in ("title", "style", "revision_of", "use_selection", "use_memory"):
+            for passthrough in ("title", "style", "revision_of", "use_selection", "use_memory", "locale"):
                 if passthrough not in stoich_payload and d.get(passthrough) is not None:
                     stoich_payload[passthrough] = d[passthrough]
             stoich_ir = StoichiometryIR.from_dict(stoich_payload)

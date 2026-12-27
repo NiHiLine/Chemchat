@@ -23,11 +23,15 @@ from chemchat.properties import SI_TAG_NAME
 from chemchat.runner import Runner
 from chemchat.stoichiometry import (
     STOICH_TAG_NAME,
+    _fmt_mmol,
+    _fmt_volume,
+    _round_half_up,
     compute_stoichiometry,
     extract_reaction_species_from_cdxml,
     parse_chemical_formula_mw,
     plan_stoichiometry_layout,
     resolve_species_mw,
+    sync_reaction_conditions_with_stoichiometry,
 )
 from chemchat.style_apply import STANDARD_CDXML_HEADER, apply_style_to_cdxml, extract_xml_header
 from chemchat.ui.controller import MAX_UNDO, PanelController
@@ -229,10 +233,12 @@ def _assert_all_stoich_golden_and_lint(
     *,
     style_name: str = "ACS 1996",
     ctx: str = "",
+    lint_rules: list[str] | None = None,
 ) -> None:
-    lrep_all = lint_cdxml(cdxml, rules=["all"])
-    tc.assertEqual(lrep_all.error_count, 0, f"{ctx} lint(rules=['all']) errors: {lrep_all.issues}")
-    tc.assertEqual(lrep_all.warning_count, 0, f"{ctx} lint(rules=['all']) warnings: {lrep_all.issues}")
+    eff_rules = list(lint_rules) if lint_rules is not None else ["all"]
+    lrep_all = lint_cdxml(cdxml, rules=eff_rules)
+    tc.assertEqual(lrep_all.error_count, 0, f"{ctx} lint(rules={eff_rules}) errors: {lrep_all.issues}")
+    tc.assertEqual(lrep_all.warning_count, 0, f"{ctx} lint(rules={eff_rules}) warnings: {lrep_all.issues}")
 
     ov = ga.audit_pairwise_text_overlaps(cdxml, min_area_pt2=0.0)
     tc.assertTrue(ov.passed, f"{ctx} text overlaps: {ov.overlaps}")
@@ -305,8 +311,8 @@ class TestStoichiometryPrecisionAndMarkdown(unittest.TestCase):
         self.assertIn("1.00 g", rep_g.markdown_table)
 
     def test_liquid_density_volume_ml_and_ul_precision(self):
-        # mL 级别（1.0 mmol * 2.0 equiv Et3N, d=0.726 g/mL）
-        ir_ml = StoichiometryIR.from_dict({
+        # 100-999 µL 级别（< 1.0 mL 自动显示整数 µL：1.0 mmol * 2.0 equiv Et3N, d=0.726 g/mL -> 279 µL）
+        ir_mid = StoichiometryIR.from_dict({
             "scale": "1.0 mmol",
             "stoich_items": [
                 {"name": "PhBr", "smiles": "Brc1ccccc1", "role": "limiting"},
@@ -314,16 +320,29 @@ class TestStoichiometryPrecisionAndMarkdown(unittest.TestCase):
             ],
             "use_selection": False,
         })
-        rep_ml = compute_stoichiometry(ir_ml)
-        et3n_row = rep_ml.rows[1]
+        rep_mid = compute_stoichiometry(ir_mid)
+        et3n_row = rep_mid.rows[1]
         exp_mass = 2.0 * et3n_row.mw
         exp_vol = exp_mass / (1000.0 * 0.726)
         self.assertGreater(exp_vol, 0.1)
+        self.assertLess(exp_vol, 1.0)
         self.assertAlmostEqual(et3n_row.mass_mg, exp_mass, places=4)
         self.assertAlmostEqual(et3n_row.volume_ml, exp_vol, places=6)
-        self.assertIn(f"{exp_vol:.2f} mL", rep_ml.markdown_table)
+        self.assertIn(f"{_round_half_up(exp_vol * 1000.0, 0)} \u00b5L", rep_mid.markdown_table)
 
-        # < 0.1 mL 自动切换为 µL（0.1 mmol * 0.5 equiv Et3N, d=0.726 g/mL）
+        # >= 1.0 mL 显示 2 位小数 mL（10.0 mmol * 2.0 equiv Et3N -> 2.79 mL）
+        ir_ml = StoichiometryIR.from_dict({
+            "scale": "10.0 mmol",
+            "stoich_items": [
+                {"name": "PhBr", "smiles": "Brc1ccccc1", "role": "limiting"},
+                {"name": "Et3N", "smiles": "CCN(CC)CC", "role": "base", "equiv": 2.0, "density": 0.726},
+            ],
+            "use_selection": False,
+        })
+        rep_ml = compute_stoichiometry(ir_ml)
+        self.assertIn(f"{_round_half_up(rep_ml.rows[1].volume_ml, 2)} mL", rep_ml.markdown_table)
+
+        # < 0.01 mL (< 10 µL) 显示 1 位小数 µL（0.1 mmol * 0.5 equiv Et3N, d=0.726 g/mL -> 7.0 µL）
         ir_ul = StoichiometryIR.from_dict({
             "scale": "0.1 mmol",
             "stoich_items": [
@@ -338,11 +357,11 @@ class TestStoichiometryPrecisionAndMarkdown(unittest.TestCase):
         self.assertLess(exp_vol_ul, 0.1)
         self.assertAlmostEqual(et3n_ul.volume_ml, exp_vol_ul, places=6)
         self.assertIn("\u00b5L", rep_ul.markdown_table)
-        self.assertIn(f"{exp_vol_ul * 1000.0:.2f} \u00b5L", rep_ul.markdown_table)
+        self.assertIn(f"{_round_half_up(exp_vol_ul * 1000.0, 1)} \u00b5L", rep_ul.markdown_table)
 
     def test_solution_molarity_volume_ml_and_ul(self):
-        # 2.0 M @ 1.0 mmol * 1.2 equiv -> 0.60 mL
-        ir_sol_ml = StoichiometryIR.from_dict({
+        # 2.0 M @ 1.0 mmol * 1.2 equiv -> 0.60 mL = 600 µL (< 1.0 mL 统一以 µL 输出)
+        ir_sol_mid = StoichiometryIR.from_dict({
             "scale": "1.0 mmol",
             "stoich_items": [
                 {"name": "PhBr", "smiles": "Brc1ccccc1", "role": "limiting"},
@@ -350,10 +369,22 @@ class TestStoichiometryPrecisionAndMarkdown(unittest.TestCase):
             ],
             "use_selection": False,
         })
+        rep_mid = compute_stoichiometry(ir_sol_mid)
+        self.assertAlmostEqual(rep_mid.rows[1].volume_ml, 0.60, places=6)
+        self.assertIn("600 \u00b5L", rep_mid.markdown_table)
+        self.assertIn("2 M", rep_mid.markdown_table)
+
+        # 2.0 M @ 5.0 mmol * 1.2 equiv -> 3.00 mL
+        ir_sol_ml = StoichiometryIR.from_dict({
+            "scale": "5.0 mmol",
+            "stoich_items": [
+                {"name": "PhBr", "smiles": "Brc1ccccc1", "role": "limiting"},
+                {"name": "n-BuLi", "role": "reagent", "equiv": 1.2, "molarity": "2.0 M"},
+            ],
+            "use_selection": False,
+        })
         rep_ml = compute_stoichiometry(ir_sol_ml)
-        self.assertAlmostEqual(rep_ml.rows[1].volume_ml, 0.60, places=6)
-        self.assertIn("0.60 mL", rep_ml.markdown_table)
-        self.assertIn("2 M", rep_ml.markdown_table)
+        self.assertIn("3.00 mL", rep_ml.markdown_table)
 
         # 2.5 M @ 0.1 mmol * 1.1 equiv -> 0.044 mL = 44.0 µL
         ir_sol_ul = StoichiometryIR.from_dict({
@@ -1115,8 +1146,11 @@ class TestStoichiometryCompatibilityMatrixAndGuards(unittest.TestCase):
         self.assertLess(compact_chars, 0.5 * full_chars)
 
         st_path = REPO_ROOT / "chemchat" / "stoichiometry.py"
+        st_render_path = REPO_ROOT / "chemchat" / "stoichiometry_render.py"
         loc = len(st_path.read_text(encoding="utf-8").splitlines())
-        self.assertLessEqual(loc, 1200, f"chemchat/stoichiometry.py LOC={loc} > 1200")
+        loc_render = len(st_render_path.read_text(encoding="utf-8").splitlines())
+        self.assertLessEqual(loc, 900, f"chemchat/stoichiometry.py LOC={loc} > 900")
+        self.assertLessEqual(loc_render, 900, f"chemchat/stoichiometry_render.py LOC={loc_render} > 900")
 
         # Tool Guard 拦截边界验证
         bad_cases = [
@@ -1135,6 +1169,366 @@ class TestStoichiometryCompatibilityMatrixAndGuards(unittest.TestCase):
             ),
             [],
         )
+
+
+class TestStoichiometryRound3ReviewFixes(unittest.TestCase):
+    """第 3 轮评审 6 大闭环修复专项回归测试（ST-01~ST-06 全覆盖）。"""
+
+    def test_decimal_round_half_up_mmol_3_sigfigs_and_ul_threshold(self):
+        # 1. Decimal ROUND_HALF_UP（淘汰浮点银行家舍入）
+        self.assertEqual(_round_half_up(0.625, 2), "0.63")
+        self.assertEqual(_round_half_up(1.005, 2), "1.01")
+
+        # 2. mmol 统一 3 位有效数字
+        self.assertEqual(_fmt_mmol(0.005), "0.0050")
+        self.assertEqual(_fmt_mmol(0.025), "0.025")
+        self.assertEqual(_fmt_mmol(0.5), "0.500")
+        self.assertEqual(_fmt_mmol(0.625), "0.625")
+        self.assertEqual(_fmt_mmol(0.64846), "0.648")
+        self.assertEqual(_fmt_mmol(0.6485), "0.649")
+        self.assertEqual(_fmt_mmol(0.9727), "0.973")
+        self.assertEqual(_fmt_mmol(1.2), "1.20")
+        self.assertEqual(_fmt_mmol(12.54), "12.5")
+        self.assertEqual(_fmt_mmol(125.4), "125")
+
+        # 3. 小体积 < 1.0 mL 统一以 µL 输出
+        self.assertEqual(_fmt_volume(0.0075), "7.5 \u00b5L")
+        self.assertEqual(_fmt_volume(0.0639), "63.9 \u00b5L")
+        self.assertEqual(_fmt_volume(0.1029), "103 \u00b5L")
+        self.assertEqual(_fmt_volume(0.1147), "115 \u00b5L")
+        self.assertEqual(_fmt_volume(0.440), "440 \u00b5L")
+        self.assertEqual(_fmt_volume(5.0), "5.00 mL")
+
+    def test_zh_locale_full_localization_cjk_parens_prime_and_italics(self):
+        ir = StoichiometryIR.from_dict({
+            "scale": "0.5 mmol",
+            "expected_yield_pct": 92,
+            "locale": "auto",
+            "stoich_items": [
+                {"name": "4'-溴苯乙酮", "smiles": "CC(=O)c1ccc(Br)cc1", "role": "limiting", "purity": 98},
+                {"name": "2',6'-二甲基苯硼酸", "smiles": "Cc1cccc(C)c1B(O)O", "role": "reactant", "equiv": 1.2},
+                {"name": "四（三苯基膦）钯", "mol_pct": 3},
+                {"name": "碳酸铯", "equiv": 2.0},
+                {"name": "n-BuLi", "equiv": 1.1, "density": 1.494},
+                {"name": "产物联苯", "smiles": "CC(=O)c1ccc(-c2c(C)cccc2C)cc1", "role": "product"},
+            ],
+            "use_selection": False,
+        })
+        rep = compute_stoichiometry(ir)
+        self.assertEqual(rep.locale, "zh")
+
+        # Markdown 全量中文化 + 角分符 + 自动 Role 细分
+        md = rep.markdown_table
+        self.assertIn("| 物料名称 | 角色 | MW (g/mol) | 当量 | mmol | 质量 | 体积 | 备注 |", md)
+        self.assertIn("主底物", md)
+        self.assertIn("催化剂", md)
+        self.assertIn("碱", md)
+        self.assertIn("产物", md)
+        self.assertIn("98% 纯度", md)
+        self.assertIn("预期 (92%):", md)
+        self.assertIn("*限制性反应物（主底物）。", md)
+        self.assertIn("4\u2032-溴苯乙酮*", md)
+        self.assertIn("2\u2032,6\u2032-二甲基苯硼酸", md)
+
+        # CDXML 校验：全中文表头/角色/脚注、四(三苯基膦)钯无多余空格、n-BuLi 与 d= 斜体、零重叠零误报
+        cdxml = plan_stoichiometry_layout(rep, style="ACS 1996").full_cdxml
+        _assert_all_stoich_golden_and_lint(self, cdxml, style_name="ACS 1996", ctx="zh_full_loc")
+        plain = _plain_text(cdxml)
+        self.assertIn("投料当量表", plain)
+        self.assertIn("物料名称", plain)
+        self.assertIn("MW (g/mol)", plain)
+        self.assertIn("四(三苯基膦)钯", plain)
+        self.assertNotIn("四 (三苯基膦)钯", plain)
+        self.assertIn("4\u2032-溴苯乙酮*", plain)
+        self.assertIn("限制性反应物（主底物）", plain)
+
+        root = _parse_body(cdxml)
+        # 验证 n-BuLi 的 'n' 为斜体 (face=2)
+        nbuli_t = next(t for t in root.iter("t") if "BuLi" in "".join(t.itertext()))
+        self.assertTrue(
+            any(s.text == "n" and (int(s.get("face") or "0") & 2) for s in nbuli_t.findall("s")),
+            f"expected italic 'n' in n-BuLi, got {[(s.text, s.get('face')) for s in nbuli_t.findall('s')]}",
+        )
+        # 验证 Notes 中 'd = 1.494 g/mL' 的 'd' 为斜体 (face=2)
+        dens_t = next(t for t in root.iter("t") if "1.494 g/mL" in "".join(t.itertext()))
+        self.assertTrue(
+            any(s.text == "d" and (int(s.get("face") or "0") & 2) for s in dens_t.findall("s")),
+            f"expected italic 'd' in density note, got {[(s.text, s.get('face')) for s in dens_t.findall('s')]}",
+        )
+
+    def test_auto_role_classification_and_mw_unit_header(self):
+        ir = StoichiometryIR.from_dict({
+            "scale": "0.5 mmol",
+            "stoich_items": [
+                {"name": "PhBr", "smiles": "Brc1ccccc1", "role": "limiting"},
+                {"name": "Cs2CO3", "equiv": 2.0},
+                {"name": "Et3N", "smiles": "CCN(CC)CC", "equiv": 1.5, "density": 0.726},
+                {"name": "Pd(PPh3)4", "mol_pct": 3},
+                {"name": "TFA", "equiv": 1.0},
+                {"name": "THF", "volume_ml": 5.0},
+            ],
+            "use_selection": False,
+        })
+        rep = compute_stoichiometry(ir)
+        by_name = {r.name: r for r in rep.rows}
+        self.assertEqual(by_name["Cs2CO3"].role, "base")
+        self.assertEqual(by_name["Cs2CO3"].role_display, "Base")
+        self.assertEqual(by_name["Et3N"].role, "base")
+        self.assertEqual(by_name["Pd(PPh3)4"].role, "catalyst")
+        self.assertEqual(by_name["Pd(PPh3)4"].role_display, "Catalyst")
+        self.assertEqual(by_name["TFA"].role, "acid")
+        self.assertEqual(by_name["THF"].role, "solvent")
+
+        cdxml = plan_stoichiometry_layout(rep, style="ACS 1996").full_cdxml
+        self.assertIn("MW (g/mol)", _plain_text(cdxml))
+        _assert_all_stoich_golden_and_lint(self, cdxml, style_name="ACS 1996", ctx="auto_role_mw_hdr")
+
+    def test_st06_arrow_condition_sync_and_single_step_undo_rollback(self):
+        from chemchat.compounds import Compound
+        from chemchat.prepare import prepare_units
+        from chemchat.reactions import ReactionScheme, plan_reaction_layout
+
+        r1 = Compound(query="4-Bromobenzaldehyde", display="4-Bromobenzaldehyde", smiles="O=Cc1ccc(Br)cc1")
+        r2 = Compound(query="Phenylboronic acid", display="Phenylboronic acid", smiles="OB(O)c1ccccc1")
+        p1 = Compound(query="4-Phenylbenzaldehyde", display="4-Phenylbenzaldehyde", smiles="O=Cc1ccc(-c2ccccc2)cc1")
+        units, _ = prepare_units([p1, r1, r2])
+        sch = ReactionScheme(
+            reactants=[units[1], units[2]],
+            products=[units[0]],
+            reagents_above=["Pd(OAc)2 (5 mol%), K2CO3 (2.0 equiv)"],
+            conditions_below=["EtOH/H2O, 80 °C, 4 h"],
+        )
+        _, rxn_xml, _ = plan_reaction_layout(sch, page_w=540.0, style="ACS 1996")
+
+        # 1. 纯函数级 sync 验证
+        ir_2pct = StoichiometryIR.from_dict({
+            "scale": "0.5 mmol",
+            "stoich_items": [
+                {"name": "4-Bromobenzaldehyde", "smiles": "O=Cc1ccc(Br)cc1", "role": "limiting"},
+                {"name": "Pd(OAc)2", "mol_pct": 2},
+                {"name": "K2CO3", "equiv": 3.0},
+            ],
+            "use_selection": False,
+        })
+        rep_2pct = compute_stoichiometry(ir_2pct)
+        synced_xml, n_upd = sync_reaction_conditions_with_stoichiometry(rxn_xml, rep_2pct)
+        self.assertEqual(n_upd, 2)
+        self.assertIn("2 mol%", _plain_text(synced_xml))
+        self.assertNotIn("5 mol%", _plain_text(synced_xml))
+        self.assertIn("3.0 equiv", _plain_text(synced_xml))
+
+        # 2. PanelController 端到端：反应式 + 初始投料表(5 mol%) -> revision_of 改 2 mol% -> 同步箭头 & 记忆 -> 单步 Undo 双回滚
+        app = FakeApp(preload_cdxml=rxn_xml)
+        plans = [
+            {
+                "action": "annotate_properties",
+                "annotate_properties": {
+                    "mode": "stoichiometry",
+                    "scale": "0.5 mmol",
+                    "stoich_items": [
+                        {"name": "4-Bromobenzaldehyde", "smiles": "O=Cc1ccc(Br)cc1", "role": "limiting"},
+                        {"name": "Phenylboronic acid", "smiles": "OB(O)c1ccccc1", "role": "reactant", "equiv": 1.2},
+                        {"name": "Pd(OAc)2", "mol_pct": 5},
+                        {"name": "K2CO3", "equiv": 2.0},
+                        {"name": "4-Phenylbenzaldehyde", "smiles": "O=Cc1ccc(-c2ccccc2)cc1", "role": "product"},
+                    ],
+                },
+            },
+            {
+                "action": "annotate_properties",
+                "revision_of": "ir-2",
+                "annotate_properties": {
+                    "mode": "stoichiometry",
+                    "revision_of": "ir-2",
+                    "stoich_items": [
+                        {"name": "Pd(OAc)2", "mol_pct": 2},
+                    ],
+                },
+            },
+        ]
+        queue = [copy.deepcopy(pl) for pl in plans]
+        with test_conftest.RealDirLeakGuard(), test_conftest.OfflineSocketGuard():
+            with tempfile.TemporaryDirectory() as td:
+                ctrl = PanelController(
+                    FakeView(),
+                    {
+                        "api_key": "",
+                        "api_base": "http://127.0.0.1:11434/v1",
+                        "use_pubchem": False,
+                        "confidential_mode": True,
+                        "out_dir": td,
+                    },
+                    runner_factory=lambda cfg, emit: Runner(
+                        cfg,
+                        emit=emit,
+                        port_factory=lambda: make_fake_port(app),
+                        plan_fn=lambda req, k, m, **kw: {"text": "", "plan": queue.pop(0)},
+                        session_memory=ctrl.memory,
+                    ),
+                    thread_factory=SyncThread,
+                    save_cfg=lambda c: None,
+                )
+                # 预置最近 reaction 快照
+                ctrl.memory.record_snapshot(
+                    IRSnapshot(
+                        uid="ir-1",
+                        kind="reaction",
+                        ir_dict={
+                            "steps": [{
+                                "reactants": [{"name": "4-Bromobenzaldehyde", "smiles": "O=Cc1ccc(Br)cc1"}],
+                                "products": [{"name": "4-Phenylbenzaldehyde", "smiles": "O=Cc1ccc(-c2ccccc2)cc1"}],
+                                "reagents_above": ["Pd(OAc)2 (5 mol%), K2CO3 (2.0 equiv)"],
+                                "conditions_below": ["EtOH/H2O, 80 °C, 4 h"],
+                            }]
+                        },
+                    ),
+                    commit=True,
+                )
+
+                ctrl.submit("生成 0.5 mmol 投料表")
+                ctrl.pump()
+                self.assertTrue(ctrl.last_result.ok, ctrl.last_result.summary)
+                self.assertIn("5 mol%", _plain_text(app.docs[0]._export()))
+
+                # 修订 Pd(OAc)2 -> 2 mol%：同步更新箭头与投料表及 reaction 快照
+                ctrl.submit("把 Pd(OAc)2 改为 2 mol%")
+                ctrl.pump()
+                self.assertTrue(ctrl.last_result.ok, ctrl.last_result.summary)
+                after_rev = app.docs[0]._export()
+                self.assertIn("2 mol%", _plain_text(after_rev))
+                self.assertNotIn("5 mol%", _plain_text(after_rev))
+                self.assertEqual(ctrl.last_result.report.meta.get("conditions_synced"), 1)
+                rxn_sn = ctrl.memory.get_latest_snapshot("reaction")
+                self.assertIn("2 mol%", rxn_sn.ir_dict["steps"][0]["reagents_above"][0])
+
+                # 单步 Undo 必须同时回滚反应箭头 (2 mol% -> 5 mol%)、投料表及 reaction 记忆快照
+                ctrl.undo(1)
+                ctrl.pump()
+                self.assertTrue(ctrl.last_result.ok)
+                after_undo = app.docs[0]._export()
+                self.assertIn("5 mol%", _plain_text(after_undo))
+                self.assertNotIn("2 mol%", _plain_text(after_undo))
+                rxn_sn_undo = ctrl.memory.get_latest_snapshot("reaction")
+                self.assertIn("5 mol%", rxn_sn_undo.ir_dict["steps"][0]["reagents_above"][0])
+
+    def test_st05_wiley_mixed_canvas_alignment_no_orphan_wrap_and_arrow_clearance(self):
+        from chemchat.compounds import Compound
+        from chemchat.memory import append_ir_block_to_cdxml
+        from chemchat.prepare import prepare_units
+        from chemchat.reactions import ReactionScheme, plan_reaction_layout
+        from chemchat.style_apply import _live_container_bbox, _measured_text_rect, element_bbox
+        from chemchat.styles import get_style
+
+        r1 = Compound(query="4-Bromobenzaldehyde", display="4-Bromobenzaldehyde", smiles="O=Cc1ccc(Br)cc1")
+        r2 = Compound(query="Phenylboronic acid", display="Phenylboronic acid", smiles="OB(O)c1ccccc1")
+        p1 = Compound(query="4-Phenylbenzaldehyde", display="4-Phenylbenzaldehyde", smiles="O=Cc1ccc(-c2ccccc2)cc1")
+        units, _ = prepare_units([p1, r1, r2])
+        sch = ReactionScheme(
+            reactants=[units[1], units[2]],
+            products=[units[0]],
+            reagents_above=["Pd(OAc)2 (5 mol%), K2CO3 (2.0 equiv)"],
+            conditions_below=["EtOH/H2O, 80 °C, 4 h"],
+        )
+        _, rxn_xml, rxn_rect = plan_reaction_layout(sch, page_w=540.0, style="ACS 1996")
+        # 模拟 ChemDraw 导出窄 WordWrapWidth="106.00" 导致 12pt Wiley 下 '4-' 孤立断行
+        rxn_root = _parse_body(rxn_xml)
+        for t in rxn_root.iter("t"):
+            if "".join(t.itertext()).strip() == "4-Phenylbenzaldehyde":
+                t.set("WordWrapWidth", "106.00")
+        hdr = extract_xml_header(rxn_xml)[0]
+        rxn_xml_tight = hdr + ET.tostring(rxn_root, encoding="unicode")
+
+        st_ir = StoichiometryIR.from_dict({
+            "scale": "0.5 mmol",
+            "stoich_items": [
+                {"name": "4-Bromobenzaldehyde", "smiles": "O=Cc1ccc(Br)cc1", "role": "limiting"},
+                {"name": "Phenylboronic acid", "smiles": "OB(O)c1ccccc1", "role": "reactant", "equiv": 1.2},
+                {"name": "Pd(OAc)2", "mol_pct": 5},
+                {"name": "K2CO3", "equiv": 2.0},
+                {"name": "4-Phenylbenzaldehyde", "smiles": "O=Cc1ccc(-c2ccccc2)cc1", "role": "product"},
+            ],
+            "use_selection": False,
+        })
+        st_rep = compute_stoichiometry(st_ir)
+        st_layout = plan_stoichiometry_layout(st_rep, origin_y=rxn_rect.bottom + 28.0, style="ACS 1996")
+        mixed = append_ir_block_to_cdxml(
+            rxn_xml_tight, st_layout.full_cdxml, target_top=rxn_rect.bottom + 28.0, target_cx=270.0, page_w=540.0, page_h=720.0
+        ).cdxml
+
+        wiley_xml = apply_style_to_cdxml(mixed, "Wiley", scope="all").cdxml
+        wroot = _parse_body(wiley_xml)
+        fmap = {str(f.get("id")): str(f.get("name")) for f in wroot.findall("./fonttable/font")}
+        wpreset = get_style("Wiley")
+        page = wroot.find("page")
+        self.assertEqual(page.get("WidthPages"), "1")
+
+        stoich_grp = next(g for g in page.findall("group") if any(ot.get("Name") == STOICH_TAG_NAME for ot in g.findall("objecttag")))
+        scheme_grp = next(g for g in page.findall("group") if g is not stoich_grp)
+        sc_bb = _live_container_bbox(scheme_grp, fmap, wpreset)
+        st_bb = _live_container_bbox(stoich_grp, fmap, wpreset)
+
+        # 1. 宽度锁死：scheme_width <= table_width <= 504 pt 且左缘 >= 36 pt
+        self.assertLessEqual(sc_bb.width, st_bb.width + 0.5)
+        self.assertLessEqual(st_bb.width, 504.0)
+        self.assertGreaterEqual(sc_bb.left, 35.9)
+        self.assertGreaterEqual(st_bb.left, 35.9)
+
+        # 2. 4-Phenylbenzaldehyde WordWrapWidth 已扩容避免 '4-' 孤立断行
+        p_cap = next(t for t in scheme_grp.findall("t") if "".join(t.itertext()).strip() == "4-Phenylbenzaldehyde")
+        p_rect = _measured_text_rect(p_cap, fmap, wpreset.caption_font, wpreset.caption_size)
+        self.assertGreaterEqual(float(p_cap.get("WordWrapWidth")), p_rect.width + 15.0)
+
+        # 3. 反应条件文本严格落在拉长后的反应箭头范围内
+        ar_bb = element_bbox(scheme_grp.find("arrow"))
+        cond_t = next(t for t in scheme_grp.findall("t") if "80" in "".join(t.itertext()))
+        cond_rect = _measured_text_rect(cond_t, fmap, wpreset.caption_font, wpreset.condition_size)
+        self.assertGreaterEqual(cond_rect.left, ar_bb.left + 2.0)
+        self.assertLessEqual(cond_rect.right, ar_bb.right - 2.0)
+
+        # 4. 左侧两反应物底标净空 >= 10.0 pt
+        c1 = _measured_text_rect(
+            next(t for t in scheme_grp.findall("t") if "".join(t.itertext()).strip() == "4-Bromobenzaldehyde"),
+            fmap, wpreset.caption_font, wpreset.caption_size,
+        )
+        c2 = _measured_text_rect(
+            next(t for t in scheme_grp.findall("t") if "".join(t.itertext()).strip() == "Phenylboronic acid"),
+            fmap, wpreset.caption_font, wpreset.caption_size,
+        )
+        self.assertGreaterEqual(c2.left - c1.right, 10.0)
+
+        # 5. 全量 golden_auditor + 标准 10 项 lint 校验（排除有机交叉偶联天然省略无机副产物的 step_balance）
+        from chemchat.ir import DEFAULT_LINT_RULES
+
+        _assert_all_stoich_golden_and_lint(
+            self, wiley_xml, style_name="Wiley", ctx="st05_wiley_mixed", lint_rules=list(DEFAULT_LINT_RULES)
+        )
+
+    def test_st01_aldehyde_mcs_orientation_consistent_between_reactant_and_product(self):
+        import math
+        from chemchat.compounds import Compound
+        from chemchat.prepare import prepare_units
+
+        r1 = Compound(query="4-Bromobenzaldehyde", smiles="O=Cc1ccc(Br)cc1")
+        r2 = Compound(query="Phenylboronic acid", smiles="OB(O)c1ccccc1")
+        p1 = Compound(query="4-Phenylbenzaldehyde", smiles="O=Cc1ccc(-c2ccccc2)cc1")
+        units, errs = prepare_units([p1, r1, r2])
+        self.assertEqual(errs, [])
+
+        def _co_unit_vec(mol):
+            for b in mol.bonds:
+                if b.order == 2:
+                    a1, a2 = mol.atoms[b.a], mol.atoms[b.b]
+                    if {a1.z, a2.z} == {6, 8}:
+                        c_at, o_at = (a1, a2) if a1.z == 6 else (a2, a1)
+                        dx, dy = o_at.x - c_at.x, o_at.y - c_at.y
+                        ln = math.hypot(dx, dy)
+                        return (dx / ln, dy / ln)
+            raise AssertionError("C=O bond not found")
+
+        v_prod = _co_unit_vec(units[0].mol)
+        v_react = _co_unit_vec(units[1].mol)
+        dot = v_prod[0] * v_react[0] + v_prod[1] * v_react[1]
+        self.assertGreater(dot, 0.99, f"aldehyde C=O flipped: prod={v_prod}, react={v_react}, dot={dot:.3f}")
 
 
 if __name__ == "__main__":

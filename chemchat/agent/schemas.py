@@ -157,6 +157,8 @@ TOOLS = [
          "annotate": {"type": "boolean", "description": "是否写入 ChemDraw 画布（默认 true；仅输出 Markdown 表不写画布时设为 false）"},
          "table_format": {"type": "string", "enum": ["latex", "markdown", "plain"],
                           "description": "Markdown 汇总表格式：latex(默认)、markdown 或 plain"},
+         "locale": {"type": "string", "enum": ["auto", "en", "zh"],
+                    "description": "投料表语言：auto(默认自动)、en、zh"},
          "title": {"type": "string", "description": "可选表格标题，未要求时留空"},
          "style": {"type": "string", "description": "期刊排版样式预设（如 ACS 1996, RSC, Wiley, Nature）"},
          "revision_of": {"type": "string", "description": "基于[会话记忆]修改最近投料表 IR 快照时填对应 IR ID（如 \"ir-1\"）；新建留空"},

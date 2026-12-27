@@ -286,6 +286,9 @@ class CanvasToolsHandlerMixin:
                 return None
 
         def _commit_stoich_memory(rep_obj: DrawReport, summary_txt: str) -> None:
+            import copy as _copy
+            from ...stoichiometry import sync_reaction_ir_conditions_with_stoichiometry
+
             meta_d = rep_obj.meta if isinstance(rep_obj.meta, dict) else {}
             grp_ids = list(meta_d.get("canvas_group_ids") or [])
             frag_ids = list(meta_d.get("canvas_fragment_ids") or [])
@@ -302,13 +305,17 @@ class CanvasToolsHandlerMixin:
                 summary=summary_txt,
                 request=raw_request,
             )
-            self._commit_memory_update(
-                {
-                    "ir_snapshot": snap_obj,
-                    "replaced_uid": target_snapshot.uid if target_snapshot is not None else "",
-                },
-                rep_obj,
-            )
+            upd: dict = {
+                "ir_snapshot": snap_obj,
+                "replaced_uid": target_snapshot.uid if target_snapshot is not None else "",
+            }
+            if self.session_memory is not None and isinstance(meta_d.get("stoichiometry_report"), dict):
+                rxn_snap = self.session_memory.get_latest_snapshot("reaction")
+                if rxn_snap is not None and isinstance(rxn_snap.ir_dict, dict):
+                    rxn_copy = _copy.deepcopy(rxn_snap)
+                    if sync_reaction_ir_conditions_with_stoichiometry(rxn_copy.ir_dict, meta_d["stoichiometry_report"]):
+                        upd["extra_snapshots"] = [rxn_copy]
+            self._commit_memory_update(upd, rep_obj)
 
         # 仅计算与生成 ELN Markdown 表（不改画布）
         if not prop_ir.annotate:
