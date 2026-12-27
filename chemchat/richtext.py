@@ -146,7 +146,8 @@ _HAS_CJK_IDEOGRAPH_RE = re.compile(r"[\u4e00-\u9fff]")
 _FULLWIDTH_PAREN_RE = re.compile(r"[\uff08\uff09]")
 _PAREN_INNER_LEAD_SPACE_RE = re.compile(r"\(\s+")
 _PAREN_INNER_TRAIL_SPACE_RE = re.compile(r"\s+\)")
-_CJK_BEFORE_OPEN_PAREN_RE = re.compile(r"([\u4e00-\u9fff])\(")
+_CHEM_CJK_PREFIX_CHARS = "一二三四五六七八九十双单多聚对邻间正异叔仲顺反"
+_CJK_BEFORE_OPEN_PAREN_RE = re.compile(rf"([\u4e00-\u9fff])(?<![{_CHEM_CJK_PREFIX_CHARS}])\(")
 _CJK_NUM_BEFORE_OPEN_PAREN_RE = re.compile(r"([\u4e00-\u9fff]\s*\d+)\(")
 _SUBSCRIPT_DIGIT_RE = re.compile(r"(?<=[A-Za-z)\]])(\d+)")
 
@@ -173,6 +174,10 @@ _STEREO_PREFIX_RE = re.compile(
 )
 _OMP_PREFIX_RE = re.compile(
     r"(?<![A-Za-z0-9-])(?P<prefix>[omp])(?=-(?:[A-Za-z0-9(\[\u4e00-\u9fff]))"
+)
+_ALKYL_ISOMER_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9-])(?P<prefix>[nsti])(?=-(?:Bu|Pr|Pen|Hex|Hept|Oct|Non|Dec|"
+    r"butyl|propyl|pentyl|hexyl|heptyl|octyl|hexane|heptane|octane|pentane|butane|propanol|butanol|amyl))"
 )
 _HV_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])(?P<stoich>\d+)?h[v\u03bd](?![A-Za-z0-9])", re.IGNORECASE)
 _HV_OR_NU_RE = re.compile(r"(?<![A-Za-z0-9])h\u03bd(?![A-Za-z0-9])|\u03bd")
@@ -202,7 +207,9 @@ _FORMULA_STEREO_LOCANT_PREFIX_RE = re.compile(
 )
 
 
-_OPEN_PAREN_BEFORE_CJK_RE = re.compile(r"(?<=[^\s(\[])\((?=[\u4e00-\u9fff])")
+_OPEN_PAREN_BEFORE_CJK_RE = re.compile(
+    rf"(?<=[^\s(\[{_CHEM_CJK_PREFIX_CHARS}])\((?=[\u4e00-\u9fff])"
+)
 _OPEN_PAREN_BEFORE_PROSE_RE = re.compile(r"(?<=[A-Za-z0-9\]\u207b\u207a\u2212-])\((?=[A-Za-z]{2,}\s+[A-Za-z])")
 _MIXED_CJK_SUBTOKEN_RE = re.compile(
     r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]+-?|[^\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]+"
@@ -700,6 +707,11 @@ def _collect_italic_spans(text: str) -> list[tuple[int, int]]:
             raw_spans.append((s, e))
 
     for m in _OMP_PREFIX_RE.finditer(text):
+        s, e = m.span("prefix")
+        if not _is_protected(s, e):
+            raw_spans.append((s, e))
+
+    for m in _ALKYL_ISOMER_PREFIX_RE.finditer(text):
         s, e = m.span("prefix")
         if not _is_protected(s, e):
             raw_spans.append((s, e))

@@ -193,6 +193,24 @@ MECH_TAG_NAME = "ChemChat_Mech"
 COORD_TAG_NAME = "ChemChat_Coord"
 ENERGY_TAG_NAME = "ChemChat_Energy"
 ENERGY_META_TAG_NAME = "ChemChat_Energy_Meta"
+STOICH_TAG_NAME = "ChemChat_Stoich"
+
+
+def _has_stoich_tag(el: ET.Element) -> bool:
+    return any(ot.get("Name") == STOICH_TAG_NAME for ot in el.findall("objecttag"))
+
+
+def _in_stoich_scope(el: ET.Element, parent_map: dict[ET.Element, ET.Element] | None) -> bool:
+    if _has_stoich_tag(el):
+        return True
+    if parent_map is None:
+        return False
+    cur = parent_map.get(el)
+    while cur is not None:
+        if _has_stoich_tag(cur):
+            return True
+        cur = parent_map.get(cur)
+    return False
 
 
 def _has_energy_tag(el: ET.Element) -> bool:
@@ -1976,7 +1994,7 @@ def _check_style_pub(
     latin_fonts: dict[str, str] = {}
     t_all = list(root.iter("t"))
     for t_idx, t in enumerate(t_all):
-        if t not in targets or _has_ancestor_tag(t, parent_map, ("objecttag",)):
+        if t not in targets or _has_ancestor_tag(t, parent_map, ("objecttag",)) or _in_stoich_scope(t, parent_map):
             continue
         in_node = parent_map.get(t) is not None and parent_map[t].tag == "n"
         def_sz = root_label_sz if in_node else root_caption_sz
@@ -3058,7 +3076,7 @@ def _check_valence_iupac(
         for t in root.iter("t"):
             if t not in targets or id(t) in checked_caption_ids:
                 continue
-            if _is_embedded_text(t, parent_map) or _has_coord_tag(t) or _has_mech_tag(t) or _in_energy_scope(t, parent_map):
+            if _is_embedded_text(t, parent_map) or _has_coord_tag(t) or _has_mech_tag(t) or _in_energy_scope(t, parent_map) or _in_stoich_scope(t, parent_map):
                 continue
             raw_txt = "".join(t.itertext()).strip()
             if not raw_txt:
@@ -3398,7 +3416,7 @@ def _check_step_balance_root(root: ET.Element) -> list[StepBalanceResult]:
     # Tier 2: 空间箭头回退（无 <scheme><step> 时，按同行直反应箭头左右分区）
     rxn_arrows: list[tuple[ET.Element, float, float, float]] = []
     for ar in root.iter("arrow"):
-        if not _is_straight_reaction_arrow(ar) or _in_cycle_block(ar, parent_map) or _in_energy_scope(ar, parent_map):
+        if not _is_straight_reaction_arrow(ar) or _in_cycle_block(ar, parent_map) or _in_energy_scope(ar, parent_map) or _in_stoich_scope(ar, parent_map):
             continue
         tail = parse_floats(ar.get("Tail3D"), 2)
         head = parse_floats(ar.get("Head3D"), 2)
@@ -3416,7 +3434,7 @@ def _check_step_balance_root(root: ET.Element) -> list[StepBalanceResult]:
     # 收集每个顶层 fragment 及其包围框与所属括号电荷
     frag_entries: list[tuple[ET.Element, Rect, int]] = []
     for f in top_fragments(root):
-        if _in_cycle_block(f, parent_map):
+        if _in_cycle_block(f, parent_map) or _in_stoich_scope(f, parent_map):
             continue
         fb = element_bbox(f)
         if fb is None:
@@ -3600,7 +3618,7 @@ def _check_charge_stereo(
             arrow_cond_ids.update((st.get(attr) or "").split())
 
     for t_idx, t in enumerate(t_all):
-        if t not in targets or _has_ancestor_tag(t, parent_map, ("objecttag",)):
+        if t not in targets or _has_ancestor_tag(t, parent_map, ("objecttag",)) or _in_stoich_scope(t, parent_map):
             continue
         raw = "".join(t.itertext()).strip()
         if not raw:
@@ -3675,7 +3693,7 @@ def _check_charge_stereo(
     checked_delta_ts: set[int] = set()
 
     def _delta_kind(t_el: ET.Element) -> str | None:
-        if _has_ancestor_tag(t_el, parent_map, ("objecttag",)):
+        if _has_ancestor_tag(t_el, parent_map, ("objecttag",)) or _in_stoich_scope(t_el, parent_map):
             return None
         tid_l = t_el.get("id") or ""
         if tid_l and tid_l in arrow_cond_ids:
@@ -3692,7 +3710,7 @@ def _check_charge_stereo(
 
     # 优先按 <group> 检查
     for grp in root.iter("group"):
-        if grp not in targets or _in_cycle_block(grp, parent_map):
+        if grp not in targets or _in_cycle_block(grp, parent_map) or _in_stoich_scope(grp, parent_map):
             continue
         # 仅检查不含子 <group> 的原子阶段组（避免外层总 <group> 跨步混合）
         if grp.findall("group"):
@@ -3923,7 +3941,9 @@ def _check_charge_stereo(
     all_standalone_texts = [
         (t, "".join(t.itertext()).strip())
         for t in t_all
-        if not _is_embedded_text(t, parent_map) and "".join(t.itertext()).strip()
+        if not _is_embedded_text(t, parent_map)
+        and not _in_stoich_scope(t, parent_map)
+        and "".join(t.itertext()).strip()
     ]
     has_asterisk_legend = any(
         "*" in txt and txt != "*" and len(txt) >= 4
@@ -4290,7 +4310,7 @@ def _check_mech_cycle(
 
     h_arrows: list[tuple[str, float, float, float]] = []
     for ar in root.iter("arrow"):
-        if not _is_straight_reaction_arrow(ar) or _in_cycle_block(ar, parent_map) or _in_energy_scope(ar, parent_map):
+        if not _is_straight_reaction_arrow(ar) or _in_cycle_block(ar, parent_map) or _in_energy_scope(ar, parent_map) or _in_stoich_scope(ar, parent_map):
             continue
         t3 = parse_floats(ar.get("Tail3D"), 2)
         h3 = parse_floats(ar.get("Head3D"), 2)

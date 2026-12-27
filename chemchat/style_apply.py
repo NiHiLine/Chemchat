@@ -49,6 +49,7 @@ _DRAWABLE_TAGS = frozenset({"group", "fragment", "n", "b", "t", "arrow", "graphi
 MECH_TAG_NAME = "ChemChat_Mech"
 COORD_TAG_NAME = "ChemChat_Coord"
 ENERGY_TAG_NAME = "ChemChat_Energy"
+STOICH_TAG_NAME = "ChemChat_Stoich"
 _ENERGY_Y_AXIS_RE = re.compile(
     r"^\u0394G\s*(?:\(\s*(kcal|kJ)\s*/\s*mol\s*\)|\[\s*(kcal|kJ)\s*(?:mol(?:\u207b\u00b9|[\u2212-]1)|/mol)\s*\])$"
 )
@@ -119,6 +120,19 @@ def _in_energy_block(el: ET.Element, parent_map: dict[ET.Element, ET.Element]) -
     cur: ET.Element | None = el
     while cur is not None:
         if _has_energy_tag(cur):
+            return True
+        cur = parent_map.get(cur)
+    return False
+
+
+def _has_stoich_tag(el: ET.Element) -> bool:
+    return any(ot.get("Name") == STOICH_TAG_NAME for ot in el.findall("objecttag"))
+
+
+def _in_stoich_block(el: ET.Element, parent_map: dict[ET.Element, ET.Element]) -> bool:
+    cur: ET.Element | None = el
+    while cur is not None:
+        if _has_stoich_tag(cur):
             return True
         cur = parent_map.get(cur)
     return False
@@ -1098,13 +1112,20 @@ def _refresh_text_bbox(
     default_font: str,
     default_size: float,
 ) -> None:
-    """根据更新后的 <s> runs 与字体度量重算独立 <t BoundingBox>（保留原基线 p）。"""
-    if t.get("BoundingBox") is None:
-        return
+    """根据更新后的 <s> runs 与字体度量重算独立 <t BoundingBox> 与 WordWrapWidth（保留原基线 p）。"""
     rect = _measured_text_rect(t, font_map, default_font, default_size)
     if rect is None:
         return
-    t.set("BoundingBox", f"{_fmt(rect.left)} {_fmt(rect.top)} {_fmt(rect.right)} {_fmt(rect.bottom)}")
+    if t.get("BoundingBox") is not None:
+        t.set("BoundingBox", f"{_fmt(rect.left)} {_fmt(rect.top)} {_fmt(rect.right)} {_fmt(rect.bottom)}")
+    if t.get("WordWrapWidth") is not None:
+        try:
+            old_ww = float(t.get("WordWrapWidth") or "0")
+        except ValueError:
+            old_ww = 0.0
+        new_ww = max(old_ww, rect.width + 18.0)
+        if new_ww > old_ww + 0.05:
+            t.set("WordWrapWidth", _fmt(new_ww))
 
 
 def _apply_font_to_runs(
@@ -1543,6 +1564,283 @@ def normalize_bloated_page_width_pages(
                     page.set("BoundingBox", f"0 0 {_fmt(single_w)} {_fmt(cur_ph)}")
 
 
+def _expand_stoich_group_width(
+    stoich_grp: ET.Element,
+    target_w: float,
+    font_map: dict[str, str],
+    preset: StylePreset,
+) -> Rect | None:
+    """将 ChemChat_Stoich 三线表横向平滑延展至 target_w，同步展宽 <graphic> 与 ChemDraw SupersededBy 关联 <arrow>，并几何展开列锚点。"""
+    h_graphics: list[tuple[ET.Element, list[float]]] = []
+    h_arrows: list[tuple[ET.Element, float, float, float]] = []
+    for gr in stoich_grp.findall("graphic"):
+        if (gr.get("GraphicType") or "").strip() != "Line":
+            continue
+        bb = _floats(gr.get("BoundingBox"), 4)
+        if bb and abs(bb[3] - bb[1]) <= 0.5:
+            h_graphics.append((gr, bb))
+    for ar in stoich_grp.findall("arrow"):
+        h3 = _floats(ar.get("Head3D"), 2)
+        t3 = _floats(ar.get("Tail3D"), 2)
+        if h3 and t3 and abs(h3[1] - t3[1]) <= 0.5:
+            h_arrows.append((ar, min(h3[0], t3[0]), max(h3[0], t3[0]), 0.5 * (h3[1] + t3[1])))
+        else:
+            abb = _floats(ar.get("BoundingBox"), 4)
+            if abb and abs(abb[3] - abb[1]) <= 0.5:
+                h_arrows.append((ar, min(abb[0], abb[2]), max(abb[0], abb[2]), 0.5 * (abb[1] + abb[3])))
+
+    if not h_graphics and not h_arrows:
+        return _live_container_bbox(stoich_grp, font_map, preset) or _element_bbox(stoich_grp)
+
+    xs_left = [min(bb[0], bb[2]) for _, bb in h_graphics] + [x0 for _, x0, _, _ in h_arrows]
+    xs_right = [max(bb[0], bb[2]) for _, bb in h_graphics] + [x1 for _, _, x1, _ in h_arrows]
+    ys_all = [0.5 * (bb[1] + bb[3]) for _, bb in h_graphics] + [y for _, _, _, y in h_arrows]
+    old_left, old_right = min(xs_left), max(xs_right)
+    top_rule_y, bot_rule_y = min(ys_all), max(ys_all)
+    old_w = old_right - old_left
+    delta_w = target_w - old_w
+    if delta_w <= 0.5:
+        return _live_container_bbox(stoich_grp, font_map, preset) or _element_bbox(stoich_grp)
+
+    for gr, bb in h_graphics:
+        x0, x1 = (bb[0], bb[2]) if bb[0] <= bb[2] else (bb[2], bb[0])
+        gr.set("BoundingBox", f"{_fmt(x0)} {_fmt(bb[1])} {_fmt(x1 + delta_w)} {_fmt(bb[3])}")
+
+    for ar, x0, x1, _ in h_arrows:
+        h3 = _floats(ar.get("Head3D"), 2)
+        t3 = _floats(ar.get("Tail3D"), 2)
+        if h3 and t3:
+            if h3[0] >= t3[0]:
+                rest = (ar.get("Head3D") or "").split()[2:]
+                tail_s = (" " + " ".join(rest)) if rest else ""
+                ar.set("Head3D", f"{_fmt(h3[0] + delta_w)} {_fmt(h3[1])}{tail_s}")
+            else:
+                rest = (ar.get("Tail3D") or "").split()[2:]
+                tail_s = (" " + " ".join(rest)) if rest else ""
+                ar.set("Tail3D", f"{_fmt(t3[0] + delta_w)} {_fmt(t3[1])}{tail_s}")
+        abb = _floats(ar.get("BoundingBox"), 4)
+        if abb:
+            ax0, ax1 = (abb[0], abb[2]) if abb[0] <= abb[2] else (abb[2], abb[0])
+            ar.set("BoundingBox", f"{_fmt(ax0)} {_fmt(abb[1])} {_fmt(ax1 + delta_w)} {_fmt(abb[3])}")
+
+    # 几何识别表内表头与数据单元格（不依赖可能被 ChemDraw 剥离的 objecttag Value 属性）
+    col_buckets: dict[float, list[ET.Element]] = {}
+    for t in stoich_grp.findall("t"):
+        tp = _floats(t.get("p"), 2)
+        if tp is None:
+            continue
+        if not (top_rule_y + 1.0 < tp[1] < bot_rule_y - 1.0):
+            continue
+        x_key = round(tp[0], 1)
+        matched_key = next((k for k in col_buckets if abs(k - x_key) <= 2.0), None)
+        if matched_key is None:
+            col_buckets[x_key] = [t]
+        else:
+            col_buckets[matched_key].append(t)
+
+    sorted_keys = sorted(col_buckets.keys())
+    n_cols = len(sorted_keys)
+    if n_cols >= 2:
+        for ci, xk in enumerate(sorted_keys):
+            shift_x = delta_w * (ci / float(n_cols - 1))
+            if shift_x > 0.05:
+                for t in col_buckets[xk]:
+                    _shift_element(t, shift_x, 0.0)
+
+    new_bb = _live_container_bbox(stoich_grp, font_map, preset) or _element_bbox(stoich_grp)
+    if new_bb is not None and stoich_grp.get("BoundingBox") is not None:
+        stoich_grp.set(
+            "BoundingBox",
+            f"{_fmt(new_bb.left)} {_fmt(new_bb.top)} {_fmt(new_bb.right)} {_fmt(new_bb.bottom)}",
+        )
+    return new_bb
+
+
+def _tighten_scheme_group_width(
+    scheme_grp: ET.Element,
+    excess: float,
+    font_map: dict[str, str],
+    preset: StylePreset,
+) -> Rect | None:
+    """当放大至 Wiley 等宽样式后反应式略超 A4 单页宽时，温和回收箭头两侧与反应物间的富余横向留白（严守 >= 6 pt 净空）。"""
+    if excess <= 0.5:
+        return _live_container_bbox(scheme_grp, font_map, preset) or _element_bbox(scheme_grp)
+    arrows = [
+        ar for ar in scheme_grp.findall("arrow")
+        if not _has_mech_tag(ar) and not _has_energy_tag(ar) and not _has_stoich_tag(ar)
+    ]
+    if len(arrows) != 1:
+        return _live_container_bbox(scheme_grp, font_map, preset) or _element_bbox(scheme_grp)
+    ar = arrows[0]
+    ab = _element_bbox(ar)
+    if ab is None:
+        return _live_container_bbox(scheme_grp, font_map, preset) or _element_bbox(scheme_grp)
+
+    # 收集箭头附着条件文本以算有效箭头左右边界
+    all_frags = scheme_grp.findall("fragment")
+    frag_boxes = [b for f in all_frags if (b := _element_bbox(f)) is not None]
+    cond_ts = _arrow_attached_texts_for_bbox(scheme_grp, ab, set(scheme_grp), frag_boxes=frag_boxes)
+    ar_eff_l, ar_eff_r = ab.left, ab.right
+    for ct in cond_ts:
+        cr = _measured_text_rect(ct, font_map, preset.caption_font, preset.condition_size) or _element_bbox(ct)
+        if cr is not None:
+            ar_eff_l = min(ar_eff_l, cr.left)
+            ar_eff_r = max(ar_eff_r, cr.right)
+
+    left_els: list[ET.Element] = []
+    right_els: list[ET.Element] = []
+    left_max_r = -1e9
+    right_min_l = 1e9
+    cond_set = set(cond_ts)
+    for ch in scheme_grp:
+        if ch is ar or ch in cond_set or ch.tag == "objecttag":
+            continue
+        if ch.tag == "graphic" and ch.get("SupersededBy") == ar.get("id"):
+            continue
+        cb = (
+            _measured_text_rect(ch, font_map, preset.caption_font, preset.caption_size)
+            if ch.tag == "t" else _element_bbox(ch)
+        )
+        if cb is None:
+            continue
+        if cb.cx < ab.cx:
+            left_els.append(ch)
+            left_max_r = max(left_max_r, cb.right)
+        else:
+            right_els.append(ch)
+            right_min_l = min(right_min_l, cb.left)
+
+    if not left_els or not right_els:
+        return _live_container_bbox(scheme_grp, font_map, preset) or _element_bbox(scheme_grp)
+
+    safe_gap = 6.5
+    slack_l = max(0.0, (ar_eff_l - left_max_r) - safe_gap)
+    slack_r = max(0.0, (right_min_l - ar_eff_r) - safe_gap)
+    cut_l = min(slack_l, excess * 0.5)
+    cut_r = min(slack_r, excess - cut_l)
+    if cut_l + cut_r < excess and slack_l > cut_l:
+        cut_l = min(slack_l, excess - cut_r)
+
+    if cut_l > 0.25:
+        _shift_element(ar, -cut_l, 0.0)
+        for ct in cond_ts:
+            _shift_element(ct, -cut_l, 0.0)
+        for ch in scheme_grp:
+            if ch.tag == "graphic" and ch.get("SupersededBy") == ar.get("id"):
+                _shift_element(ch, -cut_l, 0.0)
+    total_r_shift = cut_l + cut_r
+    if total_r_shift > 0.25:
+        for rel in right_els:
+            _shift_element(rel, -total_r_shift, 0.0)
+
+    new_bb = _live_container_bbox(scheme_grp, font_map, preset) or _element_bbox(scheme_grp)
+    if new_bb is not None and scheme_grp.get("BoundingBox") is not None:
+        scheme_grp.set(
+            "BoundingBox",
+            f"{_fmt(new_bb.left)} {_fmt(new_bb.top)} {_fmt(new_bb.right)} {_fmt(new_bb.bottom)}",
+        )
+    return new_bb
+
+
+def _align_mixed_scheme_and_stoich_groups(
+    root: ET.Element,
+    font_map: dict[str, str],
+    preset: StylePreset,
+    *,
+    min_left: float = 36.0,
+) -> None:
+    """混合画布（反应式 + 下方投料表）样式切换后对齐锁死：scheme_width <= table_width <= single_pw 且单页 WidthPages=1。"""
+    for page in root.iter("page"):
+        top_groups = page.findall("group")
+        stoich_groups = [g for g in top_groups if _has_stoich_tag(g)]
+        scheme_groups = [g for g in top_groups if not _has_stoich_tag(g) and not _has_energy_tag(g)]
+        if not stoich_groups or not scheme_groups:
+            continue
+
+        pbb = _floats(page.get("BoundingBox"), 4)
+        cur_pw = (max(pbb[0], pbb[2]) - min(pbb[0], pbb[2])) if pbb else 540.0
+        cur_ph = (max(pbb[1], pbb[3]) - min(pbb[1], pbb[3])) if pbb else 720.0
+        try:
+            cur_wp = max(1, int(page.get("WidthPages") or "1"))
+        except ValueError:
+            cur_wp = 1
+        is_a4 = abs(cur_ph - 769.8) <= 10.0 or abs(cur_pw - 523.2) <= 2.5
+        single_pw = 523.2 if is_a4 else (
+            (cur_pw / cur_wp) if ((page.get("DrawingSpace") or "").strip().lower() != "poster" and cur_wp > 1) else cur_pw
+        )
+        if single_pw < 300.0:
+            single_pw = 523.2 if is_a4 else 540.0
+        # 保留右侧安全边距，防止 ChemDraw 在 A4/Letter 单页下翻出 WidthPages=2
+        max_table_w = min(504.0, single_pw - min_left - 4.0)
+
+        scheme_bb: Rect | None = None
+        for sg in scheme_groups:
+            sbb = _live_container_bbox(sg, font_map, preset) or _element_bbox(sg)
+            if sbb is not None and sbb.width > max_table_w + 0.5:
+                sbb = _tighten_scheme_group_width(sg, sbb.width - max_table_w, font_map, preset) or sbb
+            if sbb is not None:
+                scheme_bb = sbb if scheme_bb is None else scheme_bb.union(sbb)
+        if scheme_bb is None:
+            continue
+
+        for st_g in stoich_groups:
+            st_bb = _live_container_bbox(st_g, font_map, preset) or _element_bbox(st_g)
+            if st_bb is None:
+                continue
+            want_w = min(504.0, max(st_bb.width, scheme_bb.width))
+            if want_w > st_bb.width + 0.5:
+                st_bb = _expand_stoich_group_width(st_g, want_w, font_map, preset) or st_bb
+
+            # 水平居中对齐反应式与投料表，确保 min_x >= min_left 且整体收进单页
+            span_w = max(st_bb.width, scheme_bb.width)
+            target_left = max(min_left, 0.5 * (single_pw - span_w))
+            if target_left + span_w > single_pw - 2.0:
+                target_left = max(min_left, single_pw - span_w - 2.0)
+            target_cx = target_left + 0.5 * span_w
+
+            dx_st = target_cx - st_bb.cx
+            if st_bb.left + dx_st < min_left:
+                dx_st = min_left - st_bb.left
+            if abs(dx_st) > 0.25:
+                _shift_element(st_g, dx_st, 0.0)
+                st_bb = st_bb.moved(dx_st, 0.0)
+                if st_g.get("BoundingBox") is not None:
+                    st_g.set("BoundingBox", f"{_fmt(st_bb.left)} {_fmt(st_bb.top)} {_fmt(st_bb.right)} {_fmt(st_bb.bottom)}")
+
+            dx_sc = st_bb.cx - scheme_bb.cx
+            if scheme_bb.left + dx_sc < min_left:
+                dx_sc = min_left - scheme_bb.left
+            if abs(dx_sc) > 0.25:
+                for sg in scheme_groups:
+                    _shift_element(sg, dx_sc, 0.0)
+                    sg_bb = _live_container_bbox(sg, font_map, preset) or _element_bbox(sg)
+                    if sg_bb is not None and sg.get("BoundingBox") is not None:
+                        sg.set("BoundingBox", f"{_fmt(sg_bb.left)} {_fmt(sg_bb.top)} {_fmt(sg_bb.right)} {_fmt(sg_bb.bottom)}")
+                scheme_bb = scheme_bb.moved(dx_sc, 0.0)
+
+            # 垂直间距保底：投料表与上方反应式保持 >= 24 pt
+            if st_bb.top < scheme_bb.bottom + 24.0:
+                dy_st = (scheme_bb.bottom + 28.0) - st_bb.top
+                _shift_element(st_g, 0.0, dy_st)
+                st_bb = st_bb.moved(0.0, dy_st)
+                if st_g.get("BoundingBox") is not None:
+                    st_g.set("BoundingBox", f"{_fmt(st_bb.left)} {_fmt(st_bb.top)} {_fmt(st_bb.right)} {_fmt(st_bb.bottom)}")
+
+        # 若整体右缘仍落在单页 single_pw 内，保持 WidthPages="1" 不触发扩页
+        overall_right = max(scheme_bb.right, *(
+            (b.right for g in stoich_groups if (b := (_live_container_bbox(g, font_map, preset) or _element_bbox(g))) is not None)
+        ))
+        if overall_right <= single_pw + 0.5:
+            page.set("WidthPages", "1")
+            if page.get("Width") is not None:
+                page.set("Width", _fmt_num(single_pw))
+            if pbb and cur_ph > 1.0:
+                page.set("BoundingBox", f"0 0 {_fmt(single_pw)} {_fmt(cur_ph)}")
+            _update_page_bounds_if_needed(page, margin=2.0, font_map=font_map, preset=preset, root=root)
+        else:
+            _update_page_bounds_if_needed(page, margin=min_left, font_map=font_map, preset=preset, root=root)
+
+
 def _reflow_scaled_top_groups(
     root: ET.Element,
     pre_group_bbs: dict[ET.Element, Rect],
@@ -1970,7 +2268,7 @@ def _align_rows_and_arrows(
     target_arrows: list[ET.Element] = []
 
     for child in container:
-        if child.tag == "arrow" and child in targets and not _has_mech_tag(child) and not _has_energy_tag(child):
+        if child.tag == "arrow" and child in targets and not _has_mech_tag(child) and not _has_energy_tag(child) and not _has_stoich_tag(child):
             aid = child.get("id")
             if aid:
                 arrow_map[aid] = child
@@ -2045,7 +2343,7 @@ def _align_rows_and_arrows(
     for child in container:
         if child.tag not in ("group", "fragment", "arrow"):
             continue
-        if child not in targets or _has_mech_tag(child) or _has_energy_tag(child) or child in arrow_frag_set:
+        if child not in targets or _has_mech_tag(child) or _has_energy_tag(child) or _has_stoich_tag(child) or child in arrow_frag_set:
             continue
         captions: list[ET.Element] = []
         group_captions: list[ET.Element] = []
@@ -2255,14 +2553,100 @@ def _align_rows_and_arrows(
             pt for pt in plus_texts
             if (p := _floats(pt.get("p"), 2)) is not None and abs(p[1] - ref_cy) <= tol_y
         ]
+
+        # 放大字号后若反应箭头短于上下条件文本宽度，拉长箭头并同步右移右侧产物与底标，确保条件不溢出箭头
+        for idx, it in enumerate(row):
+            if not it["is_arrow"]:
+                continue
+            geoms = [_arrow_horiz_geom(ar) for ar in it["els"]]
+            if not geoms or not all(g is not None and g[5] for g in geoms):
+                continue
+            cond_rects: list[Rect] = []
+            for ex in it["extras"]:
+                if ex.tag == "t":
+                    cr = _measured_text_rect(ex, fmap, preset.caption_font, preset.condition_size) or _element_bbox(ex)
+                    if cr is not None:
+                        cond_rects.append(cr)
+                elif ex.tag == "fragment":
+                    cr = _element_bbox(ex)
+                    if cr is not None:
+                        cond_rects.append(cr)
+            if not cond_rects:
+                continue
+            max_cond_w = max(cr.width for cr in cond_rects)
+            ar_w = it["struct_box"].width
+            if max_cond_w > 0.0 and ar_w < max_cond_w + 12.0:
+                grow = (max_cond_w + 12.0) - ar_w
+                for ar in it["els"]:
+                    h = _floats(ar.get("Head3D"), 2)
+                    t3 = _floats(ar.get("Tail3D"), 2)
+                    if h and t3:
+                        if h[0] >= t3[0]:
+                            rest = (ar.get("Head3D") or "").split()[2:]
+                            tail_s = (" " + " ".join(rest)) if rest else ""
+                            ar.set("Head3D", f"{_fmt(h[0] + grow)} {_fmt(h[1])}{tail_s}")
+                        else:
+                            rest = (ar.get("Tail3D") or "").split()[2:]
+                            tail_s = (" " + " ".join(rest)) if rest else ""
+                            ar.set("Tail3D", f"{_fmt(t3[0] + grow)} {_fmt(t3[1])}{tail_s}")
+                    abb = _floats(ar.get("BoundingBox"), 4)
+                    if abb:
+                        x0, x1 = (abb[0], abb[2]) if abb[0] <= abb[2] else (abb[2], abb[0])
+                        ar.set("BoundingBox", f"{_fmt(x0)} {_fmt(abb[1])} {_fmt(x1 + grow)} {_fmt(abb[3])}")
+                for ex in it["extras"]:
+                    if ex.tag == "graphic":
+                        gbb = _floats(ex.get("BoundingBox"), 4)
+                        if gbb:
+                            x0, x1 = (gbb[0], gbb[2]) if gbb[0] <= gbb[2] else (gbb[2], gbb[0])
+                            ex.set("BoundingBox", f"{_fmt(x0)} {_fmt(gbb[1])} {_fmt(x1 + grow)} {_fmt(gbb[3])}")
+                    else:
+                        _shift_element(ex, grow * 0.5, 0.0)
+                sb = it["struct_box"]
+                b = it["box"]
+                it["struct_box"] = Rect(sb.left, sb.top, sb.right + grow, sb.bottom)
+                it["box"] = Rect(b.left, b.top, b.right + grow, b.bottom)
+                for k in range(idx + 1, len(row)):
+                    _shift_item(row[k], grow, 0.0)
+                for pt in row_pluses:
+                    pp = _floats(pt.get("p"), 2)
+                    if pp is not None and pp[0] > sb.left:
+                        _shift_element(pt, grow, 0.0)
+                arrows_adjusted += 1
+
+            # 同步将条件文本水平外缘纳入箭头碰撞外框，确保条件文本与两侧结构均保有 >= min_gap 舒适净空
+            eff_l, eff_r = it["box"].left, it["box"].right
+            for ex in it["extras"]:
+                if ex.tag == "t":
+                    cr = _measured_text_rect(ex, fmap, preset.caption_font, preset.condition_size) or _element_bbox(ex)
+                    if cr is not None:
+                        eff_l = min(eff_l, cr.left)
+                        eff_r = max(eff_r, cr.right)
+            if eff_l < it["box"].left or eff_r > it["box"].right:
+                it["box"] = Rect(eff_l, it["box"].top, eff_r, it["box"].bottom)
+
         for idx in range(len(row) - 1):
             cur = row[idx]
             nxt = row[idx + 1]
             is_arrow_pair = cur["is_arrow"] or nxt["is_arrow"]
-            req_gap = min_gap if is_arrow_pair else min_species_gap
-            gap = nxt["box"].left - cur["box"].right
-            if gap < req_gap:
-                dx = req_gap - gap
+            both_captioned = (
+                (not is_arrow_pair)
+                and bool(cur["captions"] or cur["group_captions"])
+                and bool(nxt["captions"] or nxt["group_captions"])
+            )
+            if is_arrow_pair:
+                ar_it, sp_it = (cur, nxt) if cur["is_arrow"] else (nxt, cur)
+                struct_gap = (
+                    sp_it["struct_box"].left - ar_it["box"].right
+                    if cur["is_arrow"]
+                    else ar_it["box"].left - sp_it["struct_box"].right
+                )
+                full_gap = nxt["box"].left - cur["box"].right
+                dx = max(0.0, min_gap - struct_gap, 6.0 - full_gap)
+            else:
+                req_gap = max(min_species_gap, 10.5) if both_captioned else min_species_gap
+                gap = nxt["box"].left - cur["box"].right
+                dx = max(0.0, req_gap - gap)
+            if dx > 1e-4:
                 # 先找位于 cur 与 nxt 之间的 '+' 号以及位于 nxt 右侧的 '+' 号
                 mid_pluses: list[ET.Element] = []
                 right_pluses: list[ET.Element] = []
@@ -2277,7 +2661,12 @@ def _align_rows_and_arrows(
                 for k in range(idx + 1, len(row)):
                     _shift_item(row[k], dx, 0.0)
                 for pt in mid_pluses:
-                    _shift_element(pt, dx * 0.5, 0.0)
+                    pp = _floats(pt.get("p"), 2)
+                    if pp is not None:
+                        new_cx = 0.5 * (cur["struct_box"].right + nxt["struct_box"].left)
+                        _shift_element(pt, new_cx - pp[0], 0.0)
+                    else:
+                        _shift_element(pt, dx * 0.5, 0.0)
                 for pt in right_pluses:
                     _shift_element(pt, dx, 0.0)
                 if is_arrow_pair:
@@ -2603,15 +2992,22 @@ def apply_style_to_cdxml(
                     ):
                         _shift_element(sib, dx_m, dy_m)
 
-    # 2. 刷新受影响 <group> 的外框（仅对单分子组且向下放大时保护标题；跳过已整体缩放的机理组与自由能剖面图组）
+    # 2. 刷新受影响 <group> 的外框（仅对单分子组且向下放大时保护标题；跳过已整体缩放的机理组、自由能剖面图组与投料表组）
     for grp in root.iter("group"):
-        if grp in targets and grp not in scaled_mech_groups and not _has_energy_tag(grp):
+        if grp in targets and grp not in scaled_mech_groups and not _has_energy_tag(grp) and not _has_stoich_tag(grp):
             _refresh_group_bounds_and_caption(grp, preset, scaled_frags=scaled_frags)
 
     # 3. 更新所有目标箭头样式，并收集箭头附近条件文本（含多步反应 <group> 内箭头）
     cond_texts: set[ET.Element] = set()
     for arrow in root.iter("arrow"):
         if arrow in targets:
+            if _in_stoich_block(arrow, parent_map):
+                is_bold_rule = (arrow.get("LineType") or "").strip() == "Bold"
+                lw_rule = round(max(1.2, preset.line_width * 1.8), 2) if is_bold_rule else round(max(0.6, preset.line_width), 2)
+                arrow.set("LineWidth", _fmt_num(lw_rule))
+                if is_bold_rule:
+                    arrow.set("BoldWidth", _fmt_num(lw_rule))
+                continue
             if _in_energy_block(arrow, parent_map):
                 is_bold_bar = (arrow.get("LineType") or "").strip() == "Bold"
                 has_head = (
@@ -2651,9 +3047,17 @@ def apply_style_to_cdxml(
                 for ct in _arrow_attached_texts(container, arrow, targets):
                     cond_texts.add(ct)
 
-    # 3b. 同步更新自由能剖面图块内矢量线段（能级粗线 vs 虚线/刻度线）线宽，确保满足目标期刊 PUB-02 底线
+    # 3b. 同步更新自由能剖面图块与投料表块内矢量线段线宽，确保满足目标期刊 PUB-02 底线
     for el in root.iter():
         if el not in targets or el.tag not in ("graphic", "curve"):
+            continue
+        if _in_stoich_block(el, parent_map):
+            if el.tag == "graphic" and (el.get("GraphicType") or "").strip() == "Line":
+                is_bold_rule = (el.get("LineType") or "").strip() == "Bold"
+                lw_rule = round(max(1.2, preset.line_width * 1.8), 2) if is_bold_rule else round(max(0.6, preset.line_width), 2)
+                el.set("LineWidth", _fmt_num(lw_rule))
+                if is_bold_rule or el.get("BoldWidth") is not None:
+                    el.set("BoldWidth", _fmt_num(lw_rule))
             continue
         if not _in_energy_block(el, parent_map):
             continue
@@ -2687,6 +3091,34 @@ def apply_style_to_cdxml(
     descriptors_italicized = 0
     for t in root.iter("t"):
         if t not in targets:
+            continue
+        if _in_stoich_block(t, parent_map):
+            _apply_font_to_runs(
+                t,
+                caption_font_id,
+                target_size=None,
+                greek_font_id=greek_font_id,
+                cjk_font_id=cjk_font_id,
+            )
+            s_pub = float(preset.publisher_constraints.get("nominal_scale", 1.0))
+            pub_floor = max(5.0, float(preset.publisher_constraints.get("min_final_font_pt", 5.0)))
+            for s_el in t.findall("s"):
+                raw_sz = s_el.get("size")
+                if not raw_sz:
+                    continue
+                try:
+                    cur_sz = float(raw_sz)
+                    cur_face = int(s_el.get("face") or "0")
+                except ValueError:
+                    continue
+                fac = 0.75 if (cur_face & 96) in (32, 64) else 1.0
+                min_eff = pub_floor * fac
+                floor_src = max(7.0, math.ceil((min_eff / max(0.25, s_pub)) * 2.0 - 1e-9) / 2.0)
+                if cur_sz * s_pub < min_eff - 0.05:
+                    s_el.set("size", _fmt_num(floor_src))
+            if t.get("BoundingBox") is not None:
+                _refresh_text_bbox(t, font_map, preset.caption_font, preset.caption_size)
+            texts_styled += 1
             continue
         if _in_energy_block(t, parent_map):
             _reformat_energy_y_axis_label(t, preset, caption_font_id)
@@ -2829,7 +3261,7 @@ def apply_style_to_cdxml(
             greek_font_id=greek_font_id,
             cjk_font_id=cjk_font_id,
         )
-        if not is_atom_label and t.get("BoundingBox") is not None:
+        if not is_atom_label and (t.get("BoundingBox") is not None or t.get("WordWrapWidth") is not None):
             _refresh_text_bbox(t, font_map, eff_font_name, target_sz)
         texts_styled += 1
         if kept_title:
@@ -2849,13 +3281,13 @@ def apply_style_to_cdxml(
             arrows_adjusted += aa
         for grp in root.iter("group"):
             if grp in targets and (grp.findall("arrow") or len(grp.findall("fragment")) > 1):
-                if _in_mech_block(grp, parent_map) or _in_energy_block(grp, parent_map):
+                if _in_mech_block(grp, parent_map) or _in_energy_block(grp, parent_map) or _in_stoich_block(grp, parent_map):
                     continue
                 ra, aa = _align_rows_and_arrows(grp, targets, preset, font_map=font_map)
                 rows_aligned += ra
                 arrows_adjusted += aa
 
-    # 6. 全画布缩放后保护组左缘 >= 36pt、防止多面板垂直碰撞并按需扩展 <page> 边界，再归一化虚胖 WidthPages
+    # 6. 全画布缩放后保护组左缘 >= 36pt、防止多面板垂直碰撞、对齐混合画布（反应式+投料表）并归一化虚胖 WidthPages
     if not is_selection_mode:
         if top_group_scales:
             _reflow_scaled_top_groups(
@@ -2865,6 +3297,7 @@ def apply_style_to_cdxml(
                 font_map=font_map,
                 preset=preset,
             )
+        _align_mixed_scheme_and_stoich_groups(root, font_map, preset)
         normalize_bloated_page_width_pages(root, font_map=font_map, preset=preset)
 
     out_xml = serialize_cdxml(root, header=header, ensure_header=ensure_header)

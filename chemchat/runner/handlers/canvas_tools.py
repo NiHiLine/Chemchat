@@ -10,7 +10,7 @@ from ...compounds import Compound
 from ...driver.port import ChemDrawError, NotAvailable
 from ...driver.session import DrawReport, DrawSession, LiveUnavailable
 from ...driver.worker import WedgedError
-from ...filemode import write_scope_file_mode
+from ...filemode import write_scope_file_mode, write_stoichiometry_file_mode
 from ...io_bridge import format_import_report, load_import_source, parse_structures
 from ...ir import (
     EditCanvasIR,
@@ -22,7 +22,7 @@ from ...ir import (
     StyleFormatIR,
     SubstrateScopeIR,
 )
-from ...memory import EntityRecord
+from ...memory import EntityRecord, IRSnapshot, extract_canvas_ids, tag_cdxml_entities
 from ...options import RenderOptions
 from ...styles import resolve_style, supported_style_names
 from ..common import RunResult
@@ -148,7 +148,20 @@ class CanvasToolsHandlerMixin:
             rep,
         )
 
-    def _run_properties(self, prop_ir: PropertiesIR, p: dict, out_dir: str, t0: float) -> RunResult:
+    def _run_properties(
+        self,
+        prop_ir: PropertiesIR,
+        p: dict,
+        out_dir: str,
+        t0: float,
+        *,
+        target_snapshot: IRSnapshot | None = None,
+        raw_request: str = "",
+    ) -> RunResult:
+        if getattr(prop_ir, "mode", "si") == "stoichiometry":
+            return self._run_stoichiometry(
+                prop_ir, p, out_dir, t0, target_snapshot=target_snapshot, raw_request=raw_request
+            )
         port = self._port_factory()
         try:
             session = DrawSession(
@@ -225,6 +238,250 @@ class CanvasToolsHandlerMixin:
             rep.warnings,
             [],
             rep,
+        )
+
+    def _run_stoichiometry(
+        self,
+        prop_ir: PropertiesIR,
+        p: dict,
+        out_dir: str,
+        t0: float,
+        *,
+        target_snapshot: IRSnapshot | None = None,
+        raw_request: str = "",
+    ) -> RunResult:
+        from ...stoichiometry import compute_stoichiometry, plan_stoichiometry_layout
+
+        stoich_ir = prop_ir.stoichiometry
+        if stoich_ir is None:
+            self.last_snapshot = None
+            return RunResult(False, "投料表参数缺失。", notes=p.get("notes", ""), elapsed=time.monotonic() - t0)
+
+        ir_uid = (
+            target_snapshot.uid
+            if target_snapshot is not None
+            else (self.session_memory.peek_next_uid() if self.session_memory is not None else "ir-1")
+        )
+        replace_target = (
+            {
+                "ir_uid": target_snapshot.uid,
+                "group_ids": list(target_snapshot.canvas_group_ids),
+                "bbox": target_snapshot.bbox,
+            }
+            if target_snapshot is not None
+            else None
+        )
+
+        def _save_md(md_text: str) -> str | None:
+            if not md_text:
+                return None
+            try:
+                out_p = pathlib.Path(out_dir)
+                out_p.mkdir(parents=True, exist_ok=True)
+                ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                md_file = out_p / f"stoichiometry_{ts}.md"
+                md_file.write_text(md_text + "\n", encoding="utf-8")
+                return str(md_file)
+            except OSError:
+                return None
+
+        def _commit_stoich_memory(rep_obj: DrawReport, summary_txt: str) -> None:
+            import copy as _copy
+            from ...stoichiometry import sync_reaction_ir_conditions_with_stoichiometry
+
+            meta_d = rep_obj.meta if isinstance(rep_obj.meta, dict) else {}
+            grp_ids = list(meta_d.get("canvas_group_ids") or [])
+            frag_ids = list(meta_d.get("canvas_fragment_ids") or [])
+            bbox = meta_d.get("bbox")
+            clean_dict = stoich_ir.to_dict()
+            clean_dict.pop("revision_of", None)
+            snap_obj = IRSnapshot(
+                uid=ir_uid,
+                kind="stoichiometry",
+                ir_dict=clean_dict,
+                canvas_group_ids=grp_ids,
+                canvas_fragment_ids=frag_ids,
+                bbox=tuple(bbox) if isinstance(bbox, (list, tuple)) and len(bbox) >= 4 else None,
+                summary=summary_txt,
+                request=raw_request,
+            )
+            upd: dict = {
+                "ir_snapshot": snap_obj,
+                "replaced_uid": target_snapshot.uid if target_snapshot is not None else "",
+            }
+            if self.session_memory is not None and isinstance(meta_d.get("stoichiometry_report"), dict):
+                rxn_snap = self.session_memory.get_latest_snapshot("reaction")
+                if rxn_snap is not None and isinstance(rxn_snap.ir_dict, dict):
+                    rxn_copy = _copy.deepcopy(rxn_snap)
+                    if sync_reaction_ir_conditions_with_stoichiometry(rxn_copy.ir_dict, meta_d["stoichiometry_report"]):
+                        upd["extra_snapshots"] = [rxn_copy]
+            self._commit_memory_update(upd, rep_obj)
+
+        # 仅计算与生成 ELN Markdown 表（不改画布）
+        if not prop_ir.annotate:
+            self.last_snapshot = None
+            doc_xml = ""
+            sel_xml = None
+            if stoich_ir.use_selection:
+                port = None
+                try:
+                    port = self._port_factory()
+                    port.attach()
+                    doc_xml = port.export_cdxml() or ""
+                    if stoich_ir.scope in ("auto", "selection"):
+                        sel_xml = port.get_selection_cdxml()
+                except Exception:                                  # noqa: BLE001
+                    doc_xml, sel_xml = "", None
+                finally:
+                    self._close_port(port)
+            try:
+                st_rep = compute_stoichiometry(
+                    stoich_ir, doc_cdxml=doc_xml, selection_cdxml=sel_xml, memory=self.session_memory
+                )
+            except IRValidationError as e:
+                return RunResult(False, f"投料计算失败：{e}", notes=p.get("notes", ""), elapsed=time.monotonic() - t0)
+
+            md_path = _save_md(st_rep.markdown_table)
+            meta = {
+                "mode": "stoichiometry",
+                "annotated_on_canvas": False,
+                "scope_applied": st_rep.scope_applied,
+                "row_count": len(st_rep.rows),
+                "limiting_name": st_rep.limiting_name,
+                "scale_mmol": round(st_rep.scale_mmol, 4),
+                "scale_display": st_rep.scale_display,
+                "stoichiometry_report": st_rep.to_dict(),
+                "markdown_table": st_rep.markdown_table,
+                "report_text": st_rep.markdown_table,
+                "ir_uid": ir_uid,
+            }
+            if md_path:
+                meta["markdown_path"] = md_path
+            summary = f"已计算投料当量表（{len(st_rep.rows)} 项 · {st_rep.limiting_name} {st_rep.scale_display}）。"
+            if md_path:
+                summary += f" 投料表已保存：{md_path}"
+            notes_text = st_rep.markdown_table + (f"\n\n投料表已保存：{md_path}" if md_path else "")
+            elapsed = time.monotonic() - t0
+            rep = DrawReport(
+                mode="live",
+                drawn=len(st_rep.rows),
+                expected=len(st_rep.rows),
+                kind="stoichiometry",
+                warnings=list(st_rep.warnings),
+                elapsed=elapsed,
+                meta=meta,
+            )
+            _commit_stoich_memory(rep, summary)
+            return RunResult(
+                True, summary, "live", rep.drawn, rep.expected, 0, 0, elapsed,
+                notes_text, None, rep.warnings, [], rep,
+            )
+
+        # annotate=True：优先实时原子写入 ChemDraw 三线表，不可用时自动降级离线 .cdxml + .md
+        port = None
+        try:
+            port = self._port_factory()
+            session = DrawSession(
+                port,
+                preferred=self._preferred_cdxml_format(),
+                on_event=lambda kind, info: self._emit(kind, **info),
+                native_labels=bool(self.cfg.get("native_labels", True)),
+                checker=self.checker,
+                backup_dir=str(pathlib.Path(out_dir) / "backups"),
+            )
+            rep = session.annotate_stoichiometry(
+                prop_ir, memory=self.session_memory, ir_uid=ir_uid, replace_target=replace_target
+            )
+            self.last_snapshot = getattr(rep, "snapshot", None) or getattr(session, "last_snapshot", None)
+            saved = self._save_copy(port, out_dir)
+        except (LiveUnavailable, NotAvailable) as e:
+            self.last_snapshot = None
+            try:
+                st_rep = compute_stoichiometry(stoich_ir, memory=self.session_memory)
+            except IRValidationError as ve:
+                return RunResult(False, f"投料计算失败：{ve}", notes=p.get("notes", ""), elapsed=time.monotonic() - t0)
+            opts = RenderOptions(
+                native_labels=bool(self.cfg.get("native_labels", True)),
+                style=stoich_ir.style or self.cfg.get("style", "ACS 1996"),
+            )
+            layout = plan_stoichiometry_layout(st_rep, style=opts.style)
+            draft = write_stoichiometry_file_mode(layout, opts, out_dir)
+            path, xml = draft
+            if ir_uid:
+                xml = tag_cdxml_entities(xml, ir_uid=ir_uid, kind="stoichiometry")
+                pathlib.Path(path).write_text(xml, encoding="utf-8")
+            md_path = _save_md(st_rep.markdown_table)
+            opened = self._open_file_in_chemdraw(path)
+            warnings = list(st_rep.warnings) + [f"无法实时写入 ChemDraw（{e}），已生成三线表 CDXML 文件。"]
+            if not opened:
+                warnings.append(f"请手动用 ChemDraw 打开：{path}")
+            grp_ids, frag_ids, bbox = extract_canvas_ids(xml, ir_uid=ir_uid)
+            meta = dict(layout.meta)
+            meta.update({
+                "mode": "stoichiometry",
+                "annotated_on_canvas": False,
+                "ir_uid": ir_uid,
+                "replaced_in_place": False,
+                "canvas_group_ids": grp_ids,
+                "canvas_fragment_ids": frag_ids,
+                "bbox": bbox,
+                "row_count": len(st_rep.rows),
+                "limiting_name": st_rep.limiting_name,
+                "scale_mmol": round(st_rep.scale_mmol, 4),
+                "scale_display": st_rep.scale_display,
+                "stoichiometry_report": st_rep.to_dict(),
+                "markdown_table": st_rep.markdown_table,
+                "report_text": st_rep.markdown_table,
+            })
+            if md_path:
+                meta["markdown_path"] = md_path
+            for k, v in draft.to_meta().items():
+                meta.setdefault(k, v)
+            elapsed = time.monotonic() - t0
+            summary = f"已生成投料当量表文件（{len(st_rep.rows)} 项 · {st_rep.limiting_name} {st_rep.scale_display}）。"
+            if md_path:
+                summary += f" 投料表已保存：{md_path}"
+            notes_text = st_rep.markdown_table + (f"\n\n投料表已保存：{md_path}" if md_path else "")
+            rep = DrawReport(
+                mode="file",
+                drawn=len(st_rep.rows),
+                expected=len(st_rep.rows),
+                kind="stoichiometry",
+                document=path,
+                warnings=warnings,
+                elapsed=elapsed,
+                meta=meta,
+            )
+            _commit_stoich_memory(rep, summary)
+            return RunResult(
+                True, summary, "file", rep.drawn, rep.expected, 0, 0, elapsed,
+                notes_text, path, warnings, [], rep,
+            )
+        except (IRValidationError, WedgedError, ChemDrawError) as e:
+            self.last_snapshot = None
+            return RunResult(False, str(e), notes=p.get("notes", ""), elapsed=time.monotonic() - t0)
+        finally:
+            self._close_port(port)
+
+        meta = rep.meta or {}
+        md_table = str(meta.get("markdown_table") or "")
+        md_path = _save_md(md_table)
+        if md_path:
+            meta["markdown_path"] = md_path
+        replaced = bool(meta.get("replaced_in_place"))
+        action_txt = "原地更新" if replaced else "已写入"
+        lim_name = meta.get("limiting_name") or ""
+        scale_disp = meta.get("scale_display") or ""
+        summary = f"投料当量表{action_txt} ChemDraw（{rep.drawn} 项 · {lim_name} {scale_disp}）。"
+        if md_path:
+            summary += f" 投料表已保存：{md_path}"
+        notes_text = md_table + (f"\n\n投料表已保存：{md_path}" if md_path else "")
+        elapsed = time.monotonic() - t0
+        rep.elapsed = elapsed
+        _commit_stoich_memory(rep, summary)
+        return RunResult(
+            True, summary, "live", rep.drawn, rep.expected, 0, 0, elapsed,
+            notes_text, saved, rep.warnings, [], rep,
         )
 
     def _run_export(self, exp_ir: ExportIR, p: dict, t0: float) -> RunResult:

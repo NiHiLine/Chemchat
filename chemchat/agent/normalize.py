@@ -32,6 +32,7 @@ _JSON_CONTAINER_FIELDS = (
     "states",
     "paths",
     "barriers",
+    "stoich_items",
 )
 
 
@@ -210,12 +211,45 @@ def normalize_tool_args(name: str, args: dict, request: str = "") -> dict:
         if isinstance(out.get("rules"), str):
             out["rules"] = _as_csv_str_list(out["rules"])
     elif name == "annotate_properties":
+        if "items" in out:
+            raw_items = _decode_json_container(out["items"])
+            if isinstance(raw_items, dict):
+                out.pop("items", None)
+                out.setdefault("stoich_items", [raw_items])
+            elif isinstance(raw_items, list) and raw_items and all(isinstance(x, dict) for x in raw_items):
+                out.pop("items", None)
+                out.setdefault("stoich_items", raw_items)
+        _alias_first(out, "stoich_items", ("reagents", "stoichiometry", "species", "entries", "rows"))
+        _alias_first(out, "scale", ("limiting_scale", "reaction_scale"))
+        _alias_first(out, "expected_yield_pct", ("expected_yield", "yield_pct", "target_yield"))
+        _alias_first(out, "style", ("journal", "journal_style"))
         _alias_first(out, "fields", ("properties", "metrics", "items"))
         _alias_first(out, "adducts", ("ions", "adduct"))
         _alias_first(out, "annotate", ("write_canvas", "on_canvas"))
         _alias_first(out, "table_format", ("format", "output_format"))
         _alias_first(out, "scope", ("target",))
         _alias_first(out, "ion_source", ("source",))
+        if isinstance(out.get("stoich_items"), dict):
+            out["stoich_items"] = [out["stoich_items"]]
+        if "mode" in out and out.get("mode") is not None:
+            m_low = str(out["mode"]).strip().lower()
+            if m_low in ("stoich", "stoichiometry", "stoichiometry_table", "投料表", "当量表"):
+                out["mode"] = "stoichiometry"
+            elif m_low in ("si", "properties", "property", "si_properties"):
+                out["mode"] = "si"
+        elif any(
+            out.get(k) is not None
+            for k in ("stoich_items", "scale", "scale_mmol", "scale_mg", "expected_yield_pct")
+        ):
+            out["mode"] = "stoichiometry"
+        if isinstance(out.get("annotate"), str):
+            av = out["annotate"].strip().lower()
+            if av in ("true", "1", "yes", "on"):
+                out["annotate"] = True
+            elif av in ("false", "0", "no", "off"):
+                out["annotate"] = False
+        if "revision_of" in out:
+            out["revision_of"] = str(out.get("revision_of") or "").strip().lstrip("#")
         if isinstance(out.get("fields"), str):
             out["fields"] = _as_csv_str_list(out["fields"])
         if isinstance(out.get("adducts"), str):

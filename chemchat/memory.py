@@ -615,6 +615,10 @@ _ENERGY_EDIT_CUE_RE = re.compile(
     r"(?:自由能|剖面图|能级|能垒|势能面|能量图|energy[\s_-]*profile|kcal/mol|kJ/mol|\u0394G|delta\s*G|\bdG\b)",
     re.IGNORECASE,
 )
+_STOICH_EDIT_CUE_RE = re.compile(
+    r"(?:投料表?|当量表?|投料|当量|反应规模|规模|放大到|扩大到|缩小到|预期收率|理论产量|纯度|密度|浓度|mmol|mol%|equiv|stoich)",
+    re.IGNORECASE,
+)
 _EDIT_VERB_RE = re.compile(
     r"(?:加上|增加|补充|加个|加一个|改[成为]|换[成为]|替换为|去掉|删除|微调|调整|改成|换成)"
 )
@@ -653,9 +657,11 @@ def detect_revision_intent(raw_text: str, memory: "SessionMemory | None" = None)
             return True
         if _ENERGY_EDIT_CUE_RE.search(s) and _EDIT_VERB_RE.search(s):
             return True
+        if _STOICH_EDIT_CUE_RE.search(s) and _EDIT_VERB_RE.search(s):
+            return True
         if _EDIT_VERB_RE.search(s) and (
             _ENTITY_REF_CUE_RE.search(s)
-            or any(k in s for k in ("催化循环", "循环", "机理", "过渡态", "共振", "反应式", "反应", "步骤", "条件", "温度", "收率", "溶剂", "试剂", "自由能", "剖面图", "能级", "能垒", "单位", "路径", "标题", "样式"))
+            or any(k in s for k in ("催化循环", "循环", "机理", "过渡态", "共振", "反应式", "反应", "步骤", "条件", "温度", "收率", "溶剂", "试剂", "自由能", "剖面图", "能级", "能垒", "单位", "路径", "标题", "样式", "投料表", "当量表", "投料", "当量", "规模", "纯度"))
         ):
             return True
     return False
@@ -884,6 +890,19 @@ class SessionMemory:
                 commit=False,
             )
 
+        for extra_sn in update.get("extra_snapshots") or []:
+            if isinstance(extra_sn, IRSnapshot):
+                prev_act = self.active_ir_uid
+                self.record_snapshot(copy.deepcopy(extra_sn), replaced_uid=extra_sn.uid, commit=False)
+                if prev_act:
+                    self.active_ir_uid = prev_act
+            elif isinstance(extra_sn, dict):
+                sn_obj = IRSnapshot.from_dict(extra_sn)
+                prev_act = self.active_ir_uid
+                self.record_snapshot(sn_obj, replaced_uid=sn_obj.uid, commit=False)
+                if prev_act:
+                    self.active_ir_uid = prev_act
+
         snap_raw = update.get("ir_snapshot")
         replaced_uid = str(update.get("replaced_uid") or "").strip() or None
         if isinstance(snap_raw, IRSnapshot):
@@ -966,6 +985,10 @@ class SessionMemory:
             if explicit is not None:
                 return explicit
         s = raw_text or ""
+        if _STOICH_EDIT_CUE_RE.search(s):
+            st_snap = self.get_active_snapshot("stoichiometry") or self.get_latest_snapshot("stoichiometry")
+            if st_snap is not None:
+                return st_snap
         if _ENERGY_EDIT_CUE_RE.search(s):
             ep = self.get_active_snapshot("energy_profile") or self.get_latest_snapshot("energy_profile")
             if ep is not None:
@@ -1061,7 +1084,11 @@ class SessionMemory:
                     else (
                         "draw_mechanism"
                         if snap.kind == "mechanism"
-                        else ("draw_energy_profile" if snap.kind == "energy_profile" else "draw_catalytic_cycle")
+                        else (
+                            "draw_energy_profile"
+                            if snap.kind == "energy_profile"
+                            else ("annotate_properties" if snap.kind == "stoichiometry" else "draw_catalytic_cycle")
+                        )
                     )
                 )
                 lines.append(f"最近IR[{snap.uid}|{snap.kind}]: {ir_json}")
@@ -1129,6 +1156,14 @@ def _compact_ir_json_for_budget(snap: IRSnapshot, avail: int) -> str:
                     for st in p_item.get("states") or []:
                         if isinstance(st, dict) and not st.get("sublabel"):
                             st.pop("sublabel", None)
+    elif snap.kind == "stoichiometry":
+        if isinstance(d.get("items"), list):
+            for it in d["items"]:
+                if isinstance(it, dict):
+                    if len(str(it.get("smiles") or "")) > 24:
+                        it.pop("smiles", None)
+                    if not it.get("notes"):
+                        it.pop("notes", None)
     s = json.dumps(d, ensure_ascii=False, separators=(",", ":"))
     if len(s) <= avail:
         return s
@@ -2262,6 +2297,165 @@ def backfill_energy_profile_plan(
     return out, None
 
 
+def backfill_stoichiometry_plan(
+    plan: dict,
+    memory: SessionMemory | None,
+    raw_request: str = "",
+) -> tuple[dict, IRSnapshot | None]:
+    """基于最近投料当量表 IR 快照补全增量修改（改规模、改某物料当量/纯度/密度、改预期收率或改样式）。"""
+    if not isinstance(plan, dict):
+        return plan, None
+    out = copy.deepcopy(plan)
+    if isinstance(out.get("annotate_properties"), dict):
+        key = "annotate_properties"
+        raw_p = out[key]
+    else:
+        key = ""
+        raw_p = out
+
+    raw_mode = str(raw_p.get("mode") or out.get("mode") or "").strip().lower()
+    explicit_uid = str(raw_p.get("revision_of") or out.get("revision_of") or "").strip()
+    has_stoich_keys = any(
+        raw_p.get(k) is not None
+        for k in ("stoich_items", "scale", "scale_mmol", "scale_mg", "expected_yield_pct", "stoichiometry")
+    )
+    is_stoich = raw_mode in ("stoich", "stoichiometry", "stoichiometry_table", "投料表", "当量表") or has_stoich_keys
+
+    if not is_stoich and explicit_uid and memory is not None:
+        sn = memory.get_snapshot(explicit_uid)
+        if sn is not None and sn.kind == "stoichiometry":
+            is_stoich = True
+    if not is_stoich:
+        return out, None
+
+    target_snap = _infer_target_snapshot(memory, explicit_uid, "stoichiometry", raw_request)
+    if target_snap is None:
+        return out, None
+
+    from .ir.stoichiometry import StoichItemIR, StoichiometryIR
+
+    try:
+        base_ir = StoichiometryIR.from_dict(target_snap.ir_dict)
+    except Exception:
+        return out, None
+
+    base_dict = base_ir.to_dict()
+    merged = copy.deepcopy(raw_p.get("stoichiometry") if isinstance(raw_p.get("stoichiometry"), dict) else raw_p)
+    merged["mode"] = "stoichiometry"
+
+    has_new_scale = any(
+        merged.get(k) is not None and str(merged.get(k)).strip() != ""
+        for k in ("scale", "scale_mmol", "scale_mg", "scale_g")
+    )
+    base_items = copy.deepcopy(base_dict.get("items") or [])
+    if has_new_scale:
+        # 切换规模时清除限制性反应物上写死的旧 mmol/mass_mg，避免覆盖新 scale
+        for bit in base_items:
+            if isinstance(bit, dict) and (bit.get("limiting") or bit.get("role") == "limiting"):
+                bit.pop("mmol", None)
+                bit.pop("mass_mg", None)
+    else:
+        for sk in ("scale_mmol", "scale_mg", "scale_text"):
+            if base_dict.get(sk) is not None:
+                merged[sk] = base_dict[sk]
+
+    raw_new_items = merged.get("stoich_items")
+    if raw_new_items is None and isinstance(merged.get("items"), list) and all(isinstance(x, dict) for x in merged["items"]):
+        raw_new_items = merged.get("items")
+
+    if not raw_new_items:
+        merged["stoich_items"] = base_items
+    elif isinstance(raw_new_items, list):
+        # 判断是局部增量修改（如仅更新某 1–2 个物料参数）还是全量重传
+        new_has_lim = any(
+            isinstance(x, dict) and (x.get("limiting") or str(x.get("role") or "").strip().lower() in ("limiting", "substrate", "主底物"))
+            for x in raw_new_items
+        )
+        if len(raw_new_items) < len(base_items) and not new_has_lim:
+            patched_items = copy.deepcopy(base_items)
+            for upd in raw_new_items:
+                if not isinstance(upd, dict):
+                    continue
+                ukeys = {
+                    str(upd.get(k) or "").strip().lower()
+                    for k in ("name", "label", "formula")
+                    if str(upd.get(k) or "").strip()
+                }
+                hit_idx = None
+                for bi, bit in enumerate(patched_items):
+                    bkeys = {
+                        str(bit.get(k) or "").strip().lower()
+                        for k in ("name", "label", "formula")
+                        if str(bit.get(k) or "").strip()
+                    }
+                    if ukeys and bkeys and (ukeys & bkeys):
+                        hit_idx = bi
+                        break
+                if hit_idx is not None:
+                    for fk, fv in upd.items():
+                        if fv is not None and str(fv).strip() != "":
+                            patched_items[hit_idx][fk] = fv
+                else:
+                    patched_items.append(copy.deepcopy(upd))
+            merged["stoich_items"] = patched_items
+        else:
+            # 完整列表也尝试从旧快照补齐缺失的 smiles / mw / density / purity
+            enriched_new = copy.deepcopy(raw_new_items)
+            for nit in enriched_new:
+                if not isinstance(nit, dict):
+                    continue
+                nkeys = {
+                    str(nit.get(k) or "").strip().lower()
+                    for k in ("name", "label", "formula")
+                    if str(nit.get(k) or "").strip()
+                }
+                for bit in base_items:
+                    bkeys = {
+                        str(bit.get(k) or "").strip().lower()
+                        for k in ("name", "label", "formula")
+                        if str(bit.get(k) or "").strip()
+                    }
+                    if nkeys and bkeys and (nkeys & bkeys):
+                        for inherit_k in ("smiles", "mw", "formula", "density"):
+                            if nit.get(inherit_k) is None and bit.get(inherit_k) is not None:
+                                nit[inherit_k] = bit[inherit_k]
+                        break
+            merged["stoich_items"] = enriched_new
+
+    for top_k in ("expected_yield_pct", "title", "style", "table_format", "locale", "use_selection", "use_memory", "scope", "annotate"):
+        if merged.get(top_k) is None and base_dict.get(top_k) is not None:
+            if top_k in ("title", "style") and top_k in merged and merged[top_k] == "":
+                continue
+            merged[top_k] = copy.deepcopy(base_dict[top_k])
+
+    merged["revision_of"] = target_snap.uid
+    merged.pop("items", None)
+    try:
+        new_ir = StoichiometryIR.from_dict(merged)
+    except Exception:
+        return out, None
+
+    ir_dict = new_ir.to_dict()
+    rebuilt_payload = {
+        "mode": "stoichiometry",
+        "scope": new_ir.scope,
+        "annotate": new_ir.annotate,
+        "table_format": new_ir.table_format,
+        "revision_of": target_snap.uid,
+        "stoichiometry": ir_dict,
+    }
+    if new_ir.title:
+        rebuilt_payload["title"] = new_ir.title
+    if new_ir.style:
+        rebuilt_payload["style"] = new_ir.style
+    if key:
+        out[key] = rebuilt_payload
+        out["revision_of"] = target_snap.uid
+    else:
+        out.update(rebuilt_payload)
+    return out, target_snap
+
+
 def backfill_compounds_plan(plan: dict, memory: SessionMemory | None) -> dict:
     """为普通化合物列表画图展开自定义缩写与实体账本中已知的 SMILES。"""
     if not isinstance(plan, dict) or memory is None or memory.is_empty:
@@ -2973,7 +3167,8 @@ def append_ir_block_to_cdxml(
         pbb = parse_floats(doc_page.get("BoundingBox"), 4)
         cur_pw = pbb[2] if pbb else page_w
         cur_ph = pbb[3] if pbb else page_h
-        need_w = max(cur_pw, new_bbox.right + margin)
+        eff_w = new_bbox.right if new_bbox.right <= page_w + 0.5 else (new_bbox.right + margin)
+        need_w = max(cur_pw, eff_w)
         need_h = max(cur_ph, new_bbox.bottom + margin)
         wp = max(int(doc_page.get("WidthPages") or "1"), int(math.ceil(need_w / page_w)))
         hp = max(int(doc_page.get("HeightPages") or "1"), int(math.ceil(need_h / page_h)))

@@ -118,6 +118,15 @@ from .reaction import (
     legacy_reaction_to_ir,
     pathway_from_plan,
 )
+from .stoichiometry import (
+    STOICH_ROLES,
+    STOICH_TABLE_FORMATS,
+    StoichItemIR,
+    StoichiometryIR,
+    normalize_stoich_role,
+    parse_scale_string,
+    stoichiometry_from_plan,
+)
 from .tools import (
     CLASSIC_LINT_RULES,
     DEFAULT_LINT_RULES,
