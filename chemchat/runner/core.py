@@ -37,6 +37,7 @@ from ..memory import (
     backfill_energy_profile_plan,
     backfill_mechanism_plan,
     backfill_reaction_plan,
+    backfill_stoichiometry_plan,
     strip_injected_context,
 )
 from ..options import RenderOptions
@@ -231,14 +232,17 @@ class Runner(
                 return self._run_lint(lint_ir, p, out_dir, t0)
 
         if p and (p.get("action") == "annotate_properties" or p.get("annotate_properties")):
+            p, target_snap = backfill_stoichiometry_plan(p, self.session_memory, raw_request)
             try:
                 prop_ir = properties_from_plan(p)
             except IRValidationError as e:
                 self.last_snapshot = None
-                return RunResult(False, f"SI 性质标注参数无效：{e}", notes=p.get("notes", ""),
+                return RunResult(False, f"SI 性质/投料表参数无效：{e}", notes=p.get("notes", ""),
                                  elapsed=time.monotonic() - t0)
             if prop_ir is not None:
-                return self._run_properties(prop_ir, p, out_dir, t0)
+                return self._run_properties(
+                    prop_ir, p, out_dir, t0, target_snapshot=target_snap, raw_request=raw_request
+                )
 
         if p and (p.get("action") == "export_structures" or p.get("export_structures")):
             try:

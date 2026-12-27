@@ -146,12 +146,41 @@ def _eval_routing_and_ir(case: dict[str, Any]) -> str | None:
         ir = properties_from_plan(plan)
         if ir is None:
             return "properties_from_plan returned None"
+        if "mode" in exp and ir.mode != exp["mode"]:
+            return f"expected mode={exp['mode']!r}, got {ir.mode!r}"
         if "fields" in exp and ir.fields != exp["fields"]:
             return f"expected fields={exp['fields']!r}, got {ir.fields!r}"
         if "adducts" in exp and ir.adducts != exp["adducts"]:
             return f"expected adducts={exp['adducts']!r}, got {ir.adducts!r}"
         if "annotate" in exp and ir.annotate != exp["annotate"]:
             return f"expected annotate={exp['annotate']!r}, got {ir.annotate!r}"
+        if "table_format" in exp and ir.table_format != exp["table_format"]:
+            return f"expected table_format={exp['table_format']!r}, got {ir.table_format!r}"
+        if "scope" in exp and ir.scope != exp["scope"]:
+            return f"expected scope={exp['scope']!r}, got {ir.scope!r}"
+        st_ir = ir.stoichiometry
+        if "scale_mmol" in exp:
+            if st_ir is None or st_ir.scale_mmol is None or abs(st_ir.scale_mmol - float(exp["scale_mmol"])) > 1e-6:
+                return f"expected scale_mmol={exp['scale_mmol']!r}, got {getattr(st_ir, 'scale_mmol', None)!r}"
+        if "scale_mg" in exp:
+            if st_ir is None or st_ir.scale_mg is None or abs(st_ir.scale_mg - float(exp["scale_mg"])) > 1e-6:
+                return f"expected scale_mg={exp['scale_mg']!r}, got {getattr(st_ir, 'scale_mg', None)!r}"
+        if "items_count" in exp:
+            if st_ir is None or len(st_ir.items) != exp["items_count"]:
+                return f"expected items_count={exp['items_count']!r}, got {len(st_ir.items) if st_ir else None!r}"
+        if "expected_yield_pct" in exp:
+            if (
+                st_ir is None
+                or st_ir.expected_yield_pct is None
+                or abs(st_ir.expected_yield_pct - float(exp["expected_yield_pct"])) > 1e-6
+            ):
+                return f"expected expected_yield_pct={exp['expected_yield_pct']!r}, got {getattr(st_ir, 'expected_yield_pct', None)!r}"
+        if "revision_of" in exp:
+            if st_ir is None or st_ir.revision_of != exp["revision_of"]:
+                return f"expected revision_of={exp['revision_of']!r}, got {getattr(st_ir, 'revision_of', None)!r}"
+        if "style" in exp:
+            if st_ir is None or st_ir.style != exp["style"]:
+                return f"expected style={exp['style']!r}, got {getattr(st_ir, 'style', None)!r}"
     elif ir_kind == "import_structures":
         ir = import_from_plan(plan)
         if ir is None:

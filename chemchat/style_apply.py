@@ -49,6 +49,7 @@ _DRAWABLE_TAGS = frozenset({"group", "fragment", "n", "b", "t", "arrow", "graphi
 MECH_TAG_NAME = "ChemChat_Mech"
 COORD_TAG_NAME = "ChemChat_Coord"
 ENERGY_TAG_NAME = "ChemChat_Energy"
+STOICH_TAG_NAME = "ChemChat_Stoich"
 _ENERGY_Y_AXIS_RE = re.compile(
     r"^\u0394G\s*(?:\(\s*(kcal|kJ)\s*/\s*mol\s*\)|\[\s*(kcal|kJ)\s*(?:mol(?:\u207b\u00b9|[\u2212-]1)|/mol)\s*\])$"
 )
@@ -119,6 +120,19 @@ def _in_energy_block(el: ET.Element, parent_map: dict[ET.Element, ET.Element]) -
     cur: ET.Element | None = el
     while cur is not None:
         if _has_energy_tag(cur):
+            return True
+        cur = parent_map.get(cur)
+    return False
+
+
+def _has_stoich_tag(el: ET.Element) -> bool:
+    return any(ot.get("Name") == STOICH_TAG_NAME for ot in el.findall("objecttag"))
+
+
+def _in_stoich_block(el: ET.Element, parent_map: dict[ET.Element, ET.Element]) -> bool:
+    cur: ET.Element | None = el
+    while cur is not None:
+        if _has_stoich_tag(cur):
             return True
         cur = parent_map.get(cur)
     return False
@@ -1970,7 +1984,7 @@ def _align_rows_and_arrows(
     target_arrows: list[ET.Element] = []
 
     for child in container:
-        if child.tag == "arrow" and child in targets and not _has_mech_tag(child) and not _has_energy_tag(child):
+        if child.tag == "arrow" and child in targets and not _has_mech_tag(child) and not _has_energy_tag(child) and not _has_stoich_tag(child):
             aid = child.get("id")
             if aid:
                 arrow_map[aid] = child
@@ -2045,7 +2059,7 @@ def _align_rows_and_arrows(
     for child in container:
         if child.tag not in ("group", "fragment", "arrow"):
             continue
-        if child not in targets or _has_mech_tag(child) or _has_energy_tag(child) or child in arrow_frag_set:
+        if child not in targets or _has_mech_tag(child) or _has_energy_tag(child) or _has_stoich_tag(child) or child in arrow_frag_set:
             continue
         captions: list[ET.Element] = []
         group_captions: list[ET.Element] = []
@@ -2603,15 +2617,22 @@ def apply_style_to_cdxml(
                     ):
                         _shift_element(sib, dx_m, dy_m)
 
-    # 2. 刷新受影响 <group> 的外框（仅对单分子组且向下放大时保护标题；跳过已整体缩放的机理组与自由能剖面图组）
+    # 2. 刷新受影响 <group> 的外框（仅对单分子组且向下放大时保护标题；跳过已整体缩放的机理组、自由能剖面图组与投料表组）
     for grp in root.iter("group"):
-        if grp in targets and grp not in scaled_mech_groups and not _has_energy_tag(grp):
+        if grp in targets and grp not in scaled_mech_groups and not _has_energy_tag(grp) and not _has_stoich_tag(grp):
             _refresh_group_bounds_and_caption(grp, preset, scaled_frags=scaled_frags)
 
     # 3. 更新所有目标箭头样式，并收集箭头附近条件文本（含多步反应 <group> 内箭头）
     cond_texts: set[ET.Element] = set()
     for arrow in root.iter("arrow"):
         if arrow in targets:
+            if _in_stoich_block(arrow, parent_map):
+                is_bold_rule = (arrow.get("LineType") or "").strip() == "Bold"
+                lw_rule = round(max(1.2, preset.line_width * 1.8), 2) if is_bold_rule else round(max(0.6, preset.line_width), 2)
+                arrow.set("LineWidth", _fmt_num(lw_rule))
+                if is_bold_rule:
+                    arrow.set("BoldWidth", _fmt_num(lw_rule))
+                continue
             if _in_energy_block(arrow, parent_map):
                 is_bold_bar = (arrow.get("LineType") or "").strip() == "Bold"
                 has_head = (
@@ -2651,9 +2672,17 @@ def apply_style_to_cdxml(
                 for ct in _arrow_attached_texts(container, arrow, targets):
                     cond_texts.add(ct)
 
-    # 3b. 同步更新自由能剖面图块内矢量线段（能级粗线 vs 虚线/刻度线）线宽，确保满足目标期刊 PUB-02 底线
+    # 3b. 同步更新自由能剖面图块与投料表块内矢量线段线宽，确保满足目标期刊 PUB-02 底线
     for el in root.iter():
         if el not in targets or el.tag not in ("graphic", "curve"):
+            continue
+        if _in_stoich_block(el, parent_map):
+            if el.tag == "graphic" and (el.get("GraphicType") or "").strip() == "Line":
+                is_bold_rule = (el.get("LineType") or "").strip() == "Bold"
+                lw_rule = round(max(1.2, preset.line_width * 1.8), 2) if is_bold_rule else round(max(0.6, preset.line_width), 2)
+                el.set("LineWidth", _fmt_num(lw_rule))
+                if is_bold_rule or el.get("BoldWidth") is not None:
+                    el.set("BoldWidth", _fmt_num(lw_rule))
             continue
         if not _in_energy_block(el, parent_map):
             continue
@@ -2687,6 +2716,34 @@ def apply_style_to_cdxml(
     descriptors_italicized = 0
     for t in root.iter("t"):
         if t not in targets:
+            continue
+        if _in_stoich_block(t, parent_map):
+            _apply_font_to_runs(
+                t,
+                caption_font_id,
+                target_size=None,
+                greek_font_id=greek_font_id,
+                cjk_font_id=cjk_font_id,
+            )
+            s_pub = float(preset.publisher_constraints.get("nominal_scale", 1.0))
+            pub_floor = max(5.0, float(preset.publisher_constraints.get("min_final_font_pt", 5.0)))
+            for s_el in t.findall("s"):
+                raw_sz = s_el.get("size")
+                if not raw_sz:
+                    continue
+                try:
+                    cur_sz = float(raw_sz)
+                    cur_face = int(s_el.get("face") or "0")
+                except ValueError:
+                    continue
+                fac = 0.75 if (cur_face & 96) in (32, 64) else 1.0
+                min_eff = pub_floor * fac
+                floor_src = max(7.0, math.ceil((min_eff / max(0.25, s_pub)) * 2.0 - 1e-9) / 2.0)
+                if cur_sz * s_pub < min_eff - 0.05:
+                    s_el.set("size", _fmt_num(floor_src))
+            if t.get("BoundingBox") is not None:
+                _refresh_text_bbox(t, font_map, preset.caption_font, preset.caption_size)
+            texts_styled += 1
             continue
         if _in_energy_block(t, parent_map):
             _reformat_energy_y_axis_label(t, preset, caption_font_id)
@@ -2849,7 +2906,7 @@ def apply_style_to_cdxml(
             arrows_adjusted += aa
         for grp in root.iter("group"):
             if grp in targets and (grp.findall("arrow") or len(grp.findall("fragment")) > 1):
-                if _in_mech_block(grp, parent_map) or _in_energy_block(grp, parent_map):
+                if _in_mech_block(grp, parent_map) or _in_energy_block(grp, parent_map) or _in_stoich_block(grp, parent_map):
                     continue
                 ra, aa = _align_rows_and_arrows(grp, targets, preset, font_map=font_map)
                 rows_aligned += ra

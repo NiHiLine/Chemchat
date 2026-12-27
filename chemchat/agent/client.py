@@ -459,11 +459,21 @@ def plan(request: str, api_key: str, model: str = DEFAULT_MODEL, log=lambda s: N
                 "notes": args.get("notes", ""),
             }
         if name == "annotate_properties":
-            return {"ok": True, "note": "SI 理化性质标注指令已提交"}, {
+            err = _guard_tool(
+                name,
+                args,
+                "annotate_properties 参数校验未通过，请修正后重新调用 annotate_properties：",
+            )
+            if err is not None:
+                return err, None
+            payload = {
                 "action": "annotate_properties",
                 "annotate_properties": dict(args),
                 "notes": args.get("notes", ""),
             }
+            if args.get("revision_of"):
+                payload["revision_of"] = str(args["revision_of"]).strip()
+            return {"ok": True, "note": "SI 理化性质 / 投料表标注指令已提交"}, payload
         if name == "import_structures":
             if (args.get("kind") or "structures") == "experimental" and args.get("reaction_steps"):
                 return {"ok": True, "note": "实验段落反应式抽取指令已提交"}, {

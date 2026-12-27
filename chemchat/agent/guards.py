@@ -552,7 +552,36 @@ def _find_tool_validation_errors(name: str, args: dict) -> list[str]:
         return _find_scope_validation_errors(args)
     if name == "draw_energy_profile":
         return _find_energy_profile_errors(args)
+    if name == "annotate_properties":
+        return _find_properties_validation_errors(args)
     return []
+
+
+def _find_properties_validation_errors(args: dict) -> list[str]:
+    """对 annotate_properties（尤其 mode='stoichiometry'）执行规模、纯度、正数域与 SMILES 硬校验。"""
+    from ..ir import IRValidationError, PropertiesIR
+
+    raw_mode = str(args.get("mode") or "").strip().lower()
+    is_stoich = raw_mode in ("stoich", "stoichiometry", "stoichiometry_table", "投料表", "当量表") or any(
+        args.get(k) is not None
+        for k in ("stoich_items", "scale", "scale_mmol", "scale_mg", "expected_yield_pct", "stoichiometry")
+    )
+    if not is_stoich:
+        return []
+    try:
+        prop_ir = PropertiesIR.from_dict(args)
+    except IRValidationError as e:
+        return [str(e)]
+    errs: list[str] = []
+    if prop_ir.stoichiometry is not None:
+        sp_dicts = [
+            {"name": it.name or it.label, "label": it.label, "smiles": it.smiles}
+            for it in prop_ir.stoichiometry.items
+            if it.smiles
+        ]
+        if sp_dicts:
+            errs.extend(_validate_species_smiles(sp_dicts, allow_rescue=False, ctx_prefix="投料物料 "))
+    return errs
 
 
 def _find_energy_profile_errors(args: dict) -> list[str]:

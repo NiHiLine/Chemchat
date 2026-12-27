@@ -217,6 +217,43 @@ def write_energy_profile_file_mode(layout, opts: RenderOptions, out_dir: str,
     return FileDraftResult(str(path), xml, unrendered_draft=True, kind="energy_profile")
 
 
+def write_stoichiometry_file_mode(
+    report_or_cdxml,
+    opts: RenderOptions,
+    out_dir: str,
+    *,
+    page=PAGE,
+) -> FileDraftResult:
+    """投料当量表离线兜底：写出带完整 XML/CDXML 头的三线表 .cdxml 并返回 `FileDraftResult`。"""
+    from .stoichiometry import StoichiometryLayout, plan_stoichiometry_layout
+
+    if isinstance(report_or_cdxml, str):
+        xml = report_or_cdxml
+    elif isinstance(report_or_cdxml, StoichiometryLayout):
+        xml = report_or_cdxml.full_cdxml
+    else:
+        layout = plan_stoichiometry_layout(
+            report_or_cdxml,
+            style=getattr(opts, "style", None),
+            page_w=page[0],
+            page_h=page[1],
+            origin_x=MARGIN,
+            origin_y=MARGIN,
+        )
+        xml = layout.full_cdxml
+    if not xml.lstrip().startswith("<?xml"):
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8" ?>\n'
+            '<!DOCTYPE CDXML SYSTEM "http://www.cambridgesoft.com/xml/cdxml.dtd" >\n'
+            + xml
+        )
+    d = pathlib.Path(out_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    path = d / f"ChemChat_Stoich_{datetime.datetime.now():%Y%m%d_%H%M%S}.cdxml"
+    path.write_text(xml, encoding="utf-8")
+    return FileDraftResult(str(path), xml, unrendered_draft=True, kind="stoichiometry")
+
+
 def open_with_default_app(path: str) -> bool:
     """没有 COM 时的最后手段：交给系统用默认程序（通常就是 ChemDraw）打开。"""
     try:

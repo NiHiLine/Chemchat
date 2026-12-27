@@ -5,8 +5,9 @@ from dataclasses import dataclass, field
 import re
 from typing import Any
 
-from .common import IRValidationError, STYLE_SCOPES
+from .common import IRValidationError, STYLE_SCOPES, _parse_bool_flag
 from .reaction import ReactionStepIR
+from .stoichiometry import STOICH_TABLE_FORMATS, StoichiometryIR
 
 @dataclass
 class StyleFormatIR:
@@ -467,7 +468,7 @@ def normalize_adduct(val: str) -> str:
 
 @dataclass
 class PropertiesIR:
-    """SI 理化性质一键标注指令中间表示。"""
+    """SI 理化性质一键标注 / 投料当量表指令中间表示。"""
 
     scope: str = "auto"
     fields: list[str] = field(default_factory=lambda: list(DEFAULT_PROPERTY_FIELDS))
@@ -475,6 +476,8 @@ class PropertiesIR:
     ion_source: str = "ESI"
     annotate: bool = True
     table_format: str = "latex"
+    mode: str = "si"
+    stoichiometry: StoichiometryIR | None = None
 
     def validate(self) -> None:
         if not isinstance(self.scope, str):
@@ -483,6 +486,41 @@ class PropertiesIR:
         if sc not in STYLE_SCOPES:
             raise IRValidationError(f"不支持的 scope {self.scope!r}，可选值：{', '.join(STYLE_SCOPES)}")
         self.scope = sc
+
+        if not isinstance(self.mode, str):
+            raise IRValidationError(f"mode 必须为字符串，收到 {type(self.mode).__name__}")
+        md = self.mode.strip().lower() or "si"
+        if md not in ("si", "stoichiometry"):
+            raise IRValidationError(f"不支持的 mode {self.mode!r}，可选值：si, stoichiometry")
+        self.mode = md
+
+        self.annotate = bool(self.annotate)
+
+        if self.mode == "stoichiometry":
+            if self.stoichiometry is None:
+                raise IRValidationError("mode='stoichiometry' 时缺少 stoichiometry 参数")
+            if isinstance(self.stoichiometry, dict):
+                self.stoichiometry = StoichiometryIR.from_dict(self.stoichiometry)
+            elif isinstance(self.stoichiometry, StoichiometryIR):
+                self.stoichiometry.validate()
+            else:
+                raise IRValidationError(f"stoichiometry 必须为 StoichiometryIR，收到 {type(self.stoichiometry).__name__}")
+            self.stoichiometry.scope = self.scope
+            self.stoichiometry.annotate = self.annotate
+            if isinstance(self.table_format, str) and self.table_format.strip():
+                tf_low = self.table_format.strip().lower()
+                if tf_low in ("md", "markdown"):
+                    self.table_format = "markdown"
+                elif tf_low in ("word", "text", "plain"):
+                    self.table_format = "plain"
+                elif tf_low == "latex":
+                    self.table_format = "latex"
+                elif tf_low not in STOICH_TABLE_FORMATS:
+                    raise IRValidationError(
+                        f"不支持的 table_format {self.table_format!r}，可选值：{', '.join(STOICH_TABLE_FORMATS)}"
+                    )
+            self.stoichiometry.table_format = self.table_format
+            return
 
         if not isinstance(self.fields, (list, tuple)):
             raise IRValidationError(f"fields 必须为列表，收到 {type(self.fields).__name__}")
@@ -518,8 +556,6 @@ class PropertiesIR:
             raise IRValidationError(f"ion_source 必须为字符串，收到 {type(self.ion_source).__name__}")
         self.ion_source = self.ion_source.strip() or "ESI"
 
-        self.annotate = bool(self.annotate)
-
         if not isinstance(self.table_format, str):
             raise IRValidationError(f"table_format 必须为字符串，收到 {type(self.table_format).__name__}")
         tf = _TABLE_FORMAT_ALIASES.get(self.table_format.strip().lower(), "")
@@ -536,6 +572,50 @@ class PropertiesIR:
             raw_scope = "auto"
         elif not isinstance(raw_scope, str):
             raise IRValidationError(f"scope 必须为字符串，收到 {type(raw_scope).__name__}")
+
+        raw_mode = str(d.get("mode") or "").strip().lower()
+        has_stoich_keys = any(
+            d.get(k) is not None
+            for k in ("stoich_items", "scale", "scale_mmol", "scale_mg", "expected_yield_pct", "stoichiometry")
+        )
+        if raw_mode in ("stoich", "stoichiometry", "stoichiometry_table", "投料表", "当量表") or (
+            not raw_mode and has_stoich_keys
+        ):
+            mode = "stoichiometry"
+        elif not raw_mode:
+            mode = "si"
+        else:
+            mode = raw_mode
+
+        raw_table_format = d.get("table_format")
+        if raw_table_format is None:
+            table_format = "latex"
+        elif isinstance(raw_table_format, str):
+            table_format = raw_table_format
+        else:
+            raise IRValidationError(f"table_format 必须为字符串，收到 {type(raw_table_format).__name__}")
+
+        annotate_flag = _parse_bool_flag(d.get("annotate", True), True)
+
+        if mode == "stoichiometry":
+            stoich_src = d.get("stoichiometry") if isinstance(d.get("stoichiometry"), dict) else d
+            stoich_payload = dict(stoich_src)
+            stoich_payload.setdefault("scope", raw_scope.strip().lower() or "auto")
+            stoich_payload.setdefault("annotate", annotate_flag)
+            stoich_payload.setdefault("table_format", table_format)
+            for passthrough in ("title", "style", "revision_of", "use_selection", "use_memory"):
+                if passthrough not in stoich_payload and d.get(passthrough) is not None:
+                    stoich_payload[passthrough] = d[passthrough]
+            stoich_ir = StoichiometryIR.from_dict(stoich_payload)
+            ir = cls(
+                scope=stoich_ir.scope,
+                annotate=stoich_ir.annotate,
+                table_format=stoich_ir.table_format,
+                mode="stoichiometry",
+                stoichiometry=stoich_ir,
+            )
+            ir.validate()
+            return ir
 
         raw_fields = d.get("fields")
         if raw_fields is None:
@@ -561,26 +641,28 @@ class PropertiesIR:
         else:
             raise IRValidationError(f"ion_source 必须为字符串，收到 {type(raw_ion_source).__name__}")
 
-        raw_table_format = d.get("table_format")
-        if raw_table_format is None:
-            table_format = "latex"
-        elif isinstance(raw_table_format, str):
-            table_format = raw_table_format
-        else:
-            raise IRValidationError(f"table_format 必须为字符串，收到 {type(raw_table_format).__name__}")
-
         ir = cls(
             scope=raw_scope.strip().lower() or "auto",
             fields=fields,
             adducts=adducts,
             ion_source=ion_source,
-            annotate=bool(d.get("annotate", True)),
+            annotate=annotate_flag,
             table_format=table_format,
+            mode=mode,
+            stoichiometry=None,
         )
         ir.validate()
         return ir
 
     def to_dict(self) -> dict[str, Any]:
+        if self.mode == "stoichiometry":
+            return {
+                "mode": "stoichiometry",
+                "scope": self.scope,
+                "annotate": self.annotate,
+                "table_format": self.table_format,
+                "stoichiometry": self.stoichiometry.to_dict() if self.stoichiometry is not None else None,
+            }
         return {
             "scope": self.scope,
             "fields": list(self.fields),

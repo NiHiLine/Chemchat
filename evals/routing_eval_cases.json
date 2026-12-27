@@ -888,6 +888,195 @@
         "rounds": 2,
         "action": "draw_energy_profile"
       }
+    },
+    {
+      "id": "route_49_stoichiometry_zh_solid_liquid_catalyst",
+      "category": "routing_and_ir",
+      "tool": "annotate_properties",
+      "request": "按 0.5 mmol 规模计算苯硼酸与溴苯（密度 1.495 g/mL，1.1 equiv）以及 5 mol% Pd(OAc)2 的投料当量表",
+      "tool_call": {
+        "name": "annotate_properties",
+        "arguments": {
+          "mode": "投料表",
+          "scale": "0.5 mmol",
+          "reagents": [
+            {"name": "Phenylboronic acid", "smiles": "OB(O)c1ccccc1", "role": "主底物", "equiv": 1.0},
+            {"name": "Bromobenzene", "smiles": "Brc1ccccc1", "role": "reactant", "equiv": 1.1, "density": "1.495 g/mL"},
+            {"name": "Pd(OAc)2", "role": "cat.", "mol_pct": "5 mol%"}
+          ]
+        }
+      },
+      "expect": {
+        "action": "annotate_properties",
+        "ir_kind": "annotate_properties",
+        "mode": "stoichiometry",
+        "scale_mmol": 0.5,
+        "items_count": 3,
+        "annotate": true
+      }
+    },
+    {
+      "id": "route_50_stoichiometry_mass_scale_purity_molarity_yield",
+      "category": "routing_and_ir",
+      "tool": "annotate_properties",
+      "request": "以 100 mg 95% 纯度底物为基准，加入 2.0 M n-BuLi (1.2 equiv)，按 85% 预期收率计算投料表",
+      "tool_call": {
+        "name": "annotate_properties",
+        "arguments": {
+          "mode": "stoichiometry",
+          "scale": "100 mg",
+          "expected_yield": 85,
+          "stoich_items": [
+            {"name": "4-Bromoanisole", "smiles": "COc1ccc(Br)cc1", "role": "limiting", "purity": 0.95},
+            {"name": "n-BuLi", "role": "reagent", "equiv": 1.2, "molarity": "2.0 M"},
+            {"name": "Product", "smiles": "CCCCc1ccc(OC)cc1", "role": "product"}
+          ]
+        }
+      },
+      "expect": {
+        "action": "annotate_properties",
+        "ir_kind": "annotate_properties",
+        "mode": "stoichiometry",
+        "scale_mg": 100.0,
+        "items_count": 3,
+        "expected_yield_pct": 85.0
+      }
+    },
+    {
+      "id": "route_51_stoichiometry_markdown_only_no_canvas",
+      "category": "routing_and_ir",
+      "tool": "annotate_properties",
+      "request": "仅输出 1.0 mmol 规模的 Markdown 投料表，不要写入 ChemDraw 画布",
+      "tool_call": {
+        "name": "annotate_properties",
+        "arguments": {
+          "mode": "stoichiometry",
+          "scale": "1.0 mmol",
+          "write_canvas": false,
+          "format": "plain",
+          "stoich_items": [
+            {"name": "PhBr", "smiles": "Brc1ccccc1", "role": "limiting"},
+            {"name": "K2CO3", "role": "base", "equiv": 2.0}
+          ]
+        }
+      },
+      "expect": {
+        "action": "annotate_properties",
+        "ir_kind": "annotate_properties",
+        "mode": "stoichiometry",
+        "scale_mmol": 1.0,
+        "items_count": 2,
+        "annotate": false,
+        "table_format": "plain"
+      }
+    },
+    {
+      "id": "route_52_stoichiometry_revision_and_journal_style",
+      "category": "routing_and_ir",
+      "tool": "annotate_properties",
+      "request": "把 ir-1 的投料表放大到 2.0 mmol 规模，并切换为 Wiley 期刊样式",
+      "tool_call": {
+        "name": "annotate_properties",
+        "arguments": {
+          "mode": "stoichiometry",
+          "revision_of": "#ir-1",
+          "journal": "Wiley",
+          "scale": "2.0 mmol"
+        }
+      },
+      "expect": {
+        "action": "annotate_properties",
+        "ir_kind": "annotate_properties",
+        "mode": "stoichiometry",
+        "revision_of": "ir-1",
+        "style": "Wiley",
+        "scale_mmol": 2.0
+      }
+    },
+    {
+      "id": "extract_53_stoichiometry_text_tool_call",
+      "category": "text_extraction",
+      "text": "<think>需要计算 0.5 mmol 规模投料当量表并写入画布</think>\n<tool_call>{\"name\": \"annotate_properties\", \"arguments\": {\"mode\": \"stoichiometry\", \"scale\": \"0.5 mmol\", \"stoich_items\": [{\"name\": \"PhBr\", \"smiles\": \"Brc1ccccc1\", \"role\": \"limiting\"}, {\"name\": \"K2CO3\", \"role\": \"base\", \"equiv\": 2.0}]}}</tool_call>",
+      "expect": {
+        "call_count": 1,
+        "first_tool": "annotate_properties"
+      }
+    },
+    {
+      "id": "guard_54_stoichiometry_invalid_purity_or_density_reject",
+      "category": "guard_reject",
+      "tool": "annotate_properties",
+      "args": {
+        "mode": "stoichiometry",
+        "scale": "0.5 mmol",
+        "stoich_items": [
+          {"name": "PhBr", "smiles": "Brc1ccccc1", "role": "limiting", "purity": 120},
+          {"name": "Et3N", "role": "base", "equiv": 2.0, "density": 0}
+        ]
+      },
+      "expect": {
+        "must_reject": true,
+        "error_contains": "purity"
+      }
+    },
+    {
+      "id": "guard_55_stoichiometry_missing_scale_without_revision_reject",
+      "category": "guard_reject",
+      "tool": "annotate_properties",
+      "args": {
+        "mode": "stoichiometry",
+        "stoich_items": [
+          {"name": "PhBr", "smiles": "Brc1ccccc1", "role": "limiting"},
+          {"name": "K2CO3", "role": "base", "equiv": 2.0}
+        ]
+      },
+      "expect": {
+        "must_reject": true,
+        "error_contains": "缺少反应规模"
+      }
+    },
+    {
+      "id": "guard_56_stoichiometry_valid_selection_and_items_pass",
+      "category": "guard_pass",
+      "tool": "annotate_properties",
+      "args": {
+        "mode": "stoichiometry",
+        "scale": "0.5 mmol",
+        "scope": "selection",
+        "stoich_items": [
+          {"name": "PhBr", "smiles": "Brc1ccccc1", "role": "limiting"},
+          {"name": "Pd(OAc)2", "role": "catalyst", "mol_pct": 5}
+        ]
+      },
+      "expect": {
+        "must_reject": false
+      }
+    },
+    {
+      "id": "repair_57_stoichiometry_self_repair",
+      "category": "self_repair",
+      "tool": "annotate_properties",
+      "request": "按 0.5 mmol 计算 PhBr 与 Et3N (2.0 equiv, d=0.726 g/mL) 的投料表",
+      "bad_args": {
+        "mode": "stoichiometry",
+        "scale": "0.5 mmol",
+        "stoich_items": [
+          {"name": "PhBr", "smiles": "Brc1ccccc1", "role": "limiting"},
+          {"name": "Et3N", "role": "base", "equiv": -2.0, "density": 0}
+        ]
+      },
+      "good_args": {
+        "mode": "stoichiometry",
+        "scale": "0.5 mmol",
+        "stoich_items": [
+          {"name": "PhBr", "smiles": "Brc1ccccc1", "role": "limiting"},
+          {"name": "Et3N", "role": "base", "equiv": 2.0, "density": 0.726}
+        ]
+      },
+      "expect": {
+        "rounds": 2,
+        "action": "annotate_properties"
+      }
     }
   ]
 }

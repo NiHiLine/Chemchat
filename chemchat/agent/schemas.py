@@ -115,18 +115,51 @@ TOOLS = [
          "notes": {"type": "string", "description": "简要说明"}
      }}},
     {"name": "annotate_properties",
-     "description": "为 ChemDraw 当前画布或选中结构一键计算并标注 SI 理化性质（Hill System 分子式上下标、分子量 MW、精确质量 Exact Mass、HRMS 加合离子计算值如 [M+H]+/[M+Na]+/[M-H]-、可选 IUPAC 名称），并生成 Word/LaTeX 兼容的 Markdown 汇总表。当用户要求标注理化性质、计算分子量/精确质量/HRMS、或生成 SI 性质汇总表时调用此工具。",
+     "description": "为 ChemDraw 当前画布或选中结构一键计算并标注 SI 理化性质（Hill 分子式、MW、Exact Mass、HRMS、可选 IUPAC），或生成反应投料当量表（Stoichiometry Table，mode='stoichiometry'：计算 MW/equiv/mmol/mg/mL/理论产量、输出 ELN Markdown 表并可选以出版级纯黑白三线表写入画布下方）。",
      "input_schema": {"type": "object", "properties": {
+         "mode": {"type": "string", "enum": ["si", "stoichiometry"],
+                  "description": "工作模式：si（默认，SI 理化性质标注）或 stoichiometry（反应投料当量表与实验记录联动）"},
          "scope": {"type": "string", "enum": ["auto", "selection", "all"],
                    "description": "作用范围：auto(默认，有选区时仅标注选区否则全画布), selection(仅选中对象), all(全画布)"},
          "fields": {"type": "array", "items": {"type": "string", "enum": ["formula", "mw", "exact_mass", "hrms", "iupac"]},
-                    "description": "要计算和标注的性质字段，默认 [\"formula\", \"mw\", \"exact_mass\", \"hrms\"]"},
+                    "description": "SI 模式性质字段，默认 [\"formula\", \"mw\", \"exact_mass\", \"hrms\"]"},
          "adducts": {"type": "array", "items": {"type": "string"},
-                     "description": "HRMS 加合离子列表，如 [\"[M+H]+\", \"[M+Na]+\", \"[M+K]+\", \"[M-H]-\"]，默认 [\"[M+H]+\"]"},
-         "ion_source": {"type": "string", "description": "离子源标识，默认 ESI"},
-         "annotate": {"type": "boolean", "description": "是否将理化性质标注写入 ChemDraw 画布（默认 true；仅输出表格不写画布时设为 false）"},
-         "table_format": {"type": "string", "enum": ["latex", "plain"],
-                          "description": "Markdown 汇总表化学式格式：latex(默认，$\\mathrm{...}$ 兼容 LaTeX/Pandoc Word 公式) 或 plain(纯文本)"},
+                     "description": "SI 模式 HRMS 加合离子列表，如 [\"[M+H]+\", \"[M+Na]+\", \"[M-H]-\"]，默认 [\"[M+H]+\"]"},
+         "ion_source": {"type": "string", "description": "SI 模式离子源标识，默认 ESI"},
+         "scale": {"type": "string",
+                   "description": "投料表反应规模（如 \"0.5 mmol\", \"500 µmol\", \"100 mg\", \"1.0 g\"）"},
+         "stoich_items": {
+             "type": "array",
+             "description": "投料表物料列表（每项含 name, role[limiting/reactant/reagent/catalyst/ligand/base/acid/oxidant/reductant/additive/solvent/product], 可选 smiles/mw/equiv/mol_pct/mmol/mass_mg/density/purity/molarity/volume_ml/limiting/notes）",
+             "items": {
+                 "type": "object",
+                 "properties": {
+                     "name": {"type": "string"},
+                     "label": {"type": "string"},
+                     "smiles": {"type": "string"},
+                     "formula": {"type": "string"},
+                     "mw": {"type": "number"},
+                     "role": {"type": "string"},
+                     "limiting": {"type": "boolean"},
+                     "equiv": {"type": "number"},
+                     "mol_pct": {"type": "number"},
+                     "mmol": {"type": "number"},
+                     "mass_mg": {"type": "number"},
+                     "density": {"type": "number"},
+                     "purity": {"type": "number"},
+                     "molarity": {"type": "number"},
+                     "volume_ml": {"type": "number"},
+                     "notes": {"type": "string"},
+                 },
+             },
+         },
+         "expected_yield_pct": {"type": "number", "description": "可选预期收率百分比（0–100，如 85），用于同时计算预期产物质量"},
+         "annotate": {"type": "boolean", "description": "是否写入 ChemDraw 画布（默认 true；仅输出 Markdown 表不写画布时设为 false）"},
+         "table_format": {"type": "string", "enum": ["latex", "markdown", "plain"],
+                          "description": "Markdown 汇总表格式：latex(默认)、markdown 或 plain"},
+         "title": {"type": "string", "description": "可选表格标题，未要求时留空"},
+         "style": {"type": "string", "description": "期刊排版样式预设（如 ACS 1996, RSC, Wiley, Nature）"},
+         "revision_of": {"type": "string", "description": "基于[会话记忆]修改最近投料表 IR 快照时填对应 IR ID（如 \"ir-1\"）；新建留空"},
          "notes": {"type": "string", "description": "简要说明"}
      }}},
     {"name": "import_structures",
@@ -463,6 +496,7 @@ _COMPACT_FIELD_HINTS = {
     "off_cycle": "[{node_index,kind,species}]",
     "cycles": "[{id,nodes,edges}]",
     "bridges": "[{kind,from_cycle,to_cycle}]",
+    "stoich_items": "[{name,role,equiv,mol_pct,density,purity,molarity}]",
 }
 
 
@@ -512,7 +546,7 @@ def _compact_schema(node: object, _depth: int = 0, _prop_name: str = "") -> obje
         if k == "properties" and isinstance(v, dict):
             out[k] = {pk: _compact_schema(pv, _depth + 1, pk) for pk, pv in v.items()}
         elif k == "items":
-            if _prop_name in ("states", "paths", "off_cycle", "cycles", "bridges"):
+            if _prop_name in ("states", "paths", "off_cycle", "cycles", "bridges", "stoich_items"):
                 out[k] = {"type": "object"}
             else:
                 out[k] = _compact_schema(v, _depth + 1)

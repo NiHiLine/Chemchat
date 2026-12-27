@@ -1547,6 +1547,121 @@ class DrawSession:
         rep.elapsed = time.monotonic() - t0
         return rep
 
+    # ------------------------------------------------------------ 投料当量表（Stoichiometry）计算与三线表原子写入
+    def annotate_stoichiometry(
+        self,
+        prop_ir,
+        *,
+        memory=None,
+        ir_uid: str = "",
+        replace_target: dict | None = None,
+    ) -> DrawReport:
+        """读取当前文档/选区计算投料当量表；annotate=True 时以三线表原子写入画布并支持 Undo/Redo。"""
+        from ..stoichiometry import compute_stoichiometry, plan_stoichiometry_layout
+
+        stoich_ir = getattr(prop_ir, "stoichiometry", None)
+        if stoich_ir is None:
+            raise ValueError("PropertiesIR 缺少 stoichiometry 载荷")
+
+        scope = getattr(prop_ir, "scope", "auto")
+        if not bool(getattr(prop_ir, "annotate", True)):
+            t0 = time.monotonic()
+            rep = DrawReport(mode="live", kind="stoichiometry", expected=0)
+            self._emit("attach")
+            self.port.attach()
+            rep.document = self.port.ensure_document()
+            before = self.port.export_cdxml()
+            sel_xml = self.port.get_selection_cdxml() if scope in ("auto", "selection") else None
+            st_rep = compute_stoichiometry(stoich_ir, doc_cdxml=before, selection_cdxml=sel_xml, memory=memory)
+            rep.drawn = len(st_rep.rows)
+            rep.expected = len(st_rep.rows)
+            rep.warnings.extend(st_rep.warnings)
+            rep.meta = {
+                "mode": "stoichiometry",
+                "annotated_on_canvas": False,
+                "scope_applied": st_rep.scope_applied,
+                "row_count": len(st_rep.rows),
+                "limiting_name": st_rep.limiting_name,
+                "scale_mmol": round(st_rep.scale_mmol, 4),
+                "scale_display": st_rep.scale_display,
+                "stoichiometry_report": st_rep.to_dict(),
+                "markdown_table": st_rep.markdown_table,
+                "report_text": st_rep.markdown_table,
+            }
+            rep.elapsed = time.monotonic() - t0
+            return rep
+
+        def _plan(*, before, page_w, page_h, doc_bl, existing, origin_y, is_replace) -> _BlockPlan:
+            sel_xml = self.port.get_selection_cdxml() if scope in ("auto", "selection") else None
+            st_rep = compute_stoichiometry(stoich_ir, doc_cdxml=before, selection_cdxml=sel_xml, memory=memory)
+            layout = plan_stoichiometry_layout(
+                st_rep,
+                style=stoich_ir.style or None,
+                page_w=page_w,
+                page_h=page_h,
+                origin_x=MARGIN,
+                origin_y=origin_y,
+            )
+            effective_origin_y = origin_y
+            if existing is not None and not is_replace and page_h > 2.0 * MARGIN:
+                diag_h = layout.rect.height
+                page_idx = int(origin_y // page_h)
+                page_safe_bottom = (page_idx + 1) * page_h - MARGIN
+                if diag_h <= (page_h - 2.0 * MARGIN) and (origin_y + diag_h) > page_safe_bottom:
+                    next_origin_y = (page_idx + 1) * page_h + MARGIN
+                    effective_origin_y = next_origin_y
+                    layout = plan_stoichiometry_layout(
+                        st_rep,
+                        style=stoich_ir.style or None,
+                        page_w=page_w,
+                        page_h=page_h,
+                        origin_x=MARGIN,
+                        origin_y=next_origin_y,
+                    )
+            extra_meta = dict(layout.meta)
+            extra_meta.update({
+                "mode": "stoichiometry",
+                "annotated_on_canvas": True,
+                "scope_applied": st_rep.scope_applied,
+                "row_count": len(st_rep.rows),
+                "limiting_name": st_rep.limiting_name,
+                "scale_mmol": round(st_rep.scale_mmol, 4),
+                "scale_display": st_rep.scale_display,
+                "stoichiometry_report": st_rep.to_dict(),
+                "markdown_table": st_rep.markdown_table,
+                "report_text": st_rep.markdown_table,
+                "warnings": list(st_rep.warnings),
+            })
+            return _BlockPlan(
+                full_cdxml=layout.full_cdxml,
+                full_rect=layout.rect,
+                drawn_count=len(st_rep.rows),
+                drawn_names=[r.display_name for r in st_rep.rows],
+                check_units=[],
+                expected_count=len(st_rep.rows),
+                warnings=list(st_rep.warnings),
+                effective_origin_y=effective_origin_y,
+                extra_meta=extra_meta,
+            )
+
+        def _reposition(group_index, target_rect, rep, *, effective_origin_y, **kw):
+            return self._reposition_centered_block(
+                group_index, target_rect, rep, min_top=max(MARGIN, effective_origin_y)
+            )
+
+        return self._commit_block_transaction(
+            kind="stoichiometry",
+            insert_fail_msg="ChemDraw 没有接受投料当量表 CDXML 插入格式",
+            replace_miss_warning="未在当前画布中定位到原投料当量表块，已作为新表追加绘制。",
+            plan_fn=_plan,
+            reposition_fn=_reposition,
+            ir_uid=ir_uid,
+            entity_codes=None,
+            replace_target=replace_target,
+            expected_initial=len(stoich_ir.items),
+            apply_doc_bl_guard=False,
+        )
+
     def export_structures(self, ir) -> DrawReport:
         """只读导出当前文档或选区结构为 SMILES/InChI/InChIKey/IUPAC/SVG/PNG/MOL/SDF/XYZ。"""
         from ..io_bridge import export_from_cdxml, format_export_report
