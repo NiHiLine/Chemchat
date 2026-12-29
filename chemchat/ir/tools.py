@@ -685,8 +685,10 @@ def properties_from_plan(plan: dict) -> PropertiesIR | None:
 
 
 IMPORT_SOURCES: tuple[str, ...] = ("text", "file")
-IMPORT_FORMATS: tuple[str, ...] = ("auto", "smiles", "inchi", "csv", "tsv")
-IMPORT_KINDS: tuple[str, ...] = ("structures", "experimental")
+IMPORT_FORMATS: tuple[str, ...] = ("auto", "smiles", "inchi", "csv", "tsv", "txt", "md", "docx", "pdf")
+IMPORT_KINDS: tuple[str, ...] = ("structures", "experimental", "literature")
+LIT_TABLE_FORMATS: tuple[str, ...] = ("markdown", "latex", "plain")
+LIT_LOCALES: tuple[str, ...] = ("auto", "zh", "en")
 
 EXPORT_FORMATS: tuple[str, ...] = ("smiles", "inchi", "inchikey", "iupac", "svg", "png", "mol", "sdf", "xyz")
 FORCE_FIELDS: tuple[str, ...] = ("auto", "mmff", "uff")
@@ -694,7 +696,7 @@ FORCE_FIELDS: tuple[str, ...] = ("auto", "mmff", "uff")
 
 @dataclass
 class ImportIR:
-    """多源化学格式导入中间表示（批量 SMILES/InChI/CSV/TSV 或实验段落）。"""
+    """多源化学格式导入与文献实验段批量抽取中间表示。"""
 
     source: str = "text"
     content: str = ""
@@ -702,6 +704,13 @@ class ImportIR:
     format: str = "auto"
     kind: str = "structures"
     title: str = ""
+    reaction_steps: list[dict[str, Any]] = field(default_factory=list)
+    si_entries: list[dict[str, Any]] = field(default_factory=list)
+    draw_scheme: bool = True
+    extract_si: bool = True
+    style: str = ""
+    table_format: str = "markdown"
+    locale: str = "auto"
 
     def validate(self) -> None:
         if not isinstance(self.source, str):
@@ -714,6 +723,8 @@ class ImportIR:
         if not isinstance(self.format, str):
             raise IRValidationError(f"format 必须为字符串，收到 {type(self.format).__name__}")
         fmt = self.format.strip().lower() or "auto"
+        if fmt == "markdown":
+            fmt = "md"
         if fmt not in IMPORT_FORMATS:
             raise IRValidationError(f"不支持的 format {self.format!r}，可选值：{', '.join(IMPORT_FORMATS)}")
         self.format = fmt
@@ -734,8 +745,64 @@ class ImportIR:
             raise IRValidationError(f"title 必须为字符串，收到 {type(self.title).__name__}")
         self.title = self.title.strip()
 
-        if self.kind == "experimental":
-            if not self.content.strip():
+        if not isinstance(self.reaction_steps, list):
+            raise IRValidationError(f"reaction_steps 必须为列表，收到 {type(self.reaction_steps).__name__}")
+        norm_steps: list[dict[str, Any]] = []
+        for idx, st in enumerate(self.reaction_steps):
+            if isinstance(st, ReactionStepIR):
+                st.validate(step_index=idx, allow_implicit_reactant=(idx > 0))
+                norm_steps.append(st.to_dict())
+            elif isinstance(st, dict):
+                st_ir = ReactionStepIR.from_dict(st)
+                st_ir.validate(step_index=idx, allow_implicit_reactant=(idx > 0))
+                norm_steps.append(dict(st))
+            else:
+                raise IRValidationError(f"reaction_steps[{idx}] 必须为字典，收到 {type(st).__name__}")
+        self.reaction_steps = norm_steps
+
+        if not isinstance(self.si_entries, list):
+            raise IRValidationError(f"si_entries 必须为列表，收到 {type(self.si_entries).__name__}")
+        norm_si: list[dict[str, Any]] = []
+        for idx, entry in enumerate(self.si_entries):
+            if not isinstance(entry, dict) or not entry:
+                raise IRValidationError(f"si_entries[{idx}] 必须为非空字典")
+            norm_si.append(dict(entry))
+        self.si_entries = norm_si
+
+        self.draw_scheme = _parse_bool_flag(self.draw_scheme, True)
+        self.extract_si = _parse_bool_flag(self.extract_si, True)
+
+        if not isinstance(self.style, str):
+            raise IRValidationError(f"style 必须为字符串，收到 {type(self.style).__name__}")
+        self.style = self.style.strip()
+
+        if not isinstance(self.table_format, str):
+            raise IRValidationError(f"table_format 必须为字符串，收到 {type(self.table_format).__name__}")
+        tf_raw = self.table_format.strip().lower() or "markdown"
+        tf_map = {"md": "markdown", "markdown": "markdown", "latex": "latex", "plain": "plain", "word": "plain", "text": "plain"}
+        tf = tf_map.get(tf_raw, "")
+        if tf not in LIT_TABLE_FORMATS:
+            raise IRValidationError(f"不支持的 table_format {self.table_format!r}，可选值：{', '.join(LIT_TABLE_FORMATS)}")
+        self.table_format = tf
+
+        if not isinstance(self.locale, str):
+            raise IRValidationError(f"locale 必须为字符串，收到 {type(self.locale).__name__}")
+        loc = self.locale.strip().lower() or "auto"
+        if loc not in LIT_LOCALES:
+            raise IRValidationError(f"不支持的 locale {self.locale!r}，可选值：{', '.join(LIT_LOCALES)}")
+        self.locale = loc
+
+        if self.kind == "literature":
+            if self.source == "file":
+                if not self.path:
+                    raise IRValidationError("source='file' 时 path 不能为空")
+            elif not self.content.strip() and not self.reaction_steps and not self.si_entries:
+                raise IRValidationError("kind='literature' 时 content、reaction_steps 与 si_entries 不能同时为空")
+        elif self.kind == "experimental":
+            if self.source == "file":
+                if not self.path:
+                    raise IRValidationError("source='file' 时 path 不能为空")
+            elif not self.content.strip():
                 raise IRValidationError("kind='experimental' 时 content 不能为空")
         elif self.source == "text":
             if not self.content.strip():
@@ -748,6 +815,8 @@ class ImportIR:
     def from_dict(cls, d: dict) -> "ImportIR":
         if not isinstance(d, dict):
             raise IRValidationError(f"ImportIR 必须为字典，收到 {type(d).__name__}")
+        raw_steps = d.get("reaction_steps")
+        raw_si = d.get("si_entries")
         ir = cls(
             source=d.get("source") if d.get("source") is not None else "text",
             content=d.get("content") if d.get("content") is not None else "",
@@ -755,6 +824,13 @@ class ImportIR:
             format=d.get("format") if d.get("format") is not None else "auto",
             kind=d.get("kind") if d.get("kind") is not None else "structures",
             title=d.get("title") if d.get("title") is not None else "",
+            reaction_steps=list(raw_steps) if isinstance(raw_steps, list) else ([] if raw_steps is None else raw_steps),
+            si_entries=list(raw_si) if isinstance(raw_si, list) else ([] if raw_si is None else raw_si),
+            draw_scheme=d.get("draw_scheme", True),
+            extract_si=d.get("extract_si", True),
+            style=d.get("style") if d.get("style") is not None else "",
+            table_format=d.get("table_format") if d.get("table_format") is not None else "markdown",
+            locale=d.get("locale") if d.get("locale") is not None else "auto",
         )
         ir.validate()
         return ir
@@ -769,6 +845,20 @@ class ImportIR:
         }
         if self.title:
             out["title"] = self.title
+        if self.reaction_steps:
+            out["reaction_steps"] = list(self.reaction_steps)
+        if self.si_entries:
+            out["si_entries"] = list(self.si_entries)
+        if self.kind == "literature" or not self.draw_scheme:
+            out["draw_scheme"] = self.draw_scheme
+        if self.kind == "literature" or not self.extract_si:
+            out["extract_si"] = self.extract_si
+        if self.style:
+            out["style"] = self.style
+        if self.table_format != "markdown":
+            out["table_format"] = self.table_format
+        if self.locale != "auto":
+            out["locale"] = self.locale
         return out
 
 

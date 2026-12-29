@@ -531,12 +531,26 @@ def _align_pathway_species(dedup_steps: list[_DeduplicatedStep], bond_length: fl
     """对整条反应路线的主物种执行 MCS 骨架朝向锁定（Δθ_MCS <= 2.0°），并确保锚点 6 元芳香环尖顶朝向。"""
     try:
         from .chem2d import (
+            _find_linear_para_aryl_axis,
+            _mol2d_to_sanitized_rdmol,
             align_mol2d_to_reference,
             ensure_aromatic_six_ring_pointy_top_mol2d,
             mcs_atom_count,
         )
     except Exception:
         return
+
+    def _is_linear_para_unit(u: Unit) -> bool:
+        try:
+            rd_u = _mol2d_to_sanitized_rdmol(u.mol)
+            aro6_u = [
+                tuple(r)
+                for r in rd_u.GetRingInfo().AtomRings()
+                if len(r) == 6 and all(rd_u.GetAtomWithIdx(i).GetIsAromatic() for i in r)
+            ]
+            return _find_linear_para_aryl_axis(rd_u, aro6_u) is not None
+        except Exception:
+            return False
 
     ordered_units: list[Unit] = []
     seen_ids: set[int] = set()
@@ -578,6 +592,7 @@ def _align_pathway_species(dedup_steps: list[_DeduplicatedStep], bond_length: fl
     anchor_aligned = _copy_unit(anchor, ensure_aromatic_six_ring_pointy_top_mol2d(anchor.mol))
     aligned_map[id(anchor)] = anchor_aligned
     pool: list[Unit] = [anchor_aligned]
+    linear_frame_ids: set[int] = {id(anchor_aligned)} if _is_linear_para_unit(anchor_aligned) else set()
 
     # 按重原子数从大到小依次向已对齐池锁角，避免高对称小分子（如裸苯环）把大侧链带偏
     remaining = sorted(
@@ -590,10 +605,13 @@ def _align_pathway_species(dedup_steps: list[_DeduplicatedStep], bond_length: fl
             continue
         best_ref: Unit | None = None
         best_mcs = 4
+        u_is_linear = _is_linear_para_unit(u)
         # 优先选择 MCS 原子数最大的参考；平手时优先较大/先入池的核心参考
+        # 若参考处于水平平顶联苯/对位骨架坐标系而当前物种为非对位单环（如 PhB(OH)2），仅在共享 >=7 原子（超越裸苯环）时才强锁角
         for ref_u in pool:
             cnt = mcs_atom_count(u.mol, ref_u.mol)
-            if cnt > best_mcs:
+            req_mcs = 7 if (id(ref_u) in linear_frame_ids and not u_is_linear) else 5
+            if cnt >= req_mcs and cnt > best_mcs:
                 best_mcs = cnt
                 best_ref = ref_u
         if best_ref is not None:
@@ -605,11 +623,15 @@ def _align_pathway_species(dedup_steps: list[_DeduplicatedStep], bond_length: fl
                 bond_length=bond_length,
                 min_atoms=5,
             )
+            in_linear_frame = u_is_linear or (id(best_ref) in linear_frame_ids)
         else:
             new_mol = ensure_aromatic_six_ring_pointy_top_mol2d(u.mol)
+            in_linear_frame = u_is_linear
         u_aligned = _copy_unit(u, new_mol)
         aligned_map[id(u)] = u_aligned
         pool.append(u_aligned)
+        if in_linear_frame:
+            linear_frame_ids.add(id(u_aligned))
 
     for st in dedup_steps:
         st.drawn_reactants = [aligned_map.get(id(u), u) for u in st.drawn_reactants]
@@ -998,7 +1020,9 @@ def _layout_side(
             side_parts.append(frag_el)
 
             name_lines = _wrap_compound_name(uname, fs, struct_w) if uname else []
-            cap_base_face = 0 if (len(uname) > 16 or bool(_RXN_CJK_RE.search(uname))) else 1
+            has_cjk_name = bool(_RXN_CJK_RE.search(uname))
+            is_short_cjk = has_cjk_name and len(uname) <= 10 and ("\n" not in uname)
+            cap_base_face = 1 if is_short_cjk else (0 if (len(uname) > 16 or has_cjk_name) else 1)
             for li, line_txt in enumerate(name_lines):
                 t_el = _rich_text_el(
                     next(ids),
@@ -1010,6 +1034,7 @@ def _layout_side(
                     formulas=True,
                     italics=True,
                     formula_mode="explicit",
+                    debold_cjk=not is_short_cjk,
                 )
                 step_parts.append(t_el)
                 side_parts.append(t_el)
@@ -1344,13 +1369,78 @@ def plan_reaction_layout(
         if cur_row:
             rows.append(cur_row)
 
+        # 相邻 chained 续行贪心打包（消除 2–4 步硬折多行的大面积右侧留白；保留 >=3 行纯箭头阶梯的纵列对齐）
+        packed_rows: list[tuple[list[int], float, float]] = [
+            (r_indices, pathway.gap, 8.0) for r_indices in rows
+        ]
+        pure_arrow_rows = sum(
+            1
+            for r_indices in rows
+            if len(r_indices) == 1
+            and not dedup_steps[r_indices[0]].drawn_reactants
+            and len(dedup_steps[r_indices[0]].products) == 1
+        )
+        pack_limit_tight = min(max_single_row_w, usable_w + 24.0, 504.0)
+        p_idx = 0
+        while pure_arrow_rows < 3 and p_idx + 1 < len(packed_rows):
+            r_cur, _, _ = packed_rows[p_idx]
+            r_nxt, _, _ = packed_rows[p_idx + 1]
+            if not dedup_steps[r_nxt[0]].chained:
+                p_idx += 1
+                continue
+            merged_indices = r_cur + r_nxt
+            merged_ok: tuple[list[int], float, float, dict[int, _ArrowSpec]] | None = None
+            tier_plans: tuple[tuple[float, float, float | None, float | None, float], ...] = (
+                (pathway.gap, 8.0, None, None, usable_w + 0.5),
+                (max(8.0, 0.70 * preset.bond_length), 4.0, 16.0, 92.0, usable_w + 0.5),
+                (max(8.0, 0.62 * preset.bond_length), 2.0, 14.0, 82.0, pack_limit_tight + 0.5),
+            )
+            for cand_gap, cand_pad, cand_margin, cand_cond_w, width_cap in tier_plans:
+                trial_specs = list(arrow_specs)
+                updated_map: dict[int, _ArrowSpec] = {}
+                if cand_margin is not None and cand_cond_w is not None:
+                    min_ar = max(3.2 * preset.bond_length, 40.0)
+                    for s_i in merged_indices:
+                        st_i = dedup_steps[s_i]
+                        new_sp = _prepare_arrow_conditions(
+                            st_i.reagents_above,
+                            st_i.conditions_below,
+                            st_i.yield_text,
+                            st_i.arrow_type,
+                            fs,
+                            min(pathway.arrow_len, max(54.0, min_ar)),
+                            max_cond_width=cand_cond_w,
+                            arrow_margin=cand_margin,
+                            min_arrow_len=min_ar,
+                            structures_above=st_i.structures_above,
+                            structures_below=st_i.structures_below,
+                        )
+                        trial_specs[s_i] = new_sp
+                        updated_map[s_i] = new_sp
+                cand_vrow = _VisualRow(
+                    items=[(s_i, "full") for s_i in merged_indices],
+                    gap=cand_gap,
+                    plus_gap=pathway.plus_gap,
+                    arrow_pad=cand_pad,
+                )
+                if _visual_row_width(cand_vrow, dedup_steps, trial_specs, fs) <= width_cap:
+                    merged_ok = (merged_indices, cand_gap, cand_pad, updated_map)
+                    break
+            if merged_ok is not None:
+                m_idx, m_gap, m_pad, m_specs = merged_ok
+                for s_i, new_sp in m_specs.items():
+                    arrow_specs[s_i] = new_sp
+                packed_rows[p_idx : p_idx + 2] = [(m_idx, m_gap, m_pad)]
+            else:
+                p_idx += 1
+
         # 宽单步防超宽三级压缩（Tier 1 收窄间距 → Tier 2 收紧条件折行与箭头 → Tier 3 断行）
-        for r_indices in rows:
+        for r_indices, r_gap, r_pad in packed_rows:
             vrow = _VisualRow(
                 items=[(s_idx, "full") for s_idx in r_indices],
-                gap=pathway.gap,
+                gap=r_gap,
                 plus_gap=pathway.plus_gap,
-                arrow_pad=8.0,
+                arrow_pad=r_pad,
             )
             if len(vrow.items) == 1 and _visual_row_width(vrow, dedup_steps, arrow_specs, fs) > usable_w:
                 # Tier 1: 收窄水平间距（保持箭头左右 >= 8pt）

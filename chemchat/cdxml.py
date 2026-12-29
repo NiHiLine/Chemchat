@@ -59,13 +59,26 @@ def _wrap_width(s: str, size: float) -> int:
     return int(max(80.0, 1.6 * text_width(s, size) + 24.0) + 0.999)
 
 
-def _text_el(tid, x, y, s, size, face=0, just="Center", extra="", font_id=FONT_ID) -> str:
+def _text_el(
+    tid,
+    x,
+    y,
+    s,
+    size,
+    face=0,
+    just="Center",
+    extra="",
+    font_id=FONT_ID,
+    *,
+    debold_cjk: bool = True,
+) -> str:
     inner = runs_to_cdxml(
         [(s, face)],
         font_id,
         size,
         greek_font_id=GREEK_FONT_ID,
         cjk_font_id=CJK_FONT_ID,
+        debold_cjk=debold_cjk,
     )
     return (
         f'<t id="{tid}" p="{_fmt(x)} {_fmt(y)}" Justification="{just}" '
@@ -89,6 +102,7 @@ def _rich_text_el(
     formula_mode: str = "explicit",
     runs: list[Run] | None = None,
     font_id: int = FONT_ID,
+    debold_cjk: bool = True,
 ) -> str:
     resolved = runs if runs is not None else rich_runs(
         s,
@@ -96,15 +110,28 @@ def _rich_text_el(
         formulas=formulas,
         italics=italics,
         formula_mode=formula_mode,
+        debold_cjk=debold_cjk,
     )
     if not resolved:
-        return _text_el(tid, x, y, s, size, face=base_face, just=just, extra=extra, font_id=font_id)
+        return _text_el(
+            tid,
+            x,
+            y,
+            s,
+            size,
+            face=base_face,
+            just=just,
+            extra=extra,
+            font_id=font_id,
+            debold_cjk=debold_cjk,
+        )
     inner = runs_to_cdxml(
         resolved,
         font_id,
         size,
         greek_font_id=GREEK_FONT_ID,
         cjk_font_id=CJK_FONT_ID,
+        debold_cjk=debold_cjk,
     )
     return (
         f'<t id="{tid}" p="{_fmt(x)} {_fmt(y)}" Justification="{just}" '

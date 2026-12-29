@@ -165,23 +165,48 @@ TOOLS = [
          "notes": {"type": "string", "description": "简要说明"}
      }}},
     {"name": "import_structures",
-     "description": "批量导入多源化学结构（SMILES / InChI / CSV / TSV 文本或文件）为 2D 网格，或从英文 Experimental Section 实验段落抽取反应步骤并渲染为反应方程式。",
+     "description": "批量导入化学结构（SMILES/InChI/CSV/TSV），或从中英文文献实验段/本地文档（.txt/.md/.docx/.pdf）批量抽取多步反应路线、提取 SI 表征并执行 RDKit HRMS 理论 vs 实测核对。",
      "input_schema": {"type": "object", "properties": {
          "source": {"type": "string", "enum": ["text", "file"],
                     "description": "输入来源：text（对话中直接粘贴的内容，默认）或 file（本地文件路径）"},
          "content": {"type": "string",
-                     "description": "原样粘贴的批量 SMILES/InChI/CSV/TSV 文本或英文 Experimental Section 段落（不要改写或丢弃任何行）"},
-         "path": {"type": "string", "description": "本地文件路径（source='file' 时必填）"},
-         "format": {"type": "string", "enum": ["auto", "smiles", "inchi", "csv", "tsv"],
-                    "description": "格式：auto（默认自动识别）、smiles、inchi、csv、tsv"},
-         "kind": {"type": "string", "enum": ["structures", "experimental"],
-                  "description": "导入类型：structures（批量结构转 2D 网格，默认）或 experimental（英文实验段落转反应式）"},
+                     "description": "原样粘贴的批量结构文本或中英文文献实验段/SI 段落（不要改写或丢弃任何行）"},
+         "path": {"type": "string", "description": "本地文件路径（source='file' 时必填，支持 .smi/.csv/.tsv/.txt/.md/.docx/.pdf）"},
+         "format": {"type": "string", "enum": ["auto", "smiles", "inchi", "csv", "tsv", "txt", "md", "docx", "pdf"],
+                    "description": "格式：auto（默认自动识别）、smiles、inchi、csv、tsv、txt、md、docx、pdf"},
+         "kind": {"type": "string", "enum": ["structures", "experimental", "literature"],
+                  "description": "导入类型：structures（批量结构网格，默认）、experimental（单段英文实验）、literature（多步中英文文献与 SI/HRMS 批量核对）"},
          "title": {"type": "string", "description": "可选标题"},
          "reaction_steps": {
              "type": "array",
              "items": _RXN_STEP_ITEM,
-             "description": "当 kind='experimental' 时必填：从英文实验段落抽取的反应步骤数组（reactants/products 放主链底物与产物名称，reagents_above 放试剂/催化剂，conditions_below 放溶剂/温度/时间/气氛，yield 放收率）。",
+             "description": "从实验段/文献抽取的单步或多步反应步骤数组（reactants/products 放主底物与产物，reagents_above 放试剂/催化剂，conditions_below 放溶剂/温度/时间/气氛，yield 放收率）。",
          },
+         "si_entries": {
+             "type": "array",
+             "description": "可选 SI 表征条目数组（供 RDKit HRMS 理论 vs 实测核对，每项含 code, name, smiles, appearance, melting_point, yield, reported_formula, ion_source, adduct, reported_hrms_calc, reported_hrms_found）",
+             "items": {
+                 "type": "object",
+                 "properties": {
+                     "code": {"type": "string"},
+                     "name": {"type": "string"},
+                     "smiles": {"type": "string"},
+                     "appearance": {"type": "string"},
+                     "melting_point": {"type": "string"},
+                     "yield": {"type": "string"},
+                     "reported_formula": {"type": "string"},
+                     "ion_source": {"type": "string"},
+                     "adduct": {"type": "string"},
+                     "reported_hrms_calc": {"type": "number"},
+                     "reported_hrms_found": {"type": "number"},
+                 },
+             },
+         },
+         "draw_scheme": {"type": "boolean", "description": "文献模式是否将反应路线绘制进 ChemDraw（默认 true；仅抽表与核对 HRMS 不改画布时设为 false）"},
+         "extract_si": {"type": "boolean", "description": "文献模式是否执行 SI 表征提取与 RDKit HRMS 核对（默认 true）"},
+         "style": {"type": "string", "description": "期刊排版样式预设（如 ACS 1996, RSC, Wiley, Nature）"},
+         "table_format": {"type": "string", "enum": ["markdown", "latex", "plain"], "description": "文献汇总表格式：markdown(默认)、latex 或 plain"},
+         "locale": {"type": "string", "enum": ["auto", "zh", "en"], "description": "汇总表语言：auto(默认自动)、zh、en"},
          "notes": {"type": "string", "description": "简要说明"}
      }}},
     {"name": "export_structures",
@@ -499,6 +524,7 @@ _COMPACT_FIELD_HINTS = {
     "cycles": "[{id,nodes,edges}]",
     "bridges": "[{kind,from_cycle,to_cycle}]",
     "stoich_items": "[{name,role,equiv,mol_pct,density,purity,molarity}]",
+    "si_entries": "[{code,name,smiles,adduct,reported_hrms_found}]",
 }
 
 
@@ -548,7 +574,7 @@ def _compact_schema(node: object, _depth: int = 0, _prop_name: str = "") -> obje
         if k == "properties" and isinstance(v, dict):
             out[k] = {pk: _compact_schema(pv, _depth + 1, pk) for pk, pv in v.items()}
         elif k == "items":
-            if _prop_name in ("states", "paths", "off_cycle", "cycles", "bridges", "stoich_items"):
+            if _prop_name in ("states", "paths", "off_cycle", "cycles", "bridges", "stoich_items", "si_entries"):
                 out[k] = {"type": "object"}
             else:
                 out[k] = _compact_schema(v, _depth + 1)

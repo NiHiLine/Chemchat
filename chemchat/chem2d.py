@@ -245,8 +245,140 @@ def _pick_pointy_top_rotation_deg(pts: list[tuple[float, float]], ring: tuple[in
     return min(pool, key=_eval)
 
 
+def _find_linear_para_aryl_axis(
+    mol: Chem.Mol,
+    aro6: list[tuple[int, ...]],
+) -> tuple[int, int] | None:
+    """识别联苯/多芳基对位链或纯 1,4-对位二取代单苯环的水平主轴原子对 (a_idx, b_idx)。
+
+    - 情况 A：非环单键连接两个及以上非稠合 6 元芳香环（联苯/多联苯），取最长环链两端环的对位顶点；
+    - 情况 B：单个非稠合 6 元芳香环且恰好 2 个 1,4-对位顶点带环外重原子取代基（如 4-bromoanisole）；
+    - 其余情况（邻/间位取代如水杨酸/阿司匹林、单取代、多取代、稠环）返回 None，沿用尖顶 90° 逻辑。
+    """
+    if not aro6:
+        return None
+    all_rings = mol.GetRingInfo().AtomRings()
+    atom_ring_cnt: dict[int, int] = {}
+    for r in all_rings:
+        for idx in r:
+            atom_ring_cnt[idx] = atom_ring_cnt.get(idx, 0) + 1
+
+    non_fused_indices = [
+        r_idx for r_idx, r in enumerate(aro6) if all(atom_ring_cnt.get(idx, 0) == 1 for idx in r)
+    ]
+    atom_to_ring: dict[int, int] = {}
+    for r_idx in non_fused_indices:
+        for idx in aro6[r_idx]:
+            atom_to_ring[idx] = r_idx
+
+    # 情况 A：非环单键连接的非稠合 6 元芳香环链（联苯 / 多芳基）
+    ring_adj: dict[int, list[tuple[int, int, int]]] = {}
+    for b in mol.GetBonds():
+        if b.IsInRing() or b.GetBondType() != Chem.BondType.SINGLE:
+            continue
+        u, v = b.GetBeginAtomIdx(), b.GetEndAtomIdx()
+        ri, rj = atom_to_ring.get(u), atom_to_ring.get(v)
+        if ri is not None and rj is not None and ri != rj:
+            ring_adj.setdefault(ri, []).append((rj, u, v))
+            ring_adj.setdefault(rj, []).append((ri, v, u))
+
+    if ring_adj:
+        visited: set[int] = set()
+        components: list[list[int]] = []
+        for start in sorted(ring_adj):
+            if start in visited:
+                continue
+            comp: list[int] = []
+            stack = [start]
+            visited.add(start)
+            while stack:
+                cur = stack.pop()
+                comp.append(cur)
+                for nb, _, _ in ring_adj[cur]:
+                    if nb not in visited:
+                        visited.add(nb)
+                        stack.append(nb)
+            components.append(sorted(comp))
+
+        best_comp = max(components, key=lambda c: (len(c), -c[0]))
+        best_pair: tuple[int, int, int, int, int] | None = None
+        for src in best_comp:
+            dist = {src: 0}
+            first_u: dict[int, int] = {}
+            last_v: dict[int, int] = {}
+            queue = [src]
+            q_head = 0
+            while q_head < len(queue):
+                cur = queue[q_head]
+                q_head += 1
+                for nb, u, v in ring_adj[cur]:
+                    if nb not in dist:
+                        dist[nb] = dist[cur] + 1
+                        first_u[nb] = u if cur == src else first_u[cur]
+                        last_v[nb] = v
+                        queue.append(nb)
+            for dst, d in dist.items():
+                if d <= 0:
+                    continue
+                cand = (d, -src, -dst, first_u[dst], last_v[dst])
+                if best_pair is None or cand > best_pair:
+                    best_pair = cand
+        if best_pair is not None:
+            _, neg_src, neg_dst, u_att, v_att = best_pair
+            r_start = aro6[-neg_src]
+            r_end = aro6[-neg_dst]
+            a_idx = r_start[(r_start.index(u_att) + 3) % 6]
+            b_idx = r_end[(r_end.index(v_att) + 3) % 6]
+            return (a_idx, b_idx)
+
+    # 情况 B：纯 1,4-对位二取代非稠合单苯环（仅限纯单键取代基如 4-bromoanisole，
+    # 排除含 C=O / N=O 等双键取代基的对位醛/硝基酚/酰胺以保护既有基准与零 lint 误报）
+    if len(aro6) == 1 and len(non_fused_indices) == 1:
+        ring = aro6[0]
+        ring_set = set(ring)
+        sub_pos: list[int] = []
+        for pos, a_idx in enumerate(ring):
+            atom = mol.GetAtomWithIdx(a_idx)
+            if any(nb.GetAtomicNum() > 1 and nb.GetIdx() not in ring_set for nb in atom.GetNeighbors()):
+                sub_pos.append(pos)
+        has_exo_multi_bond = any(
+            (not b.IsInRing())
+            and b.GetBondType() != Chem.BondType.SINGLE
+            and b.GetBeginAtom().GetAtomicNum() > 1
+            and b.GetEndAtom().GetAtomicNum() > 1
+            for b in mol.GetBonds()
+        )
+        if len(sub_pos) == 2 and (sub_pos[1] - sub_pos[0]) % 6 == 3 and not has_exo_multi_bond:
+            return (ring[sub_pos[0]], ring[sub_pos[1]])
+
+    return None
+
+
+def _pick_axis_horizontal_rotation_deg(
+    pts: list[tuple[float, float]],
+    a_idx: int,
+    b_idx: int,
+) -> float:
+    """计算将向量 pts[b_idx] - pts[a_idx] 旋转至水平（0° 或 180°）的最小旋转角 delta ∈ (-90°, 90°]。"""
+    dx = pts[b_idx][0] - pts[a_idx][0]
+    dy = pts[b_idx][1] - pts[a_idx][1]
+    if math.hypot(dx, dy) <= 1e-6:
+        return 0.0
+    ang = math.degrees(math.atan2(dy, dx))
+
+    def _norm_deg(x: float) -> float:
+        x = (x + 180.0) % 360.0 - 180.0
+        return 180.0 if abs(x + 180.0) < 1e-9 else x
+
+    d0 = _norm_deg(-ang)
+    d1 = _norm_deg(180.0 - ang)
+    if abs(abs(d0) - abs(d1)) <= 1e-6:
+        return d0
+    return d0 if abs(d0) < abs(d1) else d1
+
+
 def _align_aromatic_six_rings_pointy_top(mol: Chem.Mol) -> None:
-    """将含 6 元芳香环的 2D 构象对齐为尖顶朝向（竖直环边 90° ± 1°），优先横向包围盒。"""
+    """将含 6 元芳香环的 2D 构象对齐：联苯/纯 1,4-对位单苯环水平拉平，其余对齐尖顶（竖直边 90° ± 1°）。"""
     if mol.GetNumConformers() == 0 or mol.GetNumAtoms() < 6:
         return
     rinfo = mol.GetRingInfo()
@@ -265,6 +397,15 @@ def _align_aromatic_six_rings_pointy_top(mol: Chem.Mol) -> None:
     if not aro6:
         return
 
+    conf = mol.GetConformer()
+    pts = [(conf.GetAtomPosition(i).x, conf.GetAtomPosition(i).y) for i in range(mol.GetNumAtoms())]
+    axis_pair = _find_linear_para_aryl_axis(mol, aro6)
+    if axis_pair is not None:
+        delta_deg = _pick_axis_horizontal_rotation_deg(pts, axis_pair[0], axis_pair[1])
+        if abs(delta_deg) > 1e-4:
+            _rotate_conformer(mol, math.radians(delta_deg))
+        return
+
     # 选主导 6 元芳香环：优先稠环共享原子数多、其次取代度高、平手取首个
     atom_ring_cnt: dict[int, int] = {}
     for r in aro6:
@@ -278,8 +419,6 @@ def _align_aromatic_six_rings_pointy_top(mol: Chem.Mol) -> None:
         return (-shared, -deg_sum, ridx)
 
     _, dominant = min(enumerate(aro6), key=_ring_rank)
-    conf = mol.GetConformer()
-    pts = [(conf.GetAtomPosition(i).x, conf.GetAtomPosition(i).y) for i in range(mol.GetNumAtoms())]
     delta_deg = _pick_pointy_top_rotation_deg(pts, dominant)
     if abs(delta_deg) > 1e-4:
         _rotate_conformer(mol, math.radians(delta_deg))
@@ -1602,7 +1741,7 @@ def _rotate_mol2d_copy(mol: Mol2D, angle_rad: float) -> Mol2D:
 
 
 def ensure_aromatic_six_ring_pointy_top_mol2d(mol: Mol2D) -> Mol2D:
-    """若 Mol2D 含 6 元芳香环且处于平顶朝向，返回纯 2D 旋转为尖顶（90° ± 1°）的新副本。"""
+    """对齐 Mol2D 中 6 元芳香环：联苯/纯 1,4-对位单苯环水平拉平，其余旋转为尖顶（90° ± 1°）。"""
     if len(mol.atoms) < 6 or not mol.bonds:
         return copy.deepcopy(mol)
     rd = _mol2d_to_sanitized_rdmol(mol)
@@ -1621,6 +1760,13 @@ def ensure_aromatic_six_ring_pointy_top_mol2d(mol: Mol2D) -> Mol2D:
     ]
     if not aro6:
         return copy.deepcopy(mol)
+    pts = [(a.x, a.y) for a in mol.atoms]
+    axis_pair = _find_linear_para_aryl_axis(rd, aro6)
+    if axis_pair is not None:
+        delta_deg = _pick_axis_horizontal_rotation_deg(pts, axis_pair[0], axis_pair[1])
+        if abs(delta_deg) <= 1e-4:
+            return copy.deepcopy(mol)
+        return _rotate_mol2d_copy(mol, math.radians(delta_deg))
     atom_ring_cnt: dict[int, int] = {}
     for r in aro6:
         for idx in r:
@@ -1633,7 +1779,6 @@ def ensure_aromatic_six_ring_pointy_top_mol2d(mol: Mol2D) -> Mol2D:
             item[0],
         ),
     )
-    pts = [(a.x, a.y) for a in mol.atoms]
     delta_deg = _pick_pointy_top_rotation_deg(pts, dominant)
     if abs(delta_deg) <= 1e-4:
         return copy.deepcopy(mol)
@@ -1652,7 +1797,7 @@ def _best_kabsch_2d(
     cry = sum(p[1] for p in r_sub) / len(r_sub)
     vr = [(p[0] - crx, p[1] - cry) for p in r_sub]
 
-    best_key: tuple[float, float] | None = None
+    best_key: tuple[float, float, int, float] | None = None
     best_out: tuple[float, float, tuple[int, ...]] | None = None
 
     for mm in matches_m:
@@ -1673,7 +1818,14 @@ def _best_kabsch_2d(
             sq += (tx - rx) ** 2 + (ty - ry) ** 2
         rmsd = math.sqrt(sq / len(vm))
         delta_deg = abs(math.degrees(theta))
-        key = (round(rmsd, 2), delta_deg)
+        # 对称苯环等最小转角平手（如 +30° vs -30°）时，优先选横向(landscape)包围盒（如 Ph-B(OH)2 横向舒展）
+        rxs = [p[0] * ca - p[1] * sa for p in mol_pts]
+        rys = [p[0] * sa + p[1] * ca for p in mol_pts]
+        rw = max(rxs) - min(rxs)
+        rh = max(rys) - min(rys)
+        is_portrait = 0 if rw >= rh - 1e-3 else 1
+        aspect = rw / max(rh, 1e-4)
+        key = (round(rmsd, 2), round(delta_deg, 1), is_portrait, -round(aspect, 3))
         if best_key is None or key < best_key:
             best_key = key
             best_out = (rmsd, theta, mm)

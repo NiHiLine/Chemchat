@@ -1836,7 +1836,7 @@ def _align_mixed_scheme_and_stoich_groups(
                 page.set("Width", _fmt_num(single_pw))
             if pbb and cur_ph > 1.0:
                 page.set("BoundingBox", f"0 0 {_fmt(single_pw)} {_fmt(cur_ph)}")
-            _update_page_bounds_if_needed(page, margin=2.0, font_map=font_map, preset=preset, root=root)
+            _update_page_bounds_if_needed(page, margin=min_left, font_map=font_map, preset=preset, root=root)
         else:
             _update_page_bounds_if_needed(page, margin=min_left, font_map=font_map, preset=preset, root=root)
 
@@ -2555,72 +2555,206 @@ def _align_rows_and_arrows(
         ]
 
         # 放大字号后若反应箭头短于上下条件文本宽度，拉长箭头并同步右移右侧产物与底标，确保条件不溢出箭头
+        arrow_margin_total = max(20.0, 1.45 * preset.bond_length)
+        arrow_margin_floor = 18.0
+        arrow_margin_hard_floor = 12.0
+        cond_struct_min_gap = max(10.0, 0.65 * preset.bond_length)
+        # 为 ChemDraw 实机原生原子标签（如左端 Br、右端 O/OH）与 GDI 字体度量预留 ~18 pt 安全缓冲，确保实机回读严守 width <= 504 pt 且 WidthPages="1"
+        max_row_safe_w = 484.0 if preset.bond_length >= 16.0 else 494.0
+
+        def _collect_arrow_cond_info() -> tuple[dict[int, tuple[float, float]], float, float, float]:
+            info: dict[int, tuple[float, float]] = {}
+            t_ideal = 0.0
+            t_floor = 0.0
+            t_hard = 0.0
+            for i_idx, item in enumerate(row):
+                if not item["is_arrow"]:
+                    continue
+                geoms = [_arrow_horiz_geom(ar) for ar in item["els"]]
+                if not geoms or not all(g is not None and g[5] for g in geoms):
+                    continue
+                c_rects: list[Rect] = []
+                for ex in item["extras"]:
+                    if ex.tag == "t":
+                        cr = _measured_text_rect(ex, fmap, preset.caption_font, preset.condition_size) or _element_bbox(ex)
+                        if cr is not None:
+                            c_rects.append(cr)
+                    elif ex.tag == "fragment":
+                        cr = _element_bbox(ex)
+                        if cr is not None:
+                            c_rects.append(cr)
+                if not c_rects:
+                    continue
+                mcw = max(cr.width for cr in c_rects)
+                aw = item["struct_box"].width
+                if mcw > 0.0:
+                    info[i_idx] = (mcw, aw)
+                    t_ideal += max(0.0, (mcw + arrow_margin_total) - aw)
+                    t_floor += max(0.0, (mcw + arrow_margin_floor) - aw)
+                    t_hard += max(0.0, (mcw + arrow_margin_hard_floor) - aw)
+            return info, t_ideal, t_floor, t_hard
+
+        def _split_cond_t_at_comma(t_el: ET.Element) -> bool:
+            """在含逗号的单行条件 <t> 中部逗号处安全折行（保留所有 <s> 字体/脚本分片），返回是否成功。"""
+            s_els = t_el.findall("s")
+            full_s = "".join((s.text or "") for s in s_els) if s_els else (t_el.text or "")
+            if "\n" in full_s or ", " not in full_s:
+                return False
+            mid = len(full_s) / 2.0
+            if not s_els:
+                hits = [m.start() for m in re.finditer(r",\s+", full_s)]
+                if not hits:
+                    return False
+                pos = min(hits, key=lambda p: abs(p - mid))
+                m_at = re.match(r",\s+", full_s[pos:])
+                if not m_at:
+                    return False
+                t_el.text = full_s[:pos] + "\n" + full_s[pos + m_at.end() :]
+                return True
+            best: tuple[float, ET.Element, int, int] | None = None
+            offset = 0
+            for s in s_els:
+                stxt = s.text or ""
+                for m in re.finditer(r",\s+", stxt):
+                    gpos = offset + m.start()
+                    if gpos <= 0 or (offset + m.end()) >= len(full_s):
+                        continue
+                    dist = abs(gpos - mid)
+                    if best is None or dist < best[0]:
+                        best = (dist, s, m.start(), m.end())
+                offset += len(stxt)
+            if best is None:
+                return False
+            _, s_hit, ms, me = best
+            stxt = s_hit.text or ""
+            s_hit.text = stxt[:ms] + "\n" + stxt[me:]
+            return True
+
+        arrow_cond_info, total_ideal_grow, total_floor_grow, total_hard_grow = _collect_arrow_cond_info()
+        cur_span_w = row[-1]["box"].right - row[0]["box"].left if len(row) >= 2 else 0.0
+        projected_gap_push = 0.0
+        for g_idx in range(len(row) - 1):
+            cur_i, nxt_i = row[g_idx], row[g_idx + 1]
+            if cur_i["is_arrow"] or nxt_i["is_arrow"]:
+                ar_i, sp_i = (cur_i, nxt_i) if cur_i["is_arrow"] else (nxt_i, cur_i)
+                sg = (
+                    sp_i["struct_box"].left - ar_i["box"].right
+                    if cur_i["is_arrow"]
+                    else ar_i["box"].left - sp_i["struct_box"].right
+                )
+                fg = nxt_i["box"].left - cur_i["box"].right
+                projected_gap_push += max(0.0, min_gap - sg, 6.0 - fg)
+            else:
+                both_c = bool(cur_i["captions"] or cur_i["group_captions"]) and bool(
+                    nxt_i["captions"] or nxt_i["group_captions"]
+                )
+                rg = max(min_species_gap, 10.5) if both_c else min_species_gap
+                projected_gap_push += max(0.0, rg - (nxt_i["box"].left - cur_i["box"].right))
+        projected_base_w = cur_span_w + projected_gap_push
+
+        if len(row) >= 2 and (projected_base_w + total_floor_grow > max_row_safe_w + 0.5):
+            # 样式放大导致同行箭头拉长后将超 504 pt 时，先对过宽逗号条件文本温和折为两行并重排垂直堆叠
+            wrapped_any = False
+            for i_idx, (mcw, aw) in list(arrow_cond_info.items()):
+                if mcw + arrow_margin_floor <= aw + 1.0:
+                    continue
+                it_ar = row[i_idx]
+                did_wrap = False
+                for ex in it_ar["extras"]:
+                    if ex.tag != "t":
+                        continue
+                    cr = _measured_text_rect(ex, fmap, preset.caption_font, preset.condition_size) or _element_bbox(ex)
+                    if cr is not None and cr.width + arrow_margin_floor > aw + 1.0:
+                        if _split_cond_t_at_comma(ex):
+                            _refresh_text_bbox(ex, fmap, preset.caption_font, preset.condition_size)
+                            did_wrap = True
+                            wrapped_any = True
+                if did_wrap:
+                    _reflow_arrow_condition_stack(
+                        it_ar["els"],
+                        [ex for ex in it_ar["extras"] if ex.tag == "t"],
+                        fmap,
+                        preset,
+                        arrow_frags=[ex for ex in it_ar["extras"] if ex.tag == "fragment"],
+                    )
+            if wrapped_any:
+                arrow_cond_info, total_ideal_grow, total_floor_grow, total_hard_grow = _collect_arrow_cond_info()
+
+        # 按单页双栏安全宽（504 pt）分级确定箭头余量：优先理想余量(>=20.9/24.7pt) → 次选保底(18pt) → 紧凑单行极限保底(12pt，条件绝不宽出箭头)
+        eff_margin_mode = "ideal"
+        blend_scale = 1.0
+        if len(row) >= 2 and projected_base_w + total_ideal_grow > max_row_safe_w:
+            if projected_base_w + total_floor_grow <= max_row_safe_w:
+                eff_margin_mode = "floor_to_ideal"
+                denom = max(1e-6, total_ideal_grow - total_floor_grow)
+                blend_scale = max(0.0, min(1.0, (max_row_safe_w - (projected_base_w + total_floor_grow)) / denom))
+            else:
+                eff_margin_mode = "hard_to_floor"
+                denom = max(1e-6, total_floor_grow - total_hard_grow)
+                blend_scale = max(0.0, min(1.0, (max_row_safe_w - (projected_base_w + total_hard_grow)) / denom))
+
         for idx, it in enumerate(row):
             if not it["is_arrow"]:
                 continue
-            geoms = [_arrow_horiz_geom(ar) for ar in it["els"]]
-            if not geoms or not all(g is not None and g[5] for g in geoms):
-                continue
-            cond_rects: list[Rect] = []
-            for ex in it["extras"]:
-                if ex.tag == "t":
-                    cr = _measured_text_rect(ex, fmap, preset.caption_font, preset.condition_size) or _element_bbox(ex)
-                    if cr is not None:
-                        cond_rects.append(cr)
-                elif ex.tag == "fragment":
-                    cr = _element_bbox(ex)
-                    if cr is not None:
-                        cond_rects.append(cr)
-            if not cond_rects:
-                continue
-            max_cond_w = max(cr.width for cr in cond_rects)
-            ar_w = it["struct_box"].width
-            if max_cond_w > 0.0 and ar_w < max_cond_w + 12.0:
-                grow = (max_cond_w + 12.0) - ar_w
-                for ar in it["els"]:
-                    h = _floats(ar.get("Head3D"), 2)
-                    t3 = _floats(ar.get("Tail3D"), 2)
-                    if h and t3:
-                        if h[0] >= t3[0]:
-                            rest = (ar.get("Head3D") or "").split()[2:]
-                            tail_s = (" " + " ".join(rest)) if rest else ""
-                            ar.set("Head3D", f"{_fmt(h[0] + grow)} {_fmt(h[1])}{tail_s}")
+            if idx in arrow_cond_info:
+                max_cond_w, ar_w = arrow_cond_info[idx]
+                hard_g = max(0.0, (max_cond_w + arrow_margin_hard_floor) - ar_w)
+                floor_g = max(0.0, (max_cond_w + arrow_margin_floor) - ar_w)
+                ideal_g = max(0.0, (max_cond_w + arrow_margin_total) - ar_w)
+                if eff_margin_mode == "ideal":
+                    grow = ideal_g
+                elif eff_margin_mode == "floor_to_ideal":
+                    grow = floor_g + (ideal_g - floor_g) * blend_scale
+                else:
+                    grow = hard_g + (floor_g - hard_g) * blend_scale
+                if grow > 1e-4:
+                    for ar in it["els"]:
+                        h = _floats(ar.get("Head3D"), 2)
+                        t3 = _floats(ar.get("Tail3D"), 2)
+                        if h and t3:
+                            if h[0] >= t3[0]:
+                                rest = (ar.get("Head3D") or "").split()[2:]
+                                tail_s = (" " + " ".join(rest)) if rest else ""
+                                ar.set("Head3D", f"{_fmt(h[0] + grow)} {_fmt(h[1])}{tail_s}")
+                            else:
+                                rest = (ar.get("Tail3D") or "").split()[2:]
+                                tail_s = (" " + " ".join(rest)) if rest else ""
+                                ar.set("Tail3D", f"{_fmt(t3[0] + grow)} {_fmt(t3[1])}{tail_s}")
+                        abb = _floats(ar.get("BoundingBox"), 4)
+                        if abb:
+                            x0, x1 = (abb[0], abb[2]) if abb[0] <= abb[2] else (abb[2], abb[0])
+                            ar.set("BoundingBox", f"{_fmt(x0)} {_fmt(abb[1])} {_fmt(x1 + grow)} {_fmt(abb[3])}")
+                    for ex in it["extras"]:
+                        if ex.tag == "graphic":
+                            gbb = _floats(ex.get("BoundingBox"), 4)
+                            if gbb:
+                                x0, x1 = (gbb[0], gbb[2]) if gbb[0] <= gbb[2] else (gbb[2], gbb[0])
+                                ex.set("BoundingBox", f"{_fmt(x0)} {_fmt(gbb[1])} {_fmt(x1 + grow)} {_fmt(gbb[3])}")
                         else:
-                            rest = (ar.get("Tail3D") or "").split()[2:]
-                            tail_s = (" " + " ".join(rest)) if rest else ""
-                            ar.set("Tail3D", f"{_fmt(t3[0] + grow)} {_fmt(t3[1])}{tail_s}")
-                    abb = _floats(ar.get("BoundingBox"), 4)
-                    if abb:
-                        x0, x1 = (abb[0], abb[2]) if abb[0] <= abb[2] else (abb[2], abb[0])
-                        ar.set("BoundingBox", f"{_fmt(x0)} {_fmt(abb[1])} {_fmt(x1 + grow)} {_fmt(abb[3])}")
-                for ex in it["extras"]:
-                    if ex.tag == "graphic":
-                        gbb = _floats(ex.get("BoundingBox"), 4)
-                        if gbb:
-                            x0, x1 = (gbb[0], gbb[2]) if gbb[0] <= gbb[2] else (gbb[2], gbb[0])
-                            ex.set("BoundingBox", f"{_fmt(x0)} {_fmt(gbb[1])} {_fmt(x1 + grow)} {_fmt(gbb[3])}")
-                    else:
-                        _shift_element(ex, grow * 0.5, 0.0)
-                sb = it["struct_box"]
-                b = it["box"]
-                it["struct_box"] = Rect(sb.left, sb.top, sb.right + grow, sb.bottom)
-                it["box"] = Rect(b.left, b.top, b.right + grow, b.bottom)
-                for k in range(idx + 1, len(row)):
-                    _shift_item(row[k], grow, 0.0)
-                for pt in row_pluses:
-                    pp = _floats(pt.get("p"), 2)
-                    if pp is not None and pp[0] > sb.left:
-                        _shift_element(pt, grow, 0.0)
-                arrows_adjusted += 1
+                            _shift_element(ex, grow * 0.5, 0.0)
+                    sb = it["struct_box"]
+                    b = it["box"]
+                    it["struct_box"] = Rect(sb.left, sb.top, sb.right + grow, sb.bottom)
+                    it["box"] = Rect(b.left, b.top, b.right + grow, b.bottom)
+                    for k in range(idx + 1, len(row)):
+                        _shift_item(row[k], grow, 0.0)
+                    for pt in row_pluses:
+                        pp = _floats(pt.get("p"), 2)
+                        if pp is not None and pp[0] > sb.left:
+                            _shift_element(pt, grow, 0.0)
+                    arrows_adjusted += 1
 
-            # 同步将条件文本水平外缘纳入箭头碰撞外框，确保条件文本与两侧结构均保有 >= min_gap 舒适净空
+            # 同步将条件文本水平外缘纳入箭头碰撞外框，并记录纯文本条件边界用于两侧结构净空校验
             eff_l, eff_r = it["box"].left, it["box"].right
+            cond_box: Rect | None = None
             for ex in it["extras"]:
                 if ex.tag == "t":
                     cr = _measured_text_rect(ex, fmap, preset.caption_font, preset.condition_size) or _element_bbox(ex)
                     if cr is not None:
                         eff_l = min(eff_l, cr.left)
                         eff_r = max(eff_r, cr.right)
+                        cond_box = cr if cond_box is None else cond_box.union(cr)
+            it["cond_box"] = cond_box
             if eff_l < it["box"].left or eff_r > it["box"].right:
                 it["box"] = Rect(eff_l, it["box"].top, eff_r, it["box"].bottom)
 
@@ -2641,7 +2775,16 @@ def _align_rows_and_arrows(
                     else ar_it["box"].left - sp_it["struct_box"].right
                 )
                 full_gap = nxt["box"].left - cur["box"].right
-                dx = max(0.0, min_gap - struct_gap, 6.0 - full_gap)
+                cbox = ar_it.get("cond_box")
+                cond_dx = 0.0
+                if cbox is not None:
+                    cond_gap = (
+                        sp_it["struct_box"].left - cbox.right
+                        if cur["is_arrow"]
+                        else cbox.left - sp_it["struct_box"].right
+                    )
+                    cond_dx = max(0.0, cond_struct_min_gap - cond_gap)
+                dx = max(0.0, min_gap - struct_gap, 6.0 - full_gap, cond_dx)
             else:
                 req_gap = max(min_species_gap, 10.5) if both_captioned else min_species_gap
                 gap = nxt["box"].left - cur["box"].right
@@ -2660,6 +2803,8 @@ def _align_rows_and_arrows(
                         right_pluses.append(pt)
                 for k in range(idx + 1, len(row)):
                     _shift_item(row[k], dx, 0.0)
+                    if row[k].get("cond_box") is not None:
+                        row[k]["cond_box"] = row[k]["cond_box"].moved(dx, 0.0)
                 for pt in mid_pluses:
                     pp = _floats(pt.get("p"), 2)
                     if pp is not None:
@@ -2671,6 +2816,66 @@ def _align_rows_and_arrows(
                     _shift_element(pt, dx, 0.0)
                 if is_arrow_pair:
                     arrows_adjusted += 1
+
+        # 若放大字号/箭头后整行宽度超出单页双栏安全宽（504 pt），温和回收多余空隙（严守最小净空与条件不越界）
+        row_span_w = row[-1]["box"].right - row[0]["box"].left if len(row) >= 2 else 0.0
+        if row_span_w > max_row_safe_w + 0.5:
+            excess_w = row_span_w - max_row_safe_w
+            for idx in range(len(row) - 1):
+                if excess_w <= 0.1:
+                    break
+                cur = row[idx]
+                nxt = row[idx + 1]
+                is_arrow_pair = cur["is_arrow"] or nxt["is_arrow"]
+                both_captioned = (
+                    (not is_arrow_pair)
+                    and bool(cur["captions"] or cur["group_captions"])
+                    and bool(nxt["captions"] or nxt["group_captions"])
+                )
+                if is_arrow_pair:
+                    ar_it, sp_it = (cur, nxt) if cur["is_arrow"] else (nxt, cur)
+                    struct_gap = (
+                        sp_it["struct_box"].left - ar_it["box"].right
+                        if cur["is_arrow"]
+                        else ar_it["box"].left - sp_it["struct_box"].right
+                    )
+                    full_gap = nxt["box"].left - cur["box"].right
+                    slack = min(struct_gap - min_gap, full_gap - 6.0)
+                    cbox = ar_it.get("cond_box")
+                    if cbox is not None:
+                        cond_gap = (
+                            sp_it["struct_box"].left - cbox.right
+                            if cur["is_arrow"]
+                            else cbox.left - sp_it["struct_box"].right
+                        )
+                        slack = min(slack, cond_gap - cond_struct_min_gap)
+                else:
+                    req_gap = max(min_species_gap, 10.5) if both_captioned else min_species_gap
+                    slack = (nxt["box"].left - cur["box"].right) - req_gap
+                if slack > 0.5:
+                    pull = min(slack, excess_w)
+                    mid_pluses = []
+                    right_pluses = []
+                    for pt in row_pluses:
+                        pp = _floats(pt.get("p"), 2)
+                        if pp is None:
+                            continue
+                        if cur["struct_box"].right - 2.0 <= pp[0] <= nxt["struct_box"].left + 2.0:
+                            mid_pluses.append(pt)
+                        elif pp[0] > nxt["struct_box"].left + 2.0:
+                            right_pluses.append(pt)
+                    for k in range(idx + 1, len(row)):
+                        _shift_item(row[k], -pull, 0.0)
+                        if row[k].get("cond_box") is not None:
+                            row[k]["cond_box"] = row[k]["cond_box"].moved(-pull, 0.0)
+                    for pt in mid_pluses:
+                        pp = _floats(pt.get("p"), 2)
+                        if pp is not None:
+                            new_cx = 0.5 * (cur["struct_box"].right + nxt["struct_box"].left)
+                            _shift_element(pt, new_cx - pp[0], 0.0)
+                    for pt in right_pluses:
+                        _shift_element(pt, -pull, 0.0)
+                    excess_w -= pull
 
     if container.tag == "group" and container.get("BoundingBox") is not None:
         gb = _live_container_bbox(container, fmap, preset) or _element_bbox(container)

@@ -187,6 +187,22 @@ def _eval_routing_and_ir(case: dict[str, Any]) -> str | None:
             return "import_from_plan returned None"
         if "source" in exp and ir.source != exp["source"]:
             return f"expected source={exp['source']!r}, got {ir.source!r}"
+        if "expect_kind" in exp and ir.kind != exp["expect_kind"]:
+            return f"expected kind={exp['expect_kind']!r}, got {ir.kind!r}"
+        if "expect_draw_scheme" in exp and ir.draw_scheme != exp["expect_draw_scheme"]:
+            return f"expected draw_scheme={exp['expect_draw_scheme']!r}, got {ir.draw_scheme!r}"
+        if "expect_extract_si" in exp and ir.extract_si != exp["expect_extract_si"]:
+            return f"expected extract_si={exp['expect_extract_si']!r}, got {ir.extract_si!r}"
+        if "step_count" in exp and len(ir.reaction_steps) != exp["step_count"]:
+            return f"expected {exp['step_count']} reaction_steps, got {len(ir.reaction_steps)}"
+        if "si_count" in exp and len(ir.si_entries) != exp["si_count"]:
+            return f"expected {exp['si_count']} si_entries, got {len(ir.si_entries)}"
+        if "style" in exp and ir.style != exp["style"]:
+            return f"expected style={exp['style']!r}, got {ir.style!r}"
+        if "table_format" in exp and ir.table_format != exp["table_format"]:
+            return f"expected table_format={exp['table_format']!r}, got {ir.table_format!r}"
+        if "locale" in exp and ir.locale != exp["locale"]:
+            return f"expected locale={exp['locale']!r}, got {ir.locale!r}"
     elif ir_kind == "export_structures":
         ir = export_from_plan(plan)
         if ir is None:

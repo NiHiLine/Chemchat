@@ -554,7 +554,35 @@ def _find_tool_validation_errors(name: str, args: dict) -> list[str]:
         return _find_energy_profile_errors(args)
     if name == "annotate_properties":
         return _find_properties_validation_errors(args)
+    if name == "import_structures":
+        return _find_import_validation_errors(args)
     return []
+
+
+def _find_import_validation_errors(args: dict) -> list[str]:
+    """校验 import_structures 的 ImportIR 参数及 reaction_steps / si_entries 中无法本地挽救的非法 SMILES。"""
+    from ..ir import IRValidationError, ImportIR
+
+    try:
+        ImportIR.from_dict(args)
+    except IRValidationError as e:
+        return [str(e)]
+    errs: list[str] = []
+    if isinstance(args.get("reaction_steps"), list) and args["reaction_steps"]:
+        errs.extend(_find_unrescuable_invalid_smiles({"reaction_steps": args["reaction_steps"]}))
+    if isinstance(args.get("si_entries"), list) and args["si_entries"]:
+        si_sp = [
+            {
+                "name": str(it.get("name") or it.get("code") or "").strip(),
+                "label": str(it.get("code") or "").strip(),
+                "smiles": str(it.get("smiles") or "").strip(),
+            }
+            for it in args["si_entries"]
+            if isinstance(it, dict) and str(it.get("smiles") or "").strip()
+        ]
+        if si_sp:
+            errs.extend(_validate_species_smiles(si_sp, allow_rescue=True, ctx_prefix="SI 化合物 "))
+    return errs
 
 
 def _find_properties_validation_errors(args: dict) -> list[str]:
