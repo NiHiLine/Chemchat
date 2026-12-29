@@ -1106,6 +1106,60 @@ def _measured_text_rect(
     return Rect(l, top, r, bot)
 
 
+def _clamp_text_word_wrap_widths(
+    root: ET.Element,
+    font_map: dict[str, str],
+    preset: StylePreset,
+) -> None:
+    """裁剪超出单页安全右缘的冗余 WordWrapWidth，避免 ChemDraw 裁切折行（同时保留 >= rect.width + 18 pt）。"""
+    parent_map = {ch: p for p in root.iter() for ch in p}
+    for page in root.iter("page"):
+        pbb = _floats(page.get("BoundingBox"), 4)
+        cur_pw = (max(pbb[0], pbb[2]) - min(pbb[0], pbb[2])) if pbb else 540.0
+        if cur_pw < 100.0:
+            cur_pw = 540.0
+        safe_right = min(cur_pw, 523.2)
+        for t in page.iter("t"):
+            raw_ww = t.get("WordWrapWidth")
+            if raw_ww is None:
+                continue
+            parent = parent_map.get(t)
+            if parent is not None and parent.tag == "n":
+                continue
+            if (
+                _in_mech_block(t, parent_map)
+                or _in_energy_block(t, parent_map)
+                or _in_stoich_block(t, parent_map)
+                or _has_coord_tag(t)
+            ):
+                continue
+            tp = _floats(t.get("p"), 2)
+            if tp is None:
+                continue
+            try:
+                old_ww = float(raw_ww)
+            except ValueError:
+                continue
+            rect = _measured_text_rect(t, font_map, preset.caption_font, preset.caption_size)
+            if rect is None:
+                continue
+            min_ww = rect.width + 18.0
+            just = (t.get("Justification") or "Left").strip().lower()
+            if just == "center":
+                avail_ww = 2.0 * max(0.0, safe_right - tp[0])
+                overflows = (tp[0] + 0.5 * old_ww) > safe_right
+            elif just == "right":
+                avail_ww = max(0.0, tp[0])
+                overflows = (tp[0] - old_ww) < 0.0
+            else:
+                avail_ww = max(0.0, safe_right - tp[0])
+                overflows = (tp[0] + old_ww) > safe_right
+            if overflows and old_ww > min_ww + 0.5:
+                new_ww = max(min_ww, min(old_ww, avail_ww))
+                if new_ww < old_ww - 0.05:
+                    t.set("WordWrapWidth", _fmt(new_ww))
+
+
 def _refresh_text_bbox(
     t: ET.Element,
     font_map: dict[str, str],
@@ -1721,6 +1775,23 @@ def _tighten_scheme_group_width(
     if cut_l + cut_r < excess and slack_l > cut_l:
         cut_l = min(slack_l, excess - cut_r)
 
+    # 若外部留白仍不足，温和回收箭头自身相对条件文本的富余长度（严守条件文本两侧 >= 4.0 pt 净空，箭头 >= 48 pt）
+    rem_excess = excess - (cut_l + cut_r)
+    trim_ar = 0.0
+    if rem_excess > 0.25:
+        cond_rects = [
+            cr
+            for ct in cond_ts
+            if (cr := (_measured_text_rect(ct, font_map, preset.caption_font, preset.condition_size) or _element_bbox(ct))) is not None
+        ]
+        cur_ar_w = ab.right - ab.left
+        if cond_rects:
+            cond_span = max(r.right for r in cond_rects) - min(r.left for r in cond_rects)
+            need_ar_w = max(48.0, cond_span + 8.0)
+        else:
+            need_ar_w = 48.0
+        trim_ar = min(max(0.0, cur_ar_w - need_ar_w), rem_excess)
+
     if cut_l > 0.25:
         _shift_element(ar, -cut_l, 0.0)
         for ct in cond_ts:
@@ -1728,7 +1799,31 @@ def _tighten_scheme_group_width(
         for ch in scheme_grp:
             if ch.tag == "graphic" and ch.get("SupersededBy") == ar.get("id"):
                 _shift_element(ch, -cut_l, 0.0)
-    total_r_shift = cut_l + cut_r
+    if trim_ar > 0.25:
+        h3 = _floats(ar.get("Head3D"), 2)
+        t3 = _floats(ar.get("Tail3D"), 2)
+        if h3 and t3:
+            if h3[0] >= t3[0]:
+                rest = (ar.get("Head3D") or "").split()[2:]
+                tail = (" " + " ".join(rest)) if rest else ""
+                ar.set("Head3D", f"{_fmt(h3[0] - trim_ar)} {_fmt(h3[1])}{tail}")
+            else:
+                rest = (ar.get("Tail3D") or "").split()[2:]
+                tail = (" " + " ".join(rest)) if rest else ""
+                ar.set("Tail3D", f"{_fmt(t3[0] - trim_ar)} {_fmt(t3[1])}{tail}")
+        abb = _floats(ar.get("BoundingBox"), 4)
+        if abb:
+            ax0, ax1 = (abb[0], abb[2]) if abb[0] <= abb[2] else (abb[2], abb[0])
+            ar.set("BoundingBox", f"{_fmt(ax0)} {_fmt(abb[1])} {_fmt(ax1 - trim_ar)} {_fmt(abb[3])}")
+        for ch in scheme_grp:
+            if ch.tag == "graphic" and ch.get("SupersededBy") == ar.get("id"):
+                gbb = _floats(ch.get("BoundingBox"), 4)
+                if gbb:
+                    gx0, gx1 = (gbb[0], gbb[2]) if gbb[0] <= gbb[2] else (gbb[2], gbb[0])
+                    ch.set("BoundingBox", f"{_fmt(gx0)} {_fmt(gbb[1])} {_fmt(gx1 - trim_ar)} {_fmt(gbb[3])}")
+        for ct in cond_ts:
+            _shift_element(ct, -0.5 * trim_ar, 0.0)
+    total_r_shift = cut_l + cut_r + trim_ar
     if total_r_shift > 0.25:
         for rel in right_els:
             _shift_element(rel, -total_r_shift, 0.0)
@@ -1871,7 +1966,7 @@ def _reflow_scaled_top_groups(
         if not any_scaled:
             continue
 
-        # 保护组左缘 >= 36.0 pt（使用包含放大文本的实时子元素外框）
+        # 保护组左缘 >= 36.0 pt（使用包含放大文本的实时子元素外框），并在独立反应式放大超 A4 单页右缘时温和收紧
         for g in top_groups:
             cur_bb = (
                 _live_container_bbox(g, fmap, preset) if preset is not None else _children_bbox(g)
@@ -1881,6 +1976,17 @@ def _reflow_scaled_top_groups(
                 dx = min_left - cur_bb.left
                 _shift_element(g, dx, 0.0)
                 cur_bb = cur_bb.moved(dx, 0.0)
+            if (
+                preset is not None
+                and cur_bb is not None
+                and cur_bb.right > 520.0
+                and top_group_scales.get(g, 1.0) > 1.0 + 1.5e-3
+                and g.find("arrow") is not None
+                and not _has_mech_tag(g)
+                and not _has_energy_tag(g)
+                and not _has_stoich_tag(g)
+            ):
+                cur_bb = _tighten_scheme_group_width(g, cur_bb.right - 518.0, fmap, preset) or cur_bb
             if cur_bb is not None and g.get("BoundingBox") is not None:
                 g.set("BoundingBox", f"{_fmt(cur_bb.left)} {_fmt(cur_bb.top)} {_fmt(cur_bb.right)} {_fmt(cur_bb.bottom)}")
 
@@ -3492,7 +3598,7 @@ def apply_style_to_cdxml(
                 rows_aligned += ra
                 arrows_adjusted += aa
 
-    # 6. 全画布缩放后保护组左缘 >= 36pt、防止多面板垂直碰撞、对齐混合画布（反应式+投料表）并归一化虚胖 WidthPages
+    # 6. 全画布缩放后保护组左缘 >= 36pt、防止多面板垂直碰撞、对齐混合画布（反应式+投料表）、归一化虚胖 WidthPages 并收束越界 WordWrapWidth
     if not is_selection_mode:
         if top_group_scales:
             _reflow_scaled_top_groups(
@@ -3504,6 +3610,7 @@ def apply_style_to_cdxml(
             )
         _align_mixed_scheme_and_stoich_groups(root, font_map, preset)
         normalize_bloated_page_width_pages(root, font_map=font_map, preset=preset)
+        _clamp_text_word_wrap_widths(root, font_map, preset)
 
     out_xml = serialize_cdxml(root, header=header, ensure_header=ensure_header)
     return StyleApplyReport(

@@ -1364,6 +1364,142 @@
         "rounds": 2,
         "action": "import_structures"
       }
+    },
+    {
+      "id": "route_68_manuscript_audit_zh_wiley_fix_csv",
+      "category": "routing_and_ir",
+      "tool": "annotate_properties",
+      "request": "对 ./paper_si 文件夹里的所有 CDXML 做论文批量终审，统一为 Wiley 样式，自动修复可安全修复的问题，并导出 CSV 总表",
+      "tool_call": {
+        "name": "annotate_properties",
+        "arguments": {
+          "mode": "manuscript_audit",
+          "folder": "./paper_si",
+          "style": "Wiley",
+          "fix": true,
+          "export_csv": true,
+          "deduplicate": true
+        }
+      },
+      "expect": {
+        "action": "annotate_properties",
+        "ir_kind": "annotate_properties",
+        "mode": "manuscript_audit",
+        "annotate": false,
+        "table_format": "latex"
+      }
+    },
+    {
+      "id": "route_69_manuscript_audit_dry_run_acs1996",
+      "category": "routing_and_ir",
+      "tool": "annotate_properties",
+      "request": "只读预审 D:\\manuscript\\si 目录下的所有 cdxml，按 ACS 1996 预检查并生成 SI 总表，不要修改任何原文件",
+      "tool_call": {
+        "name": "annotate_properties",
+        "arguments": {
+          "mode": "manuscript_audit",
+          "folder": "D:\\manuscript\\si",
+          "style": "ACS 1996",
+          "dry_run": true
+        }
+      },
+      "expect": {
+        "action": "annotate_properties",
+        "ir_kind": "annotate_properties",
+        "mode": "manuscript_audit",
+        "annotate": false
+      }
+    },
+    {
+      "id": "route_70_manuscript_audit_en_alias_norm_multi_adducts",
+      "category": "routing_and_ir",
+      "tool": "annotate_properties",
+      "request": "Batch audit all cdxml files in ./si_figures including subdirs, auto-fix safe defects, deduplicate compounds, and export CSV with [M+H]+ and [M+Na]+ HRMS",
+      "tool_call": {
+        "name": "annotate_properties",
+        "arguments": {
+          "dir": "./si_figures",
+          "subdirs": "true",
+          "auto_fix": "true",
+          "csv": "true",
+          "dedup": "true",
+          "adducts": ["M+H", "M+Na"]
+        }
+      },
+      "expect": {
+        "action": "annotate_properties",
+        "ir_kind": "annotate_properties",
+        "mode": "manuscript_audit",
+        "adducts": ["[M+H]+", "[M+Na]+"],
+        "annotate": false
+      }
+    },
+    {
+      "id": "guard_71_manuscript_audit_missing_folder_reject",
+      "category": "guard_reject",
+      "tool": "annotate_properties",
+      "args": {
+        "mode": "manuscript_audit",
+        "style": "Wiley",
+        "fix": true
+      },
+      "expect": {
+        "must_reject": true,
+        "error_contains": "folder"
+      }
+    },
+    {
+      "id": "guard_72_manuscript_audit_invalid_style_reject",
+      "category": "guard_reject",
+      "tool": "annotate_properties",
+      "args": {
+        "mode": "manuscript_audit",
+        "folder": "./paper_si",
+        "style": "NoSuchJournal999"
+      },
+      "expect": {
+        "must_reject": true,
+        "error_contains": "不支持的期刊样式"
+      }
+    },
+    {
+      "id": "guard_73_manuscript_audit_valid_params_pass",
+      "category": "guard_pass",
+      "tool": "annotate_properties",
+      "args": {
+        "mode": "manuscript_audit",
+        "folder": "./paper_si",
+        "style": "ACS 1996",
+        "dry_run": true,
+        "fix": false,
+        "export_csv": true,
+        "deduplicate": true,
+        "adducts": ["[M+H]+", "[M+Na]+"]
+      },
+      "expect": {
+        "must_reject": false
+      }
+    },
+    {
+      "id": "repair_74_manuscript_audit_missing_folder_self_repair",
+      "category": "self_repair",
+      "tool": "annotate_properties",
+      "request": "对 ./si_drafts 文件夹进行论文批量终审，按 Wiley 统一样式并导出 CSV",
+      "bad_args": {
+        "mode": "manuscript_audit",
+        "style": "Wiley",
+        "export_csv": true
+      },
+      "good_args": {
+        "mode": "manuscript_audit",
+        "folder": "./si_drafts",
+        "style": "Wiley",
+        "export_csv": true
+      },
+      "expect": {
+        "rounds": 2,
+        "action": "annotate_properties"
+      }
     }
   ]
 }

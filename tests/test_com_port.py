@@ -531,11 +531,13 @@ class TestGraphicsPutBytesReadonlyAndOpenFile(unittest.TestCase):
         self.assertEqual(len(app.docs), 2)
         self.assertEqual(len(app.opened), 1)
         self.assertEqual(app.docs[1].FullName, r"C:\tmp\demo.cdxml")
+        self.assertEqual(app.docs[1].activate_calls, 1)
 
         # 再次打开同路径（斜杠样式不同）应直接复用，不新增文档
         p.open_file("C:/tmp/demo.cdxml")
         self.assertEqual(len(app.docs), 2)
         self.assertEqual(len(app.opened), 1)
+        self.assertEqual(app.docs[1].activate_calls, 2)
         self.assertEqual(p.ensure_document(), "demo.cdxml")
         p.close()
 

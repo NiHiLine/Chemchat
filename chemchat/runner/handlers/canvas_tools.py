@@ -158,6 +158,8 @@ class CanvasToolsHandlerMixin:
         target_snapshot: IRSnapshot | None = None,
         raw_request: str = "",
     ) -> RunResult:
+        if getattr(prop_ir, "mode", "si") == "manuscript_audit":
+            return self._run_manuscript_audit(prop_ir, p, out_dir, t0)
         if getattr(prop_ir, "mode", "si") == "stoichiometry":
             return self._run_stoichiometry(
                 prop_ir, p, out_dir, t0, target_snapshot=target_snapshot, raw_request=raw_request
@@ -238,6 +240,67 @@ class CanvasToolsHandlerMixin:
             rep.warnings,
             [],
             rep,
+        )
+
+    def _run_manuscript_audit(
+        self,
+        prop_ir: PropertiesIR,
+        p: dict,
+        out_dir: str,
+        t0: float,
+    ) -> RunResult:
+        """纯无头执行论文 / SI 文件夹批量终审，不接触 ChemDraw 且不污染 Undo 栈。"""
+        from ...manuscript_audit import audit_manuscript_folder
+
+        self.last_snapshot = None
+        audit_ir = prop_ir.manuscript_audit
+        if audit_ir is None:
+            return RunResult(False, "论文批量终审参数缺失。", notes=p.get("notes", ""), elapsed=time.monotonic() - t0)
+        try:
+            rep = audit_manuscript_folder(audit_ir)
+        except (IRValidationError, OSError, ValueError) as e:
+            self.last_snapshot = None
+            return RunResult(False, f"论文批量终审失败：{e}", notes=p.get("notes", ""), elapsed=time.monotonic() - t0)
+
+        meta = rep.to_meta()
+        meta["markdown_table"] = rep.si_markdown
+        mode_tag = "（Dry-Run 预审，未写盘）" if rep.dry_run else ""
+        summary = (
+            f"已完成论文/SI 批量终审{mode_tag}：扫描 {rep.files_scanned} 个 .cdxml"
+            f"（正常 {rep.files_ok} / 修改 {rep.files_modified} / 异常 {rep.files_corrupted}），"
+            f"汇总化合物 {len(rep.compounds)} 个"
+        )
+        if rep.audit_report_path:
+            summary += f"。终审报告：{rep.audit_report_path}"
+        else:
+            summary += "。"
+
+        notes_text = rep.audit_report_markdown or summary
+        elapsed = time.monotonic() - t0
+        draw_rep = DrawReport(
+            mode="headless",
+            drawn=rep.files_scanned,
+            expected=rep.files_scanned,
+            kind="manuscript_audit",
+            document=rep.audit_report_path or None,
+            warnings=list(rep.warnings),
+            elapsed=elapsed,
+            meta=meta,
+        )
+        return RunResult(
+            True,
+            summary,
+            "headless",
+            draw_rep.drawn,
+            draw_rep.expected,
+            0,
+            0,
+            elapsed,
+            notes_text,
+            rep.audit_report_path or None,
+            draw_rep.warnings,
+            [],
+            draw_rep,
         )
 
     def _run_stoichiometry(
