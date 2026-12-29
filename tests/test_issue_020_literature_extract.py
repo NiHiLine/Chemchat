@@ -973,5 +973,151 @@ class TestBudgetLocAndToolGuardSelfRepair(unittest.TestCase):
         self.assertEqual(len(res["plan"]["import_structures"]["si_entries"]), 2)
 
 
+class TestLiteratureGeometryLayoutStyleAndChemChecks(unittest.TestCase):
+    """6. 联苯/对位苯水平拉平、多步贪心两行打包、Wiley 箭头自适配、共溶剂斜杠/中文体例与化学禁区告警。"""
+
+    def test_para_aryl_and_biphenyl_horizontal_while_ortho_stays_pointy_top(self):
+        import math
+        from chemchat.chem2d import _find_linear_para_aryl_axis, _mol2d_to_sanitized_rdmol, depict, ensure_aromatic_six_ring_pointy_top_mol2d
+
+        # 1. 4-bromoanisole 与联苯 2a/3a/3b 主轴水平夹角 <= 1.0°
+        for name, smi in (("4-bromoanisole", "COc1ccc(Br)cc1"), ("2a", "COc1ccc(-c2ccccc2)cc1"),
+                          ("3a", "CC(=O)c1ccc(-c2ccc(OC)cc2)cc1"), ("3b", "CC(O)c1ccc(-c2ccc(OC)cc2)cc1")):
+            m2 = ensure_aromatic_six_ring_pointy_top_mol2d(depict(smi, name).mol2d)
+            rd = _mol2d_to_sanitized_rdmol(m2)
+            aro6 = [tuple(r) for r in rd.GetRingInfo().AtomRings() if len(r) == 6 and all(rd.GetAtomWithIdx(i).GetIsAromatic() for i in r)]
+            axis = _find_linear_para_aryl_axis(rd, aro6)
+            self.assertIsNotNone(axis, f"{name} should match linear para/biphenyl axis")
+            a_idx, b_idx = axis
+            ang = abs(math.degrees(math.atan2(m2.atoms[b_idx].y - m2.atoms[a_idx].y, m2.atoms[b_idx].x - m2.atoms[a_idx].x))) % 180.0
+            self.assertLessEqual(min(ang, 180.0 - ang), 1.0, f"{name} axis not horizontal")
+
+        # 2. 水杨酸 / 阿司匹林（1,2-邻位）严守 90° 尖顶朝上
+        for name, smi in (("salicylic acid", "O=C(O)c1ccccc1O"), ("aspirin", "CC(=O)Oc1ccccc1C(=O)O")):
+            m2 = ensure_aromatic_six_ring_pointy_top_mol2d(depict(smi, name).mol2d)
+            rd = _mol2d_to_sanitized_rdmol(m2)
+            aro6 = [tuple(r) for r in rd.GetRingInfo().AtomRings() if len(r) == 6 and all(rd.GetAtomWithIdx(i).GetIsAromatic() for i in r)]
+            self.assertIsNone(_find_linear_para_aryl_axis(rd, aro6))
+            ring = aro6[0]
+            edge_angs = [abs(math.degrees(math.atan2(m2.atoms[ring[(k + 1) % 6]].y - m2.atoms[ring[k]].y,
+                                                     m2.atoms[ring[(k + 1) % 6]].x - m2.atoms[ring[k]].x))) % 180.0 for k in range(6)]
+            self.assertLessEqual(min(abs(a - 90.0) for a in edge_angs), 1.0, f"{name} lost 90° pointy-top")
+
+    def _build_lit01_three_step_acs(self) -> str:
+        from chemchat.chem2d import depict
+        from chemchat.reactions import ReactionPathwayScheme, ReactionStepSpec, Unit, plan_reaction_layout
+
+        _u = lambda smi, name: Unit(mol=depict(smi, name).mol2d, smiles=smi)
+        u_1a, u_1b = _u("COc1ccc(Br)cc1", "4-溴苯甲醚"), _u("OB(O)c1ccccc1", "苯硼酸")
+        u_2a, u_3a, u_3b = _u("COc1ccc(-c2ccccc2)cc1", "2a"), _u("CC(=O)c1ccc(-c2ccc(OC)cc2)cc1", "3a"), _u("CC(O)c1ccc(-c2ccc(OC)cc2)cc1", "3b")
+        pathway = ReactionPathwayScheme(steps=[
+            ReactionStepSpec([u_1a, u_1b], [u_2a], ["Pd(PPh3)4", "K2CO3"], ["dioxane/H2O", "85 °C", "过夜", "N2"], "88%"),
+            ReactionStepSpec([u_2a], [u_3a], ["AcCl", "AlCl3"], ["DCM", "0 °C 至室温", "3 小时"], "82%"),
+            ReactionStepSpec([u_3a], [u_3b], ["NaBH4"], ["MeOH", "0 °C 至室温", "2 小时"], "94%"),
+        ])
+        _, acs_xml, _ = plan_reaction_layout(pathway, page_w=540.0, style="ACS 1996")
+        return acs_xml
+
+    def test_three_step_lit01_greedy_two_row_packing_and_short_cjk_bold_weight(self):
+        from chemchat.chem2d import depict
+        from chemchat.reactions import ReactionPathwayScheme, ReactionStepSpec, Unit, plan_reaction_layout
+
+        acs_xml = self._build_lit01_three_step_acs()
+        root = ga.parse_cdxml_root(acs_xml)
+        arrows = list(root.iter("arrow"))
+        self.assertEqual(len(arrows), 3)
+        row_ys = sorted({round(float(a.get("Tail3D").split()[1]), 1) for a in arrows})
+        self.assertEqual(len(row_ys), 2, f"Expected 2 packed rows instead of 3, got arrow ys={row_ys}")
+        pb = ga.audit_page_and_bounds(acs_xml, max_width_pt=504.0, min_left_pt=36.0)
+        self.assertTrue(pb.passed and pb.width_pages == 1, pb)
+        self.assertTrue(ga.audit_pairwise_text_overlaps(acs_xml, min_area_pt2=0.0).passed)
+        self.assertTrue(ga.audit_cjk_font_hygiene(acs_xml).passed)
+        self.assertEqual(lint_cdxml(acs_xml).error_count, 0, lint_cdxml(acs_xml).issues)
+
+        short_faces = {"".join(t.itertext()).strip(): [str(s.get("face") or "0") for s in t.findall("s")]
+                       for t in root.iter("t") if "".join(t.itertext()).strip() in ("4-溴苯甲醚", "苯硼酸", "2a", "3a", "3b")}
+        for lbl in ("4-溴苯甲醚", "苯硼酸", "2a", "3a", "3b"):
+            self.assertTrue(lbl in short_faces and all(f == "1" for f in short_faces[lbl]), f"{lbl}: {short_faces.get(lbl)}")
+
+        long_u = Unit(mol=depict("CC(=O)Oc1ccccc1C(=O)NC", "N-甲基-2-乙酰氧基苯甲酰胺").mol2d, smiles="CC(=O)Oc1ccccc1C(=O)NC")
+        _, long_xml, _ = plan_reaction_layout(ReactionPathwayScheme([ReactionStepSpec([long_u], [long_u])]), style="ACS 1996")
+        cjk_long_faces = [int(s.get("face") or "0") for t in ga.parse_cdxml_root(long_xml).iter("t") for s in t.findall("s") if "乙酰氧基" in (s.text or "")]
+        self.assertTrue(cjk_long_faces and all((f & 1) == 0 for f in cjk_long_faces))
+
+    def test_acs_to_wiley_arrow_adaptive_width_clearance_and_single_page_bounds(self):
+        from chemchat.style_apply import _arrow_attached_texts_for_bbox, _element_bbox, _measured_text_rect
+        from chemchat.styles import get_style
+
+        wxml = apply_style_to_cdxml(self._build_lit01_three_step_acs(), "wiley", scope="all").cdxml
+        pb = ga.audit_page_and_bounds(wxml, max_width_pt=504.0, min_left_pt=36.0)
+        self.assertTrue(pb.passed and pb.width_pages == 1, pb)
+        self.assertTrue(ga.audit_pairwise_text_overlaps(wxml, min_area_pt2=0.0).passed)
+        self.assertTrue(ga.audit_cjk_font_hygiene(wxml).passed)
+        self.assertEqual(lint_cdxml(wxml).error_count, 0, lint_cdxml(wxml).issues)
+
+        rt = ga.parse_cdxml_root(wxml)
+        fmap = {str(f.get("id")): str(f.get("name") or "Arial") for f in rt.findall("./fonttable/font")}
+        preset, targets, checked_arrows = get_style("wiley"), set(rt.iter()), 0
+        for grp in rt.iter("group"):
+            if not grp.findall("arrow"):
+                continue
+            fboxes = [b for f in grp.findall("fragment") if (b := _element_bbox(f)) is not None]
+            for ar in grp.findall("arrow"):
+                ab = _element_bbox(ar)
+                ts = _arrow_attached_texts_for_bbox(grp, ab, targets, frag_boxes=fboxes)
+                self.assertTrue(ts)
+                max_cw = max((_measured_text_rect(t, fmap, preset.caption_font, preset.condition_size) or _element_bbox(t)).width for t in ts)
+                self.assertGreaterEqual(ab.width, max_cw + 18.0 - 0.1, f"Wiley arrow {ab.width:.2f} < {max_cw:.2f}+18")
+                checked_arrows += 1
+        self.assertEqual(checked_arrows, 3)
+
+    def test_cosolvent_slash_zh_locale_consistency_and_chemistry_hazard_warnings(self):
+        zh_cosolv_txt = (
+            "步骤一：Suzuki 偶联合成 4-甲氧基联苯 (2a)\n"
+            "反应物: 4-溴苯甲醚 (COc1ccc(Br)cc1) + 苯硼酸 (OB(O)c1ccccc1)\n"
+            "产物: 4-甲氧基联苯 (2a, COc1ccc(-c2ccccc2)cc1)\n"
+            "在 1,4-二氧六环/水 混合溶剂中加入 Pd(PPh3)4 和碳酸钾，85 °C 氮气保护下搅拌过夜，收率 88%。\n"
+        )
+        c_zh = extract_bilingual_conditions(zh_cosolv_txt, locale="zh")
+        self.assertEqual((c_zh["solvents"], c_zh["time"]), (["dioxane", "H2O"], "过夜"))
+        c_zh_range = extract_bilingual_conditions("在四氢呋喃中于 -78 °C 升至室温搅拌 12 小时", locale="zh")
+        self.assertEqual((c_zh_range["temperature"], c_zh_range["time"]), ("\u221278 °C 至室温", "12 小时"))
+        c_zh_cross = extract_bilingual_conditions("在无水四氢呋喃中，于 −78 °C 氮气保护下加入正丁基锂，随后加入硼酸三甲酯，升至室温搅拌过夜", locale="zh")
+        self.assertEqual((c_zh_cross["temperature"], c_zh_cross["time"]), ("\u221278 °C 至室温", "过夜"))
+        self.assertEqual(extract_bilingual_conditions("在乙醇中室温反应", locale="zh")["temperature"], "室温")
+        self.assertEqual(extract_bilingual_conditions("在甲苯中回流反应", locale="zh")["temperature"], "回流")
+
+        res_zh = extract_literature_batch(zh_cosolv_txt, locale="zh")
+        conds = res_zh.steps[0].conditions_below
+        self.assertIn("dioxane/H2O", conds)
+        self.assertNotIn("dioxane", conds)
+        self.assertIn("过夜", conds)
+        self.assertNotIn("overnight", res_zh.markdown_table.lower())
+
+        res_merge = extract_literature_batch(
+            reaction_steps=[{"reactants": [{"name": "4-bromoanisole", "smiles": "COc1ccc(Br)cc1"}],
+                             "products": [{"name": "4-methoxybiphenyl", "label": "2a", "smiles": "COc1ccc(-c2ccccc2)cc1"}],
+                             "reagents_above": ["Pd(PPh3)4", "K2CO3"], "conditions_below": ["dioxane", "H2O", "85 °C", "overnight"], "yield": "88%"}],
+            locale="zh",
+        )
+        self.assertIn("dioxane/H2O", res_merge.steps[0].conditions_below)
+        self.assertIn("过夜", res_merge.steps[0].conditions_below)
+        self.assertNotIn("overnight", res_merge.steps[0].conditions_below)
+
+        res_haz = extract_literature_batch(
+            reaction_steps=[
+                {"reactants": [{"name": "4-methoxybiphenyl", "smiles": "COc1ccc(-c2ccccc2)cc1"}],
+                 "products": [{"name": "3a", "smiles": "CC(=O)c1ccc(-c2ccc(OC)cc2)cc1"}],
+                 "reagents_above": ["AcCl", "AlCl3"], "conditions_below": ["THF", "0 °C to rt"], "yield": "70%"},
+                {"reactants": [{"name": "4-bromoanisole", "smiles": "COc1ccc(Br)cc1"}],
+                 "products": [{"name": "2a", "smiles": "COc1ccc(-c2ccccc2)cc1"}],
+                 "reagents_above": ["Pd(PPh3)4", "K2CO3"], "conditions_below": ["dioxane/H2O", "-78 °C", "4 h"], "yield": "15%"},
+            ],
+            locale="zh",
+        )
+        self.assertTrue(any("步骤 1" in w and "AlCl3" in w and "醚类溶剂" in w for w in res_haz.warnings))
+        self.assertTrue(any("步骤 2" in w and "钯催化偶联" in w and "极低温" in w for w in res_haz.warnings))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -50,10 +50,8 @@ class LiteratureSection:
     body: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "index": self.index, "heading": self.heading,
-            "compound_code": self.compound_code, "compound_name": self.compound_name, "body": self.body,
-        }
+        return {"index": self.index, "heading": self.heading, "compound_code": self.compound_code,
+                "compound_name": self.compound_name, "body": self.body}
 
 
 @dataclass
@@ -75,16 +73,12 @@ class HRMSVerification:
     warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "adduct": self.adduct, "ion_source": self.ion_source,
-            "reported_formula": self.reported_formula, "calc_formula": self.calc_formula,
-            "calc_ion_formula": self.calc_ion_formula, "reported_calc": self.reported_calc,
-            "reported_found": self.reported_found,
-            "calc_mz": round(self.calc_mz, 4) if self.calc_mz is not None else None,
-            "delta_mda": round(self.delta_mda, 2) if self.delta_mda is not None else None,
-            "delta_ppm": round(self.delta_ppm, 2) if self.delta_ppm is not None else None,
-            "formula_match": self.formula_match, "status": self.status, "warnings": list(self.warnings),
-        }
+        r = lambda v, n: round(v, n) if v is not None else None
+        return {"adduct": self.adduct, "ion_source": self.ion_source, "reported_formula": self.reported_formula,
+                "calc_formula": self.calc_formula, "calc_ion_formula": self.calc_ion_formula,
+                "reported_calc": self.reported_calc, "reported_found": self.reported_found,
+                "calc_mz": r(self.calc_mz, 4), "delta_mda": r(self.delta_mda, 2), "delta_ppm": r(self.delta_ppm, 2),
+                "formula_match": self.formula_match, "status": self.status, "warnings": list(self.warnings)}
 
 
 @dataclass
@@ -108,17 +102,14 @@ class SICompoundRecord:
     warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "code": self.code, "name": self.name, "smiles": self.smiles,
-            "appearance": self.appearance, "melting_point": self.melting_point,
-            "yield_text": self.yield_text, "reported_formula": self.reported_formula,
-            "calc_formula": self.calc_formula,
-            "mw": round(self.mw, 2) if self.mw is not None else None,
-            "exact_mass": round(self.exact_mass, 4) if self.exact_mass is not None else None,
-            "ion_source": self.ion_source, "adduct": self.adduct,
-            "reported_hrms_calc": self.reported_hrms_calc, "reported_hrms_found": self.reported_hrms_found,
-            "hrms": self.hrms.to_dict() if self.hrms is not None else None, "warnings": list(self.warnings),
-        }
+        return {"code": self.code, "name": self.name, "smiles": self.smiles, "appearance": self.appearance,
+                "melting_point": self.melting_point, "yield_text": self.yield_text,
+                "reported_formula": self.reported_formula, "calc_formula": self.calc_formula,
+                "mw": round(self.mw, 2) if self.mw is not None else None,
+                "exact_mass": round(self.exact_mass, 4) if self.exact_mass is not None else None,
+                "ion_source": self.ion_source, "adduct": self.adduct,
+                "reported_hrms_calc": self.reported_hrms_calc, "reported_hrms_found": self.reported_hrms_found,
+                "hrms": self.hrms.to_dict() if self.hrms is not None else None, "warnings": list(self.warnings)}
 
 
 @dataclass
@@ -136,12 +127,9 @@ class LiteratureStepRecord:
 
     def to_step_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
-            "reactants": [dict(x) for x in self.reactants],
-            "products": [dict(x) for x in self.products],
-            "reagents_above": list(self.reagents_above),
-            "conditions_below": list(self.conditions_below),
-            "yield": self.yield_text,
-            "arrow_type": self.arrow_type,
+            "reactants": [dict(x) for x in self.reactants], "products": [dict(x) for x in self.products],
+            "reagents_above": list(self.reagents_above), "conditions_below": list(self.conditions_below),
+            "yield": self.yield_text, "arrow_type": self.arrow_type,
         }
         if self.structures_above:
             out["structures_above"] = [dict(x) for x in self.structures_above]
@@ -161,14 +149,10 @@ class LiteratureExtractionResult:
     markdown_table: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "title": self.title, "source_format": self.source_format,
-            "section_count": len(self.sections), "step_count": len(self.steps),
-            "si_count": len(self.si_records),
-            "steps": [st.to_step_dict() for st in self.steps],
-            "si_records": [r.to_dict() for r in self.si_records],
-            "warnings": list(self.warnings),
-        }
+        return {"title": self.title, "source_format": self.source_format, "section_count": len(self.sections),
+                "step_count": len(self.steps), "si_count": len(self.si_records),
+                "steps": [st.to_step_dict() for st in self.steps],
+                "si_records": [r.to_dict() for r in self.si_records], "warnings": list(self.warnings)}
 
 
 # ------------------------------------------------------------ 文档读取（零新增硬依赖）
@@ -222,23 +206,19 @@ def extract_docx_text(path: str | pathlib.Path) -> str:
             raise IRValidationError(f"解析 DOCX 正文 XML 失败：{p}（{e}）") from e
     body = next((c for c in root if _local_tag(c.tag) == "body"), root)
     lines: list[str] = []
-    for elem in body:
-        lt = _local_tag(elem.tag)
+    def _collect_docx(el: ET.Element) -> None:
+        lt = _local_tag(el.tag)
         if lt == "p":
-            txt = _docx_paragraph_text(elem)
-            if txt:
+            if txt := _docx_paragraph_text(el):
                 lines.append(txt)
         elif lt == "tbl":
-            lines.extend(_docx_table_lines(elem))
-        elif lt == "sdt":
+            lines.extend(_docx_table_lines(el))
+    for elem in body:
+        if _local_tag(elem.tag) == "sdt":
             for sub in elem.iter():
-                slt = _local_tag(sub.tag)
-                if slt == "p":
-                    txt = _docx_paragraph_text(sub)
-                    if txt:
-                        lines.append(txt)
-                elif slt == "tbl":
-                    lines.extend(_docx_table_lines(sub))
+                _collect_docx(sub)
+        else:
+            _collect_docx(elem)
     return "\n".join(lines).strip()
 
 
@@ -255,20 +235,13 @@ def extract_pdf_text(path: str | pathlib.Path) -> tuple[str, list[str]]:
             import PyPDF2  # type: ignore[import-not-found]
             reader_cls = PyPDF2.PdfReader
         except ImportError as e:
-            raise IRValidationError(
-                "读取 .pdf 文件需要可选依赖 pypdf（当前未安装）。"
-                "可运行 `pip install pypdf` 安装，或直接复制 PDF 中的实验段纯文本粘贴给 ChemChat。"
-            ) from e
+            raise IRValidationError("读取 .pdf 文件需要可选依赖 pypdf（当前未安装）。可运行 `pip install pypdf` 安装，或直接复制 PDF 中的实验段纯文本粘贴给 ChemChat。") from e
     try:
-        reader = reader_cls(str(p))
-        pages = [t.strip() for page in reader.pages if (t := (page.extract_text() or "")).strip()]
+        pages = [t.strip() for page in reader_cls(str(p)).pages if (t := (page.extract_text() or "")).strip()]
     except Exception as e:                                           # noqa: BLE001
         raise IRValidationError(f"解析 PDF 文件失败：{p}（{e}）") from e
     joined = "\n\n".join(pages).strip()
-    warns = [] if joined else [
-        f"PDF 文件（{p.name}）未提取到可选中文本，可能为扫描件图片型 PDF；建议先进行 OCR 识别，或直接复制实验段纯文本粘贴。"
-    ]
-    return joined, warns
+    return joined, ([] if joined else [f"PDF 文件（{p.name}）未提取到可选中文本，可能为扫描件图片型 PDF；建议先进行 OCR 识别，或直接复制实验段纯文本粘贴。"])
 
 
 def read_literature_document(path: str | pathlib.Path) -> tuple[str, str, list[str]]:
@@ -482,8 +455,14 @@ _REAGENT_PATTERNS_BI = tuple((k, re.compile(p)) for k, p in (
     ("H2", r"\bH2\b(?:\s*\(|(?=\s*(?:balloon|gas|atmosphere|,|，|/|。|$)))|氢气"),
     ("NaH", r"\bNaH\b|氢化钠"), ("n-BuLi", r"\bn-?BuLi\b|正丁基锂"),
     ("KOtBu", r"\b(?:KOtBu|t-?BuOK|KOt-Bu)\b|叔丁醇钾"), ("BBr3", r"\bBBr3\b|三溴化硼"),
-    ("TBAF", r"\bTBAF\b"), ("Boc2O", r"\bBoc2O\b"), ("TsCl", r"\bTsCl\b"), ("MsCl", r"\bMsCl\b"),
+    ("AlCl3", r"\bAlCl3\b|三氯化铝|氯化铝"), ("TBAF", r"\bTBAF\b"), ("Boc2O", r"\bBoc2O\b"),
+    ("TsCl", r"\bTsCl\b"), ("MsCl", r"\bMsCl\b"),
 ))
+_KNOWN_SOLVENTS_LOWER = {k.lower(): k for k, _ in _SOLVENT_PATTERNS_BI}
+_ALCL3_RE = re.compile(r"(?i)\bAlCl3\b|三氯化铝|氯化铝")
+_ETHER_SOLV_RE = re.compile(r"(?i)\b(?:THF|Et2O|dioxane|1,4-dioxane|diethyl\s+ether|tetrahydrofuran)\b|四氢呋喃|乙醚|二氧六环")
+_PD_COUPLING_RE = re.compile(r"(?i)Pd\(PPh3\)4|Pd\(OAc\)2|Pd\(dppf\)Cl2|Pd2\(dba\)3|Pd\(PPh3\)2Cl2")
+_NEG_TEMP_TOK_RE = re.compile(r"(?:^|[\s,;(])[-−](\d+(?:\.\d+)?)\s*(?:°\s*C|℃)")
 
 
 def _norm_temp_endpoint(tok: str) -> str:
@@ -499,10 +478,50 @@ def _norm_temp_endpoint(tok: str) -> str:
     return f"{m.group(1)} °C" if m else s
 
 
-def extract_bilingual_conditions(text: str) -> dict[str, Any]:
-    """从中英文实验描述中抽取温度、时间、溶剂、气氛、收率及常见试剂/催化剂。"""
+def _localize_cond_token(tok: str, locale: str) -> str:
+    """显式 locale='zh' 时将纯英文时间/温度体例统一为中文（过夜/室温/回流/至室温/小时）。"""
+    s = (tok or "").strip()
+    if not s or (locale or "auto").strip().lower() != "zh":
+        return s
+    low = s.lower()
+    if low == "overnight":
+        return "过夜"
+    if low in ("rt", "r.t.", "room temperature"):
+        return "室温"
+    if low == "reflux":
+        return "回流"
+    if m_tr := re.fullmatch(r"(?i)(-?\d+(?:\.\d+)?\s*°\s*C)\s+to\s+(rt|r\.t\.|reflux|-?\d+(?:\.\d+)?\s*°\s*C)", s):
+        t1 = _display_minus(re.sub(r"\s*°\s*C", " °C", m_tr.group(1)))
+        t2_raw = m_tr.group(2).strip()
+        t2 = {"rt": "室温", "r.t.": "室温", "reflux": "回流"}.get(t2_raw.lower())
+        return f"{t1} 至{t2}" if t2 else f"{t1} 至 {_display_minus(re.sub(r'\s*°\s*C', ' °C', t2_raw))}"
+    if m_tm := re.fullmatch(r"(?i)(\d+(?:\.\d+)?)\s*(h|hr|hrs|hours?|min|mins?|minutes?|d|days?)", s):
+        u = m_tm.group(2).lower()
+        return f"{m_tm.group(1)} {'小时' if u.startswith('h') else ('分钟' if u.startswith('m') else '天')}"
+    return s
+
+
+def _merge_cosolvents(items: list[str]) -> list[str]:
+    """将同一条件列表中的 >=2 个独立已知纯溶剂条目合并为斜杠共溶剂格式（如 dioxane/H2O）。"""
+    solv_idxs = [i for i, x in enumerate(items) if "/" not in x and x.strip().lower() in _KNOWN_SOLVENTS_LOWER]
+    if len(solv_idxs) < 2:
+        return items
+    merged_str = "/".join(_KNOWN_SOLVENTS_LOWER[items[i].strip().lower()] for i in solv_idxs)
+    out: list[str] = []
+    drop = set(solv_idxs[1:])
+    for i, x in enumerate(items):
+        if i == solv_idxs[0]:
+            out.append(merged_str)
+        elif i not in drop:
+            out.append(x)
+    return out
+
+
+def extract_bilingual_conditions(text: str, *, locale: str = "auto") -> dict[str, Any]:
+    """从中英文实验描述中抽取温度、时间、溶剂（按原文出现顺序）、气氛、收率及常见试剂/催化剂。"""
     src_full = _norm_chem_text(text or "")
     src_rxn = re.sub(r"(?i)HRMS[^\n。.]*", " ", _CHROM_STRIP_RE.sub(" ", _MP_STRIP_RE.sub(" ", src_full)))
+    zh_mode = (locale or "auto").strip().lower() == "zh"
 
     temperature = ""
     if m_tr := _TEMP_RANGE_RE.search(src_rxn):
@@ -511,6 +530,12 @@ def extract_bilingual_conditions(text: str) -> dict[str, Any]:
         temperature = f"{t_start} to {t_end}"
     elif m_ts := _TEMP_SINGLE_RE.search(src_rxn):
         temperature = f"{m_ts.group('deg')} °C" if m_ts.group("deg") else _norm_temp_endpoint(m_ts.group("en_word") or m_ts.group("zh_word") or "")
+        if m_ts.group("deg"):
+            tail_after_t = src_rxn[m_ts.end():]
+            if re.search(r"(?i)(?:warm(?:ed|ing)?\s+to\s+(?:r\.?t\.?|room\s+temperature)|(?:升|升温|回温|恢复)至室温)", tail_after_t):
+                temperature = f"{temperature} to rt"
+            elif re.search(r"(?i)(?:heat(?:ed|ing)?\s+to\s+reflux|(?:升|加热)至回流)", tail_after_t):
+                temperature = f"{temperature} to reflux"
 
     time_str = ""
     if m_tm := _TIME_BI_RE.search(src_rxn):
@@ -522,7 +547,12 @@ def extract_bilingual_conditions(text: str) -> dict[str, Any]:
         elif m_tm.group("v2"):
             time_str = f"{m_tm.group('v2')} { {'小时': 'h', '分钟': 'min', '天': 'd'}.get(m_tm.group('u2'), m_tm.group('u2')) }"
 
-    solvents = [k for k, pat in _SOLVENT_PATTERNS_BI if pat.search(src_rxn)]
+    if zh_mode:
+        temperature = _localize_cond_token(temperature, "zh")
+        time_str = _localize_cond_token(time_str, "zh")
+
+    solv_hits = [(m.start(), k) for k, pat in _SOLVENT_PATTERNS_BI if (m := pat.search(src_rxn))]
+    solvents = [k for _, k in sorted(solv_hits)]
     atmosphere = ""
     if m_atm := _ATM_BI_RE.search(src_rxn):
         raw_a = (m_atm.group("a1") or m_atm.group("a2") or m_atm.group("a3") or "").strip().lower()
@@ -672,24 +702,15 @@ def verify_si_hrms(record: SICompoundRecord) -> HRMSVerification:
         if ver.formula_match is False:
             ver.status = "formula_mismatch"
             if abs_ppm > 10.0:
-                ver.warnings.append(
-                    f"{lbl} HRMS 实测值 {ver.reported_found:.4f} 与理论值 {ver.calc_mz:.4f} 偏差过大"
-                    f"（Δ={ver.delta_mda:+.2f} mDa / {ver.delta_ppm:+.2f} ppm）。"
-                )
+                ver.warnings.append(f"{lbl} HRMS 实测值 {ver.reported_found:.4f} 与理论值 {ver.calc_mz:.4f} 偏差过大（Δ={ver.delta_mda:+.2f} mDa / {ver.delta_ppm:+.2f} ppm）。")
         elif abs_ppm <= 5.0:
             ver.status = "ok"
         elif abs_ppm <= 10.0:
             ver.status = "warn"
-            ver.warnings.append(
-                f"{lbl} HRMS 偏差处于临界区间（5–10 ppm）：理论 {ver.calc_mz:.4f}，实测 {ver.reported_found:.4f}"
-                f"（Δ={ver.delta_mda:+.2f} mDa / {ver.delta_ppm:+.2f} ppm）。"
-            )
+            ver.warnings.append(f"{lbl} HRMS 偏差处于临界区间（5–10 ppm）：理论 {ver.calc_mz:.4f}，实测 {ver.reported_found:.4f}（Δ={ver.delta_mda:+.2f} mDa / {ver.delta_ppm:+.2f} ppm）。")
         else:
             ver.status = "mismatch"
-            ver.warnings.append(
-                f"{lbl} HRMS 实测值超差（>10 ppm）：理论 {ver.calc_mz:.4f}，实测 {ver.reported_found:.4f}"
-                f"（Δ={ver.delta_mda:+.2f} mDa / {ver.delta_ppm:+.2f} ppm），请核对结构或加合离子。"
-            )
+            ver.warnings.append(f"{lbl} HRMS 实测值超差（>10 ppm）：理论 {ver.calc_mz:.4f}，实测 {ver.reported_found:.4f}（Δ={ver.delta_mda:+.2f} mDa / {ver.delta_ppm:+.2f} ppm），请核对结构或加合离子。")
     elif ver.formula_match is False:
         ver.status = "formula_mismatch"
 
@@ -867,39 +888,48 @@ def _parse_species_tokens(raw_line: str) -> list[dict[str, Any]]:
     return out
 
 
-def _enrich_step_conditions(step: LiteratureStepRecord, cond: dict[str, Any], *, fill_reagents_if_empty: bool = True) -> None:
-    """仅补缺、不覆盖：用抽取条件补全单步反应的试剂、溶剂、温度、时间、气氛与收率。"""
+def _enrich_step_conditions(step: LiteratureStepRecord, cond: dict[str, Any], *, fill_reagents_if_empty: bool = True, locale: str = "auto") -> None:
+    """仅补缺、不覆盖：用抽取条件补全单步反应的试剂、共溶剂、温度、时间、气氛与收率。"""
+    if (locale or "auto").strip().lower() == "zh":
+        step.conditions_below = [_localize_cond_token(x, "zh") for x in step.conditions_below]
     ex = " ".join(step.conditions_below + step.reagents_above).lower()
     if fill_reagents_if_empty and not step.reagents_above:
         for r in cond.get("reagents") or []:
             if r.lower() not in ex:
                 step.reagents_above.append(r)
                 ex += " " + r.lower()
-    for solv in cond.get("solvents") or []:
-        if solv.lower() not in ex:
-            step.conditions_below.append(solv)
-            ex += " " + solv.lower()
-    temp = cond.get("temperature") or ""
-    if temp:
-        t0 = temp.split()[0]
-        if temp.lower() not in ex and not (t0.lstrip("-").replace(".", "", 1).isdigit() and f"{t0}°" in ex.replace(" ", "")):
+    new_solvs = [s for s in (cond.get("solvents") or []) if s.lower() not in ex]
+    if new_solvs:
+        joined_s = "/".join(new_solvs) if len(new_solvs) >= 2 else new_solvs[0]
+        step.conditions_below.append(joined_s)
+        ex += " " + joined_s.lower()
+    step.conditions_below = _merge_cosolvents(step.conditions_below)
+    if temp := _localize_cond_token(cond.get("temperature") or "", locale):
+        t0 = _norm_chem_text(temp).split()[0]
+        if temp.lower() not in ex and not (t0.lstrip("-").replace(".", "", 1).isdigit() and f"{t0}°" in _norm_chem_text(ex).replace(" ", "")):
             step.conditions_below.append(temp)
             ex += " " + temp.lower()
-    t_val = cond.get("time") or ""
-    if t_val and t_val.lower() not in ex and t_val.replace(" ", "").lower() not in ex.replace(" ", ""):
+    if (t_val := _localize_cond_token(cond.get("time") or "", locale)) and t_val.lower() not in ex and t_val.replace(" ", "").lower() not in ex.replace(" ", ""):
         step.conditions_below.append(t_val)
         ex += " " + t_val.lower()
-    atm = cond.get("atmosphere") or ""
-    if atm and atm.lower() not in ex:
+    if (atm := cond.get("atmosphere") or "") and atm.lower() not in ex:
         step.conditions_below.append(atm)
     if not step.yield_text and cond.get("yield_text"):
         step.yield_text = cond["yield_text"]
 
 
-def _extract_steps_deterministically(
-    sections: list[LiteratureSection],
-    si_by_idx: dict[int, SICompoundRecord],
-) -> list[LiteratureStepRecord]:
+def _check_step_condition_chemistry(step: LiteratureStepRecord) -> list[str]:
+    """轻量有机化学禁区自检：识别 AlCl3+醚类溶剂失活、极低温钯催化偶联等经典不兼容条件。"""
+    warns: list[str] = []
+    all_txt = " ".join(step.reagents_above + step.conditions_below)
+    if _ALCL3_RE.search(all_txt) and _ETHER_SOLV_RE.search(all_txt):
+        warns.append(f"步骤 {step.step_no}：AlCl3 与醚类溶剂（THF/Et2O）易发生强配位失活，常规傅克反应通常使用 DCM/DCE/硝基苯等非配位溶剂，请核对原文条件。")
+    if _PD_COUPLING_RE.search(all_txt) and any((m := _NEG_TEMP_TOK_RE.search(c)) and float(m.group(1)) > 0.0 for c in step.conditions_below):
+        warns.append(f"步骤 {step.step_no}：钯催化偶联反应在极低温（< 0 °C）下通常难以进行，请核对原文温度条件或步骤归属。")
+    return warns
+
+
+def _extract_steps_deterministically(sections: list[LiteratureSection], si_by_idx: dict[int, SICompoundRecord], *, locale: str = "auto") -> list[LiteratureStepRecord]:
     steps: list[LiteratureStepRecord] = []
     prev_prod: dict[str, Any] | None = None
     for sec in sections:
@@ -938,7 +968,9 @@ def _extract_steps_deterministically(
             step_no=len(steps) + 1, heading=sec.heading, reactants=reactants,
             products=products, reagents_above=reagents, conditions_below=conditions,
         )
-        _enrich_step_conditions(step, extract_bilingual_conditions(f"{sec.heading}\n{sec.body}"))
+        _enrich_step_conditions(
+            step, extract_bilingual_conditions(f"{sec.heading}\n{sec.body}", locale=locale), locale=locale
+        )
         steps.append(step)
         prev_prod = dict(products[0])
     return steps
@@ -971,6 +1003,8 @@ def extract_literature_batch(
     """文献批量抽取总入口：分段切分 → 条件补全/兜底抽步 → SI 合并与 RDKit HRMS 核对 → Markdown 总表。"""
     src_text = (text or "").strip()
     sections = split_literature_sections(src_text)
+    loc_req = (locale or "auto").strip().lower()
+    eff_locale = loc_req if loc_req in ("zh", "en") else ("zh" if _has_cjk(f"{title} {src_text[:300]}") else "en")
 
     regex_si: list[SICompoundRecord] = []
     si_by_idx: dict[int, SICompoundRecord] = {}
@@ -998,12 +1032,14 @@ def extract_literature_batch(
             )
             if sec := _match_section_for_step(idx, raw_st, sections, len(reaction_steps)):
                 st.heading = sec.heading
-                _enrich_step_conditions(st, extract_bilingual_conditions(f"{sec.heading}\n{sec.body}"))
+                _enrich_step_conditions(st, extract_bilingual_conditions(f"{sec.heading}\n{sec.body}", locale=eff_locale), locale=eff_locale)
             elif src_text and len(reaction_steps) == 1:
-                _enrich_step_conditions(st, extract_bilingual_conditions(src_text))
+                _enrich_step_conditions(st, extract_bilingual_conditions(src_text, locale=eff_locale), locale=eff_locale)
+            else:
+                _enrich_step_conditions(st, {}, fill_reagents_if_empty=False, locale=eff_locale)
             steps.append(st)
     elif sections:
-        steps = _extract_steps_deterministically(sections, si_by_idx)
+        steps = _extract_steps_deterministically(sections, si_by_idx, locale=eff_locale)
 
     merged_si: list[SICompoundRecord] = []
     if extract_si or si_entries:
@@ -1029,36 +1065,26 @@ def extract_literature_batch(
     prod_by_code = {str(sp["label"]).strip().lower(): sp for st in steps for sp in st.products if str(sp.get("label") or "").strip()}
     prod_by_name = {str(sp["name"]).strip().lower(): sp for st in steps for sp in st.products if str(sp.get("name") or "").strip()}
     for idx, rec in enumerate(merged_si):
-        linked = (
-            prod_by_code.get(rec.code.lower()) if rec.code else None
-        ) or (
-            prod_by_name.get(rec.name.lower()) if rec.name else None
-        ) or (
+        linked = (prod_by_code.get(rec.code.lower()) if rec.code else None) or (prod_by_name.get(rec.name.lower()) if rec.name else None) or (
             steps[idx].products[0] if len(merged_si) == len(steps) and idx < len(steps) and steps[idx].products else None
         )
         if linked is not None:
-            rec.smiles = rec.smiles or str(linked.get("smiles") or "").strip()
-            rec.name = rec.name or str(linked.get("name") or "").strip()
-            rec.code = rec.code or str(linked.get("label") or "").strip()
+            rec.smiles, rec.name, rec.code = rec.smiles or str(linked.get("smiles") or "").strip(), rec.name or str(linked.get("name") or "").strip(), rec.code or str(linked.get("label") or "").strip()
             if rec.smiles and not linked.get("smiles"):
                 linked["smiles"] = rec.smiles
             if rec.code and not linked.get("label"):
                 linked["label"] = rec.code
-        if not rec.smiles and rec.name:
-            rec.smiles = _resolve_smiles_offline(rec.name)
-        elif rec.smiles:
-            rec.smiles = _canon_smiles(rec.smiles) or rec.smiles
+        rec.smiles = _resolve_smiles_offline(rec.name) if (not rec.smiles and rec.name) else (_canon_smiles(rec.smiles) or rec.smiles if rec.smiles else "")
         if not rec.yield_text and len(merged_si) == len(steps) and idx < len(steps):
             rec.yield_text = steps[idx].yield_text
 
     all_warnings: list[str] = []
+    for st in steps:
+        all_warnings.extend(w for w in _check_step_condition_chemistry(st) if w not in all_warnings)
     for rec in merged_si:
         ver = verify_si_hrms(rec)
-        for w in ver.warnings:
-            if w not in rec.warnings:
-                rec.warnings.append(w)
-            if w not in all_warnings:
-                all_warnings.append(w)
+        rec.warnings.extend(w for w in ver.warnings if w not in rec.warnings)
+        all_warnings.extend(w for w in ver.warnings if w not in all_warnings)
 
     result = LiteratureExtractionResult(
         title=(title or "").strip(), source_format=source_format,
@@ -1149,15 +1175,8 @@ def format_literature_markdown(
             adduct_s = (ver.adduct if ver and ver.adduct else rec.adduct) or "—"
             calc_v = ver.calc_mz if (ver and ver.calc_mz is not None) else rec.reported_hrms_calc
             found_v = ver.reported_found if (ver and ver.reported_found is not None) else rec.reported_hrms_found
-            delta_s = (
-                f"{_display_minus(f'{ver.delta_mda:+.2f}')} mDa ({_display_minus(f'{ver.delta_ppm:+.2f}')} ppm)"
-                if (ver and ver.delta_mda is not None and ver.delta_ppm is not None) else "—"
-            )
-            lines.append(
-                f"| {code_s} | {cmpd_s} | {app_s} | {rec.yield_text or '—'} | {adduct_s} | "
-                f"{f'{calc_v:.4f}' if calc_v is not None else '—'} | {f'{found_v:.4f}' if found_v is not None else '—'} | "
-                f"{delta_s} | {_fmt_status_cell(ver, zh)} |"
-            )
+            delta_s = f"{_display_minus(f'{ver.delta_mda:+.2f}')} mDa ({_display_minus(f'{ver.delta_ppm:+.2f}')} ppm)" if (ver and ver.delta_mda is not None and ver.delta_ppm is not None) else "—"
+            lines.append(f"| {code_s} | {cmpd_s} | {app_s} | {rec.yield_text or '—'} | {adduct_s} | {f'{calc_v:.4f}' if calc_v is not None else '—'} | {f'{found_v:.4f}' if found_v is not None else '—'} | {delta_s} | {_fmt_status_cell(ver, zh)} |")
         lines.append("")
 
     if result.warnings:
