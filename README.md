@@ -68,8 +68,8 @@
 - **投料当量表与实验记录联动（Stoichiometry Table & ELN Linkage）**：
   - 支持选中一步反应式、直接传入物种清单或结合会话记忆，输入主底物规模（`mmol` 或 `mg`/`g`）与各物料当量、`mol%` 催化剂、液体密度（`g/mL`）、纯度（`%`）或溶液摩尔浓度（`M`）及预期收率，按十进制四舍五入与 3 位有效数字精确计算 **MW (`g/mol`) / Equiv / mmol / Mass (`mg`/`g`) / Volume (`µL`/`mL`，`< 1.0 mL` 自动切 `µL`) / 理论产量**；内置离线无机盐/金属配合物/水合物分子量解析，保密离线模式下零公网出流可用。
   - **ELN 与画布双输出**：一键输出可直接复制贴入 ELN / Word / LaTeX 的 Markdown 投料表（支持仅出表不写画布），并可选以出版级纯黑白三线表（双行 `MW / (g/mol)` 表头、自动细分 `Catalyst`/`Base`/`Acid`/`Solvent`、中文物料自动全中文化、物理量 `*d*` 与 `*n*-BuLi` 斜体）原子写入反应式下方；多轮修订当量或催化剂用量时**自动原地替换表格并同步刷新上方反应箭头条件**，兼容 ACS/RSC/Wiley/Nature 期刊样式切换（反应式与表格等宽对齐）、化学自检零误报、20 步 `Undo/Redo` 及离线 `.cdxml` 降级。
-- **多源化学格式双向打通（Import & Export Bridge）**：
-  - **批量导入与实验段落抽取**：支持粘贴或读取本地文件（`.smi`/`.csv`/`.tsv`/`.txt`）中的 SMILES / InChI / CSV / TSV 一键转 2D 网格，非法行按物理行号逐行报错并保留其余合法条目，写入画布支持单步 `Undo`；支持英文 Experimental Section 段落抽取为规范化学反应式并自动补全反应条件与收率。
+- **多源化学格式双向打通与文献实验段批量抽取（Import / Export & Literature Batch Extraction）**：
+  - **批量结构导入与文献多步/SI 抽取**：支持粘贴或读取本地文件（`.smi`/`.csv`/`.tsv`/`.txt`/`.md`/`.docx`/`.pdf`；`.docx` 纯标准库零依赖解析段落与表格，`.pdf` 可选轻依赖 `pypdf` 缺失时自动给出安装提示与纯文本粘贴降级）中的批量结构或中英文长篇 Experimental Section 实验段；自动按 `General Procedure` / `Step` / `Compound` / 中文步骤切分并抽取多步反应式（自动共溶剂斜杠归一、中文本地化条件体例与化学条件禁区提示），经由对位/联苯水平拉平、MCS 朝向锁定与多步贪心两行紧凑排版一次性原子写入画布，同时生成带 RDKit 理论 vs 实测 HRMS 偏差核对（`ΔmDa` / `ppm` 与分子式比对）的结构化 ELN / SI Markdown 总表并同步写入会话记忆账本（支持仅抽表不写画布及单步 `Undo`）。
   - **多格式与 3D 构象导出**：支持将当前选区或全画布导出为 Canonical Isomeric SMILES、InChI、InChIKey、IUPAC 名称、SVG / PNG 图像及 3D 初始构象（MOL / SDF / XYZ，`ETKDGv3` + `MMFF94`/`UFF` 力场优化并严格回检保留 R/S 与 E/Z 立体化学），默认保存至 `%USERPROFILE%\Documents\ChemChat\exports\<时间戳>\`。
 - **催化循环与反应机理模板（Catalytic Cycle Builder v3）**：
   - 默认纯黑白科研出版风格（按需支持 Okabe–Ito 色盲安全双色），支持单循环紧凑单栏与**双循环协同催化拓扑**（自动均衡双环半径、正交水平 `SET` 弧线耦合桥接、非面向自由基桥自动转配对支路、步骤名默认外置与全局零叠字、化学式防连字符断行、全链路中文底物名称一致防英文覆写，以及切向贴环外支路与预催化剂正交活化箭）。
@@ -137,10 +137,12 @@
   - `把刚才的投料表放大到 2.0 mmol，Pd(OAc)2 改为 2 mol%`（自动原地替换表格并同步刷新上方反应箭头条件）
   - `生成中文投料表（0.5 mmol）：4-甲氧基溴苯（98% 纯度，密度 1.494 g/mL）、4-三氟甲基苯硼酸 1.25 equiv、四(三苯基膦)钯 Pd(PPh3)4 3 mol%、碳酸铯 Cs2CO3 2.0 equiv、产物 4-甲氧基-4'-三氟甲基联苯，预期收率 92%`
   - `只输出 Markdown 投料表不写画布：4-溴联苯 1.0 mmol（95% 纯度）、n-BuLi 1.1 equiv（2.5 M 己烷溶液）、TMEDA 5 mol%（密度 0.775 g/mL）、DMF 1.5 equiv（密度 0.944 g/mL）、THF 5.0 mL`
-- **多源格式导入与导出**：
+- **多源格式导入、文献批量抽取与导出**：
   - `帮我批量导入这些 SMILES：CCO ethanol / C[C@H](N)C(=O)O L-alanine / InChI=1S/C6H6/c1-2-4-6-5-3-1/h1-6H`
   - `导入 D:\data\compounds.csv 中的结构`
   - `把这段英文 Experimental Section 画成反应式：To a solution of benzaldehyde in dry THF under N2 was added NaBH4 at 0 °C. The mixture was stirred for 2 h to afford benzyl alcohol in 85% yield.`
+  - `读取 D:\papers\supporting_info.docx，批量抽取里面的多步合成路线画到 ChemDraw，并生成带 HRMS 实测与理论偏差核对的 SI Markdown 总表`
+  - `只从上面这段中文实验步骤中抽取 SI 表征与 HRMS 偏差核对表（Markdown），不要画到画布上`
   - `把选中的结构导出 SMILES、InChIKey、SDF 和 XYZ`
 - **催化循环与反应机理**：
   - `画一个顺时针 4 步 Suzuki-Miyaura 钯催化偶联循环：Pd(0)L2 经溴苯氧化加成生成 Ar-Pd(II)-Br，再与苯硼酸转金属化并放出 B(OH)3 生成 Ar-Pd(II)-Ar'，最后还原消除得到联苯并再生 Pd(0)L2，环中心标注 Suzuki Cycle`
@@ -206,7 +208,7 @@ chemchat/
   linter.py       化学合理性自检与确定性安全修复（35 条规则 + 端点合并价态/闭环守卫与沙盒预检）
   properties.py   SI 理化性质一键标注（Hill 分子式、MW/Exact Mass/HRMS、防重标注与 Markdown 汇总表）
   stoichiometry.py & stoichiometry_render.py  投料当量表引擎（十进制高精度计算、离线无机/配合物 MW、ELN Markdown、纯黑白三线表与反应箭头双向同步）
-  io_bridge.py    多源化学格式双向打通（SMILES/InChI/CSV/TSV 批量导入、实验段落条件补全、多格式与 3D 导出）
+  io_bridge.py & lit_extract.py  多源化学格式双向打通与文献实验段批量抽取（SMILES/InChI/CSV/TSV、.txt/.md/.docx 零依赖与 .pdf 懒导入抽取多步反应、RDKit HRMS 偏差核对、SI Markdown 总表及多格式/3D 导出）
   reactions.py    单步与多步化学反应方程式排版
   mechanism/      机理出版级原语子包（过渡态括号/虚键/3D Walden 翻转/弯箭头与分支基元步排版）
   energy_profile.py 机理自由能剖面图引擎（DFT ΔG 矢量台阶图、多路径黑白/Okabe–Ito 对比与能垒避障）
