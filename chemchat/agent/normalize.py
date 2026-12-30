@@ -48,14 +48,30 @@ def _decode_json_container(val):
     return val
 
 
+def _normalize_species_dict(item):
+    if not isinstance(item, dict):
+        return item
+    out = dict(item)
+    _alias_first(out, "coeff", ("stoichiometry", "stoich", "count"))
+    if "coeff" in out:
+        raw_c = out["coeff"]
+        if raw_c is None or raw_c == "":
+            out.pop("coeff", None)
+        elif isinstance(raw_c, str):
+            s = raw_c.strip()
+            if s.isdigit():
+                out["coeff"] = int(s)
+    return out
+
+
 def _as_species_list(val):
     val = _decode_json_container(val)
     if val is None:
         return []
     if isinstance(val, list):
-        return val
+        return [_normalize_species_dict(x) for x in val]
     if isinstance(val, dict):
-        return [val]
+        return [_normalize_species_dict(val)]
     if isinstance(val, str):
         s = val.strip()
         return [{"name": s}] if s else []

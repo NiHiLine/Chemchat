@@ -17,6 +17,7 @@ from ..model import (
 from ..selfcheck import _SYMBOLS
 from ..styles import StylePreset
 from ..tidy import text_width
+from .charges_ts import _parse_bracket_charge_int
 from .model import MechAnnotationSpec
 from .overlays import (
     _atom_label_box,
@@ -674,8 +675,12 @@ def _build_fragment_scene(
                     # 无圈原生 Plus/Minus 上标：紧贴标签右上角（同行孤立离子 HO−/Br− 共享精确 top+1.4*scale 高度，零警告）
                     ur_clear = all(nx * 0.78 + ny * (-0.62) < 0.55 for nx, ny in all_nbr_dirs)
                     ul_clear = all(nx * (-0.78) + ny * (-0.62) < 0.55 for nx, ny in all_nbr_dirs)
-                    if not has_nbrs[idx] or ur_clear:
-                        ox = lbl_box.right + (2.2 if not has_nbrs[idx] else 1.8) * scale
+                    if not has_nbrs[idx]:
+                        ox = lbl_box.right + 3.4 * scale
+                        oy = lbl_box.top + 1.2 * scale
+                        step_x, step_y = 0.9 * scale, 0.0
+                    elif ur_clear:
+                        ox = lbl_box.right + 1.8 * scale
                         oy = lbl_box.top + 1.4 * scale
                         step_x, step_y = 0.9 * scale, 0.0
                     elif ul_clear:
@@ -691,15 +696,17 @@ def _build_fragment_scene(
                             if oy < min_oy:
                                 oy = min_oy
                         step_x, step_y = dux * step, duy * step
+                    iso_half = (2.6 if not has_nbrs[idx] else 2.2) * scale
                     for _ in range(24):
-                        sbox = Rect(ox - 2.2 * scale, oy - 2.2 * scale, ox + 2.2 * scale, oy + 2.2 * scale)
+                        sbox = Rect(ox - iso_half, oy - iso_half, ox + iso_half, oy + iso_half)
                         hit_prev = any(_boxes_overlap(sbox, pb, pad=1.2) for pb in placed_atom_boxes)
+                        hit_iso_gap = (not has_nbrs[idx]) and (sbox.left < lbl_box.right + 0.8 * scale)
                         hit_host_box = (
                             not (not has_nbrs[idx] or ur_clear or ul_clear)
                             and (lbl_box.left <= ox <= lbl_box.right)
                             and (lbl_box.top <= oy <= max(lbl_box.bottom, ay + 0.61 * fs))
                         )
-                        if not hit_prev and not hit_host_box:
+                        if not hit_prev and not hit_iso_gap and not hit_host_box:
                             break
                         ox += step_x
                         oy += step_y
@@ -741,7 +748,11 @@ def _build_fragment_scene(
                     )
                 )
                 charge_sym_centers[idx] = (ox, oy)
-                placed_r = (1.6 if stype in ("Plus", "Minus") else 4.2) * scale
+                placed_r = (
+                    (2.6 if not has_nbrs[idx] else 1.6)
+                    if stype in ("Plus", "Minus")
+                    else 4.2
+                ) * scale
                 placed_box = Rect(ox - placed_r, oy - placed_r, ox + placed_r, oy + placed_r)
                 placed_atom_boxes.append(placed_box)
                 placed_frag_boxes.append(placed_box)
@@ -854,13 +865,14 @@ def _build_fragment_scene(
                 all_other_lbls = [
                     ob for oi, ob in atom_label_boxes.items() if oi != idx and ob is not None
                 ]
+                is_multi_char_ts_lbl = is_ts and lbl_box is not None and a.h > 0 and lbl_box.width > fs * 0.9
                 if pos_hint == "auto" and len(ovs) == 1 and top_clear:
-                    ox = ax
+                    ox = lbl_box.cx if is_multi_char_ts_lbl else ax
                     top_anchor = lbl_box.top if lbl_box is not None else (ay - fs * 0.48)
                     oy = top_anchor - 4.5
                     push_x, push_y = 0.0, -1.0
                 elif pos_hint == "auto" and len(ovs) == 1 and bot_clear:
-                    ox = ax
+                    ox = lbl_box.cx if is_multi_char_ts_lbl else ax
                     bot_anchor = lbl_box.bottom if lbl_box is not None else (ay + fs * 0.48)
                     oy = bot_anchor + (ov_fs + 3.5)
                     push_x, push_y = 0.0, 1.0
@@ -964,6 +976,23 @@ def _build_fragment_scene(
             if an.symbol in ("plus_circle", "minus_circle")
             else (f"delta:{an.symbol}" if an.symbol in ("delta_plus", "delta_minus") else an.symbol)
         )
+        if eff_cs == "superscript" and an.symbol in ("plus_circle", "minus_circle"):
+            sup_txt = "+" if an.symbol == "plus_circle" else "\u2212"
+            overlay_items.append(
+                _RichTextSceneItem(
+                    kind="plain",
+                    x=ox,
+                    y=oy,
+                    text=sup_txt,
+                    fs=fs,
+                    just="Center",
+                    base_face=64,
+                    tag_value=tag_val,
+                )
+            )
+            sw = max(6.0, text_width(sup_txt, fs) + 2.0)
+            combined_rect = combined_rect.union(Rect(ox - sw * 0.5, oy - fs, ox + sw * 0.5, oy + 2.0))
+            continue
         overlay_items.append(
             _MechSymbolSceneItem(
                 x=ox,
@@ -996,18 +1025,24 @@ def _build_fragment_scene(
         bc_x = bx1 + mark_dx + 0.4
         bc_y = by0 + fs * 0.65
         bc_fs = fs
-        bc_face = 64
+        mb_int = _parse_bracket_charge_int(mol_bchg)
+        if eff_cs == "circled" and mb_int in (1, -1):
+            bc_disp = "\u2295" if mb_int == 1 else "\u2296"
+            bc_face = 0
+        else:
+            bc_disp = "\u2212" if mol_bchg == "\u2296" else ("+" if mol_bchg == "\u2295" else mol_bchg)
+            bc_face = 64
         overlay_items.append(
             _BracketChargeSceneItem(
                 x=bc_x,
                 y=bc_y,
-                text=mol_bchg,
+                text=bc_disp,
                 fs=bc_fs,
                 face=bc_face,
                 coord_tag="bracket_charge",
             )
         )
-        bc_w = max(8.0, text_width(mol_bchg, bc_fs) + 2.0)
+        bc_w = max(8.0, text_width(bc_disp, bc_fs) + 2.0)
         combined_rect = combined_rect.union(b_rect).union(
             Rect(bc_x, bc_y - bc_fs, bc_x + bc_w, bc_y + 2.0)
         )

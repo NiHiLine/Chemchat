@@ -240,8 +240,6 @@ def _make_gf03_cdxml() -> str:
 def _make_gf04_homolysis_cdxml() -> str:
     rad_u1 = _u_smi("[Br:1]", "Br radical")
     rad_u1.mol.atoms[0].radical = 1
-    rad_u2 = _u_smi("[Br:2]", "Br radical")
-    rad_u2.mol.atoms[0].radical = 1
     sc = MechanismScheme(
         stages=[
             MechStageSpec(
@@ -264,7 +262,7 @@ def _make_gf04_homolysis_cdxml() -> str:
                     ),
                 ],
             ),
-            MechStageSpec("rad", "species", [rad_u1, rad_u2], label="溴自由基"),
+            MechStageSpec("rad", "species", [rad_u1], unit_coeffs=[2], label="溴自由基"),
         ],
         arrows=[MechArrowSpec("br2", "rad", reagents_above=["hν"])],
         layout="linear",
@@ -1024,23 +1022,33 @@ class TestGoldenBenchmarkFixtures(unittest.TestCase):
                     rad = ga.audit_radical_dedup(cdxml, radius_pt=15.0)
                     self.assertTrue(rad.passed, rad)
                     self.assertEqual(rad.standalone_dots, 0)
-                    self.assertEqual(rad.native_radicals, 2)
-                    self.assertEqual(rad.electron_graphics, 2)
+                    self.assertEqual(rad.native_radicals, 1)
+                    self.assertEqual(rad.electron_graphics, 1)
 
                     vis = ga.audit_visible_bond_lengths(cdxml, min_visible_pt=10.0)
                     self.assertTrue(vis.passed, vis)
 
                     plus04 = ga.audit_plus_sign_alignment(cdxml)
                     self.assertTrue(plus04.passed, plus04)
-                    self.assertEqual(plus04.plus_signs_checked, 1)
+                    self.assertEqual(plus04.plus_signs_checked, 0)
 
                     st04 = ga.audit_stoich_and_cycle_consistency(
                         cdxml,
-                        expected_fragment_count=3,
-                        expected_element_counts={"Br": 4},
-                        min_radical_fragments=2,
+                        expected_fragment_count=2,
+                        expected_element_counts={"Br": 3},
+                        min_radical_fragments=1,
                     )
                     self.assertTrue(st04.passed, st04)
+                    root04 = ga.parse_cdxml_root(cdxml)
+                    coeff_texts = [
+                        "".join(s.text or "" for s in t.findall("s")).strip()
+                        for t in root04.iter("t")
+                        if any(
+                            ot.get("Name") == "ChemChat_Mech" and ot.get("Value") == "stoich_coeff"
+                            for ot in t.findall("objecttag")
+                        )
+                    ]
+                    self.assertIn("2", coeff_texts)
                 else:
                     chg04b = ga.audit_charge_symbols_and_occlusion(cdxml)
                     self.assertTrue(chg04b.passed, chg04b)
@@ -1256,6 +1264,7 @@ class TestGoldenBenchmarkFixtures(unittest.TestCase):
         self.assertNotIn("Iodobenzene", rendered_text)
         st07 = ga.audit_stoich_and_cycle_consistency(
             cdxml,
+            expected_element_counts={"I": 1, "Br": 0},
             required_tokens=(
                 "Ph-Ni(II)(I)L2",
                 "Ph-Ni(III)(Me)(I)L2",

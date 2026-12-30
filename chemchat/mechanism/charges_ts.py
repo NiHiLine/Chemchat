@@ -102,9 +102,14 @@ def _parse_arrow_charge_delta(reagents: list[str], conditions: list[str]) -> int
     return delta
 
 
-def _effective_bracket_charge(stage: MechStageSpec) -> str:
+def _effective_bracket_charge(stage: MechStageSpec, *, charge_style: str = "") -> str:
     kind = normalize_mech_stage_kind(stage.kind)
     bc = _normalize_bracket_charge(stage.bracket_charge)
+    if (charge_style or "").strip().lower() == "superscript":
+        if bc == "\u2296":
+            bc = "\u2212"
+        elif bc == "\u2295":
+            bc = "+"
     if not bc:
         if kind == "ts":
             net_chg = sum(
@@ -196,6 +201,7 @@ def _infer_ts_conserved_charges(
                     id=st.id,
                     kind=st.kind,
                     units=st.units,
+                    unit_coeffs=list(st.unit_coeffs),
                     label=st.label,
                     sublabel=st.sublabel,
                     annotations=st.annotations,
@@ -345,6 +351,7 @@ def _auto_populate_sn2_ts_deltas(
                     id=st.id,
                     kind=st.kind,
                     units=new_units,
+                    unit_coeffs=list(st.unit_coeffs),
                     label=st.label,
                     sublabel=st.sublabel,
                     annotations=new_annots,
@@ -920,6 +927,7 @@ def _apply_sn2_walden_inversion(
                     id=st.id,
                     kind=st.kind,
                     units=new_units,
+                    unit_coeffs=list(st.unit_coeffs),
                     label=st.label,
                     sublabel=st.sublabel,
                     annotations=st.annotations,

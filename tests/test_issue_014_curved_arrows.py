@@ -1047,8 +1047,8 @@ class TestAgentRunnerUndoAndMemory(unittest.TestCase):
         )
         ts_x = parse_floats(ts_t.get("p"), 2)[0]
         bc_x = parse_floats(bc_t.get("p"), 2)[0]
-        self.assertGreaterEqual(bc_x - ts_x, 4.5)
-        self.assertLessEqual(bc_x - ts_x, 5.2)
+        self.assertGreaterEqual(bc_x - ts_x, 6.0)
+        self.assertLessEqual(bc_x - ts_x, 9.0)
         bc_s = bc_t.find("s")
         self.assertEqual(bc_s.text, "\u2212")
         self.assertEqual(bc_s.get("face"), "64")

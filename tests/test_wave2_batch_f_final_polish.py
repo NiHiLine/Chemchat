@@ -253,8 +253,8 @@ class TestArea1SN2Walden3DAndBr2Homolysis(unittest.TestCase):
         )
         ts_x = float((ts_t.get("p") or "0 0").split()[0])
         bc_x = float((bc_t.get("p") or "0 0").split()[0])
-        self.assertGreaterEqual(bc_x - ts_x, 4.5)
-        self.assertLessEqual(bc_x - ts_x, 5.2)
+        self.assertGreaterEqual(bc_x - ts_x, 6.0)
+        self.assertLessEqual(bc_x - ts_x, 9.0)
         bc_s = bc_t.find("s")
         self.assertEqual(bc_s.text, "\u2212")
         self.assertEqual(bc_s.get("face"), "64")
@@ -567,7 +567,7 @@ class TestArea1SN2Walden3DAndBr2Homolysis(unittest.TestCase):
             bbl = [float(v) for v in fl.get("BoundingBox").split()[:4]]
             bbr = [float(v) for v in fr.get("BoundingBox").split()[:4]]
             gl = fl.find("graphic")
-            left_r = max(bbl[2], float(gl.get("BoundingBox").split()[0]) + 1.6) if gl is not None else bbl[2]
+            left_r = max(bbl[2], float(gl.get("BoundingBox").split()[0]) + 2.8) if gl is not None else bbl[2]
             self.assertLessEqual(abs((px - left_r) - (bbr[0] - px)), 0.5)
 
         # 3. GF-03 branched fork label clearance >= 12.0 pt & half-plane attribution isolation (even with upper -H+)

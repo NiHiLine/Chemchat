@@ -23,8 +23,11 @@ class SpeciesIR:
     placeholder: bool = False
     coord_template: str = ""
     template_params: dict[str, Any] = field(default_factory=dict)
+    coeff: int = 1
 
     def validate(self) -> None:
+        if isinstance(self.coeff, bool) or not isinstance(self.coeff, int) or self.coeff < 1:
+            raise IRValidationError(f"化学计量系数 coeff 必须为正整数 (>= 1)，收到 {self.coeff!r}")
         raw_tpl = str(self.coord_template or "").strip()
         if raw_tpl:
             norm_tpl = normalize_coord_template(raw_tpl)
@@ -58,6 +61,24 @@ class SpeciesIR:
             tp = dict(raw_tp)
         else:
             raise IRValidationError(f"template_params 必须为字典，收到 {type(raw_tp).__name__}")
+        raw_coeff: Any = None
+        for k in ("coeff", "stoichiometry", "stoich", "count"):
+            if k in d and d[k] is not None and d[k] != "":
+                raw_coeff = d[k]
+                break
+        if raw_coeff is None:
+            coeff_val = 1
+        elif isinstance(raw_coeff, bool):
+            raise IRValidationError(f"化学计量系数 coeff 必须为正整数 (>= 1)，收到 {raw_coeff!r}")
+        elif isinstance(raw_coeff, int):
+            coeff_val = raw_coeff
+        elif isinstance(raw_coeff, str):
+            try:
+                coeff_val = int(raw_coeff.strip())
+            except ValueError as exc:
+                raise IRValidationError(f"化学计量系数 coeff 必须为正整数 (>= 1)，收到 {raw_coeff!r}") from exc
+        else:
+            raise IRValidationError(f"化学计量系数 coeff 必须为正整数 (>= 1)，收到 {raw_coeff!r}")
         return cls(
             name=str(d.get("name") or "").strip(),
             smiles=str(d.get("smiles") or "").strip(),
@@ -66,6 +87,7 @@ class SpeciesIR:
             placeholder=bool(d.get("placeholder", False)),
             coord_template=str(d.get("coord_template") or "").strip(),
             template_params=tp,
+            coeff=coeff_val,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -84,6 +106,8 @@ class SpeciesIR:
             out["coord_template"] = self.coord_template
         if self.template_params:
             out["template_params"] = dict(self.template_params)
+        if self.coeff != 1:
+            out["coeff"] = int(self.coeff)
         return out
 
 

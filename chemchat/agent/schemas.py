@@ -9,6 +9,7 @@ _ITEM = {"type": "object", "properties": {
     "label": {"type": "string", "description": "图上结构正下方展示的可读名称（用户要中文名时写中文，或填化合物编号如 3a；当仅靠 smiles 描述新结构时必须提供可读的 label 或 name，严禁填入 SMILES 串）"},
     "sublabel": {"type": "string", "description": "名称下方额外一行（缩写等），一般不需要"},
     "placeholder": {"type": "boolean", "description": "仅当用户明确要求用文本占位符表示未知/通用物种时设为 true；默认 false"},
+    "coeff": {"type": "integer", "description": "计量系数(默认1，如2表示2个相同物种)"},
     "coord_template": {"type": "string", "enum": ["square_planar", "octahedral", "tetrahedral", "trigonal_bipyramid", "chair", "metalloporphyrin"], "description": "立体配位/构象模板（平面四方、八面体、四面体、三角双锥、环己烷椅式、金属卟啉）"},
     "template_params": {"type": "object", "description": "模板参数（如 metal, ligands, dative, isomer, net_charge, bracket_charge, substituents, show_ax_eq）"}}}
 

@@ -175,6 +175,7 @@ def plan_mechanism_layout(
                     id=st.id,
                     kind=st.kind,
                     units=align_resonance_units(st.units),
+                    unit_coeffs=list(st.unit_coeffs),
                     label=st.label,
                     sublabel=st.sublabel,
                     annotations=st.annotations,
@@ -222,6 +223,7 @@ def plan_mechanism_layout(
                 id=st.id,
                 kind=st.kind,
                 units=[_clone_scaled_unit(u, input_coord_scale) for u in st.units],
+                unit_coeffs=list(st.unit_coeffs),
                 label=st.label,
                 sublabel=st.sublabel,
                 annotations=st.annotations,
@@ -288,13 +290,13 @@ def plan_mechanism_layout(
             )
             arrow_specs_map[(ar.from_stage, ar.to_stage)] = (ar, aspec)
 
-        # 括号阶段左右箭头对称净空（GF-05：消除右侧 ‡+电荷悬伸导致的 3.2x 非对称，确保 ratio <= 1.25 <= 1.35）
+        # 括号阶段左右箭头对称净空（GF-05：消除右侧 ‡+电荷悬伸导致的非对称，同时保留清晰净空，确保 ratio <= 1.25 <= 1.35）
         def _stage_right_pad(sid: str) -> float:
             sc = stage_scenes[sid]
             if sc.bracket_rect is not None:
                 overhang_r = max(0.0, sc.struct_bbox.right - sc.bracket_rect.right)
                 if overhang_r > 2.0:
-                    return max(4.0, arrow_pad * 0.50)
+                    return max(7.5, arrow_pad * 0.85)
             return arrow_pad
 
         def _stage_left_pad(sid: str) -> float:
@@ -303,7 +305,7 @@ def plan_mechanism_layout(
                 overhang_r = max(0.0, sc.struct_bbox.right - sc.bracket_rect.right)
                 if overhang_r > 2.0:
                     gap_r = overhang_r + _stage_right_pad(sid)
-                    return max(arrow_pad, gap_r / 1.15)
+                    return max(arrow_pad, gap_r / 1.25)
             return arrow_pad
 
         stage_centers: dict[str, tuple[float, float]] = {}
@@ -676,12 +678,19 @@ def plan_mechanism_layout(
             local_warnings,
         )
 
-    base_ar_len = min(scheme.arrow_len, 50.0) if mode == "branched" else scheme.arrow_len
+    base_ar_len = (
+        min(scheme.arrow_len, 42.0)
+        if (mode == "linear" and len(work_stages) >= 3)
+        else (min(scheme.arrow_len, 50.0) if mode == "branched" else scheme.arrow_len)
+    )
     ar_margin = 16.0 if mode == "branched" else 20.0
+    raw_pg = float(getattr(scheme, "plus_gap", 0.0) or 0.0)
+    base_sep_pad = raw_pg if raw_pg > 0.0 else (preset.ratio("plus_gap_bl", 0.97) * eff_bl)
+    sep_pad_floor = max(8.0, 0.55 * eff_bl)
     doc_scene, warnings = _solve_document_scene(
-        sep_pad=10.0,
-        arrow_pad=8.0,
-        min_ar_len=46.0,
+        sep_pad=base_sep_pad,
+        arrow_pad=7.5 if (mode == "linear" and len(work_stages) >= 3) else 8.0,
+        min_ar_len=38.0 if (mode == "linear" and len(work_stages) >= 3) else 46.0,
         base_ar_len=base_ar_len,
         ar_margin=ar_margin,
     )
@@ -724,8 +733,8 @@ def plan_mechanism_layout(
 
     if _need_compact_try:
         compact_profiles = (
-            (8.5, 7.5, 44.0, min(base_ar_len, 48.0), 16.0, 34.0, None),
-            (6.0, 6.0, 34.0, min(base_ar_len, 38.0), 10.0, 30.0, 8.0),
+            (max(sep_pad_floor, 9.5), 7.5, 40.0, min(base_ar_len, 42.0), 14.0, 34.0, None),
+            (sep_pad_floor, 6.0, 30.0, min(base_ar_len, 34.0), 10.0, 30.0, 8.0),
         )
         for c_sep, c_apad, c_min_ar, c_base_ar, c_amarg, c_res_ar, c_res_gap in compact_profiles:
             compact_scene, compact_warns = _solve_document_scene(
@@ -763,10 +772,10 @@ def plan_mechanism_layout(
         min_ar_floor = max(36.0, 2.5 * eff_bl)
         cur_rows_ref = _scene_row_count(doc_scene)
         for t_sep, t_apad, t_min_ar, t_amarg, t_fdx, t_fdeg, t_condw in (
-            (6.5, 6.5, max(42.0, min_ar_floor), 12.0, 52.0, 34.0, 96.0),
-            (5.5, 5.5, max(38.0, min_ar_floor), 10.0, 46.0, 36.0, 84.0),
-            (4.5, 5.0, min_ar_floor, 8.0, 40.0, 38.0, 74.0),
-            (4.0, 5.0, min_ar_floor, 6.0, 36.0, 39.0, 66.0),
+            (max(sep_pad_floor, 9.0), 6.5, max(42.0, min_ar_floor), 12.0, 52.0, 34.0, 96.0),
+            (sep_pad_floor, 5.5, max(38.0, min_ar_floor), 10.0, 46.0, 36.0, 84.0),
+            (sep_pad_floor, 5.0, min_ar_floor, 8.0, 40.0, 38.0, 74.0),
+            (sep_pad_floor, 5.0, min_ar_floor, 6.0, 36.0, 39.0, 66.0),
         ):
             cand_scene, cand_warns = _solve_document_scene(
                 sep_pad=t_sep,

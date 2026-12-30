@@ -324,7 +324,7 @@ class TestMechanismPrimitivesAndLayouts(unittest.TestCase):
         self.assertEqual(circ_syms["CircleMinus"][0][1].get("attribute"), "Charge")
         self.assertEqual(circ_nodes[circ_syms["CircleMinus"][0][1].get("object")].get("Charge"), "-1")
 
-        # 验证中性物种/未绑定标注回退到 <t> 时仍严格复用 richtext.mech_symbol_runs()
+        # 验证中性物种/未绑定标注：circled 严格复用 mech_symbol_runs，superscript 降级裸上标禁止发射 ⊕
         u_neut = _mech_unit("C", "Methane")
         neut_scheme = MechanismScheme(
             stages=[
@@ -337,7 +337,8 @@ class TestMechanismPrimitivesAndLayouts(unittest.TestCase):
                         MechAnnotationSpec(symbol="radical", atom_map=0),
                     ],
                 )
-            ]
+            ],
+            charge_style="circled",
         )
         neut_root = ET.fromstring(extract_xml_header(plan_mechanism_layout(neut_scheme).cdxml)[1])
         neut_texts = {
@@ -348,6 +349,18 @@ class TestMechanismPrimitivesAndLayouts(unittest.TestCase):
         }
         self.assertEqual(neut_texts["charge:plus_circle"], mech_symbol_runs("plus_circle"))
         self.assertEqual(neut_texts["radical"], mech_symbol_runs("radical"))
+        neut_sup_root = ET.fromstring(
+            extract_xml_header(
+                plan_mechanism_layout(MechanismScheme(stages=neut_scheme.stages, charge_style="superscript")).cdxml
+            )[1]
+        )
+        neut_sup_texts = {
+            ot.get("Value"): [(s.text or "", int(s.get("face") or "0")) for s in t.findall("s")]
+            for t in neut_sup_root.iter("t")
+            for ot in t.findall("objecttag")
+            if ot.get("Name") == MECH_TAG_NAME
+        }
+        self.assertEqual(neut_sup_texts["charge:plus_circle"], [("+", 64)])
 
         for style_name in ("ACS 1996", "RSC", "Wiley"):
             assert_valid_layout_cdxml(self, res.cdxml, style=style_name, expected_tags=(MECH_TAG_NAME,))
@@ -2394,8 +2407,9 @@ class TestMechanismEndToEndAndCompatibility(unittest.TestCase):
             self.assertLessEqual(abs(d_s1[1][0] - br1_x), 1.0, (style_name, doc_bl, d_s1[1], br1_x))
             self.assertLessEqual(abs(d_s1[0][1] - d_s1[1][1]), 1.0, (style_name, doc_bl, d_s1))
 
-            # 2. SN2 TBP TS: HO/C/Br 三者水平精确对准原子节点 <= 1.0pt，且两侧 δ- 纵坐标齐平 <= 1.0pt
-            self.assertLessEqual(abs(d_ts[0][0] - o2_x), 1.0, (style_name, doc_bl, d_ts[0], o2_x))
+            # 2. SN2 TBP TS: HO 多字符外端标签的 δ- 居中对齐到标签视觉中心（位于 O 左侧），C/Br 精确对准原子 <= 1.0pt，且两侧 δ- 纵坐标齐平 <= 1.0pt
+            self.assertLess(d_ts[0][0], o2_x, (style_name, doc_bl, d_ts[0], o2_x))
+            self.assertLessEqual(o2_x - d_ts[0][0], 6.5, (style_name, doc_bl, d_ts[0], o2_x))
             self.assertLessEqual(abs(d_ts[1][0] - c2_x), 1.0, (style_name, doc_bl, d_ts[1], c2_x))
             self.assertLessEqual(abs(d_ts[2][0] - br2_x), 1.0, (style_name, doc_bl, d_ts[2], br2_x))
             self.assertLessEqual(abs(d_ts[0][1] - d_ts[2][1]), 1.0, (style_name, doc_bl, d_ts))

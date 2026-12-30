@@ -298,8 +298,6 @@ def _build_gf03_scheme() -> MechanismScheme:
 def _build_gf04a_scheme() -> MechanismScheme:
     rad_u1 = _u_smi("[Br:1]", "Br radical")
     rad_u1.mol.atoms[0].radical = 1
-    rad_u2 = _u_smi("[Br:2]", "Br radical")
-    rad_u2.mol.atoms[0].radical = 1
     return MechanismScheme(
         stages=[
             MechStageSpec(
@@ -322,7 +320,7 @@ def _build_gf04a_scheme() -> MechanismScheme:
                     ),
                 ],
             ),
-            MechStageSpec("rad", "species", [rad_u1, rad_u2], label="溴自由基"),
+            MechStageSpec("rad", "species", [rad_u1], unit_coeffs=[2], label="溴自由基"),
         ],
         arrows=[MechArrowSpec("br2", "rad", reagents_above=["hν"])],
         layout="linear",
@@ -605,10 +603,12 @@ def _audit_generated_cdxml(case_id: str, generated_cdxml: str) -> tuple[dict[str
         plus = ga.audit_plus_sign_alignment(generated_cdxml)
         st = ga.audit_stoich_and_cycle_consistency(
             generated_cdxml,
-            expected_fragment_count=3,
-            expected_element_counts={"Br": 4},
-            min_radical_fragments=2,
+            expected_fragment_count=2,
+            expected_element_counts={"Br": 3},
+            min_radical_fragments=1,
         )
+        all_t = _extract_all_texts(generated_cdxml)
+        has_coeff_2 = "2" in all_t.split()
         summary["radical_dedup"] = {
             "passed": rad.passed,
             "native_radicals": rad.native_radicals,
@@ -617,14 +617,21 @@ def _audit_generated_cdxml(case_id: str, generated_cdxml: str) -> tuple[dict[str
         summary["visible_bonds"] = {"passed": vis.passed, "min_visible_pt": vis.min_visible_pt}
         summary["plus_alignment"] = {"passed": plus.passed, "checked": plus.plus_signs_checked}
         summary["stoich_consistency"] = {"passed": st.passed, "violations": st.violations}
-        if not rad.passed or rad.standalone_dots != 0:
-            errors.append(f"generated radical_dedup: passed={rad.passed}, standalone_dots={rad.standalone_dots}")
+        summary["stoich_coeff_2"] = has_coeff_2
+        if not rad.passed or rad.standalone_dots != 0 or rad.native_radicals != 1:
+            errors.append(
+                f"generated radical_dedup: passed={rad.passed}, native={rad.native_radicals}, standalone_dots={rad.standalone_dots}"
+            )
         if not vis.passed:
             errors.append(f"generated visible_bonds: min={vis.min_visible_pt} pt < 10.0 pt")
-        if not plus.passed or plus.plus_signs_checked < 1:
-            errors.append(f"generated plus_alignment: {[v.detail for v in plus.violations]}")
+        if not plus.passed or plus.plus_signs_checked != 0:
+            errors.append(
+                f"generated plus_alignment: checked={plus.plus_signs_checked} (expected 0), {[v.detail for v in plus.violations]}"
+            )
         if not st.passed:
             errors.append(f"generated stoich_consistency: {'; '.join(st.violations)}")
+        if not has_coeff_2:
+            errors.append("generated stoich_coeff: missing stoichiometric coefficient '2' before Br•")
 
     elif case_id == "GF-04b":
         chg = ga.audit_charge_symbols_and_occlusion(generated_cdxml)
@@ -681,6 +688,7 @@ def _audit_generated_cdxml(case_id: str, generated_cdxml: str) -> tuple[dict[str
         tilt = ga.audit_straight_arrow_tilt(generated_cdxml, max_tilt_deg=0.5)
         st = ga.audit_stoich_and_cycle_consistency(
             generated_cdxml,
+            expected_element_counts={"I": 1},
             required_tokens=(
                 "Ph-Ni(II)(I)L2",
                 "Ph-Ni(III)(Me)(I)L2",
@@ -689,12 +697,16 @@ def _audit_generated_cdxml(case_id: str, generated_cdxml: str) -> tuple[dict[str
                 "I−",
                 "碘苯",
                 "甲苯",
+                "Me-BF3K",
+                "Me•",
             ),
             forbidden_tokens=("Br", "Iodobenzene", "- I-", "− I−", "− I", "- Br-", "− Br−"),
         )
+        root07 = ga.parse_cdxml_root(generated_cdxml)
+        br_atom_cnt = sum(1 for n in root07.iter("n") if (n.get("Element") or "").strip() == "35")
         tac = ga.audit_text_arrow_clearance(generated_cdxml, pad=1.5)
         summary["arrow_tilt"] = {"passed": tilt.passed, "max_tilt_deg": tilt.max_tilt_deg, "arrows": len(tilt.arrows)}
-        summary["stoich_consistency"] = {"passed": st.passed, "violations": st.violations}
+        summary["stoich_consistency"] = {"passed": st.passed, "violations": st.violations, "br_atoms": br_atom_cnt}
         summary["text_arrow_clearance"] = {
             "passed": tac.passed,
             "min_clearance_pt": tac.min_clearance_pt,
@@ -704,6 +716,8 @@ def _audit_generated_cdxml(case_id: str, generated_cdxml: str) -> tuple[dict[str
             errors.append(f"generated arrow_tilt: passed={tilt.passed}, max={tilt.max_tilt_deg}°")
         if not st.passed:
             errors.append(f"generated stoich_consistency: {'; '.join(st.violations)}")
+        if br_atom_cnt > 0:
+            errors.append(f"generated stoich_consistency: found {br_atom_cnt} unexpected Br atom(s) in GF-07")
         if not tac.passed:
             errors.append(
                 f"generated text_arrow_clearance: min={tac.min_clearance_pt} pt < 1.5 pt ({summary['text_arrow_clearance']['violations']})"
@@ -852,7 +866,7 @@ def _audit_live_cdxml(
         "GF-01": 4,
         "GF-02": 6,
         "GF-03": 4,
-        "GF-04a": 3,
+        "GF-04a": 2,
         "GF-04b": 2,
         "GF-05": 5,
         "GF-06": 0,
@@ -868,7 +882,7 @@ def _audit_live_cdxml(
         "GF-01": ("Salicylic acid", "Aspirin", "Acyl chloride", "Amide", "92%", "85%"),
         "GF-02": ("3a", "3f", "91%", "79%", "CF3"),
         "GF-03": ("起始底物", "碳正离子中间体", "产物", "消除产物", "慢 (RDS)", "路径"),
-        "GF-04a": ("均裂起始", "溴自由基"),
+        "GF-04a": ("均裂起始", "溴自由基", "2"),
         "GF-04b": ("烯醇负离子共振",),
         "GF-05": ("过渡态", "δ"),
         "GF-06": ("Suzuki", "氧化加成", "转金属", "还原消除", "Base", "B(OH)2Br"),
