@@ -562,5 +562,48 @@ class TestPanelSlashUI(unittest.TestCase):
         self.assertEqual(p.get_input(), "/privacy ")
 
 
+class TestSIAnnotationLayoutRegression(unittest.TestCase):
+    """回归守卫：Wiley 12 pt 并排双分子执行 /si 须小号附注、斜体 m/z 折行且零横向碰撞。"""
+
+    def test_wiley_side_by_side_si_subcaption_size_wrap_and_no_overlap(self):
+        import xml.etree.ElementTree as ET
+        from chemchat.ir import PropertiesIR
+        from chemchat.properties import SI_TAG_NAME, annotate_cdxml
+        from chemchat.style_apply import element_bbox, extract_xml_header
+        from tests.test_issue_005_si_annotator import _mol_to_cdxml_fragment, _wrap_cdxml
+
+        f1 = _mol_to_cdxml_fragment(
+            "CC(=O)Oc1ccccc1C(=O)O", frag_id="10", start_id=11, offset_x=100.0, offset_y=120.0, caption="Aspirin"
+        )
+        f2 = _mol_to_cdxml_fragment(
+            "O=Cc1ccc(O)cc1", frag_id="50", start_id=51, offset_x=200.0, offset_y=120.0, caption="4-Hydroxybenzaldehyde"
+        )
+        cdxml = _wrap_cdxml(
+            f1 + f2,
+            root_attrs='BondLength="17.01" LabelFont="3" CaptionFont="3" CaptionSize="12"',
+        )
+        rep = annotate_cdxml(cdxml, PropertiesIR(scope="all"))
+        self.assertEqual(rep.annotated, 2)
+
+        root = ET.fromstring(extract_xml_header(rep.cdxml)[1])
+        si_nodes = [t for t in root.iter("t") if t.find(f"./objecttag[@Name='{SI_TAG_NAME}']") is not None]
+        self.assertEqual(len(si_nodes), 2)
+
+        # 1. 小号附注字号（Wiley 12 pt -> 9 pt）与斜体 m/z + calcd
+        for t in si_nodes:
+            sizes = {float(s.get("size")) for s in t.findall("s") if s.get("size")}
+            self.assertEqual(sizes, {9.0})
+            full_txt = "".join(t.itertext())
+            self.assertIn("calcd m/z", full_txt)
+            italic_runs = [s.text for s in t.findall("s") if s.get("face") == "2"]
+            self.assertIn("m/z", italic_runs)
+
+        # 2. 联合外接框列距零碰撞（右侧 SI 左缘 >= 左侧 SI 右缘 + 18 pt）
+        bbs = sorted((element_bbox(t) for t in si_nodes), key=lambda r: r.left)
+        self.assertIsNotNone(bbs[0])
+        self.assertIsNotNone(bbs[1])
+        self.assertGreaterEqual(bbs[1].left - bbs[0].right, 18.0)
+
+
 if __name__ == "__main__":
     unittest.main()
