@@ -26,12 +26,85 @@ TOP_FILES = (
 )
 
 
+EXCLUDED_DIRS = frozenset({
+    ".git",
+    "docs",
+    "tests",
+    "backups",
+    ".venv",
+    "dist",
+    "__pycache__",
+})
+
+EXCLUDED_FILENAMES = frozenset({
+    ".env",
+    "config.json",
+    "pubchem_cache.json",
+    ".ds_store",
+    "thumbs.db",
+})
+
+EXCLUDED_SUFFIXES = frozenset({
+    ".pyc",
+    ".pyo",
+    ".bak",
+    ".log",
+    ".tmp",
+    ".key",
+    ".pem",
+})
+
+
+def _read_pyproject_version() -> str:
+    pyproject_path = ROOT / "pyproject.toml"
+    text = pyproject_path.read_text(encoding="utf-8")
+    try:
+        import tomllib  # Python 3.11+
+    except ModuleNotFoundError:
+        in_project = False
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("["):
+                in_project = stripped == "[project]"
+                continue
+            if in_project:
+                m = re.match(r'^version\s*=\s*["\']([^"\']+)["\']', stripped)
+                if m:
+                    return m.group(1).strip()
+        raise RuntimeError("Could not find [project].version in pyproject.toml")
+
+    data = tomllib.loads(text)
+    ver = data.get("project", {}).get("version")
+    if not isinstance(ver, str) or not ver.strip():
+        raise RuntimeError("Could not find [project].version in pyproject.toml")
+    return ver.strip()
+
+
 def read_version() -> str:
     init_text = (ROOT / "chemchat" / "__init__.py").read_text(encoding="utf-8")
     m = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', init_text)
     if not m:
         raise RuntimeError("Could not find __version__ in chemchat/__init__.py")
-    return m.group(1)
+    init_version = m.group(1).strip()
+    pyproject_version = _read_pyproject_version()
+    if init_version != pyproject_version:
+        raise RuntimeError(
+            f"Version mismatch: chemchat/__init__.py ({init_version!r}) != "
+            f"pyproject.toml ({pyproject_version!r})"
+        )
+    return init_version
+
+
+def _is_excluded_runtime_path(rel_path: pathlib.PurePath) -> bool:
+    for part in rel_path.parts[:-1]:
+        if part in EXCLUDED_DIRS or part.lower() in EXCLUDED_DIRS:
+            return True
+    name_lower = rel_path.name.lower()
+    if name_lower in EXCLUDED_FILENAMES or name_lower.startswith(".env."):
+        return True
+    if rel_path.suffix.lower() in EXCLUDED_SUFFIXES:
+        return True
+    return False
 
 
 def iter_runtime_files() -> list[pathlib.Path]:
@@ -47,7 +120,8 @@ def iter_runtime_files() -> list[pathlib.Path]:
     for p in sorted(pkg_dir.rglob("*")):
         if not p.is_file():
             continue
-        if "__pycache__" in p.parts or p.suffix in (".pyc", ".pyo"):
+        rel = p.relative_to(ROOT)
+        if _is_excluded_runtime_path(rel):
             continue
         files.append(p)
     return files

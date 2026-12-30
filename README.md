@@ -230,9 +230,9 @@ chemchat/
   runner/         业务编排子包（核心编排 + 反应/循环/机理/画布工具处理器；降级与多步撤销）
   filemode.py     离线文件模式降级（含结构化 unrendered_draft 草稿标记）
   selfcheck.py    把 CDXML 读回成分子，与 SMILES 比对
-  ui/controller.py  面板逻辑（多步 Undo/Redo、自然语言历史控制、记忆同步与后续操作芯片）；ui/panel.py  Tk 视图（可滚动多行结果与一键芯片）
+  ui/controller.py  面板逻辑（多步 Undo/Redo、自然语言历史控制、记忆同步与后续操作芯片）；ui/panel.py  Tk 视图（可滚动多行结果与一键芯片）；ui/slash.py  Slash 快捷命令解析与自动补全引擎
   diagnose.py     真实 ChemDraw 行为诊断（含 UTF-8 写入、Graphics 清理与只读不抢焦点探测）
-scripts/          门禁预检（check_gate.py）、实机 300 dpi 视觉冒烟画廊（smoke_live.py）与打包脚本
+scripts/          门禁预检（check_gate.py）、实机 300 dpi 视觉冒烟画廊（smoke_live.py）与打包脚本（package_release.py，生成 dist/ChemChat-v1.1.0-win-portable.zip 与 .sha256）
 tests/            无头自动化单元测试套件与 Gate 6 客观黄金几何门禁；fakecom.py 是假 ChemDraw
 ```
 

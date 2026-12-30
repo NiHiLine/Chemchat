@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chemchat"
-version = "1.0.0"
+version = "1.1.0"
 description = "Natural-language chemical structure, reaction, scope, and editing assistant for ChemDraw"
 readme = "README.md"
 requires-python = ">=3.10"
