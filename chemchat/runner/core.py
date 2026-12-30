@@ -291,6 +291,22 @@ class Runner(
 
         if p and (p.get("action") == "draw_catalytic_cycle" or p.get("draw_catalytic_cycle") or p.get("catalytic_cycle")):
             p, target_snap = backfill_cycle_plan(p, self.session_memory, raw_request)
+            cyc_check_payload = (
+                p["draw_catalytic_cycle"]
+                if isinstance(p.get("draw_catalytic_cycle"), dict)
+                else (p["catalytic_cycle"] if isinstance(p.get("catalytic_cycle"), dict) else p)
+            )
+            post_hal_errs = [
+                e for e in agent.guards._find_cycle_structure_errors(cyc_check_payload) if "卤素" in e
+            ]
+            if post_hal_errs:
+                self.last_snapshot = None
+                return RunResult(
+                    False,
+                    f"催化循环卤素一致性校验未通过：{'；'.join(post_hal_errs)}",
+                    notes=p.get("notes", ""),
+                    elapsed=time.monotonic() - t0,
+                )
             try:
                 cycle_ir = cycle_from_plan(p)
             except IRValidationError as e:
@@ -352,6 +368,22 @@ class Runner(
                     if rev_id:
                         cyc_plan["revision_of"] = rev_id
                     cyc_plan, target_snap = backfill_cycle_plan(cyc_plan, self.session_memory, raw_request)
+                    cyc_check_payload = (
+                        cyc_plan["draw_catalytic_cycle"]
+                        if isinstance(cyc_plan.get("draw_catalytic_cycle"), dict)
+                        else cyc_plan
+                    )
+                    post_hal_errs = [
+                        e for e in agent.guards._find_cycle_structure_errors(cyc_check_payload) if "卤素" in e
+                    ]
+                    if post_hal_errs:
+                        self.last_snapshot = None
+                        return RunResult(
+                            False,
+                            f"催化循环卤素一致性校验未通过：{'；'.join(post_hal_errs)}",
+                            notes=p.get("notes", ""),
+                            elapsed=time.monotonic() - t0,
+                        )
                     try:
                         cycle_ir = cycle_from_plan(cyc_plan)
                     except IRValidationError as e:
@@ -581,6 +613,7 @@ class Runner(
             placeholder=sp.placeholder,
             coord_template=sp.coord_template,
             template_params=dict(sp.template_params or {}),
+            coeff=sp.coeff,
         )
 
     def _preferred_cdxml_format(self) -> tuple[str, str] | None:

@@ -367,6 +367,8 @@ def _unit_visual_x_span(
     frag_item: _FragmentSceneItem | None,
     pgeom: _PlacedUnitGeom | None,
     fallback: Rect,
+    *,
+    scale: float = 1.0,
 ) -> tuple[float, float]:
     """返回片段的真实可见水平范围 (vis_left, vis_right)，用于 `+` 号视觉严格居中（不含裸碳虚设填充）。"""
     if frag_item is None or pgeom is None or not pgeom.mol.atoms:
@@ -381,8 +383,14 @@ def _unit_visual_x_span(
             xs_l.append(lb.left)
             xs_r.append(lb.right)
     for g in frag_item.frag_graphics:
-        xs_l.append(g.cx - 2.0)
-        xs_r.append(g.cx + 2.0)
+        if g.symbol_type in ("Plus", "Minus"):
+            half_w = 2.8 * scale
+        elif g.symbol_type in ("CirclePlus", "CircleMinus"):
+            half_w = 4.5 * scale
+        else:
+            half_w = 2.0 * scale
+        xs_l.append(g.cx - half_w)
+        xs_r.append(g.cx + half_w)
     if not xs_l:
         return (fallback.left, fallback.right)
     return (min(xs_l), max(xs_r))
@@ -406,7 +414,7 @@ def _build_stage_scene(
     kind = normalize_mech_stage_kind(stage.kind)
     has_bracket = kind in ("ts", "resonance")
     is_ts = kind == "ts"
-    eff_bchg = _effective_bracket_charge(stage)
+    eff_bchg = _effective_bracket_charge(stage, charge_style=eff_cs)
     routed_annots = _route_stage_annotations(stage, is_ts=is_ts)
     arrow_occ_by_sp = _extract_stage_arrow_occupied_dirs(stage)
 
@@ -449,16 +457,33 @@ def _build_stage_scene(
             )
             built_units.append((u, ur, frag_item, ov_items, cbox, pgeom))
 
+    raw_coeffs = list(getattr(stage, "unit_coeffs", None) or [])
+    unit_coeffs = [
+        max(1, int(raw_coeffs[i])) if i < len(raw_coeffs) and raw_coeffs[i] is not None else 1
+        for i in range(len(built_units))
+    ]
+    coeff_gap = max(3.0, 0.24 * eff_bl)
+    coeff_y = preset.ratio("plus_baseline_factor_fs", 0.36) * fs
+    coeff_infos: list[tuple[str, float, float]] = []
+    for c in unit_coeffs:
+        if c > 1:
+            ct = str(c)
+            cw = text_width(ct, fs)
+            coeff_infos.append((ct, cw, cw + coeff_gap))
+        else:
+            coeff_infos.append(("", 0.0, 0.0))
+
     unit_boxes = [entry[4] for entry in built_units]
+    total_unit_w = sum(b.width + coeff_infos[i][2] for i, b in enumerate(unit_boxes))
     if kind == "resonance" and len(stage.units) >= 2:
-        inner_w = sum(b.width for b in unit_boxes) + (len(unit_boxes) - 1) * (res_arrow_len + 2.0 * res_gap)
+        inner_w = total_unit_w + (len(unit_boxes) - 1) * (res_arrow_len + 2.0 * res_gap)
     elif kind == "species" and len(stage.units) >= 2:
-        inner_w = sum(b.width for b in unit_boxes) + (len(unit_boxes) - 1) * plus_slot
+        inner_w = total_unit_w + (len(unit_boxes) - 1) * plus_slot
     else:
-        inner_w = sum(b.width for b in unit_boxes) + max(0, len(unit_boxes) - 1) * item_gap
+        inner_w = total_unit_w + max(0, len(unit_boxes) - 1) * item_gap
 
     mark_dx = preset.ratio("bracket_mark_dx_bl", 0.20) * eff_bl
-    bchg_after_ts_dx = max(mark_dx + max(4.6, 0.46 * fs), preset.ratio("bracket_charge_dx_after_ts_bl", 0.48) * eff_bl)
+    bchg_after_ts_dx = max(mark_dx + max(6.2, 0.62 * fs), preset.ratio("bracket_charge_dx_after_ts_bl", 0.56) * eff_bl)
     if has_bracket:
         if is_ts and eff_bchg:
             right_mark_pad = bchg_after_ts_dx + 6.8
@@ -478,14 +503,21 @@ def _build_stage_scene(
     extra_ca_obstacles: list[Rect] = []
     stage_warnings: list[str] = []
 
+    bl_scale = eff_bl / 14.4 if eff_bl > 0.1 else 1.0
     local_vis_spans = [
-        _unit_visual_x_span(entry[2], entry[5], entry[4]) for entry in built_units
+        (
+            _unit_visual_x_span(entry[2], entry[5], entry[4], scale=bl_scale)[0] - coeff_infos[i][2],
+            _unit_visual_x_span(entry[2], entry[5], entry[4], scale=bl_scale)[1],
+        )
+        for i, entry in enumerate(built_units)
     ]
 
     for sp_idx, (u, ur, frag_item, ov_items, ub, pgeom) in enumerate(built_units):
+        coeff_txt, coeff_w, prefix_w = coeff_infos[sp_idx]
         cur_dx = 0.0
         if frag_item is None or pgeom is None:
-            u_cx = cur_x + ur.width / 2.0
+            body_x = cur_x + prefix_w
+            u_cx = body_x + ur.width / 2.0
             disp = f"[{_format_chem_label(u.name) or 'Species'}]"
             items.append(
                 _RichTextSceneItem(
@@ -499,6 +531,23 @@ def _build_stage_scene(
                 )
             )
             ubox = Rect(u_cx - ur.width / 2.0, -9.0, u_cx + ur.width / 2.0, 9.0)
+            if coeff_txt:
+                cx_r = ubox.left - coeff_gap
+                items.append(
+                    _RichTextSceneItem(
+                        kind="plain",
+                        x=cx_r,
+                        y=coeff_y,
+                        text=coeff_txt,
+                        fs=fs,
+                        just="Right",
+                        base_face=0,
+                        tag_value="stoich_coeff",
+                    )
+                )
+                coeff_box = Rect(cx_r - coeff_w, coeff_y - fs * 0.80, cx_r, coeff_y + fs * 0.25)
+                inner_bbox = coeff_box if inner_bbox is None else inner_bbox.union(coeff_box)
+                extra_ca_obstacles.append(coeff_box)
             inner_bbox = ubox if inner_bbox is None else inner_bbox.union(ubox)
             extra_ca_obstacles.append(ubox)
             placed_geoms.append(
@@ -512,9 +561,9 @@ def _build_stage_scene(
                 )
             )
             cur_dx = u_cx - ur.cx
-            cur_x += ur.width
+            cur_x = body_x + ur.width
         else:
-            dx = cur_x - ub.left
+            dx = (cur_x + prefix_w) - ub.left
             cur_dx = dx
             dy = -ur.cy
             frag_item.shift(dx, dy)
@@ -522,11 +571,28 @@ def _build_stage_scene(
                 ov.shift(dx, dy)
             pgeom.shift(dx, dy)
             cbox = ub.moved(dx, dy)
+            if coeff_txt:
+                cx_r = cbox.left - coeff_gap
+                items.append(
+                    _RichTextSceneItem(
+                        kind="plain",
+                        x=cx_r,
+                        y=coeff_y,
+                        text=coeff_txt,
+                        fs=fs,
+                        just="Right",
+                        base_face=0,
+                        tag_value="stoich_coeff",
+                    )
+                )
+                coeff_box = Rect(cx_r - coeff_w, coeff_y - fs * 0.80, cx_r, coeff_y + fs * 0.25)
+                inner_bbox = coeff_box if inner_bbox is None else inner_bbox.union(coeff_box)
+                extra_ca_obstacles.append(coeff_box)
             items.append(frag_item)
             items.extend(ov_items)
             inner_bbox = cbox if inner_bbox is None else inner_bbox.union(cbox)
             placed_geoms.append(pgeom)
-            cur_x = max(cur_x + ub.width, cbox.right)
+            cur_x = max(cur_x + prefix_w + ub.width, cbox.right)
 
         if sp_idx < len(built_units) - 1:
             if kind == "resonance":
@@ -547,7 +613,12 @@ def _build_stage_scene(
             elif kind == "species":
                 left_vis_right = local_vis_spans[sp_idx][1] + cur_dx
                 next_ub = built_units[sp_idx + 1][4]
-                next_vis_offset = local_vis_spans[sp_idx + 1][0] - next_ub.left
+                next_prefix_w = coeff_infos[sp_idx + 1][2]
+                next_vis_offset = (
+                    0.0
+                    if next_prefix_w > 0.0
+                    else (local_vis_spans[sp_idx + 1][0] - next_ub.left)
+                )
                 next_cbox_left = max(cur_x + plus_slot, left_vis_right + plus_slot - next_vis_offset)
                 right_vis_left = next_cbox_left + next_vis_offset
                 plus_cx = 0.5 * (left_vis_right + right_vis_left)

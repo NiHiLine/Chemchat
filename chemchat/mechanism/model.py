@@ -58,6 +58,7 @@ class MechStageSpec:
     id: str
     kind: str = "species"
     units: list[Unit] = field(default_factory=list)
+    unit_coeffs: list[int] = field(default_factory=list)
     label: str = ""
     sublabel: str = ""
     annotations: list[MechAnnotationSpec] = field(default_factory=list)

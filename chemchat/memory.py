@@ -1411,6 +1411,66 @@ def _register_species_in_map(sp: SpeciesIR, name_map: dict[str, SpeciesIR], smi_
             smi_map.setdefault(csmi, sp)
 
 
+def _species_halogen_conflict(cand: SpeciesIR | None, base: SpeciesIR | None) -> bool:
+    if cand is None or base is None:
+        return False
+    from .agent.guards import _species_halogens
+
+    ch = _species_halogens(cand, include_node_ligands=True)
+    bh = _species_halogens(base, include_node_ligands=True)
+    return bool(ch and bh and ch != bh)
+
+
+def _extract_loop_ir_halogens(
+    nodes: list[CycleNodeIR],
+    edges: list[CycleEdgeIR],
+    off_cycle: list[OffCycleBranchIR],
+) -> set[str]:
+    from .agent.guards import _species_halogens, _text_halogens
+
+    hals: set[str] = set()
+    for nd in nodes:
+        hals.update(_species_halogens(nd.species, include_node_ligands=True))
+        for txt in (nd.label, nd.sublabel):
+            if txt:
+                hals.update(_text_halogens(txt, include_node_ligands=True))
+    for ed in edges:
+        for br in ed.entering + ed.leaving:
+            for sp in br.species:
+                hals.update(_species_halogens(sp))
+            if br.text:
+                hals.update(_text_halogens(br.text))
+        for r in ed.reagents:
+            hals.update(_text_halogens(r))
+    for oc in off_cycle:
+        if (oc.kind or "").strip().lower() == "precatalyst":
+            continue
+        for sp in oc.species:
+            hals.update(_species_halogens(sp, include_node_ligands=True))
+        if oc.label:
+            hals.update(_text_halogens(oc.label, include_node_ligands=True))
+    return hals
+
+
+def _extract_cycle_halogens(cyc: CatalyticCycleIR) -> set[str]:
+    from .agent.guards import _species_halogens, _text_halogens
+
+    hals: set[str] = set()
+    if cyc.is_dual:
+        for sub in cyc.cycles:
+            hals.update(_extract_loop_ir_halogens(sub.nodes, sub.edges, sub.off_cycle))
+        for br in cyc.bridges:
+            for sp in br.species:
+                hals.update(_species_halogens(sp, include_node_ligands=True))
+            if br.label:
+                hals.update(_text_halogens(br.label, include_node_ligands=True))
+            for r in br.reagents:
+                hals.update(_text_halogens(r, include_node_ligands=True))
+    else:
+        hals.update(_extract_loop_ir_halogens(cyc.nodes, cyc.edges, cyc.off_cycle))
+    return hals
+
+
 def _find_matching_base_species(
     cand: SpeciesIR,
     name_map: dict[str, SpeciesIR],
@@ -1418,13 +1478,15 @@ def _find_matching_base_species(
     fallback_sp: SpeciesIR | None = None,
 ) -> SpeciesIR | None:
     for k in _species_match_keys(cand):
-        if k in name_map:
-            return name_map[k]
+        hit = name_map.get(k)
+        if hit is not None and not _species_halogen_conflict(cand, hit):
+            return hit
     if cand.smiles:
         csmi = _canon_smiles(cand.smiles)
-        if csmi and csmi in smi_map:
-            return smi_map[csmi]
-    if fallback_sp is not None:
+        hit = smi_map.get(csmi) if csmi else None
+        if hit is not None and not _species_halogen_conflict(cand, hit):
+            return hit
+    if fallback_sp is not None and not _species_halogen_conflict(cand, fallback_sp):
         if any(k in _species_match_keys(fallback_sp) for k in _species_match_keys(cand)):
             return fallback_sp
         if cand.smiles and fallback_sp.smiles and _canon_smiles(cand.smiles) == _canon_smiles(fallback_sp.smiles):
@@ -1441,8 +1503,9 @@ def _merge_species_from_base(cand: SpeciesIR, matched_base: SpeciesIR | None, me
         placeholder=cand.placeholder,
         coord_template=cand.coord_template,
         template_params=dict(cand.template_params or {}),
+        coeff=cand.coeff,
     )
-    if matched_base is not None:
+    if matched_base is not None and not _species_halogen_conflict(cand, matched_base):
         if not out.smiles and matched_base.smiles and not out.placeholder:
             out.smiles = matched_base.smiles
         if not out.label and matched_base.label:
@@ -1667,8 +1730,19 @@ def _backfill_branch_list(
     name_map: dict[str, SpeciesIR],
     smi_map: dict[str, SpeciesIR],
     memory: SessionMemory | None,
+    *,
+    halogen_changed: bool = False,
 ) -> list[CycleBranchIR]:
+    from .agent.guards import _species_halogens, _text_halogens
+
     if not new_branches:
+        if halogen_changed:
+            kept: list[CycleBranchIR] = []
+            for b in (base_branches or []):
+                has_hal = bool(_text_halogens(b.text)) or any(_species_halogens(sp) for sp in b.species)
+                if not has_hal:
+                    kept.append(_expand_branch_species(copy.deepcopy(b), memory))
+            return kept
         return [_expand_branch_species(copy.deepcopy(b), memory) for b in (base_branches or [])]
     out_brs: list[CycleBranchIR] = []
     for b_idx, br in enumerate(new_branches):
@@ -1679,11 +1753,14 @@ def _backfill_branch_list(
             fb = base_sps[s_idx] if s_idx < len(base_sps) else None
             matched = _find_matching_base_species(sp, name_map, smi_map, fallback_sp=fb)
             merged_sps.append(_merge_species_from_base(sp, matched, memory))
+        base_txt = b_base.text if (b_base is not None and not merged_sps) else ""
+        if base_txt and halogen_changed and _text_halogens(base_txt):
+            base_txt = ""
         out_brs.append(
             CycleBranchIR(
                 direction=br.direction,
                 species=merged_sps,
-                text=br.text or (b_base.text if (b_base is not None and not merged_sps) else ""),
+                text=br.text or base_txt,
             )
         )
     return out_brs
@@ -1749,21 +1826,30 @@ def _backfill_cycle_loop_parts(
         for bsp in boc.species:
             _register_species_in_map(bsp, base_name_map, base_smi_map)
 
+    new_loop_hals = _extract_loop_ir_halogens(new_nodes, new_edges, new_off_cycle)
+    base_loop_hals = (
+        _extract_loop_ir_halogens(base_nodes or [], base_edges or [], base_off_cycle or [])
+        if (base_nodes or base_edges)
+        else set()
+    )
+    loop_hal_changed = bool(new_loop_hals and base_loop_hals and new_loop_hals != base_loop_hals)
+
     if base_nodes is not None and len(new_nodes) == len(base_nodes):
         out_nodes: list[CycleNodeIR] = []
         for nd, bnd in zip(new_nodes, base_nodes):
             old_metals = set(_METALS_IN_NAME_RE.findall(bnd.species.name))
             new_metals = set(_METALS_IN_NAME_RE.findall(nd.species.name))
             metal_changed = bool(old_metals and new_metals and old_metals != new_metals)
-            matched_sp = None if metal_changed else _find_matching_base_species(
+            hal_changed = _species_halogen_conflict(nd.species, bnd.species)
+            matched_sp = None if (metal_changed or hal_changed) else _find_matching_base_species(
                 nd.species, base_name_map, base_smi_map, fallback_sp=bnd.species
             )
             sp = _merge_species_from_base(nd.species, matched_sp, memory)
             outer_lbl = nd.label
-            if not outer_lbl and bnd.label and not _is_stale_english_label(bnd.label, sp.name):
+            if not outer_lbl and bnd.label and not hal_changed and not _is_stale_english_label(bnd.label, sp.name):
                 outer_lbl = bnd.label
             outer_sub = nd.sublabel
-            if not outer_sub and bnd.sublabel and not metal_changed:
+            if not outer_sub and bnd.sublabel and not metal_changed and not hal_changed:
                 outer_sub = bnd.sublabel
             out_nodes.append(CycleNodeIR(species=sp, label=outer_lbl, sublabel=outer_sub))
     else:
@@ -1783,8 +1869,12 @@ def _backfill_cycle_loop_parts(
     if base_edges is not None and len(new_edges) == len(base_edges):
         out_edges: list[CycleEdgeIR] = []
         for ed, bed in zip(new_edges, base_edges):
-            entering = _backfill_branch_list(ed.entering, bed.entering, base_name_map, base_smi_map, memory)
-            leaving = _backfill_branch_list(ed.leaving, bed.leaving, base_name_map, base_smi_map, memory)
+            entering = _backfill_branch_list(
+                ed.entering, bed.entering, base_name_map, base_smi_map, memory, halogen_changed=loop_hal_changed
+            )
+            leaving = _backfill_branch_list(
+                ed.leaving, bed.leaving, base_name_map, base_smi_map, memory, halogen_changed=loop_hal_changed
+            )
             arrow_t = (
                 bed.arrow_type
                 if (ed.arrow_type == "single" and bed.arrow_type != "single" and not _ARROW_CUE_RE.search(req))
@@ -1863,6 +1953,11 @@ def backfill_cycle_plan(
                     and any(m in req_text for m in base_metals)
                 )
                 if not is_explicit_metal_swap:
+                    target_snap = None
+            if target_snap is not None:
+                new_hals = _extract_cycle_halogens(new_ir)
+                base_hals = _extract_cycle_halogens(base_ir)
+                if new_hals and base_hals and new_hals.isdisjoint(base_hals):
                     target_snap = None
 
     if target_snap is not None:

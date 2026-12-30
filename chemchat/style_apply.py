@@ -206,7 +206,7 @@ def _is_mech_bracket_mark(el: ET.Element) -> bool:
     vals = _mech_tag_values(el)
     if vals and all(not v for v in vals):
         txt = "".join(el.itertext()).strip()
-        return txt in ("‡", "+", "-", "\u2212", "2+", "2-", "2\u2212") and (el.get("Justification") or "").strip() == "Left"
+        return txt in ("‡", "+", "-", "\u2212", "2+", "2-", "2\u2212", "\u2295", "\u2296") and (el.get("Justification") or "").strip() == "Left"
     return False
 
 
@@ -852,12 +852,13 @@ def _frag_visual_x_span(frag: ET.Element, default_fs: float = 10.0) -> tuple[flo
             if elem and elem != "6":
                 nh = int(n.get("NumHydrogens") or "0") if (n.get("NumHydrogens") or "").isdigit() else 0
                 is_iso = deg.get(n.get("id") or "", 0) == 0
+                fs_sc = default_fs / 10.0
                 if elem == "8" and nh > 0:
-                    xs_l.append(nx - 3.9)
-                    xs_r.append(nx + 11.4)
+                    xs_l.append(nx - 3.9 * fs_sc)
+                    xs_r.append(nx + 11.4 * fs_sc)
                 elif elem == "35":
-                    xs_l.append(nx - 3.4)
-                    xs_r.append(nx + 6.7)
+                    xs_l.append(nx - 3.4 * fs_sc)
+                    xs_r.append(nx + 6.7 * fs_sc)
                 else:
                     w = max(default_fs * 0.65, (1 + (1 if nh > 0 else 0) + (1 if nh > 1 else 0)) * default_fs * 0.55)
                     if is_iso:
@@ -870,8 +871,9 @@ def _frag_visual_x_span(frag: ET.Element, default_fs: float = 10.0) -> tuple[flo
         gbb = _floats(gr.get("BoundingBox"), 4)
         if gbb:
             if (gr.get("GraphicType") or "").strip() == "Symbol":
-                xs_l.append(gbb[0] - 3.0)
-                xs_r.append(gbb[0] + 3.0)
+                sym_h = 3.0 * (default_fs / 10.0)
+                xs_l.append(gbb[0] - sym_h)
+                xs_r.append(gbb[0] + sym_h)
             else:
                 xs_l.append(min(gbb[0], gbb[2]))
                 xs_r.append(max(gbb[0], gbb[2]))

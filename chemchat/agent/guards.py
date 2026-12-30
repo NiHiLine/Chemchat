@@ -10,8 +10,22 @@ _METAL_OX_RE = re.compile(
 _ENTERING_HALIDE_TEXT_RE = re.compile(
     r"(?:^|[\s,;，；(/-])(?:Ar|Ph|R|Me|Et|Vinyl|Allyl|Alk)?-(Cl|Br|I)(?:$|[\s,;，；)])"
 )
-_NODE_HALIDE_LIGAND_RE = re.compile(r"(?:\(\s*(Cl|Br|I)\s*\)|-(Cl|Br|I)(?![A-Za-z]))")
+_NODE_HALIDE_LIGAND_RE = re.compile(
+    r"(?:\(\s*(Cl|Br|I)\s*\)|-(Cl|Br|I)(?![A-Za-z])"
+    r"|(?:Ni|Pd|Ir|Ru|Rh|Cu|Fe|Co|Mn|Cr|Au|Ag|Pt|Os|Re|Ti|Zr|Mo|W)(Cl|Br|I)(?![a-z]))"
+)
 _LEAVING_HALIDE_ION_RE = re.compile(r"(?<![A-Za-z])(Cl|Br|I)\s*[-−⁻](?![A-Za-z0-9])")
+_HALIDE_BYPRODUCT_RE = re.compile(
+    r"(?<![A-Za-z])(?:H|K|Na|Li|Cs|Ag|Cu|B\(OH\)2|R3Si|TMS|BF3)(Cl|Br|I)(?![A-Za-z0-9])"
+)
+_COMPACT_HALIDE_NAME_RE = re.compile(
+    r"(?<![A-Za-z])(?:Ar|Ph|Me|Et|R)(Cl|Br|I)(?![a-z])"
+)
+_NAMED_HALIDE_MAP: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"碘苯|芳基碘|碘代|碘化|碘负离子|碘离子|iodobenzene|aryl\s*iodide|phenyl\s*iodide", re.IGNORECASE), "I"),
+    (re.compile(r"溴苯|芳基溴|溴代|溴化|溴负离子|溴离子|bromobenzene|aryl\s*bromide|phenyl\s*bromide", re.IGNORECASE), "Br"),
+    (re.compile(r"氯苯|芳基氯|氯代|氯化|氯负离子|氯离子|chlorobenzene|aryl\s*chloride|phenyl\s*chloride", re.IGNORECASE), "Cl"),
+)
 _LEADING_MINUS_LEAVING_RE = re.compile(r"^[-−]\s+\S")
 _HOMOLYSIS_LEAVING_RE = re.compile(r"(?:(?:^|[\s,;，；])[-−]\s*[A-Za-z0-9]|loss|脱|离去)", re.IGNORECASE)
 _ATOM_SYM_MAP: dict[int, str] = {
@@ -123,93 +137,164 @@ def _collect_cycle_species(args: dict) -> list[dict]:
     return species
 
 
+def _smiles_halogens(smi: str) -> set[str]:
+    s = (smi or "").strip()
+    if not s:
+        return set()
+    try:
+        from rdkit import Chem
+        m = Chem.MolFromSmiles(s)
+        if m is not None:
+            return {a.GetSymbol() for a in m.GetAtoms() if a.GetAtomicNum() in (17, 35, 53)}
+    except Exception:
+        pass
+    return set(re.findall(r"Cl|Br|(?<![A-Za-z])I(?![a-z])", s))
+
+
+def _text_halogens(text: str, *, include_node_ligands: bool = False) -> set[str]:
+    s = (text or "").strip()
+    if not s:
+        return set()
+    hals: set[str] = set()
+    try:
+        from .. import data
+        hit = data.lookup_local_dict(s) or data.lookup_builtin(s)
+        if hit:
+            hit_smi = hit[0] if isinstance(hit, (tuple, list)) else (hit.get("smiles", "") if isinstance(hit, dict) else str(hit))
+            if hit_smi:
+                hals.update(_smiles_halogens(hit_smi))
+    except Exception:
+        pass
+    cleaned = _METAL_OX_RE.sub(r"\1", s)
+    for pat, sym in _NAMED_HALIDE_MAP:
+        if pat.search(cleaned):
+            hals.add(sym)
+    for pat in (_ENTERING_HALIDE_TEXT_RE, _LEAVING_HALIDE_ION_RE, _HALIDE_BYPRODUCT_RE, _COMPACT_HALIDE_NAME_RE):
+        for m in pat.finditer(cleaned):
+            hals.add(m.group(1))
+    if include_node_ligands:
+        for m in _NODE_HALIDE_LIGAND_RE.finditer(cleaned):
+            h = m.group(1) or m.group(2) or m.group(3)
+            if h:
+                hals.add(h)
+    return hals
+
+
+def _species_halogens(sp: object, *, include_node_ligands: bool = False) -> set[str]:
+    if sp is None:
+        return set()
+    if isinstance(sp, dict):
+        smi = str(sp.get("smiles") or "").strip()
+        texts = [str(sp.get(k) or "").strip() for k in ("name", "label", "sublabel")]
+    else:
+        smi = str(getattr(sp, "smiles", "") or "").strip()
+        texts = [str(getattr(sp, k, "") or "").strip() for k in ("name", "label", "sublabel")]
+    hals = _smiles_halogens(smi) if smi else set()
+    for t in texts:
+        if t:
+            hals.update(_text_halogens(t, include_node_ligands=include_node_ligands))
+    return hals
+
+
+def _branch_items(raw) -> list[dict]:
+    if isinstance(raw, dict):
+        return [raw]
+    if isinstance(raw, list):
+        return [x for x in raw if isinstance(x, dict)]
+    return []
+
+
+def _branch_halogens(br: dict, *, include_node_ligands: bool = False) -> set[str]:
+    hals: set[str] = set()
+    sps = br.get("species")
+    if isinstance(sps, dict):
+        sps = [sps]
+    if isinstance(sps, list):
+        for sp in sps:
+            hals.update(_species_halogens(sp, include_node_ligands=include_node_ligands))
+    if br.get("smiles"):
+        hals.update(_smiles_halogens(str(br["smiles"])))
+    for k in ("text", "label", "name"):
+        if br.get(k):
+            hals.update(_text_halogens(str(br[k]), include_node_ligands=include_node_ligands))
+    for r_tok in (br.get("reagents") or []):
+        hals.update(_text_halogens(str(r_tok or ""), include_node_ligands=include_node_ligands))
+    return hals
+
+
+def _extract_loop_halogens(loop: dict) -> tuple[set[str], set[str], set[str], set[str]]:
+    edges = loop.get("edges") if isinstance(loop.get("edges"), list) else []
+    nodes = loop.get("nodes") if isinstance(loop.get("nodes"), list) else []
+    entering_hals: set[str] = set()
+    leaving_hals: set[str] = set()
+    node_hals: set[str] = set()
+    off_hals: set[str] = set()
+
+    for ed in edges:
+        if not isinstance(ed, dict):
+            continue
+        for br in _branch_items(ed.get("entering")):
+            entering_hals.update(_branch_halogens(br))
+        for r_tok in (ed.get("reagents") or []):
+            entering_hals.update(_text_halogens(str(r_tok or "")))
+        for br in _branch_items(ed.get("leaving")):
+            leaving_hals.update(_branch_halogens(br))
+
+    def _walk_off(raw_off) -> None:
+        for oc in _branch_items(raw_off):
+            if str(oc.get("kind") or "").strip().lower() == "precatalyst":
+                continue
+            off_hals.update(_branch_halogens(oc, include_node_ligands=True))
+
+    for nd in nodes:
+        if not isinstance(nd, dict):
+            continue
+        node_hals.update(_species_halogens(nd, include_node_ligands=True))
+        if isinstance(nd.get("species"), dict):
+            node_hals.update(_species_halogens(nd["species"], include_node_ligands=True))
+        if nd.get("off_cycle") is not None:
+            _walk_off(nd.get("off_cycle"))
+    _walk_off(loop.get("off_cycle"))
+    return entering_hals, node_hals, leaving_hals, off_hals
+
+
 def _check_cycle_loop_consistency(loop: dict, ctx: str) -> list[str]:
     """检查单个催化循环内部的卤素一致性、中心氧化态完整性与 leaving 支路前导负号冗余。"""
     errs: list[str] = []
     edges = loop.get("edges") if isinstance(loop.get("edges"), list) else []
     nodes = loop.get("nodes") if isinstance(loop.get("nodes"), list) else []
 
-    def _branch_items(raw) -> list[dict]:
-        if isinstance(raw, dict):
-            return [raw]
-        if isinstance(raw, list):
-            return [x for x in raw if isinstance(x, dict)]
-        return []
-
-    def _smiles_halogens(smi: str) -> set[str]:
-        s = (smi or "").strip()
-        if not s:
-            return set()
-        try:
-            from rdkit import Chem
-            m = Chem.MolFromSmiles(s)
-            if m is not None:
-                return {a.GetSymbol() for a in m.GetAtoms() if a.GetAtomicNum() in (17, 35, 53)}
-        except Exception:
-            pass
-        return set(re.findall(r"Cl|Br|(?<![A-Za-z])I(?![a-z])", s))
-
-    # 1. 收集进料卤素（来自 entering 物种 SMILES / 文本，以及试剂中的卤素）
-    entering_halogens: set[str] = set()
-    for ed in edges:
-        if not isinstance(ed, dict):
-            continue
-        for br in _branch_items(ed.get("entering")):
-            sps = br.get("species")
-            if isinstance(sps, dict):
-                sps = [sps]
-            if isinstance(sps, list):
-                for sp in sps:
-                    if isinstance(sp, dict) and sp.get("smiles"):
-                        entering_halogens.update(_smiles_halogens(str(sp["smiles"])))
-            if br.get("smiles"):
-                entering_halogens.update(_smiles_halogens(str(br["smiles"])))
-            btxt = str(br.get("text") or "").strip()
-            if btxt:
-                for m in _ENTERING_HALIDE_TEXT_RE.finditer(btxt):
-                    entering_halogens.add(m.group(1))
-        for r_tok in (ed.get("reagents") or []):
-            for m in _ENTERING_HALIDE_TEXT_RE.finditer(str(r_tok or "")):
-                entering_halogens.add(m.group(1))
-
-    # 检查 leaving 支路前导冗余 "- " / "− " 及卤素离去离子
-    leaving_halogens: set[str] = set()
+    # 检查 leaving 支路前导冗余 "- " / "− "
     for ed in edges:
         if not isinstance(ed, dict):
             continue
         for br in _branch_items(ed.get("leaving")):
             ltxt = str(br.get("text") or "").strip()
-            if not ltxt:
-                continue
-            if _LEADING_MINUS_LEAVING_RE.match(ltxt):
+            if ltxt and _LEADING_MINUS_LEAVING_RE.match(ltxt):
                 cleaned = re.sub(r"^[-−]\s+", "", ltxt)
                 errs.append(
                     f"{ctx}leaving 支路文本 {ltxt!r} 不应以冗余的 '- '/'− ' 开头"
                     f"（离去箭头本身已表示脱除，请直接写为 {cleaned!r}）"
                 )
-            for m in _LEAVING_HALIDE_ION_RE.finditer(ltxt):
-                leaving_halogens.add(m.group(1))
 
-    if len(entering_halogens) == 1:
-        exp_hal = next(iter(entering_halogens))
-        mismatched_hals: set[str] = set()
-        for nd in nodes:
-            if not isinstance(nd, dict):
-                continue
-            ntxt = f"{nd.get('name', '')} {nd.get('label', '')}"
-            cleaned_n = _METAL_OX_RE.sub(r"\1", ntxt)
-            for m in _NODE_HALIDE_LIGAND_RE.finditer(cleaned_n):
-                h = m.group(1) or m.group(2)
-                if h and h != exp_hal:
-                    mismatched_hals.add(h)
-        for lh in leaving_halogens:
-            if lh != exp_hal:
-                mismatched_hals.add(lh)
-        if mismatched_hals:
+    entering_hals, node_hals, leaving_hals, off_hals = _extract_loop_halogens(loop)
+    other_hals = node_hals | leaving_hals | off_hals
+    if len(entering_hals) > 1:
+        errs.append(
+            f"{ctx}entering 进料卤素冲突：同时出现 {', '.join(sorted(entering_hals))}，请统一卤素类型"
+        )
+    elif len(entering_hals) == 1:
+        exp_hal = next(iter(entering_hals))
+        mismatched = other_hals - {exp_hal}
+        if mismatched:
             errs.append(
-                f"{ctx}跨节点卤素不一致：进料含 {exp_hal}，但环节点配体或离去卤离子出现了 "
-                f"{', '.join(sorted(mismatched_hals))}，请统一卤素类型"
+                f"{ctx}跨节点卤素不一致：进料含 {exp_hal}，但环节点/离去基/off_cycle 出现了 "
+                f"{', '.join(sorted(mismatched))}，请统一卤素类型"
             )
+    elif len(other_hals) > 1:
+        errs.append(
+            f"{ctx}跨节点卤素不一致：环节点/离去基/off_cycle 同时出现 {', '.join(sorted(other_hals))}，请统一卤素类型"
+        )
 
     # 2. 中心副标题氧化态序列完整性（如 center_sublabel 写了 Ni(0)/Ni(II)/Ni(III) 但环节点出现 Ni(I)）
     csub = str(loop.get("center_sublabel") or "").strip()
@@ -378,6 +463,23 @@ def _find_cycle_structure_errors(args: dict) -> list[str]:
                         tn_txt = f"{t_nodes[tn_v].get('name', '')} {t_nodes[tn_v].get('label', '')}"
                         if re.search(r"\bNi\s*\(\s*I\s*\)|\bNi\s*\(\s*1\s*\)", tn_txt):
                             errs.append(f"bridges[{bi}] 为自由基转移桥接，不应连接到 Ni(I) ({tn_txt.strip()!r})，请改连自由基捕获弧段")
+
+        # 双循环跨子环 + bridges 全局卤素一致性校验（阻断 Cycle 0 ↔ Cycle 1 ↔ bridges 串台）
+        if not any("卤素" in e for e in errs):
+            all_ent: set[str] = set()
+            all_other: set[str] = set()
+            for cyc in raw_cycles:
+                if isinstance(cyc, dict):
+                    eh, nh, lh, oh = _extract_loop_halogens(cyc)
+                    all_ent.update(eh)
+                    all_other.update(nh | lh | oh)
+            for br in _branch_items(raw_bridges):
+                all_other.update(_branch_halogens(br, include_node_ligands=True))
+            combined_hals = all_ent | all_other
+            if len(all_ent) > 1 or (len(all_ent) == 1 and (all_other - all_ent)) or len(combined_hals) > 1:
+                errs.append(
+                    f"双循环跨子环/桥接卤素不一致：全局同时出现 {', '.join(sorted(combined_hals))}，请统一子环与 bridges 卤素类型"
+                )
         return errs
 
     # 单循环结构预校验
@@ -827,14 +929,15 @@ def _find_mechanism_integrity_errors(args: dict) -> list[str]:
                 m = Chem.MolFromSmiles((sp.smiles or "").strip())
                 if m is None:
                     return None
+                c = max(1, int(getattr(sp, "coeff", 1) or 1))
                 for a in m.GetAtoms():
                     z = a.GetAtomicNum()
                     if z > 1:
-                        heavy[z] += 1
-                        h_total += a.GetTotalNumHs()
+                        heavy[z] += c
+                        h_total += a.GetTotalNumHs() * c
                     elif z == 1:
-                        h_total += 1
-                    chg_sum += a.GetFormalCharge()
+                        h_total += c
+                    chg_sum += a.GetFormalCharge() * c
                     if a.GetNumRadicalElectrons() > 0:
                         has_rad = True
         return {"heavy": heavy, "h": h_total, "charge": chg_sum, "has_radical": has_rad}
@@ -1019,7 +1122,7 @@ def _find_mechanism_integrity_errors(args: dict) -> list[str]:
                     ]
                     errs.append(
                         f"均裂步骤 {ar.from_stage} -> {ar.to_stage} 重原子质量不守恒"
-                        f"（产物缺少 {', '.join(missing_parts)}；例如 Br2 均裂应列出两个独立自由基 [Br] + [Br]，"
+                        f"（产物缺少 {', '.join(missing_parts)}；例如 Br2 均裂应列出两个独立自由基 [Br] + [Br] 或设 coeff=2 输出 2 Br•，"
                         "或在箭头条件标注离去副产物）。"
                     )
             continue

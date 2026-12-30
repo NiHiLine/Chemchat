@@ -1246,6 +1246,7 @@ def _write_annotation_runs(
 
     wrap_w = int(max(80.0, 1.6 * max_line_w + 24.0) + 0.999)
     t_el.set("Justification", "Center")
+    t_el.set("LineHeight", _fmt_num(round(font_size * 1.2, 2)))
     t_el.set("WordWrapWidth", str(wrap_w))
     t_el.set("InterpretChemically", "no")
     return max_line_w, max(1, len(lines))

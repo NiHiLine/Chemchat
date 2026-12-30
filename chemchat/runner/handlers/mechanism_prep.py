@@ -582,6 +582,7 @@ def build_standard_stage(
                         placeholder=False,
                         coord_template=tpl_name,
                         template_params=dict(tpl_params),
+                        coeff=sp.coeff,
                     )
                 )
                 unit_to_sp[id(u)] = (st_resolved_sps[-1], clean_cap or st.label)
@@ -714,10 +715,15 @@ def build_stage_spec_and_ir(
     eff_stage_tp = dict(st.template_params or {}) or (
         dict(st_resolved_sps[0].template_params or {}) if len(st_resolved_sps) == 1 else {}
     )
+    unit_coeffs = [
+        max(1, int(getattr(sp, "coeff", 1) or 1))
+        for sp in st_resolved_sps
+    ]
     stage_spec = MechStageSpec(
         id=st.id,
         kind=st.kind,
         units=st_units,
+        unit_coeffs=unit_coeffs,
         label=stage_label,
         sublabel=st.sublabel,
         annotations=ann_specs,
