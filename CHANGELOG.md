@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### UI Slash 快捷栏与零 LLM 延迟确定性命令（Slash Commands & Autocomplete Bar）
+- **12 条零 LLM 延迟确定性 Slash 命令**：面板支持 `/style`、`/lint`、`/si`、`/stoich`、`/audit`（支持含空格引号与 Windows 反斜杠路径）、`/memory`（`show`/`clear`/`alias`）、`/privacy`（`on`/`off`/`toggle`）、`/profile`（`list`/`<name>`）、`/undo`、`/redo`、`/history` 与 `/help`；完全绕过大模型调用与 API Key 校验（无 API Key、断网或保密离线模式均可秒级执行），完整接入 20 步 Undo/Redo 原子回滚与 `last_markdown_table` 一键复制，非法或未知 Slash 命令直接返回中文用法与相似命令建议，绝不误发大模型浪费额度。
+- **输入框实时下拉补全栏**：键入 `/` 即在输入框下方弹出无抢焦点紧凑候选列表，支持一级命令与二级参数值（期刊样式、开关、加合离子、`on/off/toggle`、Profile 列表）补全；`Up`/`Down` 在展开态切候选、收起态保留既有输入历史翻页，`Tab`/`Enter` 补全或直接执行，`Escape` 收起，鼠标单击选中；多行帮助与会话记忆摘要完整展示不被截断。
+- **SI 标注排版与 300 dpi 抗锯齿导出升级**：SI 画布附注字号优化为标题字号的 75%（`8.0–9.5 pt` 常规体），超宽 HRMS 行自动折行为 `HRMS (ESI) [M+H]⁺:` + `calcd ` *m/z* ` ...`（斜体 *m/z*），并新增非反应式多分子画布同排联合外接框水平防碰撞自动推开；桌面 EMF → 300 dpi PNG 导出启用 3× 超采样 `HALFTONE` 抗锯齿，消除斜键与字体边缘阶梯锯齿。
+
 ### 论文 / SI 文件夹批量终审与化合物总表生成（Manuscript & SI Batch Audit）
 - **无头批量扫描、强制先备份与三合一流水线**：向下兼容扩展理化性质与分析工具（零新增 LLM 工具），支持顶层或递归扫描指定论文 / SI 文件夹下全部 `.cdxml` 文件（默认跳过 `backups/` 与隐藏目录，单文件损坏容错不中断整批）；批量写回前强制将待改原文件按原相对目录完整备份至 `<目录>/backups/audit_<时间戳>/`，支持 `dry_run` 只读预审（严格零写盘）；逐文件依次执行一键期刊样式统一（ACS 1996 / RSC / Wiley / Nature 等）、化学合理性全面体检与可选确定性安全修复，以及全文件 SI 化合物表征汇总，无需启动 ChemDraw、不触碰活动画布且不污染 20 步 Undo/Redo 历史，保密离线模式下零公网出流完整运行。
 - **跨文件立体保真去重 SI 总表与逐文件审校报告**：自动提取全部有效分子的编号/名称、Hill 分子式、MW、Exact Mass、多加合离子 HRMS 及 Canonical Isomeric SMILES（保留 R/S 与 E/Z 立体化学不误合并，含 R/Ar/聚合物片段优雅跳过），跨文件去重合并并记录出处文件名列表；在目标文件夹或指定输出目录自动落盘整篇论文 SI 化合物总表（Markdown `.md` + 可选 `.csv`，同步至面板一键复制）与逐文件终审报告（含扫描统计、备份路径、样式前后对比、Linter 修复前后 Error/Warning 清单、跨文件重复化合物与异常文件详情）。
