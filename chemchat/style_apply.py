@@ -19,6 +19,7 @@ import xml.etree.ElementTree as ET
 from .cdxml import CJK_FONT_NAME, GREEK_FONT_NAME
 from .geom.metrics import measure_runs, text_bbox_from_baseline
 from .model import Rect
+from .placement import choose_cols, fatal as fatal_layout_violations, find_violations, pack_rects
 from .richtext import (
     FACE_BOLD,
     FACE_ITALIC,
@@ -1106,6 +1107,60 @@ def _measured_text_rect(
     return Rect(l, top, r, bot)
 
 
+def _clamp_text_word_wrap_widths(
+    root: ET.Element,
+    font_map: dict[str, str],
+    preset: StylePreset,
+) -> None:
+    """裁剪超出单页安全右缘的冗余 WordWrapWidth，避免 ChemDraw 裁切折行（同时保留 >= rect.width + 18 pt）。"""
+    parent_map = {ch: p for p in root.iter() for ch in p}
+    for page in root.iter("page"):
+        pbb = _floats(page.get("BoundingBox"), 4)
+        cur_pw = (max(pbb[0], pbb[2]) - min(pbb[0], pbb[2])) if pbb else 540.0
+        if cur_pw < 100.0:
+            cur_pw = 540.0
+        safe_right = min(cur_pw, 523.2)
+        for t in page.iter("t"):
+            raw_ww = t.get("WordWrapWidth")
+            if raw_ww is None:
+                continue
+            parent = parent_map.get(t)
+            if parent is not None and parent.tag == "n":
+                continue
+            if (
+                _in_mech_block(t, parent_map)
+                or _in_energy_block(t, parent_map)
+                or _in_stoich_block(t, parent_map)
+                or _has_coord_tag(t)
+            ):
+                continue
+            tp = _floats(t.get("p"), 2)
+            if tp is None:
+                continue
+            try:
+                old_ww = float(raw_ww)
+            except ValueError:
+                continue
+            rect = _measured_text_rect(t, font_map, preset.caption_font, preset.caption_size)
+            if rect is None:
+                continue
+            min_ww = rect.width + 18.0
+            just = (t.get("Justification") or "Left").strip().lower()
+            if just == "center":
+                avail_ww = 2.0 * max(0.0, safe_right - tp[0])
+                overflows = (tp[0] + 0.5 * old_ww) > safe_right
+            elif just == "right":
+                avail_ww = max(0.0, tp[0])
+                overflows = (tp[0] - old_ww) < 0.0
+            else:
+                avail_ww = max(0.0, safe_right - tp[0])
+                overflows = (tp[0] + old_ww) > safe_right
+            if overflows and old_ww > min_ww + 0.5:
+                new_ww = max(min_ww, min(old_ww, avail_ww))
+                if new_ww < old_ww - 0.05:
+                    t.set("WordWrapWidth", _fmt(new_ww))
+
+
 def _refresh_text_bbox(
     t: ET.Element,
     font_map: dict[str, str],
@@ -1721,6 +1776,23 @@ def _tighten_scheme_group_width(
     if cut_l + cut_r < excess and slack_l > cut_l:
         cut_l = min(slack_l, excess - cut_r)
 
+    # 若外部留白仍不足，温和回收箭头自身相对条件文本的富余长度（严守条件文本两侧 >= 4.0 pt 净空，箭头 >= 48 pt）
+    rem_excess = excess - (cut_l + cut_r)
+    trim_ar = 0.0
+    if rem_excess > 0.25:
+        cond_rects = [
+            cr
+            for ct in cond_ts
+            if (cr := (_measured_text_rect(ct, font_map, preset.caption_font, preset.condition_size) or _element_bbox(ct))) is not None
+        ]
+        cur_ar_w = ab.right - ab.left
+        if cond_rects:
+            cond_span = max(r.right for r in cond_rects) - min(r.left for r in cond_rects)
+            need_ar_w = max(48.0, cond_span + 8.0)
+        else:
+            need_ar_w = 48.0
+        trim_ar = min(max(0.0, cur_ar_w - need_ar_w), rem_excess)
+
     if cut_l > 0.25:
         _shift_element(ar, -cut_l, 0.0)
         for ct in cond_ts:
@@ -1728,7 +1800,31 @@ def _tighten_scheme_group_width(
         for ch in scheme_grp:
             if ch.tag == "graphic" and ch.get("SupersededBy") == ar.get("id"):
                 _shift_element(ch, -cut_l, 0.0)
-    total_r_shift = cut_l + cut_r
+    if trim_ar > 0.25:
+        h3 = _floats(ar.get("Head3D"), 2)
+        t3 = _floats(ar.get("Tail3D"), 2)
+        if h3 and t3:
+            if h3[0] >= t3[0]:
+                rest = (ar.get("Head3D") or "").split()[2:]
+                tail = (" " + " ".join(rest)) if rest else ""
+                ar.set("Head3D", f"{_fmt(h3[0] - trim_ar)} {_fmt(h3[1])}{tail}")
+            else:
+                rest = (ar.get("Tail3D") or "").split()[2:]
+                tail = (" " + " ".join(rest)) if rest else ""
+                ar.set("Tail3D", f"{_fmt(t3[0] - trim_ar)} {_fmt(t3[1])}{tail}")
+        abb = _floats(ar.get("BoundingBox"), 4)
+        if abb:
+            ax0, ax1 = (abb[0], abb[2]) if abb[0] <= abb[2] else (abb[2], abb[0])
+            ar.set("BoundingBox", f"{_fmt(ax0)} {_fmt(abb[1])} {_fmt(ax1 - trim_ar)} {_fmt(abb[3])}")
+        for ch in scheme_grp:
+            if ch.tag == "graphic" and ch.get("SupersededBy") == ar.get("id"):
+                gbb = _floats(ch.get("BoundingBox"), 4)
+                if gbb:
+                    gx0, gx1 = (gbb[0], gbb[2]) if gbb[0] <= gbb[2] else (gbb[2], gbb[0])
+                    ch.set("BoundingBox", f"{_fmt(gx0)} {_fmt(gbb[1])} {_fmt(gx1 - trim_ar)} {_fmt(gbb[3])}")
+        for ct in cond_ts:
+            _shift_element(ct, -0.5 * trim_ar, 0.0)
+    total_r_shift = cut_l + cut_r + trim_ar
     if total_r_shift > 0.25:
         for rel in right_els:
             _shift_element(rel, -total_r_shift, 0.0)
@@ -1740,6 +1836,347 @@ def _tighten_scheme_group_width(
             f"{_fmt(new_bb.left)} {_fmt(new_bb.top)} {_fmt(new_bb.right)} {_fmt(new_bb.bottom)}",
         )
     return new_bb
+
+
+def _standalone_frag_visual_bbox(frag: ET.Element, preset: StylePreset) -> Rect | None:
+    """估算独立 <fragment> 的完整视觉外框（包含原节点外框与外显原子标签水平/垂直余量）。"""
+    bb = _element_bbox(frag)
+    if bb is None:
+        return None
+    left, top, right, bottom = bb.left, bb.top, bb.right, bb.bottom
+    span = _frag_visual_x_span(frag, default_fs=preset.label_size)
+    if span is not None:
+        left = min(left, span[0])
+        right = max(right, span[1])
+    v_pad = max(4.5, 0.55 * preset.label_size)
+    for n in frag.findall("n"):
+        p = _floats(n.get("p"), 2)
+        if not p:
+            continue
+        has_lbl = (n.find("t") is not None) or ((n.get("Element") or "6").strip() != "6")
+        if has_lbl:
+            top = min(top, p[1] - v_pad)
+            bottom = max(bottom, p[1] + v_pad)
+    return Rect(left, top, right, bottom)
+
+
+def _reflow_scattered_standalone_fragments(
+    root: ET.Element,
+    targets: set[ET.Element],
+    preset: StylePreset,
+    font_map: dict[str, str],
+) -> int:
+    """对无反应箭头/无结构化图件标签且存在大片死空白的散落独立多分子画布执行紧凑网格重排。
+
+    严格白名单守卫：
+      1. <page> 内无 <arrow>、<scheme>、<curve>、<graphic>，且无 ChemChat_Mech/Coord/Energy/Stoich 标签；
+      2. 顶层可独立排版单元（<fragment>+附属下方标题 <t>，或仅含单个 <fragment>+标题的 <group>）数量在 [2, 24]；
+      3. 必须满足低填充率（fill_ratio < 0.22）+ 明显散落空隙特征，且显式排除已规整的对齐网格（如底物拓展表）。
+    返回被重排的单元数量。
+    """
+    forbidden_tags = frozenset({MECH_TAG_NAME, COORD_TAG_NAME, ENERGY_TAG_NAME, STOICH_TAG_NAME})
+    total_reflowed = 0
+
+    for page in root.iter("page"):
+        # 1. 白名单硬守卫：排除一切反应式、机理、配位、自由能、投料表及带图形/曲线的结构化画布
+        if (
+            page.find(".//arrow") is not None
+            or page.find(".//scheme") is not None
+            or page.find(".//curve") is not None
+            or page.find(".//graphic") is not None
+        ):
+            continue
+        if any(ot.get("Name") in forbidden_tags for ot in page.iter("objecttag")):
+            continue
+
+        direct_drawables = [ch for ch in page if ch.tag in _DRAWABLE_TAGS]
+        if not direct_drawables or any(ch not in targets for ch in direct_drawables):
+            continue
+
+        # 2. 收集顶层独立分子单元（直接 <fragment> 或仅含单 <fragment>+标题 <t> 的 <group>）与直接 <t>
+        raw_units: list[dict] = []
+        direct_texts: list[tuple[ET.Element, Rect]] = []
+        unsupported = False
+        for ch in direct_drawables:
+            if ch.tag == "fragment":
+                fbb = _standalone_frag_visual_bbox(ch, preset)
+                if fbb is None:
+                    unsupported = True
+                    break
+                raw_units.append({"kind": "frag", "host": ch, "elements": [ch], "frag_bbox": fbb, "bbox": fbb})
+            elif ch.tag == "group":
+                # 仅接受“单个顶层 fragment + 可选标题 <t>”的简单分子组；排除嵌套多分子/外层容器组（如底物表）
+                sub_groups = ch.findall("group")
+                sub_frags = ch.findall("fragment")
+                other_draw = [
+                    sub for sub in ch
+                    if sub.tag in _DRAWABLE_TAGS and sub.tag not in ("fragment", "t")
+                ]
+                if sub_groups or len(sub_frags) != 1 or other_draw:
+                    unsupported = True
+                    break
+                fbb = _standalone_frag_visual_bbox(sub_frags[0], preset)
+                gbb = _live_container_bbox(ch, font_map, preset) or _element_bbox(ch)
+                if fbb is None or gbb is None:
+                    unsupported = True
+                    break
+                ubb = fbb.union(gbb)
+                raw_units.append({"kind": "group", "host": ch, "elements": [ch], "frag_bbox": fbb, "bbox": ubb})
+            elif ch.tag == "t":
+                raw_txt = "".join(ch.itertext()).strip()
+                if not raw_txt:
+                    continue
+                if raw_txt in ("+", "=", "->", "→", "⇌"):
+                    unsupported = True
+                    break
+                tbb = _measured_text_rect(ch, font_map, preset.caption_font, preset.caption_size) or _element_bbox(ch)
+                if tbb is None:
+                    unsupported = True
+                    break
+                direct_texts.append((ch, tbb))
+            else:
+                unsupported = True
+                break
+
+        if unsupported or not (2 <= len(raw_units) <= 24):
+            continue
+
+        # 绑定直接 <t> 标题至其正上方的直接 <fragment>（若存在无法明确归属的游离文本则跳过，避免破坏页面说明文字）
+        frag_unit_indices = [idx for idx, u in enumerate(raw_units) if u["kind"] == "frag"]
+        if direct_texts:
+            if not frag_unit_indices:
+                continue
+            max_cap_vgap = max(48.0, 3.2 * preset.bond_length)
+            unmatched_text = False
+            # 按 y 从上到下顺序绑定，支持双行标题链式紧随
+            for t_el, tbb in sorted(direct_texts, key=lambda pair: pair[1].top):
+                best_idx: int | None = None
+                best_score = float("inf")
+                for uidx in frag_unit_indices:
+                    u = raw_units[uidx]
+                    cur_bb: Rect = u["bbox"]
+                    fbb: Rect = u["frag_bbox"]
+                    if tbb.top < fbb.top - 4.0:
+                        continue
+                    vgap = tbb.top - cur_bb.bottom
+                    if vgap > max_cap_vgap:
+                        continue
+                    h_tol = max(36.0, 0.75 * max(fbb.width, tbb.width))
+                    hdist = abs(tbb.cx - fbb.cx)
+                    if hdist > h_tol:
+                        continue
+                    score = max(0.0, vgap) + 0.35 * hdist
+                    if score < best_score:
+                        best_score = score
+                        best_idx = uidx
+                if best_idx is None:
+                    unmatched_text = True
+                    break
+                raw_units[best_idx]["elements"].append(t_el)
+                raw_units[best_idx]["bbox"] = raw_units[best_idx]["bbox"].union(tbb)
+            if unmatched_text:
+                continue
+
+        # 3. 判定是否确实为“散落大片死空白画布”，并显式排除已规整的对齐网格
+        overall: Rect | None = None
+        sum_area = 0.0
+        for u in raw_units:
+            bb: Rect = u["bbox"]
+            overall = bb if overall is None else overall.union(bb)
+            sum_area += max(1.0, bb.width) * max(1.0, bb.height)
+        if overall is None:
+            continue
+
+        overall_area = max(1.0, overall.width) * max(1.0, overall.height)
+        fill_ratio = sum_area / overall_area
+        if fill_ratio >= 0.22:
+            continue
+
+        median_h = statistics.median(u["bbox"].height for u in raw_units)
+        median_w = statistics.median(u["bbox"].width for u in raw_units)
+        row_tol = max(28.0, 0.55 * median_h)
+
+        # 按 y 聚类视觉行
+        ordered_by_y = sorted(raw_units, key=lambda u: (u["bbox"].cy, u["bbox"].left))
+        rows: list[list[dict]] = []
+        for u in ordered_by_y:
+            bb = u["bbox"]
+            placed_in_row = False
+            for row in rows:
+                r_top = min(x["bbox"].top for x in row)
+                r_bot = max(x["bbox"].bottom for x in row)
+                r_cy = sum(x["bbox"].cy for x in row) / len(row)
+                v_overlap = min(bb.bottom, r_bot) > max(bb.top, r_top) - 0.20 * median_h
+                if v_overlap or abs(bb.cy - r_cy) <= row_tol:
+                    row.append(u)
+                    placed_in_row = True
+                    break
+            if not placed_in_row:
+                rows.append([u])
+
+        for row in rows:
+            row.sort(key=lambda u: u["bbox"].left)
+        rows.sort(key=lambda r: min(x["bbox"].top for x in r))
+
+        row_spans = [
+            (min(x["bbox"].top for x in r), max(x["bbox"].bottom for x in r))
+            for r in rows
+        ]
+        row_gaps = [row_spans[i + 1][0] - row_spans[i][1] for i in range(len(row_spans) - 1)]
+        max_row_gap = max(row_gaps) if row_gaps else 0.0
+
+        # 显式排除已规整的网格（行间距均匀 <= 2.0 * median_h 且各列/末行居中对齐）
+        if len(rows) >= 2 and all(g <= 2.0 * median_h + 1e-3 for g in row_gaps):
+            uniform_gaps = (len(row_gaps) <= 1) or ((max(row_gaps) - min(row_gaps)) <= max(24.0, 0.5 * median_h))
+            if uniform_gaps:
+                ref_row = max(rows, key=len)
+                ref_cxs = [x["bbox"].cx for x in ref_row]
+                ref_mid_x = 0.5 * (ref_row[0]["bbox"].left + ref_row[-1]["bbox"].right)
+                col_tol = max(18.0, 0.35 * median_w)
+                cols_aligned = True
+                for r_idx, row in enumerate(rows):
+                    if row is ref_row:
+                        continue
+                    all_match_col = all(any(abs(x["bbox"].cx - rcx) <= col_tol for rcx in ref_cxs) for x in row)
+                    if all_match_col:
+                        continue
+                    is_centered_last = (
+                        r_idx == len(rows) - 1
+                        and len(row) < len(ref_row)
+                        and abs(0.5 * (row[0]["bbox"].left + row[-1]["bbox"].right) - ref_mid_x) <= 20.0
+                    )
+                    if not is_centered_last:
+                        cols_aligned = False
+                        break
+                if cols_aligned:
+                    continue
+
+        # 计算行内最大水平空隙与是否存在孤悬偏离行
+        max_col_gap = 0.0
+        for row in rows:
+            for i in range(len(row) - 1):
+                max_col_gap = max(max_col_gap, row[i + 1]["bbox"].left - row[i]["bbox"].right)
+
+        has_huge_row_gap = max_row_gap > max(90.0, 2.2 * median_h)
+        has_huge_col_gap = max_col_gap > max(120.0, 2.2 * median_w)
+        has_isolated_floating = False
+        if len(rows) >= 2:
+            for r_idx, row in enumerate(rows):
+                if len(row) != 1:
+                    continue
+                u = row[0]
+                if u["bbox"].left <= 120.0:
+                    continue
+                other_units = [x for oi, orow in enumerate(rows) if oi != r_idx for x in orow]
+                other_cxs = [x["bbox"].cx for x in other_units]
+                other_mid_x = 0.5 * (
+                    min(x["bbox"].left for x in other_units) + max(x["bbox"].right for x in other_units)
+                )
+                horiz_detached = (
+                    all(abs(u["bbox"].cx - ocx) > max(24.0, 0.40 * median_w) for ocx in other_cxs)
+                    and abs(u["bbox"].cx - other_mid_x) > 24.0
+                )
+                adj_gaps = []
+                if r_idx > 0:
+                    adj_gaps.append(row_gaps[r_idx - 1])
+                if r_idx < len(row_gaps):
+                    adj_gaps.append(row_gaps[r_idx])
+                vert_detached = bool(adj_gaps) and max(adj_gaps) > max(60.0, 1.5 * median_h)
+                if horiz_detached or vert_detached:
+                    has_isolated_floating = True
+                    break
+
+        if not (has_huge_row_gap or has_huge_col_gap or has_isolated_floating):
+            continue
+
+        # 4. 复用 placement.choose_cols + pack_rects 执行紧凑网格重排
+        ordered_units = [u for row in rows for u in row]
+        sizes = [(u["bbox"].width, u["bbox"].height) for u in ordered_units]
+        page_w = 540.0
+        page_h = 720.0
+        margin = 36.0
+        col_gap = max(28.0, 1.8 * preset.bond_length)
+        row_gap = max(24.0, 1.6 * preset.bond_length)
+
+        def _pack(c: int):
+            return pack_rects(
+                sizes,
+                c,
+                page_w=page_w,
+                margin=margin,
+                origin_y=margin,
+                gap_x=col_gap,
+                gap_y=row_gap,
+                center=True,
+            )
+
+        cols = choose_cols(len(sizes), _pack, page_w, page_h, margin)
+        plan = _pack(cols)
+        while cols > 1 and (
+            plan.content.width > 504.0 - 0.5
+            or plan.content.left < margin - 0.5
+            or plan.content.right > page_w - 18.0 + 0.5
+            or fatal_layout_violations(
+                find_violations([pl.rect for pl in plan.placed], page_w, max(page_h, plan.content.bottom + margin))
+            )
+        ):
+            cols -= 1
+            plan = _pack(cols)
+
+        # 应用位移（保留 pack_rects 水平居中列位，同行内按分子结构中心线对齐且保障零垂直碰撞），并同步刷新父 <group BoundingBox>
+        cols_eff = max(1, plan.cols)
+        cur_row_top = margin
+        for r_start in range(0, len(plan.placed), cols_eff):
+            row_pls = plan.placed[r_start : r_start + cols_eff]
+            row_up = max(
+                ordered_units[pl.index]["frag_bbox"].cy - ordered_units[pl.index]["bbox"].top
+                for pl in row_pls
+            )
+            row_down = max(
+                ordered_units[pl.index]["bbox"].bottom - ordered_units[pl.index]["frag_bbox"].cy
+                for pl in row_pls
+            )
+            target_frag_cy = cur_row_top + row_up
+            for pl in row_pls:
+                u = ordered_units[pl.index]
+                dx = pl.rect.left - u["bbox"].left
+                dy = target_frag_cy - u["frag_bbox"].cy
+                for el in u["elements"]:
+                    _shift_element(el, dx, dy)
+                    if el.tag == "group":
+                        lbb = _live_container_bbox(el, font_map, preset) or _element_bbox(el)
+                        if lbb is not None and el.get("BoundingBox") is not None:
+                            el.set(
+                                "BoundingBox",
+                                f"{_fmt(lbb.left)} {_fmt(lbb.top)} {_fmt(lbb.right)} {_fmt(lbb.bottom)}",
+                            )
+            cur_row_top += row_up + row_down + row_gap
+
+        # 保障重排后左缘 >= 36.0 pt 且页面收敛为单宽页
+        live_page_bb = _live_container_bbox(page, font_map, preset) or _children_bbox(page)
+        if live_page_bb is not None:
+            if live_page_bb.left < margin - 0.1:
+                sx = margin - live_page_bb.left
+                for ch in page:
+                    if ch.tag in _DRAWABLE_TAGS:
+                        _shift_element(ch, sx, 0.0)
+                live_page_bb = live_page_bb.moved(sx, 0.0)
+            if live_page_bb.right <= page_w + 0.5:
+                if page.get("WidthPages") is not None:
+                    page.set("WidthPages", "1")
+                new_ph = max(page_h, float(math.ceil(live_page_bb.bottom + margin)))
+                if page.get("HeightPages") is not None:
+                    page.set("HeightPages", str(max(1, int(math.ceil(new_ph / page_h)))))
+                if page.get("BoundingBox") is not None:
+                    page.set("BoundingBox", f"0 0 {_fmt(page_w)} {_fmt(new_ph)}")
+                if page.get("Width") is not None:
+                    page.set("Width", _fmt_num(page_w))
+                if page.get("Height") is not None:
+                    page.set("Height", _fmt_num(new_ph))
+
+        total_reflowed += len(ordered_units)
+
+    return total_reflowed
 
 
 def _align_mixed_scheme_and_stoich_groups(
@@ -1871,7 +2308,7 @@ def _reflow_scaled_top_groups(
         if not any_scaled:
             continue
 
-        # 保护组左缘 >= 36.0 pt（使用包含放大文本的实时子元素外框）
+        # 保护组左缘 >= 36.0 pt（使用包含放大文本的实时子元素外框），并在独立反应式放大超 A4 单页右缘时温和收紧
         for g in top_groups:
             cur_bb = (
                 _live_container_bbox(g, fmap, preset) if preset is not None else _children_bbox(g)
@@ -1881,6 +2318,17 @@ def _reflow_scaled_top_groups(
                 dx = min_left - cur_bb.left
                 _shift_element(g, dx, 0.0)
                 cur_bb = cur_bb.moved(dx, 0.0)
+            if (
+                preset is not None
+                and cur_bb is not None
+                and cur_bb.right > 520.0
+                and top_group_scales.get(g, 1.0) > 1.0 + 1.5e-3
+                and g.find("arrow") is not None
+                and not _has_mech_tag(g)
+                and not _has_energy_tag(g)
+                and not _has_stoich_tag(g)
+            ):
+                cur_bb = _tighten_scheme_group_width(g, cur_bb.right - 518.0, fmap, preset) or cur_bb
             if cur_bb is not None and g.get("BoundingBox") is not None:
                 g.set("BoundingBox", f"{_fmt(cur_bb.left)} {_fmt(cur_bb.top)} {_fmt(cur_bb.right)} {_fmt(cur_bb.bottom)}")
 
@@ -2240,7 +2688,25 @@ def _reflow_arrow_condition_stack(
             dy = floor_y - rect.top
             _shift_element(t, 0.0, dy)
             rect = rect.moved(0.0, dy)
-        floor_y = rect.bottom + line_gap
+        raw_txt = "".join(t.itertext())
+        n_lines = max(1, raw_txt.count("\n") + 1)
+        if n_lines >= 2:
+            tp_cur = _floats(t.get("p"), 2)
+            s_sizes: list[float] = []
+            for s_el in t.findall("s"):
+                try:
+                    s_sizes.append(float(s_el.get("size") or preset.condition_size))
+                except ValueError:
+                    pass
+            eff_fs = max(s_sizes) if s_sizes else preset.condition_size
+            base_y = tp_cur[1] if tp_cur is not None else (rect.top + 0.80 * eff_fs)
+            # ChemDraw 实机多行 <t> 内部行距约 1.16 * fs；下缘配紧凑间距使相邻两行基线距约 1.22-1.26 * fs，
+            # 同时保底不侵入 text_bbox_from_baseline 底缘（保证 Gate 6 text_overlaps == 0）
+            vis_last_base = base_y + (n_lines - 1) * 1.16 * eff_fs
+            compact_gap = max(1.4, 0.17 * eff_fs)
+            floor_y = max(rect.bottom + 0.25, vis_last_base + 0.25 * eff_fs + compact_gap)
+        else:
+            floor_y = rect.bottom + line_gap
 
     if arrow_frags:
         for fr in arrow_frags:
@@ -2456,6 +2922,8 @@ def _align_rows_and_arrows(
     arrows_adjusted = 0
     min_gap = max(8.0, preset.ratio("reaction_arrow_min_gap_bl", 0.65) * preset.bond_length)
     min_species_gap = max(8.0, 0.55 * preset.bond_length)
+    captioned_species_gap = max(min_species_gap, 1.45 * preset.caption_size)
+    captioned_species_floor = max(min_species_gap, 14.0)
 
     for row in rows:
         if len(row) < 2:
@@ -2648,7 +3116,7 @@ def _align_rows_and_arrows(
                 both_c = bool(cur_i["captions"] or cur_i["group_captions"]) and bool(
                     nxt_i["captions"] or nxt_i["group_captions"]
                 )
-                rg = max(min_species_gap, 10.5) if both_c else min_species_gap
+                rg = captioned_species_gap if both_c else min_species_gap
                 projected_gap_push += max(0.0, rg - (nxt_i["box"].left - cur_i["box"].right))
         projected_base_w = cur_span_w + projected_gap_push
 
@@ -2786,7 +3254,7 @@ def _align_rows_and_arrows(
                     cond_dx = max(0.0, cond_struct_min_gap - cond_gap)
                 dx = max(0.0, min_gap - struct_gap, 6.0 - full_gap, cond_dx)
             else:
-                req_gap = max(min_species_gap, 10.5) if both_captioned else min_species_gap
+                req_gap = captioned_species_gap if both_captioned else min_species_gap
                 gap = nxt["box"].left - cur["box"].right
                 dx = max(0.0, req_gap - gap)
             if dx > 1e-4:
@@ -2850,7 +3318,7 @@ def _align_rows_and_arrows(
                         )
                         slack = min(slack, cond_gap - cond_struct_min_gap)
                 else:
-                    req_gap = max(min_species_gap, 10.5) if both_captioned else min_species_gap
+                    req_gap = captioned_species_floor if both_captioned else min_species_gap
                     slack = (nxt["box"].left - cur["box"].right) - req_gap
                 if slack > 0.5:
                     pull = min(slack, excess_w)
@@ -3492,7 +3960,7 @@ def apply_style_to_cdxml(
                 rows_aligned += ra
                 arrows_adjusted += aa
 
-    # 6. 全画布缩放后保护组左缘 >= 36pt、防止多面板垂直碰撞、对齐混合画布（反应式+投料表）并归一化虚胖 WidthPages
+    # 6. 全画布缩放后保护组左缘 >= 36pt、防止多面板垂直碰撞、散落独立多分子紧凑重排、对齐混合画布（反应式+投料表）、归一化虚胖 WidthPages 并收束越界 WordWrapWidth
     if not is_selection_mode:
         if top_group_scales:
             _reflow_scaled_top_groups(
@@ -3502,8 +3970,11 @@ def apply_style_to_cdxml(
                 font_map=font_map,
                 preset=preset,
             )
+        if align:
+            _reflow_scattered_standalone_fragments(root, targets, preset, font_map)
         _align_mixed_scheme_and_stoich_groups(root, font_map, preset)
         normalize_bloated_page_width_pages(root, font_map=font_map, preset=preset)
+        _clamp_text_word_wrap_widths(root, font_map, preset)
 
     out_xml = serialize_cdxml(root, header=header, ensure_header=ensure_header)
     return StyleApplyReport(

@@ -5,6 +5,7 @@ import copy
 import itertools
 import math
 import re
+import statistics
 from dataclasses import dataclass, field
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape
@@ -14,10 +15,20 @@ from rdkit.Chem import rdDepictor
 from rdkit.Geometry import Point2D
 
 from .cdxml import CJK_FONT_ID, FONT_ID, GREEK_FONT_ID, _fmt, _fragment, _text_el, _wrap_width
-from .chem2d import _align_aromatic_six_rings_pointy_top, _depict, _mean_bond_len, _orient, depict_mol
+from .chem2d import (
+    _align_aromatic_six_rings_pointy_top,
+    _depict,
+    _mean_bond_len,
+    _mol2d_to_sanitized_rdmol,
+    _orient,
+    _pick_axis_horizontal_rotation_deg,
+    _rotate_conformer,
+    align_mol2d_to_reference,
+    depict_mol,
+)
 from .compounds import is_raw_smiles_label
 from .ir import IRValidationError
-from .model import Bond2D
+from .model import Bond2D, Mol2D
 from .options import RenderOptions
 from .placement import Plan, choose_cols, pack_grid, plan_grid
 from .prepare import Unit, _verify_rendered_cip
@@ -378,6 +389,84 @@ def _apply_replace_group(mol: Chem.Mol, replace_group: str) -> tuple[Chem.Mol, d
     return out_mol, {1: label}, [label]
 
 
+def _align_para_core_horizontal(mol: Chem.Mol) -> None:
+    """将单非稠合 1,4-对位二取代 6 元芳香环母核（含 [*:n] 假原子或 -CHO/-COOR/-CN/-X 等端基）的 1,4-主轴拉平至精确 0° 水平。"""
+    if mol.GetNumConformers() == 0 or mol.GetNumAtoms() < 6:
+        return
+    rinfo = mol.GetRingInfo()
+    atom_rings = rinfo.AtomRings()
+    if not atom_rings:
+        try:
+            Chem.FastFindRings(mol)
+            atom_rings = mol.GetRingInfo().AtomRings()
+        except Exception:
+            return
+    aro6 = [
+        tuple(ring)
+        for ring in atom_rings
+        if len(ring) == 6 and all(mol.GetAtomWithIdx(idx).GetIsAromatic() for idx in ring)
+    ]
+    if len(aro6) != 1:
+        return
+    atom_ring_cnt: dict[int, int] = {}
+    for ring in atom_rings:
+        for idx in ring:
+            atom_ring_cnt[idx] = atom_ring_cnt.get(idx, 0) + 1
+    ring = aro6[0]
+    if any(atom_ring_cnt.get(idx, 0) != 1 for idx in ring):
+        return
+
+    ring_set = set(ring)
+    sub_pos: list[int] = []
+    for pos, a_idx in enumerate(ring):
+        atom = mol.GetAtomWithIdx(a_idx)
+        if any(
+            nb.GetIdx() not in ring_set and (nb.GetAtomicNum() == 0 or nb.GetAtomicNum() > 1)
+            for nb in atom.GetNeighbors()
+        ):
+            sub_pos.append(pos)
+    if len(sub_pos) != 2 or (sub_pos[1] - sub_pos[0]) % 6 != 3:
+        return
+
+    a_idx, b_idx = ring[sub_pos[0]], ring[sub_pos[1]]
+
+    def _has_dummy_branch(ring_c_idx: int) -> tuple[bool, int]:
+        best_rgp = 999
+        found = False
+        for nb in mol.GetAtomWithIdx(ring_c_idx).GetNeighbors():
+            if nb.GetIdx() in ring_set:
+                continue
+            if nb.GetAtomicNum() == 0:
+                found = True
+                rid = _dummy_rgp_id(nb)
+                best_rgp = min(best_rgp, rid if rid > 0 else 99)
+        return found, best_rgp
+
+    a_has_d, a_rgp = _has_dummy_branch(a_idx)
+    b_has_d, b_rgp = _has_dummy_branch(b_idx)
+    if not (a_has_d or b_has_d):
+        # 允许假原子位于对位取代基链末端（如 O=Cc1ccc(O[*:1])cc1）
+        if not any(a.GetAtomicNum() == 0 for a in mol.GetAtoms()):
+            return
+
+    conf = mol.GetConformer()
+    pts = [(conf.GetAtomPosition(i).x, conf.GetAtomPosition(i).y) for i in range(mol.GetNumAtoms())]
+    delta_deg = _pick_axis_horizontal_rotation_deg(pts, a_idx, b_idx)
+
+    # 若原 1,4-主轴近似竖直（±90° 旋转角打平），确定性将 [*:1] 位点侧旋至右侧（+x）以利横向展开
+    if abs(abs(delta_deg) - 90.0) <= 1.0 and (a_has_d != b_has_d or (a_has_d and b_has_d and a_rgp != b_rgp)):
+        site_c = a_idx if (a_has_d and (not b_has_d or a_rgp < b_rgp)) else b_idx
+        other_c = b_idx if site_c == a_idx else a_idx
+        dx = pts[site_c][0] - pts[other_c][0]
+        dy = pts[site_c][1] - pts[other_c][1]
+        if math.hypot(dx, dy) > 1e-6:
+            delta_deg = -math.degrees(math.atan2(dy, dx))
+            delta_deg = (delta_deg + 180.0) % 360.0 - 180.0
+
+    if abs(delta_deg) > 1e-4:
+        _rotate_conformer(mol, math.radians(delta_deg))
+
+
 def parse_core(core_smiles: str = "", selection_cdxml: str = "", replace_group: str = "") -> ParsedCore:
     """解析母核（优先使用 core_smiles；否则从 selection_cdxml 解析，支持 replace_group 指定端基替换）。"""
     warnings: list[str] = []
@@ -405,6 +494,10 @@ def parse_core(core_smiles: str = "", selection_cdxml: str = "", replace_group: 
             pass
         if not rgp_to_site:
             mol, rgp_to_site, site_order = _apply_replace_group(mol, replace_group)
+        try:
+            _align_para_core_horizontal(mol)
+        except Exception:
+            pass
         bl = _mean_bond_len(mol)
         scale = (1.5 / bl) if bl > 1e-4 else 1.0
     elif selection_cdxml and selection_cdxml.strip():
@@ -706,6 +799,111 @@ def _condense_terminal_cf3(
     return new_sub, new_first, new_core
 
 
+def _build_core_reference_mol2d(core: ParsedCore, bond_length: float) -> Mol2D | None:
+    """以 H 封闭替换位点生成保留母核构象（含显式醛基 H）的参考 Mol2D，供 cmap=None 回退对齐复用。"""
+    if not core.site_order:
+        return None
+    try:
+        h_assign = {site: "H" for site in core.site_order}
+        ref_rd = _attach_substituents(core, h_assign)
+        cmap = {
+            a.GetIdx(): Point2D(*core.core_coords[a.GetIntProp("_core_idx")])
+            for a in ref_rd.GetAtoms()
+            if a.HasProp("_core_idx") and a.GetIntProp("_core_idx") in core.core_coords
+        }
+        dep = depict_mol(
+            ref_rd,
+            align_backbone=False,
+            bond_length=bond_length,
+            coord_map=cmap if cmap else None,
+            check_clash=False,
+            fallback_on_distort=True,
+        )
+        return dep.mol2d
+    except Exception:
+        return None
+
+
+def _pick_core_ring_anchor_indices(rd_mol: Chem.Mol, core_indices: list[int], n_atoms: int) -> list[int]:
+    """优先从母核映射原子中提取核心 6 元芳环原子索引，其次提取母核环原子，排除外部取代基干扰。"""
+    valid_core = [i for i in core_indices if 0 <= i < n_atoms]
+    if not valid_core:
+        return []
+    core_set = set(valid_core)
+    rinfo = rd_mol.GetRingInfo()
+    atom_rings = rinfo.AtomRings()
+    if not atom_rings:
+        try:
+            Chem.FastFindRings(rd_mol)
+            atom_rings = rd_mol.GetRingInfo().AtomRings()
+        except Exception:
+            atom_rings = ()
+    core_aro6 = [
+        tuple(sorted(r))
+        for r in atom_rings
+        if len(r) == 6
+        and all(i in core_set for i in r)
+        and all(rd_mol.GetAtomWithIdx(i).GetIsAromatic() for i in r)
+    ]
+    if core_aro6:
+        core_aro6.sort()
+        return list(core_aro6[0])
+    core_ring_atoms = [i for i in valid_core if i < rd_mol.GetNumAtoms() and rd_mol.GetAtomWithIdx(i).IsInRing()]
+    if core_ring_atoms:
+        return core_ring_atoms
+    return valid_core
+
+
+def _compute_scope_core_anchor_y(
+    prod_mol: Chem.Mol,
+    m2d: Mol2D,
+    core_indices: list[int],
+    *,
+    used_fallback: bool,
+    core_ref_mol: Mol2D | None = None,
+) -> float | None:
+    """计算共享母核纵轴对齐锚点 y（优先核心苯环原子中值，回退产物按参考母核子结构定位核心环）。"""
+    n_atoms = len(m2d.atoms)
+    if n_atoms == 0:
+        return None
+
+    anchor_indices: list[int] = []
+    if used_fallback and core_ref_mol is not None:
+        try:
+            rd_m2d = _mol2d_to_sanitized_rdmol(m2d)
+            rd_ref = _mol2d_to_sanitized_rdmol(core_ref_mol)
+            ref_heavy = Chem.RemoveHs(rd_ref)
+            if ref_heavy is not None and ref_heavy.GetNumAtoms() >= 3:
+                matches = rd_m2d.GetSubstructMatches(ref_heavy, uniquify=False)
+                if matches:
+                    # 匹配重原子在 core_ref_mol 中的坐标，选质心偏差最小的子结构映射
+                    heavy_ref_pts = [(a.x, a.y) for a in core_ref_mol.atoms if a.z > 1]
+                    if len(heavy_ref_pts) == ref_heavy.GetNumAtoms():
+                        def _match_err(mm: tuple[int, ...]) -> float:
+                            rcx = sum(p[0] for p in heavy_ref_pts) / len(heavy_ref_pts)
+                            rcy = sum(p[1] for p in heavy_ref_pts) / len(heavy_ref_pts)
+                            mcx = sum(m2d.atoms[i].x for i in mm) / len(mm)
+                            mcy = sum(m2d.atoms[i].y for i in mm) / len(mm)
+                            return sum(
+                                math.hypot((m2d.atoms[i].x - mcx) - (rp[0] - rcx), (m2d.atoms[i].y - mcy) - (rp[1] - rcy))
+                                for i, rp in zip(mm, heavy_ref_pts)
+                            )
+                        best_mm = min(matches, key=_match_err)
+                    else:
+                        best_mm = matches[0]
+                    anchor_indices = _pick_core_ring_anchor_indices(rd_m2d, list(best_mm), n_atoms)
+        except Exception:
+            anchor_indices = []
+
+    if not anchor_indices:
+        rd_target = prod_mol if not used_fallback else _mol2d_to_sanitized_rdmol(m2d)
+        anchor_indices = _pick_core_ring_anchor_indices(rd_target, core_indices, n_atoms)
+
+    if not anchor_indices:
+        return None
+    return float(statistics.median(m2d.atoms[i].y for i in anchor_indices))
+
+
 def build_product(
     core: ParsedCore,
     assignment: dict[str, str],
@@ -713,6 +911,7 @@ def build_product(
     label: str,
     sublabel: str,
     bond_length: float,
+    core_ref_mol: Mol2D | None = None,
 ) -> Unit:
     prod_mol = _attach_substituents(core, assignment)
     canon_smiles = Chem.MolToSmiles(prod_mol, isomericSmiles=True)
@@ -733,6 +932,7 @@ def build_product(
 
     warns: list[str] = []
     dep = None
+    used_fallback = False
     for cmap, allow_fb in ((full_map, False), (core_map, False), (None, True)):
         if cmap is not None and not cmap:
             continue
@@ -748,12 +948,14 @@ def build_product(
                 fallback_on_distort=allow_fb,
             )
             if cmap is None:
+                used_fallback = True
                 warns.append("部分大取代基构象已自动放松对齐约束以避免原子碰撞")
             break
         except ValueError:
             continue
 
     if dep is None:
+        used_fallback = True
         dep = depict_mol(
             prod_mol,
             name=label,
@@ -763,6 +965,19 @@ def build_product(
         )
 
     m2d = dep.mol2d
+    if used_fallback:
+        ref = core_ref_mol if core_ref_mol is not None else _build_core_reference_mol2d(core, bond_length)
+        if ref is not None:
+            core_ref_mol = ref
+            min_core_heavy = sum(1 for a in ref.atoms if a.z > 1)
+            m2d = align_mol2d_to_reference(
+                m2d,
+                ref,
+                smiles=canon_smiles,
+                bond_length=bond_length,
+                min_atoms=max(3, min(5, min_core_heavy)),
+            )
+
     cip_warn = _verify_rendered_cip(m2d, canon_smiles, label, label)
     if cip_warn:
         warns.append(cip_warn)
@@ -777,9 +992,14 @@ def build_product(
     sub_atoms, first_sub_atoms, core_indices = _condense_terminal_cf3(
         m2d, sub_atoms, first_sub_atoms, core_indices
     )
-    valid_core = [i for i in core_indices if 0 <= i < len(m2d.atoms)]
-    if valid_core:
-        core_anchor_y = sum(m2d.atoms[i].y for i in valid_core) / len(valid_core)
+    core_anchor_y = _compute_scope_core_anchor_y(
+        prod_mol,
+        m2d,
+        core_indices,
+        used_fallback=used_fallback,
+        core_ref_mol=core_ref_mol,
+    )
+    if core_anchor_y is not None:
         setattr(m2d, "_scope_core_anchor_y", float(core_anchor_y))
 
     unit = Unit(
@@ -953,6 +1173,7 @@ def generate_scope_units(
         raise ScopeError(f"所有取代基均挂载失败，未生成任何底物：{detail}")
 
     labels = make_labels(label_start, len(valid_items))
+    core_ref_mol = _build_core_reference_mol2d(core, preset.bond_length)
     units: list[Unit] = []
     for idx, ((combo, _), lbl) in enumerate(zip(valid_items, labels)):
         sub_names = [resolve_substituent(combo[s])[0] for s in core.site_order if s in combo]
@@ -977,6 +1198,7 @@ def generate_scope_units(
             label=lbl,
             sublabel=item_sub,
             bond_length=preset.bond_length,
+            core_ref_mol=core_ref_mol,
         )
         units.append(u)
         for w in u.warnings:

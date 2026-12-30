@@ -220,6 +220,13 @@ def normalize_tool_args(name: str, args: dict, request: str = "") -> dict:
             elif isinstance(raw_items, list) and raw_items and all(isinstance(x, dict) for x in raw_items):
                 out.pop("items", None)
                 out.setdefault("stoich_items", raw_items)
+        _alias_first(out, "folder", ("dir", "directory", "path", "folder_path", "manuscript_dir"))
+        _alias_first(out, "out_dir", ("output_dir", "export_dir"))
+        _alias_first(out, "dry_run", ("preview", "readonly", "read_only"))
+        _alias_first(out, "fix", ("auto_fix", "autofix"))
+        _alias_first(out, "export_csv", ("csv",))
+        _alias_first(out, "deduplicate", ("dedup",))
+        _alias_first(out, "recursive", ("subdirs",))
         _alias_first(out, "stoich_items", ("reagents", "stoichiometry", "species", "entries", "rows"))
         _alias_first(out, "scale", ("limiting_scale", "reaction_scale"))
         _alias_first(out, "expected_yield_pct", ("expected_yield", "yield_pct", "target_yield"))
@@ -230,27 +237,40 @@ def normalize_tool_args(name: str, args: dict, request: str = "") -> dict:
         _alias_first(out, "table_format", ("format", "output_format"))
         _alias_first(out, "scope", ("target",))
         _alias_first(out, "ion_source", ("source",))
+        for pkey in ("folder", "out_dir"):
+            if isinstance(out.get(pkey), str):
+                ps = out[pkey].strip()
+                if len(ps) >= 2 and ((ps[0] == '"' and ps[-1] == '"') or (ps[0] == "'" and ps[-1] == "'")):
+                    ps = ps[1:-1].strip()
+                out[pkey] = ps
         if isinstance(out.get("stoich_items"), dict):
             out["stoich_items"] = [out["stoich_items"]]
         if "mode" in out and out.get("mode") is not None:
             m_low = str(out["mode"]).strip().lower()
-            if m_low in ("stoich", "stoichiometry", "stoichiometry_table", "投料表", "当量表"):
+            if m_low in ("manuscript_audit", "batch_audit", "audit", "manuscript", "folder_audit", "论文终审", "批量终审"):
+                out["mode"] = "manuscript_audit"
+            elif m_low in ("stoich", "stoichiometry", "stoichiometry_table", "投料表", "当量表"):
                 out["mode"] = "stoichiometry"
             elif m_low in ("si", "properties", "property", "si_properties"):
                 out["mode"] = "si"
+        elif any(out.get(k) is not None for k in ("folder", "manuscript_audit")):
+            out["mode"] = "manuscript_audit"
         elif any(
             out.get(k) is not None
             for k in ("stoich_items", "scale", "scale_mmol", "scale_mg", "expected_yield_pct")
         ):
             out["mode"] = "stoichiometry"
-        if isinstance(out.get("annotate"), str):
-            av = out["annotate"].strip().lower()
-            if av in ("true", "1", "yes", "on"):
-                out["annotate"] = True
-            elif av in ("false", "0", "no", "off"):
-                out["annotate"] = False
+        for bkey in ("annotate", "recursive", "dry_run", "fix", "export_csv", "deduplicate"):
+            if isinstance(out.get(bkey), str):
+                bv = out[bkey].strip().lower()
+                if bv in ("true", "1", "yes", "on"):
+                    out[bkey] = True
+                elif bv in ("false", "0", "no", "off"):
+                    out[bkey] = False
         if "revision_of" in out:
             out["revision_of"] = str(out.get("revision_of") or "").strip().lstrip("#")
+        if isinstance(out.get("rules"), str):
+            out["rules"] = _as_csv_str_list(out["rules"])
         if isinstance(out.get("fields"), str):
             out["fields"] = _as_csv_str_list(out["fields"])
         if isinstance(out.get("adducts"), str):

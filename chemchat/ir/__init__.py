@@ -111,6 +111,13 @@ from .mechanism import (
     normalize_mech_symbol,
     normalize_partial_bond_kind,
 )
+from .manuscript_audit import (
+    AUDIT_LOCALES,
+    AUDIT_TABLE_FORMATS,
+    MANUSCRIPT_AUDIT_MODES,
+    ManuscriptAuditIR,
+    manuscript_audit_from_plan,
+)
 from .reaction import (
     ReactionPathwayIR,
     ReactionStepIR,

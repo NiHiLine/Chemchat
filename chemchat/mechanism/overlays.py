@@ -188,10 +188,13 @@ def _atom_label_box(
 
 
 def _explicit_carbon_labels(mol: Mol2D, fs: float) -> dict[int, tuple[str, str, float]]:
-    """对单碳分子（CH3Br/CH3OH 等）或无共价键相连的碳原子（如 SN2 中心 CH3）强制输出显式标签。"""
+    """对单碳分子（CH3Br/CH3OH 等）、无共价键相连的碳原子（如 SN2 中心 CH3），
+    以及直接连在 SN2 过渡态多部分键中心碳上的端基甲基（CH3）强制输出显式标签。"""
     n = len(mol.atoms)
     carbon_count = sum(1 for a in mol.atoms if a.z == 6)
     cov_deg = [0] * n
+    pb_deg = [0] * n
+    cov_nbrs: list[list[int]] = [[] for _ in range(n)]
     all_nbrs: list[list[int]] = [[] for _ in range(n)]
     for b in mol.bonds:
         all_nbrs[b.a].append(b.b)
@@ -199,13 +202,25 @@ def _explicit_carbon_labels(mol: Mol2D, fs: float) -> dict[int, tuple[str, str, 
         if not b.partial:
             cov_deg[b.a] += 1
             cov_deg[b.b] += 1
+            cov_nbrs[b.a].append(b.b)
+            cov_nbrs[b.b].append(b.a)
+        else:
+            pb_deg[b.a] += 1
+            pb_deg[b.b] += 1
 
     out: dict[int, tuple[str, str, float]] = {}
     half = fs * 0.36
     for i, a in enumerate(mol.atoms):
         if a.z != 6 or a.h <= 0:
             continue
-        if carbon_count != 1 and cov_deg[i] != 0:
+        is_ts_terminal_me = (
+            a.h == 3
+            and cov_deg[i] == 1
+            and pb_deg[i] == 0
+            and mol.atoms[cov_nbrs[i][0]].z == 6
+            and pb_deg[cov_nbrs[i][0]] >= 2
+        )
+        if carbon_count != 1 and cov_deg[i] != 0 and not is_ts_terminal_me:
             continue
         sym = a.symbol or "C"
         hs = "H" if a.h == 1 else f"H{a.h}"

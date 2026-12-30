@@ -586,10 +586,19 @@ def _find_import_validation_errors(args: dict) -> list[str]:
 
 
 def _find_properties_validation_errors(args: dict) -> list[str]:
-    """对 annotate_properties（尤其 mode='stoichiometry'）执行规模、纯度、正数域与 SMILES 硬校验。"""
-    from ..ir import IRValidationError, PropertiesIR
+    """对 annotate_properties（stoichiometry 与 manuscript_audit 模式）执行参数硬校验。"""
+    from ..ir import IRValidationError, MANUSCRIPT_AUDIT_MODES, PropertiesIR
 
     raw_mode = str(args.get("mode") or "").strip().lower()
+    is_audit = raw_mode in MANUSCRIPT_AUDIT_MODES or (
+        not raw_mode and any(args.get(k) is not None for k in ("folder", "manuscript_dir", "manuscript_audit"))
+    )
+    if is_audit:
+        try:
+            PropertiesIR.from_dict(args)
+        except IRValidationError as e:
+            return [str(e)]
+        return []
     is_stoich = raw_mode in ("stoich", "stoichiometry", "stoichiometry_table", "投料表", "当量表") or any(
         args.get(k) is not None
         for k in ("stoich_items", "scale", "scale_mmol", "scale_mg", "expected_yield_pct", "stoichiometry")

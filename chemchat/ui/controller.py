@@ -157,6 +157,9 @@ def format_result(res) -> tuple[str, str]:
         return (res.notes or res.summary), ("warn" if has_issues else "info")
     if rep_kind == "properties":
         return (res.notes or res.summary), ("warn" if res.warnings else "info")
+    if rep_kind == "manuscript_audit":
+        has_warn = bool(meta.get("files_corrupted") or meta.get("errors_after") or res.warnings)
+        return (res.notes or res.summary), ("warn" if has_warn else "info")
     if rep_kind == "edit":
         if meta.get("needs_confirmation"):
             return (meta.get("confirmation_prompt") or res.summary), "warn"

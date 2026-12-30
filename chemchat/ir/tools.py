@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from .common import IRValidationError, STYLE_SCOPES, _parse_bool_flag
+from .manuscript_audit import MANUSCRIPT_AUDIT_MODES, ManuscriptAuditIR
 from .reaction import ReactionStepIR
 from .stoichiometry import STOICH_TABLE_FORMATS, StoichiometryIR
 
@@ -468,7 +469,7 @@ def normalize_adduct(val: str) -> str:
 
 @dataclass
 class PropertiesIR:
-    """SI 理化性质一键标注 / 投料当量表指令中间表示。"""
+    """SI 理化性质一键标注 / 投料当量表 / 论文批量终审指令中间表示。"""
 
     scope: str = "auto"
     fields: list[str] = field(default_factory=lambda: list(DEFAULT_PROPERTY_FIELDS))
@@ -478,6 +479,7 @@ class PropertiesIR:
     table_format: str = "latex"
     mode: str = "si"
     stoichiometry: StoichiometryIR | None = None
+    manuscript_audit: ManuscriptAuditIR | None = None
 
     def validate(self) -> None:
         if not isinstance(self.scope, str):
@@ -490,11 +492,30 @@ class PropertiesIR:
         if not isinstance(self.mode, str):
             raise IRValidationError(f"mode 必须为字符串，收到 {type(self.mode).__name__}")
         md = self.mode.strip().lower() or "si"
-        if md not in ("si", "stoichiometry"):
-            raise IRValidationError(f"不支持的 mode {self.mode!r}，可选值：si, stoichiometry")
+        if md not in ("si", "stoichiometry", "manuscript_audit"):
+            raise IRValidationError(
+                f"不支持的 mode {self.mode!r}，可选值：si, stoichiometry, manuscript_audit"
+            )
         self.mode = md
 
         self.annotate = bool(self.annotate)
+
+        if self.mode == "manuscript_audit":
+            if self.manuscript_audit is None:
+                raise IRValidationError("mode='manuscript_audit' 时缺少 manuscript_audit 参数")
+            if isinstance(self.manuscript_audit, dict):
+                self.manuscript_audit = ManuscriptAuditIR.from_dict(self.manuscript_audit)
+            elif isinstance(self.manuscript_audit, ManuscriptAuditIR):
+                self.manuscript_audit.validate()
+            else:
+                raise IRValidationError(
+                    f"manuscript_audit 必须为 ManuscriptAuditIR，收到 {type(self.manuscript_audit).__name__}"
+                )
+            self.fields = list(self.manuscript_audit.fields)
+            self.adducts = list(self.manuscript_audit.adducts)
+            self.ion_source = self.manuscript_audit.ion_source
+            self.table_format = self.manuscript_audit.table_format
+            return
 
         if self.mode == "stoichiometry":
             if self.stoichiometry is None:
@@ -574,11 +595,16 @@ class PropertiesIR:
             raise IRValidationError(f"scope 必须为字符串，收到 {type(raw_scope).__name__}")
 
         raw_mode = str(d.get("mode") or "").strip().lower()
+        has_audit_keys = any(
+            d.get(k) is not None for k in ("folder", "manuscript_dir", "manuscript_audit")
+        )
         has_stoich_keys = any(
             d.get(k) is not None
             for k in ("stoich_items", "scale", "scale_mmol", "scale_mg", "expected_yield_pct", "stoichiometry")
         )
-        if raw_mode in ("stoich", "stoichiometry", "stoichiometry_table", "投料表", "当量表") or (
+        if raw_mode in MANUSCRIPT_AUDIT_MODES or (not raw_mode and has_audit_keys):
+            mode = "manuscript_audit"
+        elif raw_mode in ("stoich", "stoichiometry", "stoichiometry_table", "投料表", "当量表") or (
             not raw_mode and has_stoich_keys
         ):
             mode = "stoichiometry"
@@ -596,6 +622,43 @@ class PropertiesIR:
             raise IRValidationError(f"table_format 必须为字符串，收到 {type(raw_table_format).__name__}")
 
         annotate_flag = _parse_bool_flag(d.get("annotate", True), True)
+
+        if mode == "manuscript_audit":
+            audit_src = d.get("manuscript_audit") if isinstance(d.get("manuscript_audit"), dict) else d
+            audit_payload = dict(audit_src)
+            audit_payload.setdefault("table_format", table_format)
+            for passthrough in (
+                "folder",
+                "manuscript_dir",
+                "out_dir",
+                "style",
+                "recursive",
+                "dry_run",
+                "fix",
+                "rules",
+                "fields",
+                "adducts",
+                "ion_source",
+                "export_csv",
+                "deduplicate",
+                "locale",
+            ):
+                if passthrough not in audit_payload and d.get(passthrough) is not None:
+                    audit_payload[passthrough] = d[passthrough]
+            audit_ir = ManuscriptAuditIR.from_dict(audit_payload)
+            ir = cls(
+                scope=raw_scope.strip().lower() or "auto",
+                fields=list(audit_ir.fields),
+                adducts=list(audit_ir.adducts),
+                ion_source=audit_ir.ion_source,
+                annotate=False,
+                table_format=audit_ir.table_format,
+                mode="manuscript_audit",
+                stoichiometry=None,
+                manuscript_audit=audit_ir,
+            )
+            ir.validate()
+            return ir
 
         if mode == "stoichiometry":
             stoich_src = d.get("stoichiometry") if isinstance(d.get("stoichiometry"), dict) else d
@@ -655,6 +718,11 @@ class PropertiesIR:
         return ir
 
     def to_dict(self) -> dict[str, Any]:
+        if self.mode == "manuscript_audit":
+            return {
+                "mode": "manuscript_audit",
+                "manuscript_audit": self.manuscript_audit.to_dict() if self.manuscript_audit is not None else None,
+            }
         if self.mode == "stoichiometry":
             return {
                 "mode": "stoichiometry",

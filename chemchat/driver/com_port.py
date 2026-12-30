@@ -21,7 +21,7 @@ import time
 import traceback
 import xml.etree.ElementTree as ET
 
-from ..cdxml_read import content_bounds
+from ..cdxml_read import content_bounds, fragment_centroids
 from ..log import get_logger
 from ..model import Rect
 from . import pngutil, winutil
@@ -480,6 +480,16 @@ def _sync_doc_settings_from_cdxml(doc, clean_cdxml: str) -> None:
                 doc.Height = max(base_h, target_h)
         except Exception:                                            # noqa: BLE001
             pass
+
+
+def _snapshot_anchor(cdxml: str, *, use_fragments: bool = True) -> tuple[float, float] | None:
+    if use_fragments:
+        cents = fragment_centroids(cdxml)
+        if cents:
+            n = len(cents)
+            return (sum(p[0] for p in cents) / n, sum(p[1] for p in cents) / n)
+    b = content_bounds(cdxml)
+    return (b.cx, b.cy) if b is not None else None
 
 
 class ComPort(ChemDrawPort):
@@ -943,6 +953,11 @@ class ComPort(ChemDrawPort):
             opened = docs.Open(path_str)
             if opened is None:
                 raise ChemDrawError(f"ChemDraw 未能打开文件：{path_str}")
+            try:
+                opened.Activate()
+            except Exception as e:                                   # noqa: BLE001
+                if _is_dead_proxy_error(e):
+                    raise
             self._doc_name = str(getattr(opened, "Name", "") or "") or None
         self._run(f, timeout=SLOW_TIMEOUT, op="open_file")
 
@@ -1085,19 +1100,21 @@ class ComPort(ChemDrawPort):
                 _put_cdxml_preserving_coord_bonds(doc, "text/xml", clean, clean)
                 if expected is not None:
                     try:
-                        actual = content_bounds(_text(data_get(doc.Objects, "text/xml")))
-                        if actual is not None:
-                            dx = expected.cx - actual.cx
-                            dy = expected.cy - actual.cy
+                        exp_use_frags = bool(fragment_centroids(clean))
+                        exp_pt = _snapshot_anchor(clean, use_fragments=exp_use_frags)
+                        act_pt = _snapshot_anchor(_text(data_get(doc.Objects, "text/xml")), use_fragments=exp_use_frags)
+                        if exp_pt is not None and act_pt is not None:
+                            dx = exp_pt[0] - act_pt[0]
+                            dy = exp_pt[1] - act_pt[1]
                             if abs(dx) > 1.0 or abs(dy) > 1.0:
                                 doc.Objects.Move(dx, dy)
-                                actual2 = content_bounds(_text(data_get(doc.Objects, "text/xml")))
-                                if actual2 is not None:
-                                    ax, ay = actual2.cx - actual.cx, actual2.cy - actual.cy
+                                act_pt2 = _snapshot_anchor(_text(data_get(doc.Objects, "text/xml")), use_fragments=exp_use_frags)
+                                if act_pt2 is not None:
+                                    ax, ay = act_pt2[0] - act_pt[0], act_pt2[1] - act_pt[1]
                                     sx = -1.0 if abs(dx) > 2.0 and ax * dx < 0 else 1.0
                                     sy = -1.0 if abs(dy) > 2.0 and ay * dy < 0 else 1.0
                                     if sx < 0 or sy < 0:
-                                        doc.Objects.Move((expected.cx - actual2.cx) * sx, (expected.cy - actual2.cy) * sy)
+                                        doc.Objects.Move((exp_pt[0] - act_pt2[0]) * sx, (exp_pt[1] - act_pt2[1]) * sy)
                     except Exception as e:                           # noqa: BLE001
                         if _is_dead_proxy_error(e):
                             raise

@@ -4023,18 +4023,34 @@ def _check_mech_cycle(
     except ValueError:
         caption_size = preset.caption_size
 
-    # 预收集全部节点、标签盒、共价键与符号图形（供 MECH-01 / MECH-05 复用）
+    # 预收集全部节点、标签盒、共价键与符号图形（供 MECH-01 / MECH-05 / MECH-07 / MECH-08 复用）
     node_records: list[tuple[ET.Element, str, tuple[float, float], BBox, int, int, float, int, int]] = []
     # (n_el, nid, pos, vis_bbox, z, charge, bos, num_h, rad_e)
     bond_records: list[tuple[ET.Element, str, str, str, tuple[float, float], tuple[float, float], float]] = []
     # (b_el, bid, a_id, b_id, pa, pb, order)
+    node_pos_all: dict[str, tuple[float, float]] = {}
+    node_z_all: dict[str, int] = {}
+    node_frag_all: dict[str, ET.Element] = {}
+    node_max_cov_order: dict[str, float] = {}
+    node_cov_nbrs_all: dict[str, set[str]] = {}
+    sn2_ts_blocks: set[ET.Element] = set()
+
+    def _enclosing_mech_block(el: ET.Element) -> ET.Element | None:
+        cur: ET.Element | None = el
+        while cur is not None:
+            if cur.tag == "group" and _has_mech_tag(cur, ("block",)):
+                return cur
+            cur = parent_map.get(cur)
+        return None
 
     for frag in frags:
         pos_map: dict[str, tuple[float, float]] = {}
         node_map: dict[str, ET.Element] = {}
         bos_map: dict[str, float] = {}
         pb_adj: dict[str, list[str]] = {}
+        pb_bonds_by_node: dict[str, list[ET.Element]] = {}
         cov_adj_f: dict[str, set[str]] = {}
+        cov_bonds_by_node: dict[str, list[ET.Element]] = {}
 
         for n in frag.findall("n"):
             nid = n.get("id")
@@ -4045,7 +4061,13 @@ def _check_mech_cycle(
             node_map[nid] = n
             bos_map[nid] = 0.0
             pb_adj[nid] = []
+            pb_bonds_by_node[nid] = []
             cov_adj_f[nid] = set()
+            cov_bonds_by_node[nid] = []
+            node_pos_all[nid] = p
+            node_frag_all[nid] = frag
+            node_max_cov_order[nid] = 0.0
+            node_cov_nbrs_all[nid] = set()
 
         for b in frag.findall("b"):
             a_id = b.get("B") or ""
@@ -4056,14 +4078,23 @@ def _check_mech_cycle(
             if is_pb:
                 pb_adj[a_id].append(b_id)
                 pb_adj[b_id].append(a_id)
+                pb_bonds_by_node[a_id].append(b)
+                pb_bonds_by_node[b_id].append(b)
                 continue
             order = _parse_bond_order(b)
             bos_map[a_id] += order
             bos_map[b_id] += order
             cov_adj_f[a_id].add(b_id)
             cov_adj_f[b_id].add(a_id)
+            cov_bonds_by_node[a_id].append(b)
+            cov_bonds_by_node[b_id].append(b)
+            node_max_cov_order[a_id] = max(node_max_cov_order[a_id], order)
+            node_max_cov_order[b_id] = max(node_max_cov_order[b_id], order)
+            node_cov_nbrs_all[a_id].add(b_id)
+            node_cov_nbrs_all[b_id].add(a_id)
             bond_records.append((b, b.get("id") or "", a_id, b_id, pos_map[a_id], pos_map[b_id], order))
 
+        node_z_f: dict[str, int] = {}
         for nid, n in node_map.items():
             p = pos_map[nid]
             vbox = _node_visual_bbox(n, fmap, label_font, label_size) or BBox(p[0], p[1], p[0], p[1])
@@ -4071,6 +4102,8 @@ def _check_mech_cycle(
                 z = int(n.get("Element") or "6")
             except ValueError:
                 z = 6
+            node_z_f[nid] = z
+            node_z_all[nid] = z
             try:
                 chg = int(n.get("Charge") or "0")
             except ValueError:
@@ -4087,7 +4120,12 @@ def _check_mech_cycle(
                 nh = max(0, int(round(tv - bos_map[nid] - rad_e)))
             node_records.append((n, nid, p, vbox, z, chg, bos_map[nid], nh, rad_e))
 
-        # MECH-03: partial_bond_noncollinear_sn2
+        # MECH-03 (partial_bond_noncollinear_sn2) & MECH-08 (sn2_ts_missing_equatorial_h)
+        frag_mech_block = _enclosing_mech_block(frag)
+        frag_in_mech = (
+            frag_mech_block is not None
+            or _has_mech_tag(frag, ("ts_fragment",))
+        )
         if frag in targets and not _in_coord_scope(frag, parent_map):
             for cid, pnbrs in pb_adj.items():
                 if len(pnbrs) != 2:
@@ -4101,6 +4139,7 @@ def _check_mech_cycle(
                 v1 = (pu[0] - pc[0], pu[1] - pc[1])
                 v2 = (pv[0] - pc[0], pv[1] - pc[1])
                 l1, l2 = math.hypot(*v1), math.hypot(*v2)
+                ang = 0.0
                 if l1 > 1e-4 and l2 > 1e-4:
                     cos_a = max(-1.0, min(1.0, (v1[0] * v2[0] + v1[1] * v2[1]) / (l1 * l2)))
                     ang = math.degrees(math.acos(cos_a))
@@ -4120,6 +4159,57 @@ def _check_mech_cycle(
                                 fixable=False,
                             )
                         )
+
+                # MECH-08: 检查共线 SN2 碳过渡态中心是否完整展开赤道氢与实/虚楔立体键
+                if node_z_f.get(cid, 6) == 6 and ang >= 135.0:
+                    pb_els = pb_bonds_by_node.get(cid, [])
+                    is_mech_ts = frag_in_mech or any(_is_mech_partial_bond(pb) for pb in pb_els)
+                    both_forming = (
+                        len(pb_els) == 2
+                        and all(_has_mech_tag(pb, ("partial_bond:forming",)) for pb in pb_els)
+                    )
+                    eq_cov_bonds = cov_bonds_by_node.get(cid, [])
+                    has_mult_eq = any(_parse_bond_order(eb) >= 1.5 for eb in eq_cov_bonds)
+                    if is_mech_ts and not both_forming and not has_mult_eq:
+                        if frag_mech_block is not None:
+                            sn2_ts_blocks.add(frag_mech_block)
+                        c_el = node_map[cid]
+                        explicit_nh = 0
+                        if c_el.get("NumHydrogens") is not None:
+                            try:
+                                explicit_nh = max(0, int(c_el.get("NumHydrogens") or "0"))
+                            except ValueError:
+                                explicit_nh = 0
+                        eq_cov_deg = len(eq_cov_bonds)
+                        has_eq_h = any(node_z_f.get(nb_id, 6) == 1 for nb_id in cov_adj_f.get(cid, ()))
+                        has_stereo_eq = any(
+                            (eb.get("Display") or "").strip()
+                            in ("WedgeBegin", "WedgedHashBegin", "WedgeEnd", "WedgedHashEnd")
+                            for eb in eq_cov_bonds
+                        )
+                        if explicit_nh > 0 or eq_cov_deg < 3 or (has_eq_h and not has_stereo_eq):
+                            reasons_08: list[str] = []
+                            if explicit_nh > 0:
+                                reasons_08.append(f"中心碳携带 {explicit_nh} 个隐式氢")
+                            if eq_cov_deg < 3:
+                                reasons_08.append(f"赤道面仅 {eq_cov_deg} 根显式共价键（应展开为 3 根 TBP 键）")
+                            if has_eq_h and not has_stereo_eq:
+                                reasons_08.append("显式赤道氢缺少楔/虚楔立体键")
+                            issues.append(
+                                LintIssue(
+                                    rule="mech_cycle",
+                                    rule_id="MECH-08",
+                                    code="sn2_ts_missing_equatorial_h",
+                                    severity="warning",
+                                    message=(
+                                        f"SN2 三角双锥过渡态中心碳 #{cid} 缺少完整赤道立体表示："
+                                        + "；".join(reasons_08)
+                                    ),
+                                    element_ids=[cid],
+                                    pos=pc,
+                                    fixable=False,
+                                )
+                            )
 
     # 电子源符号图形与文本（供 MECH-05）
     e_source_pts: list[tuple[float, float]] = []
@@ -4582,6 +4672,122 @@ def _check_mech_cycle(
                             message=f"催化循环内文本「{txt[:16]}」(#{tid or '?'}) 与结构片段 #{fid or '?'} 重叠（{area:.2f} pt²）",
                             element_ids=[x for x in (tid, fid) if x],
                             pos=(round(tb.cx, 2), round(tb.cy, 2)),
+                            fixable=False,
+                        )
+                    )
+
+
+    # MECH-07: sn2_frontside_attack（反应物阶段亲核试剂与离去基位于中心碳同侧 -> 正面进攻错误）
+    _SN2_LG_ELEMENTS = {7, 8, 9, 15, 16, 17, 35, 53}
+    _SN2_HALOGENS = {9, 17, 35, 53}
+    curved_by_block: dict[ET.Element | None, list[tuple[str, str, tuple[str, str, float] | None, str]]] = {}
+    for ar in root.iter("arrow"):
+        if ar not in targets or not _is_curved_mech_arrow(ar):
+            continue
+        tail = parse_floats(ar.get("Tail3D"), 2)
+        head = parse_floats(ar.get("Head3D"), 2)
+        if tail is None or head is None:
+            continue
+        tail_pt = (tail[0], tail[1])
+        head_pt = (head[0], head[1])
+        aid = ar.get("id") or ""
+
+        best_tn = (float("inf"), "")
+        best_hn = (float("inf"), "")
+        for _, nid, _, vbox, *_ in node_records:
+            dt = _point_to_bbox_dist(tail_pt, vbox)
+            if dt < best_tn[0]:
+                best_tn = (dt, nid)
+            dh = _point_to_bbox_dist(head_pt, vbox)
+            if dh < best_hn[0]:
+                best_hn = (dh, nid)
+        t_nid = best_tn[1] if best_tn[0] <= 1.25 * bl else ""
+        h_nid = best_hn[1] if best_hn[0] <= 1.25 * bl else ""
+
+        best_tb: tuple[float, tuple[str, str, float] | None] = (float("inf"), None)
+        for _, _, a_id, b_id, pa, pb, order in bond_records:
+            dx, dy = pb[0] - pa[0], pb[1] - pa[1]
+            l2 = dx * dx + dy * dy
+            if l2 < 1e-6:
+                continue
+            tproj = ((tail_pt[0] - pa[0]) * dx + (tail_pt[1] - pa[1]) * dy) / l2
+            if 0.15 <= tproj <= 0.85:
+                db = _geom_point_to_segment_dist(tail_pt, pa, pb)
+                if db < best_tb[0]:
+                    best_tb = (db, (a_id, b_id, order))
+        t_bond = best_tb[1] if best_tb[0] <= 0.75 * bl else None
+        blk = _enclosing_mech_block(ar)
+        curved_by_block.setdefault(blk, []).append((aid, t_nid, t_bond, h_nid))
+
+    reported_frontside: set[tuple[str, str]] = set()
+    for blk, ca_list in curved_by_block.items():
+        # 1) 识别同块内从 C-LG 单键中腹指向离去杂原子的断键弯箭头
+        cleavages_by_c: dict[str, list[tuple[str, str]]] = {}
+        for aid, _, t_bond, h_nid in ca_list:
+            if t_bond is None or not h_nid:
+                continue
+            a_id, b_id, order = t_bond
+            if order >= 1.5 or h_nid not in (a_id, b_id):
+                continue
+            c_nid = b_id if h_nid == a_id else a_id
+            lg_nid = h_nid
+            if (
+                node_z_all.get(c_nid, 0) == 6
+                and node_max_cov_order.get(c_nid, 0.0) < 1.5
+                and node_z_all.get(lg_nid, 0) in _SN2_LG_ELEMENTS
+            ):
+                cleavages_by_c.setdefault(c_nid, []).append((lg_nid, aid))
+
+        # 2) 识别跨片段指向同一饱和中心碳的亲核进攻弯箭头，检查 Nu 与 LG 是否位于中心碳同一水平侧
+        for aid, t_nid, _, h_nid in ca_list:
+            if not t_nid or not h_nid or t_nid == h_nid:
+                continue
+            if node_z_all.get(h_nid, 0) != 6 or node_max_cov_order.get(h_nid, 0.0) >= 1.5:
+                continue
+            f_nu = node_frag_all.get(t_nid)
+            f_c = node_frag_all.get(h_nid)
+            if f_nu is None or f_c is None or f_nu is f_c:
+                continue
+            lgs = list(cleavages_by_c.get(h_nid, ()))
+            if not lgs and blk is not None and blk in sn2_ts_blocks:
+                hal_nbrs = [nb for nb in node_cov_nbrs_all.get(h_nid, ()) if node_z_all.get(nb, 0) in _SN2_HALOGENS]
+                if len(hal_nbrs) == 1:
+                    lgs.append((hal_nbrs[0], ""))
+            if not lgs:
+                continue
+            nu_pos = node_pos_all.get(t_nid)
+            c_pos = node_pos_all.get(h_nid)
+            if nu_pos is None or c_pos is None:
+                continue
+            dx_nu = nu_pos[0] - c_pos[0]
+            if abs(dx_nu) < 3.0:
+                continue
+            for lg_nid, cl_aid in lgs:
+                lg_pos = node_pos_all.get(lg_nid)
+                if lg_pos is None:
+                    continue
+                dx_lg = lg_pos[0] - c_pos[0]
+                if abs(dx_lg) < 3.0:
+                    continue
+                if dx_nu * dx_lg > 0.0:
+                    fkey = (h_nid, lg_nid)
+                    if fkey in reported_frontside:
+                        continue
+                    reported_frontside.add(fkey)
+                    el_ids = [x for x in (t_nid, h_nid, lg_nid, aid, cl_aid) if x]
+                    issues.append(
+                        LintIssue(
+                            rule="mech_cycle",
+                            rule_id="MECH-07",
+                            code="sn2_frontside_attack",
+                            severity="error",
+                            message=(
+                                f"SN2 反应物中心碳 #{h_nid} 为正面进攻错误："
+                                f"亲核试剂 #{t_nid} 与离去基 #{lg_nid} 位于中心碳同侧"
+                                "（应水平翻转底物使离去基背向亲核试剂）"
+                            ),
+                            element_ids=el_ids,
+                            pos=(round(c_pos[0], 2), round(c_pos[1], 2)),
                             fixable=False,
                         )
                     )

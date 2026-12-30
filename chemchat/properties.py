@@ -959,9 +959,28 @@ def fragment_to_mol(
     return mol, None
 
 
+_NON_CAPTION_TAG_NAMES = frozenset({
+    SI_TAG_NAME,
+    "ChemChat_Mech",
+    "ChemChat_Energy",
+    "ChemChat_Stoich",
+    "ChemChat_Coord",
+})
+_OPERATOR_OR_CHARGE_CAPTION_RE = re.compile(
+    r"^[\s+\-\u2212\u03b4\u207a\u207b\u2295\u2296\u2022\u00b7\u2021\u2194\u2192\u21cc\u21cb\u2190]+$"
+)
+
+
 def _is_si_annotation(t_el: ET.Element) -> bool:
     for ot in t_el.findall("objecttag"):
         if ot.get("Name") == SI_TAG_NAME:
+            return True
+    return False
+
+
+def _is_non_caption_element(t_el: ET.Element) -> bool:
+    for ot in t_el.findall("objecttag"):
+        if ot.get("Name") in _NON_CAPTION_TAG_NAMES:
             return True
     return False
 
@@ -974,19 +993,21 @@ def _si_tag_elem(t_el: ET.Element) -> ET.Element | None:
 
 
 def _find_fragment_caption(container: ET.Element, frag: ET.Element, frag_bbox: Rect) -> tuple[str, Rect | None]:
-    """查找片段正下方的普通名称标题（排除 ChemChatSIProp 自身标注块）。"""
+    """查找片段正下方的普通名称标题（排除内部标注块与反应/机理运算符或电荷符号）。"""
     best_name = ""
     best_rect: Rect | None = None
     best_y = float("inf")
     for child in container:
-        if child.tag != "t" or _is_si_annotation(child):
+        if child.tag != "t" or _is_non_caption_element(child):
             continue
         tp = parse_floats(child.get("p"), 2)
         if not tp:
             continue
         if (frag_bbox.left - 24.0) <= tp[0] <= (frag_bbox.right + 24.0) and (frag_bbox.bottom - 2.0) <= tp[1] <= (frag_bbox.bottom + 55.0):
             txt = "".join(child.itertext()).strip()
-            if txt and tp[1] < best_y:
+            if not txt or _OPERATOR_OR_CHARGE_CAPTION_RE.fullmatch(txt):
+                continue
+            if tp[1] < best_y:
                 best_y = tp[1]
                 best_name = " ".join(txt.splitlines())
                 best_rect = element_bbox(child) or Rect(tp[0] - 20.0, tp[1] - 8.0, tp[0] + 20.0, tp[1] + 4.0)
