@@ -655,6 +655,14 @@ def _gdi_libs():
     gdi32.PlayEnhMetaFile.restype = wintypes.BOOL
     gdi32.SetStretchBltMode.argtypes = [HDC, ctypes.c_int]
     gdi32.SetStretchBltMode.restype = ctypes.c_int
+    gdi32.SetBrushOrgEx.argtypes = [HDC, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    gdi32.SetBrushOrgEx.restype = wintypes.BOOL
+    gdi32.StretchBlt.argtypes = [
+        HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        wintypes.DWORD,
+    ]
+    gdi32.StretchBlt.restype = wintypes.BOOL
     gdi32.SetBkMode.argtypes = [HDC, ctypes.c_int]
     gdi32.SetBkMode.restype = ctypes.c_int
     gdi32.GdiFlush.argtypes = []
@@ -705,13 +713,26 @@ def _rasterize_hemf_to_png(hemf, *, dpi: int = 300, max_dim: int = 6000) -> byte
 
     screen_dc = user32.GetDC(None)
     mem_dc = gdi32.CreateCompatibleDC(screen_dc)
+    hi_dc = None
+    # 3× 超采样 + HALFTONE 下采样实现纯 GDI32 抗锯齿（超大图自动降级 2×/1× 防内存峰值）
+    ss = 3
+    while ss > 1 and max(total_w * ss, total_h * ss) > 8192:
+        ss -= 1
+    if ss > 1:
+        hi_dc = gdi32.CreateCompatibleDC(screen_dc)
     if screen_dc:
         user32.ReleaseDC(None, screen_dc)
     if not mem_dc:
+        if hi_dc:
+            gdi32.DeleteDC(hi_dc)
         raise RuntimeError("CreateCompatibleDC 失败")
+    if not hi_dc:
+        ss = 1
 
     hbmp = None
     old_bmp = None
+    hi_bmp = None
+    old_hi_bmp = None
     try:
         bmi = BITMAPINFOHEADER()
         bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
@@ -733,13 +754,48 @@ def _rasterize_hemf_to_png(hemf, *, dpi: int = 300, max_dim: int = 6000) -> byte
         buf_size = total_w * total_h * 4
         ctypes.memset(bits_ptr, 0xFF, buf_size)  # 纯白背景
         gdi32.SetStretchBltMode(mem_dc, 4)       # HALFTONE
+        gdi32.SetBrushOrgEx(mem_dc, 0, 0, None)
         gdi32.SetBkMode(mem_dc, 1)               # TRANSPARENT
 
-        play_rc = wintypes.RECT(pad, pad, pad + px_w, pad + px_h)
-        ok = gdi32.PlayEnhMetaFile(mem_dc, hemf, ctypes.byref(play_rc))
-        gdi32.GdiFlush()
-        if not ok:
-            raise RuntimeError("PlayEnhMetaFile 渲染 EMF 失败")
+        if ss > 1 and hi_dc:
+            hi_w, hi_h = total_w * ss, total_h * ss
+            hi_bmi = BITMAPINFOHEADER()
+            hi_bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            hi_bmi.biWidth = hi_w
+            hi_bmi.biHeight = -hi_h
+            hi_bmi.biPlanes = 1
+            hi_bmi.biBitCount = 32
+            hi_bmi.biCompression = 0
+            hi_ppm = max(1, int(round((eff_dpi * ss) / 0.0254)))
+            hi_bmi.biXPelsPerMeter = hi_ppm
+            hi_bmi.biYPelsPerMeter = hi_ppm
+            hi_bits_ptr = ctypes.c_void_p()
+            hi_bmp = gdi32.CreateDIBSection(hi_dc, ctypes.byref(hi_bmi), 0, ctypes.byref(hi_bits_ptr), None, 0)
+            if hi_bmp and hi_bits_ptr.value:
+                old_hi_bmp = gdi32.SelectObject(hi_dc, hi_bmp)
+                ctypes.memset(hi_bits_ptr, 0xFF, hi_w * hi_h * 4)
+                gdi32.SetStretchBltMode(hi_dc, 4)
+                gdi32.SetBkMode(hi_dc, 1)
+                play_rc = wintypes.RECT(pad * ss, pad * ss, (pad + px_w) * ss, (pad + px_h) * ss)
+                ok = gdi32.PlayEnhMetaFile(hi_dc, hemf, ctypes.byref(play_rc))
+                gdi32.GdiFlush()
+                if not ok:
+                    raise RuntimeError("PlayEnhMetaFile 渲染 EMF 失败")
+                gdi32.StretchBlt(
+                    mem_dc, 0, 0, total_w, total_h,
+                    hi_dc, 0, 0, hi_w, hi_h,
+                    0x00CC0020,  # SRCCOPY
+                )
+                gdi32.GdiFlush()
+            else:
+                ss = 1
+
+        if ss == 1:
+            play_rc = wintypes.RECT(pad, pad, pad + px_w, pad + px_h)
+            ok = gdi32.PlayEnhMetaFile(mem_dc, hemf, ctypes.byref(play_rc))
+            gdi32.GdiFlush()
+            if not ok:
+                raise RuntimeError("PlayEnhMetaFile 渲染 EMF 失败")
 
         raw_bgra = ctypes.string_at(bits_ptr, buf_size)
         row_bgra_len = total_w * 4
@@ -755,6 +811,12 @@ def _rasterize_hemf_to_png(hemf, *, dpi: int = 300, max_dim: int = 6000) -> byte
             rgb_rows.append(bytes(rgb))
         return encode_rgb_png(total_w, total_h, rgb_rows, dpi=int(round(eff_dpi)))
     finally:
+        if old_hi_bmp and hi_dc:
+            gdi32.SelectObject(hi_dc, old_hi_bmp)
+        if hi_bmp:
+            gdi32.DeleteObject(hi_bmp)
+        if hi_dc:
+            gdi32.DeleteDC(hi_dc)
         if old_bmp:
             gdi32.SelectObject(mem_dc, old_bmp)
         if hbmp:

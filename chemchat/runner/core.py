@@ -178,6 +178,14 @@ class Runner(
         with confidential_scope(is_confidential_mode(self.cfg)):
             return self._run_impl(request, api_key)
 
+    def run_direct_plan(self, plan: dict, raw_request: str = "") -> RunResult:
+        """零 LLM 延迟直调确定性 plan（绕过 agent.plan() 与 API Key 校验，仍受 confidential_scope 保护）。"""
+        with confidential_scope(is_confidential_mode(self.cfg)):
+            t0 = time.monotonic()
+            self.last_memory_update = None
+            out_dir = self.cfg.get("out_dir") or default_out_dir()
+            return self._dispatch_plan(plan, raw_request=raw_request, out_dir=out_dir, t0=t0)
+
     def _run_impl(self, request: str, api_key: str) -> RunResult:
         t0 = time.monotonic()
         self.last_memory_update = None
@@ -199,6 +207,23 @@ class Runner(
             return RunResult(False, str(e), elapsed=time.monotonic() - t0)
         p = res.get("plan")
         out_dir = self.cfg.get("out_dir") or default_out_dir()
+        return self._dispatch_plan(
+            p,
+            raw_request=raw_request,
+            out_dir=out_dir,
+            t0=t0,
+            fallback_text=res.get("text", ""),
+        )
+
+    def _dispatch_plan(
+        self,
+        p: dict | None,
+        *,
+        raw_request: str,
+        out_dir: str,
+        t0: float,
+        fallback_text: str = "",
+    ) -> RunResult:
         if p and (p.get("action") == "format_style" or p.get("format_style")):
             try:
                 style_ir = style_format_from_plan(p)
@@ -431,7 +456,7 @@ class Runner(
                                  0, 0, 0, 0, rep.elapsed, p.get("notes", ""), None, [], [], rep)
 
         if not p or not (p.get("compounds") or p.get("preset") or p.get("reaction") or p.get("reaction_steps")):
-            return RunResult(False, "没有得到要画的化合物，请换种说法再试。", notes=res.get("text", ""),
+            return RunResult(False, "没有得到要画的化合物，请换种说法再试。", notes=fallback_text,
                              elapsed=time.monotonic() - t0)
         base = RenderOptions(native_labels=bool(self.cfg.get("native_labels", True)),
                              compact_rows=bool(self.cfg.get("compact_rows", False)),

@@ -741,6 +741,16 @@ class SessionMemory:
         self._current_version = version
         return True
 
+    def clear(self) -> int:
+        """清空当前会话的实体账本、自定义缩写、IR 快照与语言偏好，并提交新版本。"""
+        self.entities.clear()
+        self.aliases.clear()
+        self.snapshots.clear()
+        self.active_ir_uid = None
+        self.label_language = ""
+        self.preferred_show_english = None
+        return self._commit_version()
+
     def set_language_preference(
         self,
         label_language: str = "",
