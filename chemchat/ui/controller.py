@@ -26,6 +26,7 @@ from ..config import (
 )
 from ..log import get_logger
 from ..memory import SessionMemory, extract_alias_declarations
+from .slash import SlashCompletion, complete_slash, format_memory_summary, parse_slash_command
 
 _LOG = get_logger(__name__)
 MAX_WARNINGS_SHOWN = 4
@@ -282,6 +283,15 @@ class PanelController:
         self.view.focus_input()
 
     # ------------------------------------------------------------ 历史记录与辅助
+    def _record_history(self, text: str) -> None:
+        if not self.history or self.history[-1] != text:
+            self.history.append(text)
+        self.history_idx = len(self.history)
+
+    def get_slash_completions(self, text: str, *, limit: int = 12) -> list[SlashCompletion]:
+        """返回当前输入对应的确定性 Slash 快捷补全候选（透传当前 Profile 列表）。"""
+        return complete_slash(text, profiles=self.list_profiles(), limit=limit)
+
     def history_prev(self) -> str | None:
         """翻看上一条输入记录（方向键上）。"""
         if not self.history:
@@ -437,11 +447,108 @@ class PanelController:
         return True
 
     # ------------------------------------------------------------ 发送
+    def _handle_slash_command(self, text: str) -> bool:
+        """零 LLM 延迟确定性 Slash 命令分派：完全绕过 API Key 与公网拦截。"""
+        parsed = parse_slash_command(text, default_style=self.style)
+        if parsed is None:
+            return False
+
+        if parsed.kind == "history":
+            self.view.clear_input()
+            act = parsed.args.get("action", "list")
+            steps = int(parsed.args.get("steps", 1) or 1)
+            if act == "undo":
+                return self.undo(steps)
+            if act == "redo":
+                return self.redo(steps)
+            return self.show_history()
+
+        if parsed.kind == "help":
+            self.view.clear_input()
+            self._record_history(text)
+            self.view.show_message(parsed.message, parsed.level)
+            self.view.focus_input()
+            return True
+
+        if parsed.kind == "error":
+            self.view.show_message(parsed.message, "error")
+            self.view.focus_input()
+            return False
+
+        if parsed.kind == "local":
+            if self.busy:
+                self.view.show_message("正在处理上一个请求，请稍等。", "info")
+                return False
+            self.view.clear_input()
+            self._record_history(text)
+            act = parsed.local_action
+            if act == "memory_show":
+                self.view.show_message(format_memory_summary(self.memory), "info")
+                self.view.focus_input()
+                return True
+            if act == "memory_clear":
+                self.memory.clear()
+                self.view.show_message("已清空当前会话化学记忆。", "info")
+                self.view.focus_input()
+                return True
+            if act == "memory_alias":
+                rec = self.memory.set_alias(parsed.args["symbol"], parsed.args["target"])
+                if rec.smiles:
+                    msg = f"已记住会话缩写：{rec.symbol} = {rec.target} ({rec.smiles})"
+                else:
+                    msg = f"已记住会话缩写：{rec.symbol} = {rec.target}"
+                self.view.show_message(msg, "info")
+                self.view.focus_input()
+                return True
+            if act == "privacy_toggle":
+                return self.set_confidential_mode(not self.confidential_mode)
+            if act == "privacy_set":
+                return self.set_confidential_mode(bool(parsed.args.get("enabled")))
+            if act == "profile_list":
+                profs = self.list_profiles()
+                lines = ["可用配置方案（输入 /profile <名称> 切换）："]
+                for p in profs:
+                    mark = " ✓（当前）" if p == self.active_profile else ""
+                    lines.append(f"  • {p}{mark}")
+                self.view.show_message("\n".join(lines), "info")
+                self.view.focus_input()
+                return True
+            if act == "profile_switch":
+                return self.switch_profile(str(parsed.args.get("name") or ""))
+            return False
+
+        if parsed.kind == "direct_plan" and isinstance(parsed.plan, dict):
+            if self.busy:
+                self.view.show_message("正在处理上一个请求，请稍等。", "info")
+                return False
+            self._record_history(text)
+            self.busy = True
+            self._pending_label = parsed.label or text[:48]
+            self._notify_followup_chips([])
+            self.view.set_busy(True)
+            self.view.set_status("执行命令")
+            self.view.show_message("", "none")
+            self.view.clear_input()
+            runner = self._runner_factory(self.cfg, self._on_event)
+            mem_snapshot = self.memory.clone()
+            self._thread(
+                target=self._work_direct,
+                args=(runner, parsed.plan, text, mem_snapshot),
+                daemon=True,
+            ).start()
+            return True
+
+        return False
+
     def submit(self, text: str | None = None) -> bool:
         text = (text if text is not None else self.view.get_input()).strip()
         if not text:
             return False
-        # 快捷指令与自然语言历史控制拦截
+        # 所有 `/` 开头的指令均由确定性 Slash 引擎拦截（零 LLM 延迟、无 API Key/断网可用）
+        if text.startswith("/"):
+            return self._handle_slash_command(text)
+
+        # 自然语言历史控制拦截（如 "撤销" / "undo" / "查看历史"）
         hist_cmd = parse_history_command(text)
         if hist_cmd is not None:
             self.view.clear_input()
@@ -458,9 +565,7 @@ class PanelController:
                 self.view.show_message("正在处理上一个请求，请稍等。", "info")
                 return False
             self.view.clear_input()
-            if not self.history or self.history[-1] != text:
-                self.history.append(text)
-            self.history_idx = len(self.history)
+            self._record_history(text)
             saved_items = []
             for sym, tgt in alias_decls:
                 rec = self.memory.set_alias(sym, tgt)
@@ -492,9 +597,7 @@ class PanelController:
             return False
 
         # 记录历史
-        if not self.history or self.history[-1] != text:
-            self.history.append(text)
-        self.history_idx = len(self.history)
+        self._record_history(text)
 
         work_text = text
         if alias_decls and remainder:
@@ -533,6 +636,21 @@ class PanelController:
                 if str(c.get("id")) == tid:
                     return c
         return None
+
+    def _work_direct(self, runner, plan: dict, raw_request: str, mem_snapshot: SessionMemory | None = None) -> None:
+        """后台线程执行零 LLM 延迟确定性 plan，结果复用既有 pump/_finish 闭环。"""
+        try:
+            if mem_snapshot is not None and hasattr(runner, "session_memory"):
+                runner.session_memory = mem_snapshot
+            if hasattr(runner, "run_direct_plan"):
+                res = runner.run_direct_plan(plan, raw_request=raw_request)
+            else:
+                from ..runner.common import RunResult
+                res = RunResult(False, "当前执行器不支持零延迟直调命令。")
+            self._q.put(("result", res, runner))
+        except Exception as e:                                    # noqa: BLE001
+            _LOG.exception("后台直调命令执行异常")
+            self._q.put(("crash", f"{type(e).__name__}: {e}", None))
 
     def _work(self, runner, text: str, mem_snapshot: SessionMemory | None = None) -> None:
         try:

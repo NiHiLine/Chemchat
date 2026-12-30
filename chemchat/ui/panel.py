@@ -16,6 +16,7 @@ from ..driver import winutil
 from ..probe import API_BASE_PRESETS, CLOUD_LLM_PRESETS, LOCAL_LLM_PRESETS, get_recommended_models, probe_models
 from ..styles import STYLE_CHOICES
 from .controller import PanelController, build_followup_chips
+from .slash import parse_slash_command
 
 W = 440
 PLACEHOLDER = "描述一个结构…"
@@ -40,7 +41,13 @@ _STRUCTURED_MSG_MARKERS: tuple[str, ...] = (
     "请选择目标",
     "请确认编号",
     "复检通过",
+    "Slash 快捷命令",
+    "会话化学记忆",
+    "可用配置方案",
+    "可用期刊样式",
+    "命令用法",
 )
+_SLASH_MAX_VISIBLE = 8
 
 
 def _is_structured_message(text: str) -> bool:
@@ -535,6 +542,11 @@ class Panel:
         self._chips: list[dict] = []
         self._chip_rows: list[tk.Frame] = []
         self._chip_buttons: list[tk.Button] = []
+        self._slash_items: list = []
+        self._slash_rows: list = []
+        self._slash_index: int = 0
+        self._slash_visible: bool = False
+        self._slash_navigated: bool = False
 
         # ---- 标题栏 ----
         self.header = tk.Frame(r, bg=BG)
@@ -569,9 +581,11 @@ class Panel:
         self.entry.pack(side="left", fill="x", expand=True, ipady=7, padx=(0, 8))
         self.entry.bind("<FocusIn>", self._focus_in)
         self.entry.bind("<FocusOut>", self._focus_out)
-        self.entry.bind("<Return>", lambda e: self._on_send())
+        self.entry.bind("<Return>", self._on_send)
         self.entry.bind("<Up>", self._on_history_up)
         self.entry.bind("<Down>", self._on_history_down)
+        self.entry.bind("<Tab>", self._on_slash_tab)
+        self.entry.bind("<Escape>", self._on_slash_escape)
         self.entry.bind("<KeyRelease>", self._on_entry_key)
         self.entry.bind("<Button-1>", lambda e: r.focus_force())          # 无边框窗口默认拿不到键盘焦点
         r.bind("<Control-z>", self._on_ctrl_z)
@@ -588,6 +602,7 @@ class Panel:
                                   activebackground="#000000", activeforeground="white", relief="flat",
                                   font=FONT_UI, padx=14, pady=5, cursor="hand2")
         self.send_btn.pack(side="right")
+        self._slash_frame = tk.Frame(r, bg="#ffffff", highlightthickness=1, highlightbackground="#d6d6d8")
         self.msg = _ScrollableMessage(
             r,
             bg=BG,
@@ -627,6 +642,7 @@ class Panel:
         self.entry.insert(0, text)
 
     def clear_input(self):
+        self.hide_slash_menu()
         self.entry.delete(0, "end")
         self._show_placeholder()
 
@@ -774,12 +790,129 @@ class Panel:
                 self.controller.pending_confirmation = None
                 self.show_message("已取消操作。", "info")
 
+    # ---------------------------------------------------------- Slash 快捷补全下拉
+    def hide_slash_menu(self) -> None:
+        """收起并清理 Slash 快捷补全下拉列表（零占位、不抢焦点）。"""
+        for row in self._slash_rows:
+            try:
+                row.destroy()
+            except Exception:                                        # noqa: BLE001
+                pass
+        self._slash_rows.clear()
+        self._slash_items.clear()
+        self._slash_index = 0
+        self._slash_navigated = False
+        if self._slash_visible:
+            self._slash_frame.pack_forget()
+            self._slash_visible = False
+            self._adjust_height()
+
+    def _render_slash_rows(self) -> None:
+        for row in self._slash_rows:
+            try:
+                row.destroy()
+            except Exception:                                        # noqa: BLE001
+                pass
+        self._slash_rows.clear()
+        total = len(self._slash_items)
+        if total == 0:
+            return
+        max_vis = _SLASH_MAX_VISIBLE
+        start = 0
+        if total > max_vis:
+            start = max(0, min(self._slash_index - max_vis // 2, total - max_vis))
+        end = min(total, start + max_vis)
+        for idx in range(start, end):
+            item = self._slash_items[idx]
+            active = idx == self._slash_index
+            row_bg = "#eef2f6" if active else "#ffffff"
+            row = tk.Frame(self._slash_frame, bg=row_bg, cursor="hand2")
+            row.pack(fill="x", padx=2, pady=1)
+            lbl_left = tk.Label(
+                row,
+                text=item.label,
+                bg=row_bg,
+                fg=DARK if active else FG,
+                font=("Microsoft YaHei UI", 9, "bold" if active else "normal"),
+                anchor="w",
+                padx=6,
+                pady=2,
+            )
+            lbl_left.pack(side="left")
+            if item.detail:
+                lbl_right = tk.Label(
+                    row,
+                    text=item.detail,
+                    bg=row_bg,
+                    fg=MUTED,
+                    font=("Microsoft YaHei UI", 8),
+                    anchor="e",
+                    padx=6,
+                    pady=2,
+                )
+                lbl_right.pack(side="right")
+                lbl_right.bind("<Button-1>", lambda e, i=idx: self._on_slash_click(i))
+            row.bind("<Button-1>", lambda e, i=idx: self._on_slash_click(i))
+            lbl_left.bind("<Button-1>", lambda e, i=idx: self._on_slash_click(i))
+            self._slash_rows.append(row)
+
+    def _refresh_slash_menu(self) -> None:
+        if self.collapsed or not self.controller:
+            self.hide_slash_menu()
+            return
+        text = self.get_input()
+        if not text.lstrip().startswith("/"):
+            self.hide_slash_menu()
+            return
+        items = self.controller.get_slash_completions(text)
+        if not items:
+            self.hide_slash_menu()
+            return
+        self._slash_items = list(items)
+        self._slash_index = 0
+        self._slash_navigated = False
+        self._render_slash_rows()
+        if not self._slash_visible:
+            self._slash_frame.pack(fill="x", padx=14, pady=(0, 8), after=self.body)
+            self._slash_visible = True
+        self._adjust_height()
+
+    def _apply_slash_completion(self, idx: int) -> None:
+        if not (0 <= idx < len(self._slash_items)):
+            return
+        item = self._slash_items[idx]
+        self.set_input(item.insert_text)
+        if hasattr(self.entry, "icursor"):
+            self.entry.icursor("end")
+        self.entry.focus_set()
+        self._refresh_slash_menu()
+
+    def _on_slash_click(self, idx: int):
+        self._apply_slash_completion(idx)
+        return "break"
+
+    def _on_slash_tab(self, _=None):
+        if self._slash_visible and self._slash_items:
+            self._apply_slash_completion(self._slash_index)
+            return "break"
+        return None
+
+    def _on_slash_escape(self, _=None):
+        if self._slash_visible:
+            self.hide_slash_menu()
+            return "break"
+        return None
+
     def _on_entry_key(self, event=None) -> None:
         keysym = getattr(event, "keysym", "") if event is not None else ""
-        if keysym in ("Return", "KP_Enter", "Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R", "Tab"):
+        if keysym in (
+            "Return", "KP_Enter", "Up", "Down", "Escape", "Tab",
+            "Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R",
+        ):
             return
         if self._chip_buttons and self.get_input().strip():
             self.clear_followup_chips()
+        self._refresh_slash_menu()
 
     def focus_input(self):
         self.root.focus_force()
@@ -794,9 +927,27 @@ class Panel:
         return self.root.after(ms, fn)
 
     # ---------------------------------------------------------- 内部
-    def _on_send(self):
+    def _on_send(self, _=None):
+        # Enter 规则：
+        # 1) 若下拉可见且用户用 Up/Down 主动选中了某项，或当前输入是不完整前缀（如 "/"、"/st"、"/style w"），先应用高亮补全；
+        # 2) 若当前输入已是完整可执行命令（如 "/help"、"/lint"、"/history"、"/style Wiley"），直接收起下拉并执行。
+        if self._slash_visible and self._slash_items:
+            cur = self.get_input().strip()
+            sel = self._slash_items[self._slash_index]
+            default_st = getattr(self.controller, "style", "ACS 1996") if self.controller else "ACS 1996"
+            parsed = parse_slash_command(cur, default_style=default_st)
+            is_incomplete = cur == "/" or (
+                parsed is not None
+                and parsed.kind == "error"
+                and sel.insert_text.strip().lower() != cur.lower()
+            )
+            if self._slash_navigated or is_incomplete:
+                self._apply_slash_completion(self._slash_index)
+                return "break"
+        self.hide_slash_menu()
         if self.controller:
             self.controller.submit()
+        return None
 
     def _tick(self):
         if self.controller:
@@ -825,6 +976,7 @@ class Panel:
     def toggle_collapse(self):
         self.collapsed = not self.collapsed
         if self.collapsed:
+            self.hide_slash_menu()
             self.body.pack_forget()
             self.msg.pack_forget()
             self._chip_frame.pack_forget()
@@ -920,20 +1072,32 @@ class Panel:
         self.show_message("已复制到剪贴板。", "info")
 
     def _on_history_up(self, _=None):
+        if self._slash_visible and self._slash_items:
+            self._slash_index = (self._slash_index - 1) % len(self._slash_items)
+            self._slash_navigated = True
+            self._render_slash_rows()
+            return "break"
         if self.controller:
             prev = self.controller.history_prev()
             if prev is not None:
                 self._hide_placeholder()
                 self.entry.delete(0, "end")
                 self.entry.insert(0, prev)
+        return None
 
     def _on_history_down(self, _=None):
+        if self._slash_visible and self._slash_items:
+            self._slash_index = (self._slash_index + 1) % len(self._slash_items)
+            self._slash_navigated = True
+            self._render_slash_rows()
+            return "break"
         if self.controller:
             nxt = self.controller.history_next()
             if nxt is not None:
                 self._hide_placeholder()
                 self.entry.delete(0, "end")
                 self.entry.insert(0, nxt)
+        return None
 
     def _open_output(self):
         from ..runner import default_out_dir
