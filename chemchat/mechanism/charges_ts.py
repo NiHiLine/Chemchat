@@ -399,12 +399,19 @@ def _detect_closed_shell_ts_ids(
     return closed
 
 
-def _mirror_unit_horizontal(u: Unit) -> Unit:
-    """无副作用地沿质心水平镜像单个 Unit 的 2D 坐标（用于 SN2 背面进攻 Walden 构型翻转产物 HO—CH3）。"""
+def _mirror_unit_horizontal(u: Unit, *, preserve_chirality: bool = True) -> Unit:
+    """无副作用地沿质心水平镜像单个 Unit 的 2D 坐标（preserve_chirality=True 时同步翻转实楔/虚楔以等价于绕 Y 轴 180° 刚体旋转）。"""
     if u.is_placeholder or not u.mol.atoms:
         return u
     xs = [a.x for a in u.mol.atoms]
     cx = 0.5 * (min(xs) + max(xs))
+    _stereo_flip = {"wedge": "hash", "hash": "wedge"}
+    _disp_flip = {
+        "WedgeBegin": "WedgedHashBegin",
+        "WedgedHashBegin": "WedgeBegin",
+        "WedgeEnd": "WedgedHashEnd",
+        "WedgedHashEnd": "WedgeEnd",
+    }
     new_atoms = [
         Atom2D(
             z=a.z,
@@ -427,9 +434,13 @@ def _mirror_unit_horizontal(u: Unit) -> Unit:
             a=b.a,
             b=b.b,
             order=b.order,
-            stereo=b.stereo,
+            stereo=(_stereo_flip.get(b.stereo, b.stereo) if (preserve_chirality and b.stereo) else b.stereo),
             partial=b.partial,
-            display=getattr(b, "display", ""),
+            display=(
+                _disp_flip.get(getattr(b, "display", ""), getattr(b, "display", ""))
+                if preserve_chirality
+                else getattr(b, "display", "")
+            ),
             color=getattr(b, "color", None),
         )
         for b in u.mol.bonds
@@ -562,9 +573,11 @@ def _apply_sn2_walden_inversion(
     expand_walden_3d: bool = False,
     bond_length: float = 14.4,
 ) -> list[MechStageSpec]:
-    """检测从左侧背面进攻甲基底物（CH3—X）的 SN2 路径：
-    - 默认模式（expand_walden_3d=False）：将下游 2 重原子取代产物水平镜像为 Nu—CH3（如 HO—CH3）；
-    - 3D 伞形模式（expand_walden_3d=True）：将反应物 CH3—X 展开为朝左 3D 伞形四面体，产物 Nu—CH3 展开为朝右镜像 3D 伞形四面体。
+    """检测从左侧背面进攻的 SN2 路径（覆盖甲基 CH3—X 及通用一级/二级 R-CH2-LG / R1R2CH-LG 底物）：
+    - 甲基（expand_walden_3d=True）：反应物 CH3—X 展开为朝左 3D 伞形四面体，产物 Nu—CH3 展开为朝右镜像 3D 伞形四面体；
+    - 甲基（expand_walden_3d=False）：下游产物水平镜像为 Nu—CH3；
+    - 通用取代底物（如 EtBr）：若反应物离去基朝左面向亲核试剂（LG.x < C.x），水平翻转使 LG 朝右（背面进攻）；
+      若产物新接亲核基朝右（Nu.x > C.x），水平翻转使 Nu 朝左（与背面进攻方向一致），并保持手性楔/虚楔语义。
     """
     if len(ordered_stages) < 2:
         return ordered_stages
@@ -577,8 +590,19 @@ def _apply_sn2_walden_inversion(
             out_adj[ar.from_stage].append(ar.to_stage)
             in_adj[ar.to_stage].append(ar.from_stage)
 
-    # 收集左侧亲核进攻特征：(src_stage_id, src_kind, nuc_map, nuc_z, c_map, lg_z)
-    left_attacks: list[tuple[str, str, int, int, int, int]] = []
+    def _cov_component(cov_nbrs: dict[int, list[int]], start: int) -> set[int]:
+        seen = {start}
+        stack = [start]
+        while stack:
+            cur = stack.pop()
+            for nb in cov_nbrs.get(cur, ()):
+                if nb not in seen:
+                    seen.add(nb)
+                    stack.append(nb)
+        return seen
+
+    # 收集左侧亲核进攻特征：(src_stage_id, src_kind, nuc_map, nuc_z, c_map, lg_map, lg_z, is_methyl)
+    left_attacks: list[tuple[str, str, int, int, int, int, int, bool]] = []
     for st in ordered_stages:
         kind = normalize_mech_stage_kind(st.kind)
         if kind == "ts":
@@ -586,30 +610,91 @@ def _apply_sn2_walden_inversion(
                 if u.is_placeholder or len(u.mol.atoms) < 3:
                     continue
                 atoms = u.mol.atoms
-                pb_nbrs: dict[int, list[int]] = {}
+                pb_nbrs: dict[int, list[tuple[int, str]]] = {}
                 cov_nbrs: dict[int, list[int]] = {}
                 for b in u.mol.bonds:
                     if b.partial:
-                        pb_nbrs.setdefault(b.a, []).append(b.b)
-                        pb_nbrs.setdefault(b.b, []).append(b.a)
+                        pb_nbrs.setdefault(b.a, []).append((b.b, b.partial))
+                        pb_nbrs.setdefault(b.b, []).append((b.a, b.partial))
                     else:
                         cov_nbrs.setdefault(b.a, []).append(b.b)
                         cov_nbrs.setdefault(b.b, []).append(b.a)
                 for c_idx, pn in pb_nbrs.items():
                     if len(pn) != 2 or atoms[c_idx].z != 6:
                         continue
+                    (i1, k1), (i2, k2) = pn[0], pn[1]
+                    if k1 == k2 and k1 in ("forming", "breaking"):
+                        continue
+                    comp_c = _cov_component(cov_nbrs, c_idx)
+                    comp_1 = _cov_component(cov_nbrs, i1)
+                    comp_2 = _cov_component(cov_nbrs, i2)
+                    if (comp_c & comp_1) or (comp_c & comp_2) or (comp_1 & comp_2):
+                        continue
+                    left_i, right_i = (i1, i2) if atoms[i1].x <= atoms[i2].x else (i2, i1)
+                    if not (atoms[left_i].x < atoms[c_idx].x - 1.0 and atoms[right_i].x > atoms[c_idx].x + 1.0):
+                        continue
                     c_cov = cov_nbrs.get(c_idx, [])
                     heavy_cov = [j for j in c_cov if atoms[j].z > 1]
                     h_total = atoms[c_idx].h + sum(1 for j in c_cov if atoms[j].z == 1)
-                    if heavy_cov or h_total != 3:
-                        continue
-                    i1, i2 = pn[0], pn[1]
-                    left_i, right_i = (i1, i2) if atoms[i1].x <= atoms[i2].x else (i2, i1)
-                    if atoms[left_i].x < atoms[c_idx].x - 1.0 and atoms[right_i].x > atoms[c_idx].x + 1.0:
-                        left_attacks.append(
-                            (st.id, "ts", atoms[left_i].atom_map, atoms[left_i].z, atoms[c_idx].atom_map, atoms[right_i].z)
+                    is_methyl = (not heavy_cov and h_total == 3)
+                    left_attacks.append(
+                        (
+                            st.id,
+                            "ts",
+                            atoms[left_i].atom_map,
+                            atoms[left_i].z,
+                            atoms[c_idx].atom_map,
+                            atoms[right_i].atom_map,
+                            atoms[right_i].z,
+                            is_methyl,
                         )
+                    )
         elif kind == "species" and len(st.units) >= 2:
+            # 1) 优先通过弯箭头原子映射精准识别通用 SN2（Nu 进攻中心 C + C-LG 断键）
+            detected_from_arrows = False
+            if st.curved_arrows:
+                map_loc: dict[int, tuple[int, int]] = {}
+                for ui, u_item in enumerate(st.units):
+                    if u_item.is_placeholder or not u_item.mol.atoms:
+                        continue
+                    for ai, at in enumerate(u_item.mol.atoms):
+                        if at.atom_map > 0 and at.atom_map not in map_loc:
+                            map_loc[at.atom_map] = (ui, ai)
+                # 收集同分子内键断裂弯箭头：(c_map, lg_map) -> lg_map
+                cleavages: list[tuple[int, int, int]] = []
+                for ca in st.curved_arrows:
+                    bm = ca.from_ep.bond_maps
+                    dst_m = ca.to_ep.atom_map
+                    if bm and dst_m > 0 and dst_m in bm:
+                        other_m = bm[0] if bm[1] == dst_m else bm[1]
+                        if other_m in map_loc and dst_m in map_loc and map_loc[other_m][0] == map_loc[dst_m][0]:
+                            cleavages.append((map_loc[other_m][0], other_m, dst_m))
+                for ca in st.curved_arrows:
+                    src_m = ca.from_ep.atom_map
+                    dst_m = ca.to_ep.atom_map
+                    if src_m <= 0 or dst_m <= 0 or src_m not in map_loc or dst_m not in map_loc:
+                        continue
+                    nu_ui, nu_ai = map_loc[src_m]
+                    sub_ui, c_ai = map_loc[dst_m]
+                    if nu_ui >= sub_ui:
+                        continue
+                    c_atom = st.units[sub_ui].mol.atoms[c_ai]
+                    if c_atom.z != 6:
+                        continue
+                    for cl_ui, cl_c_m, cl_lg_m in cleavages:
+                        if cl_ui != sub_ui or cl_c_m != dst_m:
+                            continue
+                        lg_ai = map_loc[cl_lg_m][1]
+                        nu_atom = st.units[nu_ui].mol.atoms[nu_ai]
+                        lg_atom = st.units[sub_ui].mol.atoms[lg_ai]
+                        heavy_sub = [i for i, a in enumerate(st.units[sub_ui].mol.atoms) if a.z > 1]
+                        is_methyl = (len(heavy_sub) == 2 and c_atom.h == 3)
+                        left_attacks.append(
+                            (st.id, "species", src_m, nu_atom.z, dst_m, cl_lg_m, lg_atom.z, is_methyl)
+                        )
+                        detected_from_arrows = True
+            if detected_from_arrows:
+                continue
             u0, u1 = st.units[0], st.units[1]
             if u0.is_placeholder or u1.is_placeholder or not u0.mol.atoms or not u1.mol.atoms:
                 continue
@@ -625,16 +710,17 @@ def _apply_sn2_walden_inversion(
                 else:
                     continue
                 if nuc_a.z != 6 or nuc_a.charge < 0:
-                    left_attacks.append((st.id, "species", nuc_a.atom_map, nuc_a.z, c_a.atom_map, lg_a.z))
+                    left_attacks.append((st.id, "species", nuc_a.atom_map, nuc_a.z, c_a.atom_map, lg_a.atom_map, lg_a.z, True))
 
     if not left_attacks:
         return ordered_stages
 
-    # 找每个攻击源下游可达的产物阶段，以及上游反应物阶段（供 expand_walden_3d 展开反应物 3D 伞形）
+    # 找每个攻击源下游可达的产物阶段，以及上游反应物阶段（覆盖通用背面进攻与 3D 伞形展开）
     stage_idx = {st.id: idx for idx, st in enumerate(ordered_stages)}
-    target_attacks: dict[str, list[tuple[int, int, int, int]]] = {}
-    reactant_attacks: dict[str, list[tuple[int, int, int, int]]] = {}
-    for src_id, src_kind, nuc_map, nuc_z, c_map, lg_z in left_attacks:
+    target_attacks: dict[str, list[tuple[int, int, int, int, int, bool]]] = {}
+    reactant_attacks: dict[str, list[tuple[int, int, int, int, int, bool]]] = {}
+    for src_id, src_kind, nuc_map, nuc_z, c_map, lg_map, lg_z, is_methyl in left_attacks:
+        atk_tuple = (nuc_map, nuc_z, c_map, lg_map, lg_z, is_methyl)
         reachable: set[str] = set()
         if any(out_adj.values()):
             q: deque[str] = deque(out_adj.get(src_id, ()))
@@ -651,29 +737,70 @@ def _apply_sn2_walden_inversion(
             for st in ordered_stages[s_pos + 1 :]:
                 reachable.add(st.id)
         for rid in reachable:
-            target_attacks.setdefault(rid, []).append((nuc_map, nuc_z, c_map, lg_z))
+            target_attacks.setdefault(rid, []).append(atk_tuple)
 
-        if expand_walden_3d:
-            if src_kind == "species":
-                reactant_attacks.setdefault(src_id, []).append((nuc_map, nuc_z, c_map, lg_z))
+        if src_kind == "species":
+            reactant_attacks.setdefault(src_id, []).append(atk_tuple)
+        else:
+            upstream: set[str] = set()
+            if any(in_adj.values()):
+                qb: deque[str] = deque(in_adj.get(src_id, ()))
+                while qb:
+                    cur = qb.popleft()
+                    if cur in upstream:
+                        continue
+                    upstream.add(cur)
+                    for prv in in_adj.get(cur, ()):
+                        if prv not in upstream:
+                            qb.append(prv)
             else:
-                upstream: set[str] = set()
-                if any(in_adj.values()):
-                    qb: deque[str] = deque(in_adj.get(src_id, ()))
-                    while qb:
-                        cur = qb.popleft()
-                        if cur in upstream:
-                            continue
-                        upstream.add(cur)
-                        for prv in in_adj.get(cur, ()):
-                            if prv not in upstream:
-                                qb.append(prv)
-                else:
-                    s_pos = stage_idx[src_id]
-                    for st in ordered_stages[:s_pos]:
-                        upstream.add(st.id)
-                for uid in upstream:
-                    reactant_attacks.setdefault(uid, []).append((nuc_map, nuc_z, c_map, lg_z))
+                s_pos = stage_idx[src_id]
+                for st in ordered_stages[:s_pos]:
+                    upstream.add(st.id)
+            for uid in upstream:
+                reactant_attacks.setdefault(uid, []).append(atk_tuple)
+
+    def _find_bonded_pair(
+        mol: Mol2D,
+        c_map: int,
+        x_map: int,
+        x_z: int,
+        *,
+        forbid_same_z_without_map: int | None = None,
+    ) -> tuple[int, int] | None:
+        """在通用分子中定位中心碳 c_i 及其直接共价相连的目标基团原子 x_i。"""
+        cov_pairs: list[tuple[int, int]] = [
+            (b.a, b.b) for b in mol.bonds if not b.partial
+        ]
+        if not cov_pairs:
+            return None
+        # 1) 精准原子映射匹配
+        if c_map > 0 and x_map > 0:
+            for a_i, b_i in cov_pairs:
+                aa, ab = mol.atoms[a_i], mol.atoms[b_i]
+                if aa.atom_map == c_map and ab.atom_map == x_map and aa.z == 6:
+                    return (a_i, b_i)
+                if ab.atom_map == c_map and aa.atom_map == x_map and ab.z == 6:
+                    return (b_i, a_i)
+        # 2) c_map + x_z 匹配
+        if c_map > 0:
+            hits: list[tuple[int, int]] = []
+            for a_i, b_i in cov_pairs:
+                aa, ab = mol.atoms[a_i], mol.atoms[b_i]
+                if aa.atom_map == c_map and aa.z == 6 and ab.z == x_z:
+                    if x_map > 0 and ab.atom_map > 0 and ab.atom_map != x_map:
+                        continue
+                    hits.append((a_i, b_i))
+                elif ab.atom_map == c_map and ab.z == 6 and aa.z == x_z:
+                    if x_map > 0 and aa.atom_map > 0 and aa.atom_map != x_map:
+                        continue
+                    hits.append((b_i, a_i))
+            if len(hits) == 1:
+                if forbid_same_z_without_map is not None and x_z == forbid_same_z_without_map:
+                    if not (x_map > 0 and mol.atoms[hits[0][1]].atom_map == x_map):
+                        return None
+                return hits[0]
+        return None
 
     out: list[MechStageSpec] = []
     for st in ordered_stages:
@@ -681,7 +808,7 @@ def _apply_sn2_walden_inversion(
             out.append(st)
             continue
         prod_attacks = target_attacks.get(st.id)
-        reac_attacks = reactant_attacks.get(st.id) if expand_walden_3d else None
+        reac_attacks = reactant_attacks.get(st.id)
         if not prod_attacks and not reac_attacks:
             out.append(st)
             continue
@@ -689,64 +816,100 @@ def _apply_sn2_walden_inversion(
         new_units: list[Unit] = []
         changed = False
         for u in st.units:
-            if u.is_placeholder or not u.mol.atoms:
+            if u.is_placeholder or not u.mol.atoms or not any(not b.partial for b in u.mol.bonds):
                 new_units.append(u)
                 continue
             heavy = [i for i, a in enumerate(u.mol.atoms) if a.z > 1]
-            if len(heavy) != 2 or not any(not b.partial for b in u.mol.bonds):
-                new_units.append(u)
-                continue
-            i0, i1 = heavy[0], heavy[1]
-            a0, a1 = u.mol.atoms[i0], u.mol.atoms[i1]
-            if a0.z == 6 and a0.h == 3 and a1.z != 6:
-                c_i, x_i, c_a, x_a = i0, i1, a0, a1
-            elif a1.z == 6 and a1.h == 3 and a0.z != 6:
-                c_i, x_i, c_a, x_a = i1, i0, a1, a0
-            else:
-                new_units.append(u)
-                continue
+            is_two_heavy_methyl = False
+            c_i_me, x_i_me = -1, -1
+            if len(heavy) == 2:
+                i0, i1 = heavy[0], heavy[1]
+                a0, a1 = u.mol.atoms[i0], u.mol.atoms[i1]
+                if a0.z == 6 and a0.h == 3 and a1.z != 6:
+                    is_two_heavy_methyl = True
+                    c_i_me, x_i_me = i0, i1
+                elif a1.z == 6 and a1.h == 3 and a0.z != 6:
+                    is_two_heavy_methyl = True
+                    c_i_me, x_i_me = i1, i0
 
             did_unit = False
             if prod_attacks:
-                matched_prod = False
-                for nuc_map, nuc_z, c_map, lg_z in prod_attacks:
-                    if x_a.z != nuc_z:
-                        continue
-                    if nuc_map > 0 and x_a.atom_map > 0 and x_a.atom_map != nuc_map:
-                        continue
-                    if c_map > 0 and c_a.atom_map > 0 and c_a.atom_map != c_map:
-                        continue
-                    if x_a.z == lg_z and not (nuc_map > 0 and x_a.atom_map == nuc_map):
-                        continue
-                    matched_prod = True
-                    break
-                if matched_prod:
-                    if expand_walden_3d:
-                        new_units.append(
-                            _build_walden_3d_methyl_unit(u, c_i, x_i, x_on_right=False, bond_length=bond_length)
+                if is_two_heavy_methyl:
+                    c_a, x_a = u.mol.atoms[c_i_me], u.mol.atoms[x_i_me]
+                    matched_prod = False
+                    for nuc_map, nuc_z, c_map, _, lg_z, _ in prod_attacks:
+                        if x_a.z != nuc_z:
+                            continue
+                        if nuc_map > 0 and x_a.atom_map > 0 and x_a.atom_map != nuc_map:
+                            continue
+                        if c_map > 0 and c_a.atom_map > 0 and c_a.atom_map != c_map:
+                            continue
+                        if x_a.z == lg_z and not (nuc_map > 0 and x_a.atom_map == nuc_map):
+                            continue
+                        matched_prod = True
+                        break
+                    if matched_prod:
+                        if expand_walden_3d:
+                            new_units.append(
+                                _build_walden_3d_methyl_unit(u, c_i_me, x_i_me, x_on_right=False, bond_length=bond_length)
+                            )
+                            changed = True
+                            did_unit = True
+                        elif c_a.x < x_a.x - 0.5:
+                            new_units.append(_mirror_unit_horizontal(u))
+                            changed = True
+                            did_unit = True
+                else:
+                    # 通用 SN2 产物：确保新接入的亲核基位于中心碳左侧（Nu.x < C.x）
+                    for nuc_map, nuc_z, c_map, _, lg_z, _ in prod_attacks:
+                        pair = _find_bonded_pair(
+                            u.mol, c_map, nuc_map, nuc_z, forbid_same_z_without_map=lg_z
                         )
-                        changed = True
-                        did_unit = True
-                    elif c_a.x < x_a.x - 0.5:
-                        new_units.append(_mirror_unit_horizontal(u))
-                        changed = True
-                        did_unit = True
+                        if pair is None:
+                            continue
+                        ci, nui = pair
+                        if u.mol.atoms[nui].x > u.mol.atoms[ci].x + 0.5:
+                            new_units.append(_mirror_unit_horizontal(u, preserve_chirality=True))
+                            changed = True
+                            did_unit = True
+                        break
 
             if not did_unit and reac_attacks:
-                matched_reac = False
-                for _, _, c_map, lg_z in reac_attacks:
-                    if x_a.z != lg_z:
-                        continue
-                    if c_map > 0 and c_a.atom_map > 0 and c_a.atom_map != c_map:
-                        continue
-                    matched_reac = True
-                    break
-                if matched_reac:
-                    new_units.append(
-                        _build_walden_3d_methyl_unit(u, c_i, x_i, x_on_right=True, bond_length=bond_length)
-                    )
-                    changed = True
-                    did_unit = True
+                if is_two_heavy_methyl:
+                    c_a, x_a = u.mol.atoms[c_i_me], u.mol.atoms[x_i_me]
+                    matched_reac = False
+                    for _, _, c_map, lg_map, lg_z, _ in reac_attacks:
+                        if x_a.z != lg_z:
+                            continue
+                        if c_map > 0 and c_a.atom_map > 0 and c_a.atom_map != c_map:
+                            continue
+                        if lg_map > 0 and x_a.atom_map > 0 and x_a.atom_map != lg_map:
+                            continue
+                        matched_reac = True
+                        break
+                    if matched_reac:
+                        if expand_walden_3d:
+                            new_units.append(
+                                _build_walden_3d_methyl_unit(u, c_i_me, x_i_me, x_on_right=True, bond_length=bond_length)
+                            )
+                            changed = True
+                            did_unit = True
+                        elif x_a.x < c_a.x - 0.5:
+                            new_units.append(_mirror_unit_horizontal(u))
+                            changed = True
+                            did_unit = True
+                else:
+                    # 通用 SN2 底物（如 EtBr / R-CH2-LG / R1R2CH-LG）：若离去基朝左面向亲核试剂（LG.x < C.x），水平翻转使其背向亲核试剂
+                    for _, _, c_map, lg_map, lg_z, _ in reac_attacks:
+                        pair = _find_bonded_pair(u.mol, c_map, lg_map, lg_z)
+                        if pair is None:
+                            continue
+                        ci, lgi = pair
+                        if u.mol.atoms[lgi].x < u.mol.atoms[ci].x - 0.5:
+                            new_units.append(_mirror_unit_horizontal(u, preserve_chirality=True))
+                            changed = True
+                            did_unit = True
+                        break
 
             if not did_unit:
                 new_units.append(u)

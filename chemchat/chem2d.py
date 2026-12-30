@@ -1211,7 +1211,7 @@ def _enforce_sn2_collinear_geometry(mol2d: Mol2D, target_bl: float) -> None:
     _shift(comp_c, -mol2d.atoms[c_idx].x, -mol2d.atoms[c_idx].y)
     c_atom = mol2d.atoms[c_idx]
     c_nbrs = [nb for nb in cov_adj[c_idx] if nb in comp_c]
-    expanded_tbp_methyl = False
+    expanded_tbp_center = False
     if not c_nbrs and c_atom.z == 6 and c_atom.h == 3:
         # 出版级 SN2 甲基三角双锥过渡态（ISSUE-016 / GF-05）：
         # 展开 3 个显式赤道面 C-H 键（上垂直实键 + 左下实楔 + 右下虚楔），中心碳去 H 居中使 δ+ 精准正对 C 节点
@@ -1248,7 +1248,7 @@ def _enforce_sn2_collinear_geometry(mol2d: Mol2D, target_bl: float) -> None:
             )
             comp_c.add(h_idx)
             c_nbrs.append(h_idx)
-        expanded_tbp_methyl = True
+        expanded_tbp_center = True
     elif c_nbrs:
         branches: list[set[int]] = []
         visited_br: set[int] = set()
@@ -1258,7 +1258,15 @@ def _enforce_sn2_collinear_geometry(mol2d: Mol2D, target_bl: float) -> None:
             br = _bfs(nb, blocked={c_idx})
             visited_br.update(br)
             branches.append(br)
-        if len(branches) == 1:
+        # 一级 R-CH2（1 取代基 + 2 隐式 H）与二级 R1R2CH（2 取代基 + 1 隐式 H）SN2 TBP 过渡态：
+        # 自动展开中心碳剩余隐式氢为显式赤道面实楔/虚楔 C-H 键，避免光秃倒 T 字
+        is_primary_tbp = (c_atom.z == 6 and len(branches) == 1 and len(c_nbrs) == 1 and c_atom.h == 2)
+        is_secondary_tbp = (c_atom.z == 6 and len(branches) == 2 and len(c_nbrs) == 2 and c_atom.h == 1)
+        if is_primary_tbp:
+            tgt_angles = [-math.pi / 2.0]
+        elif is_secondary_tbp:
+            tgt_angles = [-math.pi / 2.0, math.radians(122.0)]
+        elif len(branches) == 1:
             tgt_angles = [-math.pi / 2.0]
         elif len(branches) == 2:
             tgt_angles = [-math.pi / 2.0, math.pi / 2.0]
@@ -1280,7 +1288,11 @@ def _enforce_sn2_collinear_geometry(mol2d: Mol2D, target_bl: float) -> None:
             by = sum(mol2d.atoms[nb].y for nb in br_nbrs)
             if math.hypot(bx, by) > 1e-4:
                 _rotate_around(br, 0.0, 0.0, tgt_ang - math.atan2(by, bx))
-            if len(branches) == 3 and not has_any_stereo and bi in (1, 2) and len(br_nbrs) == 1:
+            if (
+                ((len(branches) == 3 and bi in (1, 2)) or (is_secondary_tbp and bi == 1))
+                and not has_any_stereo
+                and len(br_nbrs) == 1
+            ):
                 nb_id = br_nbrs[0]
                 for b in mol2d.bonds:
                     if b.partial:
@@ -1290,12 +1302,50 @@ def _enforce_sn2_collinear_geometry(mol2d: Mol2D, target_bl: float) -> None:
                         b.stereo = "wedge" if bi == 1 else "hash"
                         b.display = "WedgeBegin" if bi == 1 else "WedgedHashBegin"
                         break
+        if is_primary_tbp or is_secondary_tbp:
+            c_atom.h = 0
+            c_atom.radical = 0
+            c_atom.ignore_warnings = True
+            eq_len = target_bl
+            add_h_specs = (
+                [
+                    (math.radians(122.0), "wedge", "WedgeBegin"),
+                    (math.radians(58.0), "hash", "WedgedHashBegin"),
+                ]
+                if is_primary_tbp
+                else [(math.radians(58.0), "hash", "WedgedHashBegin")]
+            )
+            for ang, st, disp in add_h_specs:
+                h_idx = len(mol2d.atoms)
+                mol2d.atoms.append(
+                    Atom2D(
+                        z=1,
+                        symbol="H",
+                        x=eq_len * math.cos(ang),
+                        y=eq_len * math.sin(ang),
+                        h=0,
+                        charge=0,
+                        radical=0,
+                    )
+                )
+                mol2d.bonds.append(
+                    Bond2D(
+                        a=c_idx,
+                        b=h_idx,
+                        order=1,
+                        stereo=st,
+                        display=disp,
+                    )
+                )
+                comp_c.add(h_idx)
+                c_nbrs.append(h_idx)
+            expanded_tbp_center = True
 
     # 2. 确定部分键长度，为居中 C/CH3 与左右 HO/Br 预留清晰虚线净空（L_vis >= max(0.76*BL, 3.5*HashSpacing)）
     mol2d.atoms[c_idx].ignore_warnings = True
     mol2d.atoms[nuc_idx].ignore_warnings = True
     mol2d.atoms[lg_idx].ignore_warnings = True
-    has_center_label = (not expanded_tbp_methyl) and c_atom.z == 6 and c_atom.h > 0 and not c_nbrs
+    has_center_label = (not expanded_tbp_center) and c_atom.z == 6 and c_atom.h > 0 and not c_nbrs
     pb_len = max(1.65 * target_bl, 25.5) if has_center_label else max(1.52 * target_bl, 22.0)
 
     # 3. 亲核试剂置于左侧 (-pb_len, 0)，离去基置于右侧 (+pb_len, 0)
@@ -1908,14 +1958,36 @@ def align_mol2d_to_reference(
     if kabsch is None:
         return copy.deepcopy(mol)
 
-    best_rmsd, best_theta, _ = kabsch
+    best_rmsd, best_theta, best_mm = kabsch
     rigid_rotated = _rotate_mol2d_copy(mol, best_theta)
-    if best_rmsd <= 0.35 * bl:
+    # 同时检查对齐后单原子最大偏差（避免大分子公共母核内局部醛基 =O/-H 上下翻转被全局 RMSD 稀释）
+    crx = sum(ref.atoms[ri].x for ri in rm) / len(rm)
+    cry = sum(ref.atoms[ri].y for ri in rm) / len(rm)
+    cmx = sum(rigid_rotated.atoms[mi].x for mi in best_mm) / len(best_mm)
+    cmy = sum(rigid_rotated.atoms[mi].y for mi in best_mm) / len(best_mm)
+    max_atom_err = max(
+        math.hypot(
+            (rigid_rotated.atoms[mi].x - cmx) - (ref.atoms[ri].x - crx),
+            (rigid_rotated.atoms[mi].y - cmy) - (ref.atoms[ri].y - cry),
+        )
+        for ri, mi in zip(rm, best_mm)
+    )
+    if best_rmsd <= 0.35 * bl and max_atom_err <= 0.75 * bl:
         return rigid_rotated
 
     # Phase 2: 2D 镜像翻转或构象差异较大时，用 ref 坐标构象约束重排
     src_rd = Chem.MolFromSmiles(smiles) if smiles else None
-    if src_rd is None:
+    if src_rd is not None:
+        # 与 depict_mol 一致：先展开显式醛基氢，确保含 [#1] 的醛基 MCS 查询可完整匹配并锁定 =O / -H 同侧朝向
+        try:
+            ald_matches = src_rd.GetSubstructMatches(Chem.MolFromSmarts("[CH1](=O)"))
+            if ald_matches:
+                ald_idxs = [m[0] for m in ald_matches if src_rd.GetAtomWithIdx(m[0]).GetNumImplicitHs() > 0]
+                if ald_idxs:
+                    src_rd = Chem.AddHs(src_rd, onlyOnAtoms=ald_idxs)
+        except Exception:
+            pass
+    else:
         src_rd = rd_mol
     mm_src = src_rd.GetSubstructMatch(query)
     if mm_src and len(mm_src) == len(rm):

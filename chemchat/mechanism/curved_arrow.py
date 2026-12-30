@@ -509,8 +509,8 @@ def _pick_curved_arrow_arc(
         if ep.label_box is not None:
             pad = pad_tail_lbl if is_tail else pad_head_lbl
             if is_tail and ep.is_ho_left and abs(normal[1]) > 0.45:
-                # HO- 亲核进攻弯箭头起笔紧贴 O 中心正上方/下方（绝不因斜向退让滑到 '+' 上方）
-                ho_pad = min(pad, 0.13 * eff_bl)
+                # HO- 亲核进攻弯箭头起笔紧贴 O 字形正上方/下方（约 1.5-2.2 pt 净空，避免悬空）
+                ho_pad = max(0.45, min(pad, 0.04 * eff_bl))
                 anchor_x = min(ep.label_box.right - 0.4, ep.pt[0] + 0.30 * max(0.0, ep.label_box.right - ep.pt[0]))
                 anchor_y = (ep.label_box.top - ho_pad) if normal[1] < 0.0 else (ep.label_box.bottom + ho_pad)
                 return (anchor_x, anchor_y)
@@ -612,8 +612,9 @@ def _pick_curved_arrow_arc(
             # 1. 检测穿透原子标签框（含原生杂原子实机物化安全外框）
             if src_safe_box is not None and not is_charge_atom_to_bond:
                 d_tail_own = _dist_to_rect(pt_t[0], pt_t[1], src_safe_box)
-                if d_tail_own < 0.8:
-                    hard_pen += 650.0 + (0.8 - d_tail_own) * 120.0
+                tail_own_min = 0.40 if src.is_ho_left else 0.80
+                if d_tail_own < tail_own_min:
+                    hard_pen += 650.0 + (tail_own_min - d_tail_own) * 120.0
             if dst_safe_box is not None:
                 d_head_own = _dist_to_rect(pt_h[0], pt_h[1], dst_safe_box)
                 if d_head_own < 0.8:

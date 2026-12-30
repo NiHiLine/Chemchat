@@ -798,6 +798,334 @@ class TestIssue021DefectRegressions(unittest.TestCase):
                 self.assertLessEqual(tp[0] + 0.5 * ww, 540.0)
                 self.assertLessEqual(p_rect.right, 523.2)
 
+                # Round 2 (01_suzuki) 回归断言：
+                # 1) 底物(4-Bromobenzaldehyde)与产物(4-Phenylbenzaldehyde)醛基 C=O 氧原子同侧朝向
+                def _aldehyde_o_dy(frag: ET.Element) -> float:
+                    npos = {
+                        n.get("id"): parse_floats(n.get("p"), 2)
+                        for n in frag.findall("n")
+                        if n.get("id")
+                    }
+                    nelem = {n.get("id"): int(n.get("Element") or "6") for n in frag.findall("n") if n.get("id")}
+                    for b in frag.findall("b"):
+                        if (b.get("Order") or "1").strip() != "2":
+                            continue
+                        u, v = b.get("B") or "", b.get("E") or ""
+                        if nelem.get(u) == 8 and nelem.get(v) == 6:
+                            return npos[u][1] - npos[v][1]
+                        if nelem.get(v) == 8 and nelem.get(u) == 6:
+                            return npos[v][1] - npos[u][1]
+                    raise AssertionError("未找到醛基 C=O 双键")
+
+                frags_w = sorted(
+                    list(wroot.iter("fragment")),
+                    key=lambda f: min(parse_floats(n.get("p"), 2)[0] for n in f.findall("n") if parse_floats(n.get("p"), 2)),
+                )
+                self.assertEqual(len(frags_w), 3)
+                sub_dy = _aldehyde_o_dy(frags_w[0])
+                prod_dy = _aldehyde_o_dy(frags_w[-1])
+                self.assertGreater(sub_dy * prod_dy, 0.0, f"底物/产物醛基 =O 朝向不一致: {sub_dy} vs {prod_dy}")
+
+                # 2) 左两底物标题水平净空 >= 14 pt
+                cap_br = next(t for t in wroot.iter("t") if "".join(t.itertext()).strip() == "4-Bromobenzaldehyde")
+                cap_bo = next(t for t in wroot.iter("t") if "".join(t.itertext()).strip() == "Phenylboronic acid")
+                r_br = _measured_text_rect(cap_br, fmap, wpreset.caption_font, wpreset.caption_size)
+                r_bo = _measured_text_rect(cap_bo, fmap, wpreset.caption_font, wpreset.caption_size)
+                self.assertIsNotNone(r_br)
+                self.assertIsNotNone(r_bo)
+                self.assertGreaterEqual(r_bo.left - r_br.right, 13.9, f"左两底标水平净空不足: {r_bo.left - r_br.right:.2f} pt")
+
+                # 3) 箭头下方多行条件间距合理且零重叠
+                arrow_el = next(wroot.iter("arrow"))
+                ah = parse_floats(arrow_el.get("Head3D"), 2)
+                at = parse_floats(arrow_el.get("Tail3D"), 2)
+                self.assertIsNotNone(ah)
+                self.assertIsNotNone(at)
+                ar_left, ar_right = min(ah[0], at[0]), max(ah[0], at[0])
+                ar_y = 0.5 * (ah[1] + at[1])
+                below_rects = []
+                for t in wroot.iter("t"):
+                    if t in (cap_br, cap_bo, p_cap):
+                        continue
+                    t_rect = _measured_text_rect(t, fmap, wpreset.caption_font, wpreset.condition_size)
+                    if t_rect is not None and (ar_left - 24.0) <= t_rect.cx <= (ar_right + 24.0) and t_rect.top > ar_y:
+                        below_rects.append(t_rect)
+                below_rects.sort(key=lambda r: r.top)
+                self.assertGreaterEqual(len(below_rects), 1)
+                self.assertGreater(below_rects[0].top - ar_y, 2.0)
+                for idx_b in range(len(below_rects) - 1):
+                    vgap = below_rects[idx_b + 1].top - below_rects[idx_b].bottom
+                    self.assertGreaterEqual(vgap, 0.2, f"箭头下方多行条件重叠: vgap={vgap:.2f}")
+                    self.assertLessEqual(vgap, 14.0, f"箭头下方多行条件间距过大: vgap={vgap:.2f}")
+
+    def test_sn2_frontside_and_missing_h_linter_and_backside_walden_regression(self):
+        from chemchat.driver.port import NotAvailable
+        from chemchat.style_apply import parse_floats
+
+        with test_conftest.RealDirLeakGuard(), test_conftest.OfflineSocketGuard():
+            with tempfile.TemporaryDirectory() as td:
+                def _offline_port():
+                    raise NotAvailable("offline")
+
+                sn2_plan = {
+                    "action": "draw_mechanism",
+                    "template": "sn2",
+                    "substituents": {"Nu": "OH-", "R": "Me", "LG": "Br"},
+                    "style": "ACS 1996",
+                }
+                runner = Runner(
+                    {"out_dir": td, "confidential_mode": True, "use_pubchem": False},
+                    port_factory=_offline_port,
+                    plan_fn=lambda req, k, m, **kw: {"text": "", "plan": copy.deepcopy(sn2_plan)},
+                )
+                gen_res = runner.run("绘制 SN2 机理", "")
+                self.assertTrue(gen_res.ok and gen_res.file, gen_res.summary)
+                new_xml = pathlib.Path(gen_res.file).read_text(encoding="utf-8")
+
+                # 1) 新展开 sn2(Nu="OH-", R="Me", LG="Br")：背面进攻、TS 含 CH3 + 实楔/虚楔 H、MECH-07/08 全零
+                rep_ok = lint_cdxml(new_xml, rules=["all"])
+                self.assertEqual([i for i in rep_ok.issues if i.rule_id == "MECH-07"], [])
+                self.assertEqual([i for i in rep_ok.issues if i.rule_id == "MECH-08"], [])
+                self.assertEqual(rep_ok.error_count, 0, rep_ok.issues)
+
+                hdr, body = extract_xml_header(new_xml)
+                root_ok = ET.fromstring(body)
+                frags_ok = list(root_ok.iter("fragment"))
+
+                # 定位底物 EtBr 片段（含 Br 且非 TS、且有 C-Br 键）
+                sub_frag = None
+                ts_frag = None
+                for frag in frags_ok:
+                    is_ts = any(
+                        ot.get("Name") == "ChemChat_Mech" and (ot.get("Value") or "").startswith("ts_fragment")
+                        for ot in frag.findall("objecttag")
+                    )
+                    if is_ts:
+                        ts_frag = frag
+                    elif any((n.get("Element") or "6") == "35" for n in frag.findall("n")) and frag.findall("b"):
+                        sub_frag = frag
+                self.assertIsNotNone(sub_frag)
+                self.assertIsNotNone(ts_frag)
+
+                sub_pos = {n.get("id"): parse_floats(n.get("p"), 2) for n in sub_frag.findall("n")}
+                br_node = next(n for n in sub_frag.findall("n") if (n.get("Element") or "6") == "35")
+                br_id = br_node.get("id")
+                c_br_bond = next(b for b in sub_frag.findall("b") if br_id in (b.get("B"), b.get("E")))
+                c_id = c_br_bond.get("E") if c_br_bond.get("B") == br_id else c_br_bond.get("B")
+                self.assertGreater(sub_pos[br_id][0], sub_pos[c_id][0], "SN2 底物应满足背面进攻 Br.x > C.x")
+
+                ts_texts = ["".join(n.itertext()).strip() for n in ts_frag.findall("n")]
+                ts_displays = {(b.get("Display") or "").strip() for b in ts_frag.findall("b")}
+                ts_h_nodes = [n for n in ts_frag.findall("n") if (n.get("Element") or "6") == "1"]
+                self.assertIn("CH3", ts_texts)
+                self.assertGreaterEqual(len(ts_h_nodes), 2)
+                self.assertIn("WedgeBegin", ts_displays)
+                self.assertIn("WedgedHashBegin", ts_displays)
+
+                # 2) 构造旧式正面进攻（翻转底物使 Br.x < C.x）+ 缺氢倒 T 过渡态 -> 必触发 MECH-07(error) & MECH-08(warning)
+                root_bad = ET.fromstring(body)
+                for frag in root_bad.iter("fragment"):
+                    is_ts = any(
+                        ot.get("Name") == "ChemChat_Mech" and (ot.get("Value") or "").startswith("ts_fragment")
+                        for ot in frag.findall("objecttag")
+                    )
+                    if is_ts:
+                        h_ids = {n.get("id") for n in frag.findall("n") if (n.get("Element") or "6") == "1"}
+                        for n in list(frag.findall("n")):
+                            if n.get("id") in h_ids:
+                                frag.remove(n)
+                        for b in list(frag.findall("b")):
+                            if b.get("B") in h_ids or b.get("E") in h_ids:
+                                frag.remove(b)
+                    elif any((n.get("Element") or "6") == "35" for n in frag.findall("n")) and frag.findall("b"):
+                        npos = {n.get("id"): parse_floats(n.get("p"), 2) for n in frag.findall("n")}
+                        br_n = next(n for n in frag.findall("n") if (n.get("Element") or "6") == "35")
+                        b_cb = next(b for b in frag.findall("b") if br_n.get("id") in (b.get("B"), b.get("E")))
+                        cid_b = b_cb.get("E") if b_cb.get("B") == br_n.get("id") else b_cb.get("B")
+                        cx = npos[cid_b][0]
+                        for n in frag.findall("n"):
+                            p = npos[n.get("id")]
+                            n.set("p", f"{2.0 * cx - p[0]:.2f} {p[1]:.2f}")
+                bad_xml = hdr + ET.tostring(root_bad, encoding="unicode")
+                rep_bad = lint_cdxml(bad_xml, rules=["all"])
+                m07 = [i for i in rep_bad.issues if i.rule_id == "MECH-07"]
+                m08 = [i for i in rep_bad.issues if i.rule_id == "MECH-08"]
+                self.assertGreaterEqual(len(m07), 1, f"旧式正面进攻未触发 MECH-07: {rep_bad.issues}")
+                self.assertTrue(all(i.severity == "error" for i in m07))
+                self.assertGreaterEqual(len(m08), 1, f"缺氢倒 T 过渡态未触发 MECH-08: {rep_bad.issues}")
+                self.assertTrue(all(i.severity == "warning" for i in m08))
+
+    def test_para_benzaldehyde_scope_horizontal_axis_and_shared_core_y_alignment(self):
+        import math
+        from chemchat.style_apply import parse_floats
+
+        with test_conftest.RealDirLeakGuard(), test_conftest.OfflineSocketGuard():
+            with tempfile.TemporaryDirectory() as td:
+                root_dir = pathlib.Path(td)
+                sc_res = generate_scope_units(
+                    core_smiles="[H]C(=O)c1ccc([*:1])cc1",
+                    substituents=["Ph", "4-MeOC6H4", "4-FC6H4", "4-CF3C6H4"],
+                    label_start="2a",
+                    yields=["94%", "91%", "89%", "85%"],
+                )
+                acs_xml, _ = build_scope_cdxml(sc_res.units, cols=2, style="ACS 1996")
+                target = root_dir / "02_scope.cdxml"
+                target.write_text(acs_xml, encoding="utf-8")
+
+                # ACS 原始生成：共享母核同行齐平 < 1.0 pt
+                ca_acs = ga.audit_scope_row_core_alignment(acs_xml, max_y_diff_pt=1.0)
+                self.assertTrue(ca_acs.passed, ca_acs)
+
+                audit_manuscript_folder(
+                    ManuscriptAuditIR(folder=str(root_dir), style="Wiley", dry_run=False, fix=True)
+                )
+                wiley_xml = target.read_text(encoding="utf-8")
+                _assert_post_audit_quality(self, wiley_xml, style_name="Wiley", ctx="02_scope_wiley")
+
+                # Wiley 终审后：2a/2b 同行共享母核 y 差 < 2.0 pt（实际 < 1.0 pt）
+                ca_wiley = ga.audit_scope_row_core_alignment(wiley_xml, max_y_diff_pt=2.0)
+                self.assertTrue(ca_wiley.passed, ca_wiley)
+                self.assertLess(ca_wiley.rows[0].y_spread_pt, 1.0, ca_wiley.rows[0])
+
+                # 验证每个产物中带醛基的 1,4-对位苯环主轴水平（角度偏差 < 2°）
+                _, body = extract_xml_header(wiley_xml)
+                wroot = ET.fromstring(body)
+                checked = 0
+                for frag in wroot.iter("fragment"):
+                    pos = {n.get("id"): parse_floats(n.get("p"), 2) for n in frag.findall("n") if n.get("id")}
+                    elem = {n.get("id"): int(n.get("Element") or "6") for n in frag.findall("n") if n.get("id")}
+                    adj: dict[str, list[str]] = {nid: [] for nid in pos}
+                    ald_c = None
+                    for b in frag.findall("b"):
+                        u, v = b.get("B") or "", b.get("E") or ""
+                        if u in adj and v in adj:
+                            adj[u].append(v)
+                            adj[v].append(u)
+                        if (b.get("Order") or "1").strip() == "2":
+                            if elem.get(u) == 8 and elem.get(v) == 6:
+                                ald_c = v
+                            elif elem.get(v) == 8 and elem.get(u) == 6:
+                                ald_c = u
+                    self.assertIsNotNone(ald_c)
+                    # 找与醛基碳直连的苯环 ipso 碳及对位碳（图距离 3 且在 6 元环内）
+                    ipso = next(nb for nb in adj[ald_c] if elem.get(nb) == 6 and len(adj[nb]) == 3)
+                    # BFS 找环内距离 3 的对位碳
+                    dist = {ipso: 0}
+                    q = [ipso]
+                    while q:
+                        cur = q.pop(0)
+                        if dist[cur] >= 3:
+                            continue
+                        for nb in adj[cur]:
+                            if nb != ald_c and nb not in dist:
+                                dist[nb] = dist[cur] + 1
+                                q.append(nb)
+                    para_cands = [nid for nid, d in dist.items() if d == 3 and sum(1 for nb in adj[nid] if dist.get(nb) == 2) == 2]
+                    self.assertEqual(len(para_cands), 1)
+                    pa, pb = pos[ipso], pos[para_cands[0]]
+                    ang = abs(math.degrees(math.atan2(pb[1] - pa[1], pb[0] - pa[0]))) % 180.0
+                    dev = min(ang, 180.0 - ang)
+                    self.assertLess(dev, 2.0, f"1,4-对位主轴未水平拉平: dev={dev:.2f}°")
+                    checked += 1
+                self.assertEqual(checked, 4)
+
+    def test_scattered_defects_canvas_compact_grid_reflow_and_structured_whitelist(self):
+        from chemchat.placement import fatal as fatal_violations, find_violations
+        from chemchat.style_apply import _element_bbox, _measured_text_rect, _shift_element
+        from chemchat.styles import get_style
+
+        with test_conftest.RealDirLeakGuard(), test_conftest.OfflineSocketGuard():
+            with tempfile.TemporaryDirectory() as td:
+                root_dir = pathlib.Path(td)
+
+                # 构造 3 分子大片死空白散落画布（05_defects.cdxml）
+                mols = [
+                    depict("CC(=O)Oc1ccccc1C(=O)O", "Aspirin").mol2d,
+                    depict("O=C(O)c1ccccc1", "Benzoic acid").mol2d,
+                    depict("Cc1ccccc1", "Toluene").mol2d,
+                ]
+                placements = [(48.0, 48.0), (375.0, 72.0), (265.0, 405.0)]
+                x0, _ = build_cdxml([mols[0]], style="ACS 1996")
+                hdr, b0 = extract_xml_header(x0)
+                r0 = ET.fromstring(b0)
+                p0 = r0.find("page")
+                assert p0 is not None
+                # 展开顶层 <group> 为直接 <fragment> + <t>，并移至散落坐标
+                init_children = []
+                for ch in list(p0):
+                    p0.remove(ch)
+                    init_children.extend(list(ch) if ch.tag == "group" else [ch])
+                bb0 = _element_bbox(init_children[0])
+                for ch in init_children:
+                    _shift_element(ch, placements[0][0] - bb0.left, placements[0][1] - bb0.top)
+                    p0.append(ch)
+                for idx_m, (mol_k, (tx, ty)) in enumerate(zip(mols[1:], placements[1:]), start=1):
+                    xk, _ = build_cdxml([mol_k], style="ACS 1996")
+                    rk = ET.fromstring(extract_xml_header(xk)[1])
+                    pk = rk.find("page")
+                    offset = idx_m * 1000
+                    for el in pk.iter():
+                        if el.get("id"):
+                            el.set("id", str(int(el.get("id")) + offset))
+                        if el.tag == "b":
+                            el.set("B", str(int(el.get("B")) + offset))
+                            el.set("E", str(int(el.get("E")) + offset))
+                    ck = []
+                    for ch in list(pk):
+                        ck.extend(list(ch) if ch.tag == "group" else [ch])
+                    bbk = _element_bbox(ck[0])
+                    for ch in ck:
+                        _shift_element(ch, tx - bbk.left, ty - bbk.top)
+                        p0.append(ch)
+                scat_xml = hdr + ET.tostring(r0, encoding="unicode")
+                pb_before = ga.audit_page_and_bounds(scat_xml, max_width_pt=504.0, min_left_pt=36.0)
+
+                (root_dir / "05_defects.cdxml").write_text(scat_xml, encoding="utf-8")
+                (root_dir / "02_scope.cdxml").write_text(_build_scope_cdxml(), encoding="utf-8")
+                (root_dir / "01_reaction.cdxml").write_text(_build_reaction_cdxml(), encoding="utf-8")
+
+                audit_manuscript_folder(
+                    ManuscriptAuditIR(folder=str(root_dir), style="Wiley", dry_run=False, fix=True)
+                )
+
+                # 1) 05_defects 触发紧凑网格重排：高度/空白大幅收紧、边界与零重叠达标、标题紧随对应分子
+                defects_after = (root_dir / "05_defects.cdxml").read_text(encoding="utf-8")
+                _assert_post_audit_quality(self, defects_after, style_name="Wiley", ctx="05_defects_reflow")
+                pb_after = ga.audit_page_and_bounds(defects_after, max_width_pt=504.0, min_left_pt=36.0)
+                self.assertLess(pb_after.content_height, 0.50 * pb_before.content_height)
+                self.assertGreaterEqual(pb_after.min_x, 36.0)
+                self.assertLessEqual(pb_after.content_width, 504.0)
+                self.assertEqual(pb_after.width_pages, 1)
+
+                aroot = ET.fromstring(extract_xml_header(defects_after)[1])
+                apage = aroot.find("page")
+                fmap = {str(f.get("id")): str(f.get("name")) for f in aroot.findall("./fonttable/font")}
+                wpreset = get_style("Wiley")
+                frag_bbs = [_element_bbox(f) for f in apage.findall("fragment")]
+                self.assertEqual(len(frag_bbs), 3)
+                self.assertEqual(fatal_violations(find_violations(frag_bbs, 540.0, 720.0)), [])
+                for t in apage.findall("t"):
+                    tbb = _measured_text_rect(t, fmap, wpreset.caption_font, wpreset.caption_size)
+                    self.assertIsNotNone(tbb)
+                    nearest = min(frag_bbs, key=lambda fb: abs(tbb.cx - fb.cx))
+                    self.assertLess(abs(tbb.cx - nearest.cx), 20.0)
+                    self.assertGreaterEqual(tbb.top, nearest.bottom - 2.0)
+                    self.assertLess(tbb.top - nearest.bottom, 30.0)
+
+                # 2) 已规整底物表(02_scope)与反应式(01_reaction)不被误触发重排
+                scope_after = (root_dir / "02_scope.cdxml").read_text(encoding="utf-8")
+                rxn_after = (root_dir / "01_reaction.cdxml").read_text(encoding="utf-8")
+                _assert_post_audit_quality(self, scope_after, style_name="Wiley", ctx="02_scope_no_reflow")
+                _assert_post_audit_quality(self, rxn_after, style_name="Wiley", ctx="01_reaction_no_reflow")
+                # 02_scope 保持 2×2 双行结构（不会被压缩成 1×4 单行）
+                ca_sc = ga.audit_scope_row_core_alignment(scope_after, max_y_diff_pt=2.0)
+                self.assertTrue(ca_sc.passed, ca_sc)
+                self.assertEqual(ca_sc.rows_checked, 2)
+                # 01_reaction 保留反应箭头与 <scheme>
+                r_root = ET.fromstring(extract_xml_header(rxn_after)[1])
+                self.assertGreaterEqual(len(list(r_root.iter("arrow"))), 1)
+                self.assertGreaterEqual(len(list(r_root.iter("scheme"))), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
