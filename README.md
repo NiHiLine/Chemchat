@@ -68,6 +68,10 @@
 - **投料当量表与实验记录联动（Stoichiometry Table & ELN Linkage）**：
   - 支持选中一步反应式、直接传入物种清单或结合会话记忆，输入主底物规模（`mmol` 或 `mg`/`g`）与各物料当量、`mol%` 催化剂、液体密度（`g/mL`）、纯度（`%`）或溶液摩尔浓度（`M`）及预期收率，按十进制四舍五入与 3 位有效数字精确计算 **MW (`g/mol`) / Equiv / mmol / Mass (`mg`/`g`) / Volume (`µL`/`mL`，`< 1.0 mL` 自动切 `µL`) / 理论产量**；内置离线无机盐/金属配合物/水合物分子量解析，保密离线模式下零公网出流可用。
   - **ELN 与画布双输出**：一键输出可直接复制贴入 ELN / Word / LaTeX 的 Markdown 投料表（支持仅出表不写画布），并可选以出版级纯黑白三线表（双行 `MW / (g/mol)` 表头、自动细分 `Catalyst`/`Base`/`Acid`/`Solvent`、中文物料自动全中文化、物理量 `*d*` 与 `*n*-BuLi` 斜体）原子写入反应式下方；多轮修订当量或催化剂用量时**自动原地替换表格并同步刷新上方反应箭头条件**，兼容 ACS/RSC/Wiley/Nature 期刊样式切换（反应式与表格等宽对齐）、化学自检零误报、20 步 `Undo/Redo` 及离线 `.cdxml` 降级。
+- **论文 / SI 文件夹批量终审与化合物总表生成（Manuscript & SI Batch Audit）**：
+  - 支持无头批量扫描指定论文或 SI 文件夹下全部 `.cdxml` 文件（顶层或递归，自动跳过 `backups/` 与隐藏目录，单文件损坏容错记录不中断整批），无需启动 ChemDraw 也不影响当前画布与 20 步 Undo/Redo 历史，保密离线模式下全程零公网出流可用。
+  - **先备份再修改与三合一批量流水线**：写回前强制将待修改原文件完整备份至 `<目录>/backups/audit_<时间戳>/`（保留原相对目录结构，并支持 `dry_run` 只读预审零写盘）；逐文件依次执行一键期刊样式统一（ACS 1996 / RSC / Wiley / Nature 等，放大字号防跨词折行并支持散落独立多分子画布紧凑网格重排）、化学合理性全面体检（含 Sₙ2 背面进攻方向与过渡态赤道立体氢校验及可选安全项自动修复）与 SI 理化性质汇总。
+  - **双产物结构化输出**：自动在目标目录或指定输出目录生成 ① 整篇论文 SI 化合物总表（Markdown `.md` + 可选 `.csv`，含 Hill 分子式、MW、Exact Mass、多加合离子 HRMS 与 Canonical Isomeric SMILES，自动按立体保真 SMILES 跨文件去重并记录出处文件名，R/Ar/聚合物片段优雅跳过，并同步至面板一键复制）与 ② 逐文件终审校对报告（汇总扫描数、备份路径、样式前后变化、Linter 修复前后 Error/Warning 对比、重复化合物清单及异常文件详情）。
 - **多源化学格式双向打通与文献实验段批量抽取（Import / Export & Literature Batch Extraction）**：
   - **批量结构导入与文献多步/SI 抽取**：支持粘贴或读取本地文件（`.smi`/`.csv`/`.tsv`/`.txt`/`.md`/`.docx`/`.pdf`；`.docx` 纯标准库零依赖解析段落与表格，`.pdf` 可选轻依赖 `pypdf` 缺失时自动给出安装提示与纯文本粘贴降级）中的批量结构或中英文长篇 Experimental Section 实验段；自动按 `General Procedure` / `Step` / `Compound` / 中文步骤切分并抽取多步反应式（自动共溶剂斜杠归一、中文本地化条件体例与化学条件禁区提示），经由对位/联苯水平拉平、MCS 朝向锁定与多步贪心两行紧凑排版一次性原子写入画布，同时生成带 RDKit 理论 vs 实测 HRMS 偏差核对（`ΔmDa` / `ppm` 与分子式比对）的结构化 ELN / SI Markdown 总表并同步写入会话记忆账本（支持仅抽表不写画布及单步 `Undo`）。
   - **多格式与 3D 构象导出**：支持将当前选区或全画布导出为 Canonical Isomeric SMILES、InChI、InChIKey、IUPAC 名称、SVG / PNG 图像及 3D 初始构象（MOL / SDF / XYZ，`ETKDGv3` + `MMFF94`/`UFF` 力场优化并严格回检保留 R/S 与 E/Z 立体化学），默认保存至 `%USERPROFILE%\Documents\ChemChat\exports\<时间戳>\`。
@@ -137,6 +141,9 @@
   - `把刚才的投料表放大到 2.0 mmol，Pd(OAc)2 改为 2 mol%`（自动原地替换表格并同步刷新上方反应箭头条件）
   - `生成中文投料表（0.5 mmol）：4-甲氧基溴苯（98% 纯度，密度 1.494 g/mL）、4-三氟甲基苯硼酸 1.25 equiv、四(三苯基膦)钯 Pd(PPh3)4 3 mol%、碳酸铯 Cs2CO3 2.0 equiv、产物 4-甲氧基-4'-三氟甲基联苯，预期收率 92%`
   - `只输出 Markdown 投料表不写画布：4-溴联苯 1.0 mmol（95% 纯度）、n-BuLi 1.1 equiv（2.5 M 己烷溶液）、TMEDA 5 mol%（密度 0.775 g/mL）、DMF 1.5 equiv（密度 0.944 g/mL）、THF 5.0 mL`
+- **论文 / SI 文件夹批量终审与化合物总表生成**：
+  - `只读预审 D:\paper\schemes 下的论文 cdxml 文件（不修改原文件），按 Wiley 样式检查并汇总 SI 化合物总表`
+  - `把 D:\paper\schemes 文件夹下所有 cdxml 统一成 Wiley 样式，执行化学自检并自动修复安全项，按 [M+H]+ 和 [M+Na]+ 生成去重后的 SI 化合物总表（含 CSV）和终审报告`
 - **多源格式导入、文献批量抽取与导出**：
   - `帮我批量导入这些 SMILES：CCO ethanol / C[C@H](N)C(=O)O L-alanine / InChI=1S/C6H6/c1-2-4-6-5-3-1/h1-6H`
   - `导入 D:\data\compounds.csv 中的结构`
@@ -207,6 +214,7 @@ chemchat/
   style_apply.py  CDXML DOM 样式规范化引擎（选区/全画布、可逆箭整体对齐、底标基线齐平与单页归一）
   linter.py       化学合理性自检与确定性安全修复（35 条规则 + 端点合并价态/闭环守卫与沙盒预检）
   properties.py   SI 理化性质一键标注（Hill 分子式、MW/Exact Mass/HRMS、防重标注与 Markdown 汇总表）
+  manuscript_audit.py  论文 / SI 文件夹无头批量终审引擎（强制先备份、批量统一样式/自检安全修复、立体保真跨文件去重 SI 总表 MD/CSV 与逐文件审校报告）
   stoichiometry.py & stoichiometry_render.py  投料当量表引擎（十进制高精度计算、离线无机/配合物 MW、ELN Markdown、纯黑白三线表与反应箭头双向同步）
   io_bridge.py & lit_extract.py  多源化学格式双向打通与文献实验段批量抽取（SMILES/InChI/CSV/TSV、.txt/.md/.docx 零依赖与 .pdf 懒导入抽取多步反应、RDKit HRMS 偏差核对、SI Markdown 总表及多格式/3D 导出）
   reactions.py    单步与多步化学反应方程式排版
